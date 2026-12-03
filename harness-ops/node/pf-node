@@ -404,6 +404,12 @@ def call(method, path, data=None, headers=None, timeout=60, attempts=5, raise_4x
     sys.exit(f"pf-node: 连不上节点 {URL}: {err!r}；{hint}")
 
 
+def _whole_seconds(info):
+    """文件时间取整秒：带小数的 mtime 会让 tarfile 给每个文件多写一个 PAX 头，节点按头计数（上限 4096）。"""
+    info.mtime = int(info.mtime)
+    return info
+
+
 def pack(argv):
     """把参数里的本地路径打进 tar，参数改写成 @in/<序号>/<basename>。"""
     buf, n, out = io.BytesIO(), 0, []
@@ -412,7 +418,7 @@ def pack(argv):
             flag, sep, val = a.partition("=") if a.startswith("--") and "=" in a else ("", "", a)
             if val and not val.startswith("@") and os.path.exists(val):
                 arc = f"{n}/{os.path.basename(os.path.normpath(val))}"
-                t.add(val, arcname=arc)
+                t.add(val, arcname=arc, filter=_whole_seconds)
                 n += 1
                 val = f"@in/{arc}"
             out.append(f"{flag}{sep}{val}" if sep else val)
