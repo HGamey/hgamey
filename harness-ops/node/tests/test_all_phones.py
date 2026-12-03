@@ -67,7 +67,7 @@ class AllPhonesTests(unittest.TestCase):
                 CHENGDU + "/OP1": ["OnePlus PHK110OP1", "chengdu", "离线", "—", "Android 15", "root", "不可远程", []],
                 local + "/HONOR": ["HONOR AAP-AN00HN1", host, "在线读数 5 小时前", "空闲", "Android 16", "无 root", "不可远程",
                                    [f"派作业 /dash/jobs?phone={local}%2FHONOR"]],
-                local + "/HUAWEI": ["HUAWEIHD1", host, "未接入", "—", "—", "—", "不可远程", []],
+                local + "/HUAWEI": ["HUAWEIHD1", host, "离线", "—", "—", "—", "不可远程", []],
             })
             self.assertEqual(page.text_content("#all-phones-count"), "4 台 · 2 台在线")
             # A phone that is not there gets neither link: nothing can be sent to it.
@@ -94,9 +94,9 @@ class AllPhonesTests(unittest.TestCase):
             self.assertEqual(errors, [])
 
 
-    def test_the_newest_reading_says_whether_a_phone_is_there_and_with_none_it_shows_as_usual(self):
-        """A fresh reading: HONOR in it is online (no age), HUAWEI not in it is not there. With no reading at all the
-        center cannot say, so both show as usual with nothing read."""
+    def test_the_newest_reading_says_whether_a_phone_is_there_and_with_none_no_phone_is(self):
+        """A fresh reading: HONOR in it is online (no age), HUAWEI not in it is offline. With no reading at all no phone
+        is seen, so both are offline."""
         self.fixture()
         self.jobs.fleet.snapshot.return_value = {"stale": False, "sampled_at": time.time(), "devices": [{"serial": "HN1",
             "transport": "adb", "online": True, "brand": "HONOR", "model": "AAP-AN00", "os": "Android 16 (SDK 36)", "root": False}]}
@@ -105,11 +105,11 @@ class AllPhonesTests(unittest.TestCase):
         with self._browser_page() as page:
             page.goto("http://%s:%d/dash/fleet" % self.address)
             rows = self.rows(page)
-            self.assertEqual((state(rows, "HONOR"), state(rows, "HUAWEI")), ("在线", "未接入"))
+            self.assertEqual((state(rows, "HONOR"), state(rows, "HUAWEI")), ("在线", "离线"))
             self.jobs.fleet.snapshot.return_value = {"stale": True, "sampled_at": None, "devices": []}
             page.reload()
             rows = self.rows(page)
-            self.assertEqual((state(rows, "HONOR"), state(rows, "HUAWEI")), ("在线暂无读数", "在线暂无读数"))
+            self.assertEqual((state(rows, "HONOR"), state(rows, "HUAWEI")), ("离线", "离线"))
 
 
     def test_the_live_page_lists_the_other_computers_phones_that_are_there_and_opens_them_in_remote_control(self):

@@ -4,7 +4,7 @@
   'use strict';
   const API = '/dash/api', $ = id => document.getElementById(id);
   const ACTIONS = [['install', '装包'], ['push', '推文件'], ['shell', '命令'], ['screenshot', '截图']];
-  const STATE = {on: '在线', old: '在线', off: '离线', gone: '未接入'};
+  const STATE = {on: '在线', old: '在线', off: '离线'};
   let busy = false;
 
   function el(tag, text, className) {
@@ -43,7 +43,8 @@
     name.append(el('strong', phone.title), el('span', item.serial, 'phone-serial'));
     const state = el('span', null, 'phone-state');
     state.append(el('i', null, 'phone-dot'), el('span', STATE[phone.state]));
-    if (phone.state === 'old') state.append(el('span', note || '暂无读数', 'phone-note'));
+    const when = phone.state === 'old' ? note || '暂无读数' : HGPhoneState.lastSeen(phone);
+    if (when) state.append(el('span', when, 'phone-note'));
     if (phone.online) state.append(...HGPhoneState.warnings(item.observation).map(text => el('span', text, 'task-state warn')));
     const cleanup = HGPhoneState.cleaned(item.observation);
     if (cleanup) { const tag = el('span', cleanup.text, 'task-state warn phone-cleaned'); tag.title = cleanup.title; state.append(tag); }

@@ -1149,7 +1149,7 @@
       $('submit-phone').replaceChildren(option('', items.length ? '请选择' : '平台上还没有手机'),
         ...(models.size ? [group('任意一台空闲的同型号', [...models].map(([model, phones]) => option('model:' + model, `${model}（${phones.length} 台，${phones.filter(p => p.idle).length} 台最近空闲）`)))] : []),
         ...[...new Set(items.map(p => p.node_name))].map(name => group(name === 'local' ? '本机' : name, items.filter(p => p.node_name === name).map(p =>
-          option('ref:' + p.ref, `${p.model || '未知型号'} · ${p.serial}${!p.connected ? ' · 已断开' : p.idle ? ' · 最近空闲' : ''}`)))));
+          option('ref:' + p.ref, `${p.model || '未知型号'} · ${p.serial}${!p.connected ? ' · 离线' : p.idle ? ' · 最近空闲' : ''}`)))));
       if ([...$('submit-phone').options].some(item => item.value === chosen)) $('submit-phone').value = chosen;
     } catch (error) { platformPhones = null; platformPhonesError = errorText(error); }
     renderSubmission();

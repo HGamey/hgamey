@@ -152,8 +152,8 @@ html:not(.show-tech) .lock-idle :is(#lock-state, #lock-message, #lock-info, .loc
 .phone-work.is-idle { color: var(--muted); }
 .phone-state { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
 .phone-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
-.phone-row:is(.is-off, .is-gone) .phone-dot { background: var(--muted); }
-.phone-row:is(.is-off, .is-gone) :is(strong, .phone-state) { color: var(--muted); }
+.phone-row.is-off .phone-dot { background: var(--muted); }
+.phone-row.is-off :is(strong, .phone-state) { color: var(--muted); }
 .phone-note { font-size: 11px; color: var(--muted); }
 .phone-node, .phone-os, .phone-root, .phone-actions { color: var(--ink2); overflow-wrap: anywhere; }
 .phone-links { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 14px; }

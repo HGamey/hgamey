@@ -116,12 +116,12 @@ class StructurePageTests(unittest.TestCase):
             self.assertEqual(page.text_content('[data-id="a:agent-a"] .st-line'), "glm · 运行 1 个作业")
             # Online is what the center sees. A computer whose link is down has offline phones, whatever its own last
             # snapshot said. On a linked computer the newest reading decides: a phone in it is shown as usual, with the
-            # reading's age when it is old; a phone not in it is not there.
+            # reading's age when it is old; a phone not in it is offline.
             note = lambda card: page.eval_on_selector(f'[data-id="{card}"]', "c => c.querySelector('.st-note')?.textContent || ''")
             self.assertEqual(note(f"p:{CHENGDU}/OP1"), "离线")
             self.assertEqual(note(f"p:{self.node_id}/HONOR"), "读数 5 小时前")
             self.assertEqual(page.text_content(f'[data-id="p:{self.node_id}/HONOR"] .st-line'), "Android 16 · 无 root · adb")
-            self.assertEqual(note(f"p:{self.node_id}/HUAWEI"), "未接入")
+            self.assertEqual(note(f"p:{self.node_id}/HUAWEI"), "离线")
             self.assertEqual(page.text_content(f'[data-id="p:{self.node_id}/HUAWEI"] .st-line'), "暂无读数")
             self.assertEqual(note(f"p:{BLUE}/RM1"), "")
             self.assertEqual(errors, [])
