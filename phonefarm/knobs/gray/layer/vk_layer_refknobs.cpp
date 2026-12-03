@@ -137,6 +137,7 @@ struct InstDisp {
 #endif
 };
 struct DevDisp {
+    VkInstance instance = VK_NULL_HANDLE;
     PFN_vkGetDeviceProcAddr gdpa = nullptr;
     PFN_vkDestroyDevice DestroyDevice = nullptr;
     PFN_vkCmdBeginRenderPass CmdBeginRenderPass = nullptr;
@@ -238,6 +239,14 @@ static std::mutex g_mtx;
 static ArtifactStats g_artifact_stats;
 static std::map<void*, InstDisp> g_inst;
 static std::map<void*, DevDisp> g_dev;
+// Keep successful presentations separate from the historical process-wide call counter.
+struct InstanceFrames {
+    uint64_t id;
+    bool application;
+    uint64_t presented;
+};
+static std::map<VkInstance, InstanceFrames> g_instance_frames;
+static uint64_t g_instance_id = 0;
 static std::atomic<uint64_t> g_frames{0};
 static std::atomic<uint64_t> g_rp{0};
 
@@ -713,7 +722,20 @@ static bool passthrough() {
 }
 
 static void write_marker() {
+    static std::mutex marker_mutex;
+    std::lock_guard<std::mutex> publication(marker_mutex);
     std::string pkg = self_pkg();
+    std::string instances;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        for (const auto& entry : g_instance_frames) {
+            const auto& info = entry.second;
+            if (!instances.empty()) instances += ",";
+            instances += "{\"id\":" + std::to_string(info.id) +
+                ",\"application\":" + (info.application ? "true" : "false") +
+                ",\"presented\":" + std::to_string(info.presented) + "}";
+        }
+    }
 
     // effective 按 contract/knob.md 的形状: 层只自报"实际改了什么", 不判断改得好不好。
     std::string eff;
@@ -747,7 +769,7 @@ static void write_marker() {
     std::string json =
         std::string("{\"knob\":\"") + knob
         + "\",\"layer_loaded\":true,\"pkg\":\"" + pkg
-        + "\",\"effective\":[" + eff + "],\"failed\":[],\"unavailable_reason\":" + unavail
+        + "\",\"instances\":[" + instances + "],\"effective\":[" + eff + "],\"failed\":[],\"unavailable_reason\":" + unavail
         + ",\"readonly_stats\":{\"frames\":" + std::to_string(g_frames.load())
         + ",\"render_pass_begins\":" + std::to_string(g_rp.load())
         + ",\"render_passes_created\":" + std::to_string(g_rp_created.load()) + "}";
@@ -838,11 +860,12 @@ static void write_marker() {
         "/data/local/tmp/knobs_layer_out." + pkg + ".json",
     };
     for (const auto& path : cands) {
-        FILE* o = fopen(path.c_str(), "w");
+        std::string tmp = path + ".tmp";
+        FILE* o = fopen(tmp.c_str(), "w");
         if (!o) continue;
-        fprintf(o, "%s\n", json.c_str());
-        fflush(o); fsync(fileno(o)); fclose(o);
-        return;
+        bool ok = fprintf(o, "%s\n", json.c_str()) >= 0 && fflush(o) == 0 && fsync(fileno(o)) == 0;
+        if (fclose(o) == 0 && ok && rename(tmp.c_str(), path.c_str()) == 0) return;
+        unlink(tmp.c_str());
     }
     RK_LOG("marker file unwritable for pkg=%s (logcat 通道仍然成立)", pkg.c_str());
 }
@@ -979,7 +1002,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL rk_CreateInstance(
 #ifdef RK_HAVE_ANDROID_SURFACE
     d.CreateAndroidSurfaceKHR = (PFN_vkCreateAndroidSurfaceKHR)gipa(*pInst, "vkCreateAndroidSurfaceKHR");
 #endif
-    { std::lock_guard<std::mutex> lk(g_mtx); g_inst[key(*pInst)] = d; }
+    {
+        const char* name = ci->pApplicationInfo ? ci->pApplicationInfo->pApplicationName : nullptr;
+        bool application = name && self_process() == name;
+        std::lock_guard<std::mutex> lk(g_mtx);
+        g_inst[key(*pInst)] = d;
+        const uint64_t id = ++g_instance_id;
+        g_instance_frames.emplace(*pInst, InstanceFrames{id, application, 0});
+        const char* engine = ci->pApplicationInfo ? ci->pApplicationInfo->pEngineName : nullptr;
+        RK_LOG("instance %llu application=%s engine=%s", (unsigned long long)id,
+               name ? name : "(unset)", engine ? engine : "(unset)");
+    }
     write_marker();  // 挂上就落标记 → 证明问题 1
     return r;
 }
@@ -999,7 +1032,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL rk_CreateAndroidSurfaceKHR(VkInstance inst
 
 static VKAPI_ATTR void VKAPI_CALL rk_DestroyInstance(VkInstance inst, const VkAllocationCallbacks* a) {
     InstDisp d;
-    { std::lock_guard<std::mutex> lk(g_mtx); auto it = g_inst.find(key(inst)); if (it == g_inst.end()) return; d = it->second; g_inst.erase(it); }
+    { std::lock_guard<std::mutex> lk(g_mtx); auto it = g_inst.find(key(inst)); if (it == g_inst.end()) return; d = it->second; g_inst.erase(it); g_instance_frames.erase(inst); }
     if (d.DestroyInstance) d.DestroyInstance(inst, a);
 }
 
@@ -1020,9 +1053,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL rk_CreateDevice(
     PFN_vkGetInstanceProcAddr gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     PFN_vkGetDeviceProcAddr gdpa = link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
     VkInstance inst = VK_NULL_HANDLE;
+    VkInstance presentation_owner = VK_NULL_HANDLE;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         auto it = g_inst.find(key(phys));
+        // Android's loader gives the physical device its parent instance dispatch
+        // data and a queue its parent device dispatch data. Only this exact link
+        // can attribute presentations; the single-instance fallback is for forwarding.
+        if (it != g_inst.end()) presentation_owner = it->second.instance;
         if (it == g_inst.end() && g_inst.size() == 1) it = g_inst.begin();
         if (it != g_inst.end()) inst = it->second.instance;
     }
@@ -1142,6 +1180,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL rk_CreateDevice(
         }
     }
     d.dev = *pDev;
+    d.instance = presentation_owner;
     d.phys = phys;
     d.CreateShaderModule = (PFN_vkCreateShaderModule)gdpa(*pDev, "vkCreateShaderModule");
     d.DestroyShaderModule = (PFN_vkDestroyShaderModule)gdpa(*pDev, "vkDestroyShaderModule");
@@ -3871,16 +3910,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL rk_QueuePresentKHR(VkQueue q, const VkPres
         if (f == 1750 && !g_seq_done) { std::lock_guard<std::mutex> lk(g_mtx); g_frame_seq.clear(); g_sampling = true; }
         else if (f == 1751 && !g_seq_done) { std::lock_guard<std::mutex> lk(g_mtx); g_sampling = false; g_seq_done = true; }
     }
-    if ((f % 300) == 0) write_marker();  // 周期落盘, 无需等退出
     VkPresentInfoKHR fd_pi;
     if (fd_on()) pi = fd_on_present(q, pi, &fd_pi, f);   // 抓帧窗口内: 先拷贝, present 改等我们的信号量
+    VkResult result;
     if (sr_on() && ip_on()) {   // 超分 + 插帧 (第 5 步)
         tl_present_next = d.QueuePresentKHR; tl_present_frame = f;
-        return sr_on_present(q, pi, rk_present_via_interp, f);
+        result = sr_on_present(q, pi, rk_present_via_interp, f);
+    } else if (sr_on()) {
+        result = sr_on_present(q, pi, d.QueuePresentKHR, f);
+    } else if (ip_on()) {
+        result = ip_on_present(q, pi, d.QueuePresentKHR, f);
+    } else {
+        result = d.QueuePresentKHR(q, pi);
     }
-    if (sr_on()) return sr_on_present(q, pi, d.QueuePresentKHR, f);   // 送显前超分 (selfsr.cpp)
-    if (ip_on()) return ip_on_present(q, pi, d.QueuePresentKHR, f);   // 两帧之间多送一张合成帧 (interp.cpp)
-    return d.QueuePresentKHR(q, pi);
+    bool first_present = false;
+    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        auto it = g_instance_frames.find(d.instance);
+        if (it != g_instance_frames.end()) first_present = ++it->second.presented == 1;
+    }
+    if (first_present || f % 300 == 0) write_marker();
+    return result;
 }
 
 // frameaudit: pass 结束时补结束时间戳并关掉当前事件 / 子 pass 计数 (只读)

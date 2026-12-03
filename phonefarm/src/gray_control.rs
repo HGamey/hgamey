@@ -1083,21 +1083,28 @@ fn start(a: &Args) -> Result<(Value, i32)> {
             .map_err(device)?;
         if !a.keep {
             let until = (Instant::now() + Duration::from_secs(80)).min(deadline);
-            loop {
-                if STOP.load(Ordering::SeqCst) || Instant::now() >= deadline {
-                    return Err(err("stopped", "stopped while waiting for layer marker"));
+            if base.declares_renderer().map_err(device)? {
+                let stopped = || STOP.load(Ordering::SeqCst) || Instant::now() >= deadline;
+                let proof = base.wait_for_renderer(until, stopped).map_err(|message| {
+                    if stopped() { err("stopped", message) } else { device(message) }
+                })?;
+                d["attachment_evidence"] = json!({"kind":"application_present","application_presented":true,"instance":proof});
+            } else {
+                // Existing clients can open a control channel without declaring ownership of a renderer.
+                loop {
+                    if STOP.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                        return Err(err("stopped", "stopped while waiting for layer marker"));
+                    }
+                    if base.marker().map_err(device)?.is_some() {
+                        base.narrow().map_err(device)?;
+                        d["attachment_evidence"] = json!({"kind":"instance_marker","application_presented":null});
+                        break;
+                    }
+                    if Instant::now() >= until {
+                        return Err(err("device_error", "layer marker was not observed within 80 seconds"));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
                 }
-                if base.marker().map_err(device)?.is_some() {
-                    base.narrow().map_err(device)?;
-                    break;
-                }
-                if Instant::now() >= until {
-                    return Err(err(
-                        "device_error",
-                        "layer marker was not observed within 80 seconds",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(200));
             }
         }
         Ok(())

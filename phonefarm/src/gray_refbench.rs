@@ -128,6 +128,10 @@ fn collect_arm(session: &Session, out: &Path, arm: RefbenchArm, o: &Options) -> 
     let run = (|| -> Result<(), String> {
         session.start_refbench_arm(arm, o.frames, o.intensity, o.so.as_deref())?;
         let start = Instant::now();
+        if arm.layered() && session.declares_renderer()? {
+            session.wait_for_renderer(start + Duration::from_secs(o.timeout.min(30)), || false)?;
+            narrowed = true;
+        }
         loop {
             latest = Some(session.refbench_outputs()?);
             if arm.layered() && !narrowed && decoded(latest.as_ref().unwrap().layer.as_ref()).as_ref().is_some_and(marker_ready) {
