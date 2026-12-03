@@ -29,9 +29,9 @@
     return box;
   }
 
-  // The game a person reads: its name where this center has the game registered, else a common game's name
-  // (game-names.js); the package and version are technical details.
-  const gameName = id => games.get(id) || window.HGGameNames?.[id];
+  // The game a person reads: a common game's name (game-names.js), else its title where this center has it registered,
+  // which names one prepared install of it rather than the game; the package and version are technical details.
+  const gameName = id => window.HGGameNames?.[id] || games.get(id);
   function game(labels) {
     const id = labels?.game_id, version = labels?.game_version, name = gameName(id);
     if (!id && !version) return DASH;
@@ -313,6 +313,7 @@
     function draw(frame, row) {
       row.dataset.frame = frame.key; row.replaceChildren(el('h4', frame.label));
       const tiles = el('div', null, 'ds-pair-row');
+      tiles.style.setProperty('--tiers', found.tiers.length);
       row.append(tiles);
       return Promise.all(found.tiers.map(tier => { const figure = el('figure', null, 'ds-pair-tile'); tiles.append(figure); return tile(figure, frame, tier); }));
     }

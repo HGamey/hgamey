@@ -3,7 +3,7 @@
 .datasets-page .page-heading { margin-bottom: var(--sp-4); }
 .datasets-page > #message { font-size: var(--fs-base); color: var(--muted); }
 /* Where the table is wider than the screen, a shade at the edge that has more columns. */
-.ds-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius);
+.ds-scroll { container-type: inline-size; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius);
   background: linear-gradient(to right, var(--card) 40%, transparent) left / 32px 100% no-repeat local,
     linear-gradient(to left, var(--card) 40%, transparent) right / 32px 100% no-repeat local,
     linear-gradient(to right, rgba(0, 0, 0, .14), transparent) left / 14px 100% no-repeat scroll,
@@ -36,8 +36,9 @@
 .ds-open::before { content: '▸'; display: inline-block; width: 14px; color: var(--muted); }
 .ds-open[aria-expanded="true"]::before { content: '▾'; }
 .ds-detail > td { padding: var(--sp-2) var(--sp-4) var(--sp-5) 26px; white-space: normal; background: var(--panel); border-top: 1px solid var(--grid); }
-/* The table may scroll sideways on a narrow screen; what is opened stays in view and wraps to it. */
-.ds-detail > td > * { position: sticky; left: 26px; max-width: min(880px, calc(100vw - 92px)); }
+/* The table may scroll sideways on a narrow screen; what is opened stays in view and wraps to the table's own box
+   (100cqw: .ds-scroll, which is narrower than the screen), less the cell's padding. */
+.ds-detail > td > * { position: sticky; left: 26px; max-width: min(880px, calc(100cqw - 42px)); }
 .ds-record { display: flex; flex-wrap: wrap; gap: 2px var(--sp-3); margin: var(--sp-2) 0 0; font-size: var(--fs-xs); color: var(--muted); }
 .ds-record > :first-child { font-size: var(--fs-sm); color: var(--ink); }
 .ds-record .mono { font-family: var(--mono); }
@@ -56,14 +57,17 @@
 .ds-zoom { max-width: 96vw; max-height: 96vh; padding: 0; border: 0; background: none; }
 .ds-zoom::backdrop { background: rgba(0, 0, 0, .8); }
 .ds-zoom img { display: block; max-width: 96vw; max-height: 96vh; cursor: zoom-out; }
-/* Paired previews: every tier of a frame in one row, as wide as the screen allows; a detail region keeps its pixels. */
-.ds-detail > td > .ds-pairs { max-width: calc(100vw - 92px); }
+/* Paired previews: every tier of a frame in one row, as wide as the table's box; two to a row where that is narrow, one
+   on a phone. A detail region keeps its pixels. */
+.ds-detail > td > .ds-pairs { max-width: calc(100cqw - 42px); }
 .ds-pair-bar { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); margin-bottom: var(--sp-3); }
 .ds-pair-choice { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .ds-pair-choice button[aria-pressed="true"] { color: var(--ink); background: var(--wash); border-color: var(--ink2); font-weight: 600; }
 .ds-pair-frame { margin-bottom: var(--sp-4); }
 .ds-pair-frame h4 { margin: 0 0 var(--sp-1); font-size: var(--fs-sm); font-weight: 600; color: var(--ink2); }
-.ds-pair-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--sp-2); max-width: 1760px; }
+.ds-pair-row { display: grid; grid-template-columns: repeat(var(--tiers, 4), minmax(0, 1fr)); gap: var(--sp-2); max-width: 1760px; }
+@container (max-width: 860px) { .ds-pair-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container (max-width: 480px) { .ds-pair-row { grid-template-columns: minmax(0, 1fr); } }
 .ds-pair-tile { margin: 0; display: grid; gap: 2px; }
 .ds-pair-tile figcaption { display: flex; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--muted); }
 .ds-pair-shot { position: relative; display: flex; align-items: center; justify-content: center; min-height: 120px; padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--wash); font: inherit; font-size: var(--fs-xs); color: var(--muted); cursor: zoom-in; }
