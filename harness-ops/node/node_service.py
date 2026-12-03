@@ -2871,7 +2871,8 @@ def main():
                 experiment_url=a.experiments_url)
     job_approvals.SIGNER = approval_sign.make(log)  # 审批决定由本服务签名(私钥只在内存)
     fleet = FleetState(root, None, os.path.join(jobs.data_root, "_dash", "screens"), lease_state=jobs.leases,
-                       cleanup_log=os.path.join(jobs.data_root, "_fleet", "cleanups.jsonl"))
+                       cleanup_log=os.path.join(jobs.data_root, "_fleet", "cleanups.jsonl"),
+                       seen_log=os.path.join(jobs.data_root, "_fleet", "seen.json"))
     board = None
     if dash and not jobs.connection:
         try:

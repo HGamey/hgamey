@@ -5,8 +5,11 @@ from device_scope import conflicts, device_access, serial_from_argv
 
 
 def phones(node_id, name, snapshot, connected):
+    """A phone is connected when its computer's link is up and the newest reading has it online; otherwise it is offline,
+    with `last_seen` the last reading that had it online (None when none did)."""
     fleet, queue = snapshot.get('fleet') or {}, snapshot.get('queue') or {}
     scopes = (queue.get('lease') or {}).get('device_scopes') or {}
+    last_seen = fleet.get('last_seen') or {}
     result = {}
     observed = list(fleet.get('devices') or [])
     seen = {phone['serial'] for phone in observed}
@@ -21,15 +24,18 @@ def phones(node_id, name, snapshot, connected):
         reference = node_id + '/' + quote(device_id, safe='')
         declared = {'scope': 'device', 'binding': {'device_id': device_id, 'serial': serial}}
         queued = any(conflicts(declared, row['device_scope']) for row in queue.get('items', []))
-        free = (not fleet.get('stale', True) and not queued and registered is not None
+        aliases = registered.get('aliases', []) if registered else [serial]
+        present = connected and bool(phone.get('online'))
+        free = (present and not fleet.get('stale', True) and not queued and registered is not None
                 and registered.get('status') == 'clear' and (scopes.get('global') or {}).get('status') == 'clear')
         result.setdefault(reference, {'ref': reference, 'node_id': node_id, 'node_name': name,
-            'device_id': device_id, 'serial': serial, 'aliases': registered.get('aliases', []) if registered else [serial],
-            'model': phone.get('model'), 'connected': connected, 'idle': free,
+            'device_id': device_id, 'serial': serial, 'aliases': aliases,
+            'model': phone.get('model'), 'connected': present, 'idle': free,
+            'last_seen': max((last_seen[alias] for alias in {serial, *aliases} if alias in last_seen), default=None),
             'device_binding': ({'schema': 'phonefarm/device-binding@1', 'registry_revision': scopes['registry_revision'],
                                 'device_id': device_id, 'serial': serial}
                                if registered else None),
-            'online': connected and phone.get('online', False), 'root': phone.get('root'), 'os': phone.get('os'),
+            'online': present, 'root': phone.get('root'), 'os': phone.get('os'),
             'platform': phone.get('platform'), 'layers': phone.get('layers', []),
             'remote_actions': (((snapshot.get('remote') or {}).get('capabilities') or {}).get('actions', [])
                                if phone.get('transport') == 'adb' else []),
@@ -99,7 +105,7 @@ def _select(jobs, request):
         selected = [phone for phone in selected if phone['connected']]
     if not selected:
         raise ValueError('no matching phone is currently available; candidates: ' + ', '.join(
-            phone['ref'] + ' ' + str(phone['model']) + (' (disconnected)' if not phone['connected'] else '') for phone in candidates))
+            phone['ref'] + ' ' + str(phone['model']) + (' (offline)' if not phone['connected'] else '') for phone in candidates))
     phone = min(selected, key=lambda item: (not item['idle'], item['ref']))
     argv = [phone['serial'] if arg == '@serial' else arg for arg in spec.get('argv', [])]
     actual = serial_from_argv(argv)

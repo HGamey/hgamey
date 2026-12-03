@@ -1,9 +1,8 @@
-// A phone as the center sees it, the same on every page. Its computer's link down: off. Otherwise the newest reading
-// decides: the phone in it and online is on (old when the reading is stale: shown as usual, with the reading's age);
-// a reading without the phone, or with it not online, is gone; with no reading at all it is old, with nothing read.
+// A phone as the center sees it, the same on every page: on when its computer's link is up and the newest reading has it
+// online (old when that reading is stale: shown as usual, with the reading's age); otherwise off, with when a reading
+// last had it online.
 window.HGPhoneState = (() => {
   'use strict';
-  const NOTE = {off: '离线', gone: '未接入'};
   const os = text => text && text.replace(/\s*\(SDK \d+\)$/, '').replace(/^OpenHarmony-(\d+\.\d+).*$/, 'OpenHarmony $1');
   function age(at) {
     const s = Math.max(0, Date.now() / 1000 - at);
@@ -14,13 +13,14 @@ window.HGPhoneState = (() => {
   }
   function of(item) {
     const seen = item.observation || {}, read = seen.online != null;
-    const state = !item.connected ? 'off' : seen.online === true ? (item.stale ? 'old' : 'on')
-      : seen.online === false || item.sampled_at ? 'gone' : 'old';
-    return {state, online: state === 'on' || state === 'old', read: read && item.sampled_at, seen: read,
+    const state = !item.connected ? 'off' : item.stale ? 'old' : 'on';
+    return {state, online: state !== 'off', read: read && item.sampled_at, seen: read, last: item.last_seen,
             title: seen.brand && seen.model ? `${seen.brand} ${seen.model}` : item.model || item.device_id,
             os: os(seen.os), root: read ? !!seen.root : null, transport: seen.transport};
   }
-  const note = phone => NOTE[phone.state] || (phone.state === 'old' && phone.read ? `读数 ${age(phone.read)}` : '');
+  const lastSeen = phone => phone.state === 'off' && phone.last ? `最后在线 ${age(phone.last)}` : '';
+  const note = phone => phone.state === 'off' ? ['离线', lastSeen(phone)].filter(Boolean).join(' · ')
+    : phone.state === 'old' && phone.read ? `读数 ${age(phone.read)}` : '';
   // A phone a person should look at, from its reading: battery under 10%, or a SoC at 45 °C or more. Shown only; jobs
   // are still sent to it.
   const LOW_PCT = 10, HOT_C = 45;
@@ -38,5 +38,5 @@ window.HGPhoneState = (() => {
     return processes.length ? {text: `清理了 ${processes.length} 个残留进程`,
       title: processes.map(p => `${p.name}（PID ${p.pid}，跑了 ${ran(p.elapsed_s)}）`).join('\n')} : null;
   }
-  return {of, note, age, os, warnings, cleaned};
+  return {of, note, lastSeen, age, os, warnings, cleaned};
 })();

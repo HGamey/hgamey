@@ -49,7 +49,7 @@ def idle(lock, serial):
 
 
 class FleetState:
-    def __init__(self, phonefarm_root, lock_dir, shot_dir, *, lease_state=None, cleanup_log=None):
+    def __init__(self, phonefarm_root, lock_dir, shot_dir, *, lease_state=None, cleanup_log=None, seen_log=None):
         self.root, self.lock_dir, self.shot_dir = phonefarm_root, lock_dir, shot_dir
         self.leases = lease_state
         if lock_dir is None and self.leases is None:
@@ -68,6 +68,13 @@ class FleetState:
         self._error = self._deferred = None
         self._refreshing = False
         self._history = collections.deque(maxlen=720)
+        # When each phone was last online in a sample (serial: epoch seconds), kept across restarts in seen_log.
+        self._seen_log = seen_log
+        try:
+            with open(seen_log) as f:
+                self._last_seen = {serial: at for serial, at in json.load(f).items() if isinstance(at, (int, float))}
+        except (TypeError, OSError, ValueError, AttributeError):
+            self._last_seen = {}
 
     def request(self, wait=0, *, observe=False):
         """Activate bounded sampling. Metadata requests never enable screenshots."""
@@ -102,7 +109,7 @@ class FleetState:
         return dict(schema_version=1, now=now, lock=self._read_lock(),
                     devices=devices,
                     notes=self._fleet.get("notes", []) if self._fleet is not None else [],
-                    sampled_at=self._sampled_at, attempted_at=self._attempted_at, age_s=age,
+                    sampled_at=self._sampled_at, attempted_at=self._attempted_at, age_s=age, last_seen=dict(self._last_seen),
                     stale=age is None or age > STALE_AFTER_S, refreshing=self._refreshing,
                     error=self._error, deferred=self._deferred,
                     reclaimed=self.leases.reclaimed if self.leases is not None else None,
@@ -182,6 +189,7 @@ class FleetState:
                 if fleet is not None:
                     self._fleet, self._sampled_at = fleet, time.time()
                     self._record(fleet)
+                    self._saw(fleet)
                 self._error, self._deferred, self._refreshing = error, deferred, False
                 interval = FLEET_EVERY_HELD_S if lock.get("status") == "held" else FLEET_EVERY_FREE_S
                 self._next_at = time.monotonic() + (5 if deferred else interval)
@@ -255,6 +263,18 @@ class FleetState:
             notes.append("整轮采样失败后逐台重采；未采到: " + "; ".join(failed))
         return {**merged, "devices": devices, "notes": notes,
                 "partial": ("部分手机采样失败: " + "; ".join(failed)) if failed else None}
+
+    def _saw(self, fleet):
+        self._last_seen.update({d["serial"]: int(self._sampled_at) for d in fleet["devices"] if d.get("online") and d.get("serial")})
+        if self._seen_log is None:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._seen_log), exist_ok=True)
+            with open(self._seen_log + ".tmp", "w") as f:
+                json.dump(self._last_seen, f)
+            os.replace(self._seen_log + ".tmp", self._seen_log)
+        except OSError:
+            pass   # Only the record across restarts is lost; this run still knows.
 
     def _record(self, fleet):
         device = next((d for d in fleet["devices"] if d.get("online")), None)

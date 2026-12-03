@@ -148,7 +148,7 @@
       if(serial.value!==v.serial)serial.value=v.serial;
       device.replaceChildren(el('option','选择手机（也可手填本机 serial）'));device.children[0].value='';
       for(const phone of phones||[]) { if(typeof phone.ref!=='string'||typeof phone.serial!=='string')continue; const unsupported=androidSerialProblem(phone.serial), computer=phone.node_id===v.record.node_id?'本机':phone.node_name||phone.node_id;
-        const option=el('option',`${computer} · ${phone.model||phone.serial} · ${phone.serial}${phone.connected===false?' · 那台电脑已断开':phone.idle===false?' · 忙':''}${phone.stale?' · 快照过期':''}${unsupported?' · 不支持新准备任务':''}`);option.value=phone.ref;option.disabled=!!unsupported;option.title=unsupported;device.append(option); }
+        const option=el('option',`${computer} · ${phone.model||phone.serial} · ${phone.serial}${phone.connected===false?' · 离线':phone.idle===false?' · 忙':''}${phone.stale?' · 快照过期':''}${unsupported?' · 不支持新准备任务':''}`);option.value=phone.ref;option.disabled=!!unsupported;option.title=unsupported;device.append(option); }
       device.value=phoneOf(v.serial)?v.serial:'';
       fleetButton.disabled=phonesBusy;fleetButton.textContent=phonesBusy?'正在读取手机…':'刷新手机列表';fleetButton.setAttribute('aria-busy',String(phonesBusy));
       fleetNote.textContent=phonesError || (!phones?'正在读取手机列表…':`${phones.length} 台手机，来自各电脑最近一次采样；旧快照不证明当前可用，设备任务会重新核查。`);

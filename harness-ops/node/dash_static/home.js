@@ -153,18 +153,21 @@
     if (s.holder?.kind === "external") return `<span class="tag warn">外部占用</span>`;
     return s.busy ? `<span class="tag warn">占用</span>` : `<span class="tag ok">空闲</span>`;
   }
-  // Phones on other joined computers, from their last report: no live view, and 空闲 only means last seen idle.
+  // Phones on other joined computers, from their last report: no live view, 空闲 only means last seen idle, and a phone
+  // not online in the newest reading is 离线, with when one last had it online.
   const PHONE_OUTLINE = `<svg viewBox="0 0 24 24" width="22" height="22"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 18.5h3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
-  function remotePhone(computer, p) {
+  function remotePhone(computer, p, now) {
     const job = p.holder;
-    const status = !computer.connected ? `<span class="tag bad">已断开</span>` : job ? `<span class="tag acc">使用中</span>` : computer.stale ? `<span class="tag warn">读数过期</span>`
+    const there = computer.connected && p.connected !== false;
+    const status = !computer.connected ? `<span class="tag bad">已断开</span>` : !there ? `<span class="tag bad">离线</span>`
+      : job ? `<span class="tag acc">使用中</span>` : computer.stale ? `<span class="tag warn">读数过期</span>`
       : p.idle ? `<span class="tag ok" title="最近看到空闲，用时由那台电脑加锁">空闲</span>`
       : p.registered === false ? `<span class="tag" title="不在那台电脑的设备登记里，作业不会排到它">未登记</span>` : `<span class="tag warn">不空闲</span>`;
     // Another computer's phones are not screenshotted here: a phone's outline stands in for the picture.
     return `<div class="phone-card" data-ref="${esc(p.ref)}"><span class="thumb remote" aria-hidden="true">${PHONE_OUTLINE}</span><div class="meta">
-      <div class="phone-head"><span class="name" title="${esc(p.serial)}">${esc(model(p) || "未知型号")}</span>${status}${warned(p, computer.connected)}</div>
-      <div class="stats">${stats(p, computer.connected)}</div>
-      ${job ? holderLine("任务", job) : ""}${cleanedLine(p)}</div></div>`;
+      <div class="phone-head"><span class="name" title="${esc(p.serial)}">${esc(model(p) || "未知型号")}</span>${status}${warned(p, there)}</div>
+      <div class="stats">${stats(p, there)}</div>
+      ${!there && p.last_seen ? `<div class="doing muted">最后在线 ${when(now, p.last_seen)}</div>` : ""}${job ? holderLine("任务", job) : ""}${cleanedLine(p)}</div></div>`;
   }
   // A phone a person should look at (battery under 10%, a SoC at 45 °C or more), as on the 设备 page: amber tags beside
   // its state. Shown only; jobs are still sent to it.
@@ -179,6 +182,7 @@
     const on = h.slots.filter(Boolean), elsewhere = h.elsewhere || [], usable = elsewhere.filter(c => c.connected);
     const idle = on.filter(s => s.online !== false && !s.busy).length + usable.reduce((n, c) => n + c.phones.filter(p => p.idle && !c.stale).length, 0);
     const total = on.length + usable.reduce((n, c) => n + c.phones.length, 0);
+    const offline = on.filter(s => s.online === false).length + usable.reduce((n, c) => n + c.phones.filter(p => p.connected === false).length, 0);
     const local = on.map(s => {
       const job = s.holder?.kind === "job" ? s.holder : null, global = s.global_holder;
       // A phone asleep says so on its picture: a black one is a screen off, not a picture that failed.
@@ -200,8 +204,9 @@
     // One computer reads as before; with phones elsewhere, each computer gets its own heading.
     polled("phones").innerHTML = !elsewhere.length ? local || empty
       : `<div class="phone-group" data-computer="local"><h3 class="phone-computer">本机</h3>${local || empty}</div>` + elsewhere.map(c =>
-        `<div class="phone-group" data-computer="${esc(c.name)}"><h3 class="phone-computer">${esc(c.name)}<span>${c.connected ? "" : "已断开 · "}${c.sampled_at ? `采样于 ${when(h.now, c.sampled_at)}` : "还没有读数"}</span></h3>${c.phones.map(p => remotePhone(c, p)).join("")}</div>`).join("");
-    $("phones-more").textContent = total ? `${total} 台 · ${idle ? `${idle} 台空闲` : "都在用"}` : "";
+        `<div class="phone-group" data-computer="${esc(c.name)}"><h3 class="phone-computer">${esc(c.name)}<span>${c.connected ? "" : "已断开 · "}${c.sampled_at ? `采样于 ${when(h.now, c.sampled_at)}` : "还没有读数"}</span></h3>${c.phones.map(p => remotePhone(c, p, h.now)).join("")}</div>`).join("");
+    $("phones-more").textContent = total ? [`${total} 台`, offline && `${offline} 台离线`, total > offline && (idle ? `${idle} 台空闲` : "都在用")]
+      .filter(Boolean).join(" · ") : "";
   }
   function renderQuestions(h) {
     const questions = h.questions || [];

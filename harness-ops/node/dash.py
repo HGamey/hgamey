@@ -1129,8 +1129,9 @@ class Dash:
 
     def _elsewhere(self):
         """Phones on the other joined computers, grouped by computer, from their last report (nothing is sampled).
-        `idle` only says a phone was last seen idle; its computer takes the lock when a job runs there. `registered`:
-        the phone is in that computer's device registry, so jobs can be sent to it."""
+        `idle` only says a phone was last seen idle; its computer takes the lock when a job runs there. `connected`: the
+        newest reading has it online, else `last_seen` is when one last did. `registered`: the phone is in that
+        computer's device registry, so jobs can be sent to it."""
         directory = getattr(self.job_service, "directory", None) if self.job_service else None
         if directory is None:
             return []
@@ -1150,6 +1151,7 @@ class Dash:
                 seen = phone["observation"] or {}
                 b, t = seen.get("battery") or {}, seen.get("thermal") or {}
                 row.append({"ref": phone["ref"], "serial": phone["serial"], "idle": phone["idle"],
+                            "connected": phone["connected"], "last_seen": phone["last_seen"],
                             "model": " ".join(x for x in (seen.get("brand"), seen.get("model")) if x) or None,
                             "battery_pct": b.get("level_pct"), "soc_c": t.get("soc_max_c"),
                             "battery_c": b.get("temp_c") or t.get("battery_c"), "holder": held.get(phone["ref"]),
