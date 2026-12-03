@@ -200,13 +200,132 @@
     }
     const m = value.manifest, sources = m.sources || [], current = new Map((value.current?.sources || []).map(s => [s.name, s]));
     const pictures = sources.filter(s => PREVIEW.test(fileName(s))), reports = REPORTS.map(file => [file, sources.find(s => fileName(s) === file)]);
+    const index = sources.find(s => fileName(s) === INDEX && s.kind === 'job_output');
     const others = sources.filter(s => !pictures.includes(s) && !reports.some(([, r]) => r === s));
     const head = el('p', null, 'ds-record'), ran = value.provenance?.execution_node_id;
     head.append(el('span', m.title), el('span', item.result_id, 'mono'), el('span', new Date(value.registered_at * 1000).toLocaleString()));
     if (ran && ran !== value.node_id) head.append(el('span', `在 ${computers.get(ran) || `电脑 ${ran.slice(0, 8)}`} 上采集`));
     cell.replaceChildren(head);
-    if (pictures.length) cell.append(previews(pictures, current));
+    const named = shots(pictures.map(source => ({path: source.path || source.filename || source.name, url: current.get(source.name)?.url})));
+    if (index) cell.append(indexed(index, current.get(index.name), pictures, current));
+    else if (named) cell.append(pairs(named));
+    else if (pictures.length) cell.append(previews(pictures, current));
     cell.append(whereFrom(item, value, sources, others, current), files(reports, current));
+  }
+
+  // ── Paired previews: the same frame at every tier side by side, one channel at a time, whole or as one detail region
+  // in each tier's own pixels. Pictures are named <frame>/<W>x<H>.<channel>[.detail].<ext> (or <frame>.<W>x<H>.…),
+  // as registered picture sources or listed in a previews.json index; an index entry is job:<job>:<path>, or a path
+  // beside the index.
+  const INDEX = 'previews.json', FIRST_FRAMES = 4;
+  const SHOT = /^(?:(.+?)\.)?(\d+)x(\d+)\.([A-Za-z0-9_-]+?)(\.detail)?\.(?:png|jpe?g|webp|gif|avif)$/i, JOB_REF = /^job:([0-9a-f]{12}):(.+)$/;
+  const CHANNEL = {tonemapped: '成品画面', lit_hdr: '光照', depth: '深度', albedo: '物体本色'};
+  const outputUrl = (job, path) => `/jobs/${encodeURIComponent(job)}/out?${new URLSearchParams({path})}`;
+  // Frames whose pictures follow the naming, in the order given; null unless some frame has two tiers or more.
+  function shots(entries, listed = []) {
+    const frames = new Map(listed.map(f => [f.key, {key: f.key, label: f.label || f.key, box: f.detail, pictures: new Map()}]));
+    const tiers = new Map(), channels = [];
+    for (const {path, url} of entries) {
+      const parts = String(path).split('/'), file = parts.pop(), m = SHOT.exec(file);
+      if (!m) continue;
+      const key = m[1] || parts.pop() || '', tier = `${m[2]}x${m[3]}`, channel = m[4];
+      if (!frames.has(key)) frames.set(key, {key, label: key, box: null, pictures: new Map()});
+      frames.get(key).pictures.set(`${tier}|${channel}|${m[5] ? 'detail' : 'whole'}`, {url, path});
+      tiers.set(tier, {tier, width: +m[2], height: +m[3]});
+      if (!channels.includes(channel)) channels.push(channel);
+    }
+    const used = [...frames.values()].filter(f => f.pictures.size);
+    if (!used.some(f => new Set([...f.pictures.keys()].map(k => k.split('|')[0])).size > 1)) return null;
+    const known = Object.keys(CHANNEL);
+    return {frames: used, tiers: [...tiers.values()].sort((a, b) => a.width - b.width || a.height - b.height),
+      channels: channels.sort((a, b) => (known.indexOf(a) + 1 || 99) - (known.indexOf(b) + 1 || 99))};
+  }
+  function indexed(source, state, pictures, current) {
+    const box = el('div', null, 'ds-pairs-slot'), fallback = () => pictures.length ? previews(pictures, current) : el('span');
+    (async () => {
+      box.replaceChildren(el('p', '正在读取…', 'note'));
+      try {
+        if (!state?.url) throw new Error('原件读不到');
+        const list = await (await read(state.url, {signal: AbortSignal.timeout(60000)})).json(), dir = String(source.path).split('/').slice(0, -1).join('/');
+        const entries = (Array.isArray(list.files) ? list.files : []).map(file => {
+          const ref = JOB_REF.exec(String(file)), path = ref ? ref[2] : [dir, file].filter(Boolean).join('/');
+          return {path, url: outputUrl(ref ? ref[1] : source.job_id, path)};
+        });
+        const found = shots(entries, (Array.isArray(list.frames) ? list.frames : []).filter(f => typeof f?.key === 'string'));
+        if (found && Array.isArray(list.channels)) found.channels.sort((a, b) => (list.channels.indexOf(a) + 1 || 99) - (list.channels.indexOf(b) + 1 || 99));
+        box.replaceWith(found ? pairs(found) : fallback());
+      } catch (error) {
+        const line = el('p', `预览没读出来：${error.message} `, 'task-error'), again = el('button', '重试', 'ghost');
+        again.type = 'button'; again.onclick = () => box.replaceWith(indexed(source, state, pictures, current)); line.append(again);
+        box.replaceChildren(line);
+      }
+    })();
+    return box;
+  }
+  function pairs(found) {
+    const box = section(`逐帧预览 · ${found.frames.length} 帧`); box.classList.add('ds-pairs');
+    const detailed = found.frames.some(f => [...f.pictures.keys()].some(k => k.endsWith('|detail')));
+    const view = {channel: found.channels[0], detail: false}, list = el('div', null, 'ds-pair-frames'), loaded = new Map();
+    const choice = (options, chosen, pick) => {
+      const group = el('div', null, 'ds-pair-choice');
+      for (const [value, label] of options) {
+        const button = el('button', label, 'ghost'); button.type = 'button'; button.dataset.value = String(value);
+        button.setAttribute('aria-pressed', String(value === chosen));
+        button.onclick = () => { for (const b of group.children) b.setAttribute('aria-pressed', String(b === button)); pick(value); };
+        group.append(button);
+      }
+      return group;
+    };
+    const bar = el('div', null, 'ds-pair-bar');
+    if (found.channels.length > 1) bar.append(choice(found.channels.map(c => [c, CHANNEL[c] || c]), view.channel, c => { view.channel = c; redraw(); }));
+    if (detailed) bar.append(choice([[false, '整幅'], [true, '细节']], false, d => { view.detail = d; redraw(); }));
+    if (bar.children.length) box.append(bar);
+    let shown = 0;
+    const more = el('button', '', 'ghost'); more.type = 'button';
+    const blob = url => {
+      if (!loaded.has(url)) loaded.set(url, read(url, {signal: AbortSignal.timeout(60000)}).then(r => r.blob()).then(b => URL.createObjectURL(b))
+        .catch(error => { loaded.delete(url); throw error; }));
+      return loaded.get(url);
+    };
+    async function tile(figure, frame, tier) {
+      const {channel, detail} = view, picture = frame.pictures.get(`${tier.tier}|${channel}|${detail ? 'detail' : 'whole'}`), shot = el('button', null, 'ds-pair-shot');
+      const caption = el('figcaption'), size = el('span', `${tier.width}×${tier.height}`);
+      shot.type = 'button'; caption.append(el('span', `${tier.height}p`), size);
+      figure.replaceChildren(shot, caption);
+      if (!picture) { shot.textContent = '—'; shot.disabled = true; return; }
+      if (!picture.url) { shot.textContent = '原件读不到'; shot.classList.add('failed'); return; }
+      try {
+        const image = el('img'); image.alt = picture.path; image.src = await blob(picture.url);
+        if (detail) image.classList.add('ds-pixels');
+        shot.append(image);
+        if (!detail && frame.box?.length === 4) {
+          const [x0, y0, x1, y1] = frame.box, mark = el('span', null, 'ds-pair-box');
+          Object.assign(mark.style, {left: `${x0 * 100}%`, top: `${y0 * 100}%`, width: `${(x1 - x0) * 100}%`, height: `${(y1 - y0) * 100}%`});
+          shot.append(mark);
+        }
+        image.decode().then(() => { if (detail) size.textContent = `${image.naturalWidth}×${image.naturalHeight}`; }, () => {});
+        shot.onclick = () => {
+          const zoom = $('zoom').querySelector('img');
+          zoom.src = image.src; zoom.alt = picture.path; zoom.classList.toggle('ds-pixels', detail); $('zoom').showModal();
+        };
+      } catch (_) { shot.textContent = '没读到，点这里重试'; shot.classList.add('failed'); shot.onclick = () => tile(figure, frame, tier); }
+    }
+    function draw(frame, row) {
+      row.dataset.frame = frame.key; row.replaceChildren(el('h4', frame.label));
+      const tiles = el('div', null, 'ds-pair-row');
+      row.append(tiles);
+      return Promise.all(found.tiers.map(tier => { const figure = el('figure', null, 'ds-pair-tile'); tiles.append(figure); return tile(figure, frame, tier); }));
+    }
+    async function next() {
+      const batch = found.frames.slice(shown, shown + FIRST_FRAMES); shown += batch.length;
+      more.hidden = shown >= found.frames.length; more.textContent = `再看 ${found.frames.length - shown} 帧`;
+      for (const frame of batch) { const row = el('section', null, 'ds-pair-frame'); list.append(row); await draw(frame, row); }
+    }
+    async function redraw() {
+      for (const row of list.children) await draw(found.frames.find(f => f.key === row.dataset.frame), row);
+    }
+    more.onclick = next; box.append(list, more); next();
+    return box;
   }
   function previews(pictures, current) {
     const box = section(`预览 · ${pictures.length} 张`), grid = el('div', null, 'ds-previews');
@@ -280,6 +399,7 @@
   }
 
   $('zoom').addEventListener('click', () => $('zoom').close());
+  $('zoom').addEventListener('close', () => $('zoom').querySelector('img').classList.remove('ds-pixels'));
   $('refresh').addEventListener('click', load);
   load();
 })();
