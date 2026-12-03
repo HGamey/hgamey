@@ -1282,6 +1282,37 @@ mod tests {
         assert!(first_application_present(&marker, "com.other.fixture").is_none());
     }
 
+    /// Finite on-device check for our refbench fixture, using the same scoped
+    /// resource owner, first-presentation decision and restoration as control.
+    #[test]
+    #[ignore = "requires an installed refbench and a physical-device lease"]
+    fn refbench_first_presentation_on_device() -> Result<(), String> {
+        let required = |key| std::env::var(key).map_err(|_| format!("missing {key}"));
+        let serial = required("REFBENCH_SERIAL")?;
+        let package = required("REFBENCH_TEST_PACKAGE")?;
+        if !matches!(package.as_str(), REFBENCH_PACKAGE | "io.github.hgamey.refbench.presenttest") {
+            return Err("this test requires the refbench fixture".into());
+        }
+        let layer = required("REFBENCH_TEST_LAYER")?;
+        let out = PathBuf::from(required("PF_JOB_OUT")?);
+        let lease = Lease::target(Some(&serial), "refbench-present-test")?;
+        let base = Session::new_control(lease, &out, &package, "device")?;
+        let parent = crate::gray_eval_session::Parent::new_control(base, "observe")?;
+        let base = &parent.base;
+        let result = (|| -> Result<Value, String> {
+            base.prepare()?;
+            if !base.declares_renderer()? { return Err("refbench renderer is undeclared".into()); }
+            base.install_control(Some(&layer), "probe")?;
+            base.wait_for_renderer(Instant::now() + Duration::from_secs(80), || false)
+        })();
+        let recovery = parent.finish(result.as_ref().err().map(String::as_str))?;
+        let evidence = json!({"package":package,"instance":result.as_ref().ok(),
+            "error":result.as_ref().err(),"recovery_status":recovery["status"]});
+        new_file(&out.join("refbench-presentation.json"), &serde_json::to_vec_pretty(&evidence).unwrap())?;
+        if recovery["status"] != "reported_complete" { return Err(format!("refbench recovery: {recovery}")); }
+        result.map(|_| ())
+    }
+
     #[test]
     fn intent_extras_are_literal_typed_arguments() {
         let words = intent_extras("--es scene 'city static' --es literal '$(id);x' --ei count 3 --es empty \"\"").unwrap();
