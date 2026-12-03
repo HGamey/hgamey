@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,9 +15,25 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dash
+import job_runtime
 from node_fleet import FleetState
 from node_games import NodeGames
 from node_service import Jobs, make_handler, readonly_token
+
+
+def stop_workers(jobs, timeout=60):
+    """A launched job runs in a detached worker that outlives the dispatcher and keeps writing into its job directory.
+    Ask each one still running to stop, then wait until it has exited: its runner lock, held for the worker's whole life,
+    is free again. Only then may the directory be deleted."""
+    store = jobs._read_root
+    live = [jid for jid in os.listdir(jobs.dir) if re.fullmatch(r"[0-9a-f]{12}", jid) and job_runtime.runner_alive(store, jid)]
+    for jid in live:
+        job_runtime.request_cancel(store, jid, force=True, source="test-teardown")
+    deadline = time.monotonic() + timeout
+    while live := [jid for jid in live if job_runtime.runner_alive(store, jid)]:
+        if time.monotonic() > deadline:
+            raise AssertionError(f"job workers still running {timeout} s after cancel: {live}")
+        time.sleep(0.05)
 
 
 class GameFlowTests(unittest.TestCase):
@@ -49,6 +66,7 @@ class GameFlowTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join()
         self.jobs.dispatch.close()
+        stop_workers(self.jobs)
         self.board.monitor.close()
         if self.board.monitor._thread:
             self.board.monitor._thread.join()
