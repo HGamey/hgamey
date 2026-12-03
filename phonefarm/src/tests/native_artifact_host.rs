@@ -109,11 +109,18 @@ fn host_native_counters_and_actual_layer_hooks() {
                 assert!(sequence.status.success(), "{}", String::from_utf8_lossy(&sequence.stderr));
                 let snapshots: Vec<Value> = serde_json::Deserializer::from_slice(&sequence.stdout)
                     .into_iter().collect::<Result<_, _>>().unwrap();
-                assert_eq!(snapshots.len(), 3);
-                for (snapshot, frames) in snapshots.iter().zip([0, 0, 1]) {
+                assert_eq!(snapshots.len(), 4);
+                for (snapshot, frames) in snapshots.iter().zip([0, 0, 1, 1]) {
                     assert_eq!(snapshot["pkg"], "com.example.renderfixture");
                     assert_eq!(snapshot["layer_loaded"], true);
                     assert_eq!(snapshot["readonly_stats"]["frames"], frames);
+                    let instances = snapshot["instances"].as_array().unwrap();
+                    for instance in instances {
+                        let owns_queue = instance["application"] == (presenting_client == "game");
+                        assert_eq!(instance["presented"], if owns_queue { frames } else { 0 });
+                    }
+                    assert_eq!(instances.iter().filter(|i| i["application"] == true).count(),
+                               usize::from(instances.len() == 2));
                 }
             }
         }

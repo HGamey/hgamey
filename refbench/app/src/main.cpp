@@ -17,6 +17,9 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/system_properties.h>
+#include <chrono>
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -54,6 +57,7 @@ static constexpr uint64_t CAPTURE_SUBMISSION_WAIT_NS = 10000000000ull;
 // ── 配置 (来自 intent extras, 全部字符串) ──────────────────────────────
 
 struct Cfg {
+    std::string package;
     std::string scene = "bw_pingpong";
     std::string run_id = "unset";
     int frames = 3600;
@@ -311,6 +315,12 @@ static void read_cfg_from_intent(android_app* app) {
     if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) { LOGE("jni attach failed"); return; }
     jobject act = app->activity->clazz;
     jclass actCls = env->GetObjectClass(act);
+    jmethodID get_package = env->GetMethodID(actCls, "getPackageName", "()Ljava/lang/String;");
+    auto package = static_cast<jstring>(env->CallObjectMethod(act, get_package));
+    const char* name = env->GetStringUTFChars(package, nullptr);
+    g.cfg.package = name;
+    env->ReleaseStringUTFChars(package, name);
+    env->DeleteLocalRef(package);
     jmethodID midGetIntent = env->GetMethodID(actCls, "getIntent", "()Landroid/content/Intent;");
     jobject intent = env->CallObjectMethod(act, midGetIntent);
     if (intent) {
@@ -649,7 +659,7 @@ static void init_vulkan() {
     std::vector<const char*> ienames = {"VK_KHR_surface", "VK_KHR_android_surface"};
     if (has_debug) ienames.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    ai.pApplicationName = "refbench";
+    ai.pApplicationName = g.cfg.package.c_str();
     ai.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ic.pApplicationInfo = &ai;
@@ -1530,16 +1540,28 @@ void android_main(android_app* app) {
 
     read_cfg_from_intent(app);
 
-    // 等窗口就绪 (阻塞泵)
-    while (!g.window_ready) {
+    // Optional startup fixture. Continue servicing NativeActivity while the UI renders.
+    char delay_property[PROP_VALUE_MAX]{};
+    __system_property_get("debug.refbench.vk_delay_s", delay_property);
+    char* end = nullptr;
+    long delay = strtol(delay_property, &end, 10);
+    if (*end || delay < 0 || delay > INT32_MAX / 1000) {
+        LOGE("invalid debug.refbench.vk_delay_s");
+        finish_and_exit(2);
+    }
+    using Clock = std::chrono::steady_clock;
+    auto deadline = Clock::now() + std::chrono::seconds(delay);
+    if (delay) LOGI("waiting %ld s before creating the renderer instance", delay);
+    while (!g.window_ready || Clock::now() < deadline) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
         int events;
-        android_poll_source* src;
-        if (ALooper_pollOnce(-1, nullptr, &events, (void**)&src) >= 0) {
-            if (src) src->process(app, src);
-            if (app->destroyRequested) {
-                LOGE("destroyed before window ready");
-                finish_and_exit(2);
-            }
+        android_poll_source* src = nullptr;
+        if (ALooper_pollOnce(g.window_ready ? int(std::max<int64_t>(0, remaining)) : -1,
+                             nullptr, &events, reinterpret_cast<void**>(&src)) >= 0 && src)
+            src->process(app, src);
+        if (app->destroyRequested || g.window_lost) {
+            LOGE("window lost before renderer startup");
+            finish_and_exit(2);
         }
     }
 

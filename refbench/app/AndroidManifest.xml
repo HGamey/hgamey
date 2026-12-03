@@ -19,6 +19,11 @@
             android:showWhenLocked="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|density">
             <meta-data android:name="android.app.lib_name" android:value="refbench"/>
+            <!-- This renderer identifies its own VkInstance with the Android package name. -->
+            <intent-filter>
+                <action android:name="io.github.hgamey.action.VULKAN_RENDERER"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>

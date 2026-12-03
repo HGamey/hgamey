@@ -963,6 +963,15 @@ fn capture_scene(
     taps: &[(u32, u32)],
     settle: u64,
 ) -> Result<(), String> {
+    if session.declares_renderer()? {
+        session.wait_for_renderer(std::time::Instant::now() + std::time::Duration::from_secs(80), || false)?;
+        for &(x, y) in taps {
+            session.tap(x, y)?;
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(settle));
+        return Ok(());
+    }
     let mut first = None;
     for attempt in 0..40 {
         if let Some(marker) = session.marker()? {
@@ -974,7 +983,6 @@ fn capture_scene(
         if attempt < 39 { std::thread::sleep(std::time::Duration::from_secs(2)); }
     }
     let first = first.ok_or("layer marker did not appear; capture not started")?;
-    // Keep the global loader exposure only until this target proves it loaded the layer.
     session.narrow()?;
     if pkg == crate::plugins::genshin::PACKAGE && taps.is_empty() {
         std::thread::sleep(std::time::Duration::from_secs(30));

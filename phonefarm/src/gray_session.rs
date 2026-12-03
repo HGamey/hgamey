@@ -5,7 +5,7 @@ use crate::{
     graylayer::{self, LAYER_NAME, LAYER_PROPERTIES, SO, STATE},
 };
 use serde_json::{json, Map, Value};
-use std::{cell::RefCell, collections::HashSet, fs, path::{Path, PathBuf}, time::Duration};
+use std::{cell::RefCell, collections::HashSet, fs, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 const LEGACY_SCHEMA: &str = "phonefarm/gray-capture-session@1";
 const SCHEMA: &str = "phonefarm/gray-capture-session@2";
@@ -707,6 +707,36 @@ impl Session {
         Ok(())
     }
 
+    // Participating applications declare this action and identify their renderer's
+    // VkInstance with their Android package in VkApplicationInfo::pApplicationName.
+    pub fn declares_renderer(&self) -> Result<bool, String> {
+        let package = self.package();
+        let component = self.read("resolve_renderer", &format!(
+            "cmd package resolve-activity --brief -a io.github.hgamey.action.VULKAN_RENDERER -p {}", q(&package)))?;
+        Ok(component.lines().filter_map(|line| line.trim().split_once('/')).any(|(pkg, _)| pkg == package))
+    }
+
+    pub fn wait_for_renderer(&self, deadline: Instant, stopped: impl Fn() -> bool) -> Result<Value, String> {
+        let package = self.package();
+        let mut observed_first = false;
+        loop {
+            if stopped() { return Err("stopped while waiting for application presentation".into()); }
+            if Instant::now() >= deadline { return Err("timed out waiting for application presentation".into()); }
+            if let Some(marker) = self.marker()? {
+                if !observed_first {
+                    journal(&self.dir, json!({"event":"first_renderer_marker","instances":marker["instances"]}))?;
+                    observed_first = true;
+                }
+                if let Some(proof) = first_application_present(&marker, &package) {
+                    self.narrow()?;
+                    journal(&self.dir, json!({"event":"application_presented","instance":proof}))?;
+                    return Ok(proof);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     pub fn narrow(&self) -> Result<(), String> { self.set_property("debug.vulkan.layers", "") }
     pub fn set_storeop(&self, on: bool) -> Result<(), String> { self.set_property(graylayer::STOREOP_ON_PROP, if on { "1" } else { "0" }) }
     pub fn trigger(&self, go: u32) -> Result<(), String> { self.set_property(graylayer::FA_GO_PROP, &go.to_string()) }
@@ -940,6 +970,13 @@ fn split_path(path: &str) -> Result<(String, String), String> {
     let (parent, name) = path.rsplit_once('/').ok_or("remote path has no parent")?;
     Ok((if parent.is_empty() { "/" } else { parent }.into(), name.into()))
 }
+fn first_application_present(marker: &Value, package: &str) -> Option<Value> {
+    if marker["pkg"] != package || marker["layer_loaded"] != true { return None; }
+    marker["instances"].as_array()?.iter().find(|i|
+        i["application"] == true && i["id"].as_u64().is_some_and(|n| n > 0) &&
+        i["presented"].as_u64().is_some_and(|n| n > 0)).cloned()
+}
+
 fn output_paths(package: &str) -> Vec<String> {
     ["knobs_layer_out", "knobs_frameaudit"].into_iter().flat_map(|name| [
         format!("/storage/emulated/0/Android/data/{package}/files/{name}.json"),
@@ -1232,6 +1269,19 @@ fn intent_extras(text: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn application_readiness_requires_the_declared_instances_own_present() {
+        let pkg = "com.example.fixture";
+        let mut marker = json!({"layer_loaded":true,"pkg":pkg,"readonly_stats":{"frames":60},
+            "instances":[{"id":1,"application":false,"presented":60}]});
+        assert!(first_application_present(&marker, pkg).is_none());
+        marker["instances"].as_array_mut().unwrap().push(json!({"id":2,"application":true,"presented":0}));
+        assert!(first_application_present(&marker, pkg).is_none());
+        marker["instances"][1]["presented"] = json!(1);
+        assert_eq!(first_application_present(&marker, pkg).unwrap()["id"], 2);
+        assert!(first_application_present(&marker, "com.other.fixture").is_none());
+    }
+
     #[test]
     fn intent_extras_are_literal_typed_arguments() {
         let words = intent_extras("--es scene 'city static' --es literal '$(id);x' --ei count 3 --es empty \"\"").unwrap();

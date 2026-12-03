@@ -511,7 +511,7 @@ static PFN_vkVoidFunction VKAPI_CALL marker_gdpa(VkDevice, const char *name) {
 
 static int marker_sequence(bool ui_presents) {
     VkInstance instances[2]{};
-    const char *clients[] = {"System UI fixture", "Game fixture"};
+    const char *clients[] = {"System UI fixture", "com.example.renderfixture"};
     for (unsigned i = 0; i < 2; ++i) {
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = clients[i];
@@ -542,6 +542,7 @@ static int marker_sequence(bool ui_presents) {
     present.pSwapchains = &swapchain;
     present.pImageIndices = &image_index;
     assert(rk_QueuePresentKHR(queue, &present) == VK_SUCCESS);
+    puts(rk_host_marker.c_str());  // snapshot published by the successful present
     rk_host_marker.clear();
     rk_DestroyDevice(presenting_device, nullptr);  // publishes the final snapshot
     puts(rk_host_marker.c_str());
