@@ -1084,7 +1084,10 @@ fn start(a: &Args) -> Result<(Value, i32)> {
         if !a.keep {
             let until = (Instant::now() + Duration::from_secs(80)).min(deadline);
             if base.declares_renderer().map_err(device)? {
-                let proof = base.wait_for_renderer(until, || STOP.load(Ordering::SeqCst)).map_err(device)?;
+                let stopped = || STOP.load(Ordering::SeqCst) || Instant::now() >= deadline;
+                let proof = base.wait_for_renderer(until, stopped).map_err(|message| {
+                    if stopped() { err("stopped", message) } else { device(message) }
+                })?;
                 d["attachment_evidence"] = json!({"kind":"application_present","application_presented":true,"instance":proof});
             } else {
                 // Existing clients can open a control channel without declaring ownership of a renderer.
