@@ -99,6 +99,24 @@ fn host_native_counters_and_actual_layer_hooks() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        if !dynamic && !fixture {
+            for presenting_client in ["game", "ui"] {
+                let sequence = Command::new(&exe)
+                    .arg0("com.example.renderfixture")
+                    .args(["--marker-sequence", presenting_client])
+                    .output()
+                    .unwrap();
+                assert!(sequence.status.success(), "{}", String::from_utf8_lossy(&sequence.stderr));
+                let snapshots: Vec<Value> = serde_json::Deserializer::from_slice(&sequence.stdout)
+                    .into_iter().collect::<Result<_, _>>().unwrap();
+                assert_eq!(snapshots.len(), 3);
+                for (snapshot, frames) in snapshots.iter().zip([0, 0, 1]) {
+                    assert_eq!(snapshot["pkg"], "com.example.renderfixture");
+                    assert_eq!(snapshot["layer_loaded"], true);
+                    assert_eq!(snapshot["readonly_stats"]["frames"], frames);
+                }
+            }
+        }
         let output = Command::new(&exe).output().unwrap();
         assert!(
             output.status.success(),

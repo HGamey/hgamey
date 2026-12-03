@@ -480,7 +480,80 @@ struct Fixture {
         rk_DestroyImage(device, tgt, nullptr);
     }
 };
-int main() {
+// Model two Vulkan clients in this test process. Only one of them presents.
+static VkResult VKAPI_CALL create_marker_instance(const VkInstanceCreateInfo *,
+                                                 const VkAllocationCallbacks *, VkInstance *out) {
+    static std::deque<void *> instances;
+    instances.push_back(h<void *>(++serial));
+    *out = reinterpret_cast<VkInstance>(&instances.back());
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL create_marker_device(VkPhysicalDevice, const VkDeviceCreateInfo *,
+                                               const VkAllocationCallbacks *, VkDevice *out) {
+    *out = device;
+    return VK_SUCCESS;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL marker_gipa(VkInstance, const char *name) {
+    if (!strcmp(name, "vkCreateInstance")) return reinterpret_cast<PFN_vkVoidFunction>(create_marker_instance);
+    if (!strcmp(name, "vkCreateDevice")) return reinterpret_cast<PFN_vkVoidFunction>(create_marker_device);
+    return nullptr;
+}
+
+static VkResult VKAPI_CALL present_marker_frame(VkQueue, const VkPresentInfoKHR *) {
+    return VK_SUCCESS;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL marker_gdpa(VkDevice, const char *name) {
+    return !strcmp(name, "vkQueuePresentKHR") ? reinterpret_cast<PFN_vkVoidFunction>(present_marker_frame) : nullptr;
+}
+
+static int marker_sequence(bool ui_presents) {
+    VkInstance instances[2]{};
+    const char *clients[] = {"System UI fixture", "Game fixture"};
+    for (unsigned i = 0; i < 2; ++i) {
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.pApplicationName = clients[i];
+        RkInstLink next{nullptr, marker_gipa};
+        RkInstCreateInfo chain{VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO, nullptr,
+                               RK_LAYER_LINK_INFO, {&next}};
+        VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        info.pApplicationInfo = &app;
+        info.pNext = &chain;
+        rk_host_marker.clear();
+        assert(rk_CreateInstance(&info, nullptr, &instances[i]) == VK_SUCCESS);
+        puts(rk_host_marker.c_str());
+    }
+    assert(instances[0] != instances[1]);
+    void *physical_key = key(instances[ui_presents ? 0 : 1]);
+    auto physical = reinterpret_cast<VkPhysicalDevice>(&physical_key);
+    RkDevLink next{nullptr, marker_gipa, marker_gdpa};
+    RkDevCreateInfo chain{VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, nullptr, RK_LAYER_LINK_INFO, {&next}};
+    VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    info.pNext = &chain;
+    VkDevice presenting_device = VK_NULL_HANDLE;
+    assert(rk_CreateDevice(physical, &info, nullptr, &presenting_device) == VK_SUCCESS);
+    assert(presenting_device == device);
+    VkSwapchainKHR swapchain = h<VkSwapchainKHR>(++serial);
+    uint32_t image_index = 0;
+    VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    present.swapchainCount = 1;
+    present.pSwapchains = &swapchain;
+    present.pImageIndices = &image_index;
+    assert(rk_QueuePresentKHR(queue, &present) == VK_SUCCESS);
+    rk_host_marker.clear();
+    rk_DestroyDevice(presenting_device, nullptr);  // publishes the final snapshot
+    puts(rk_host_marker.c_str());
+    for (VkInstance instance : instances) rk_DestroyInstance(instance, nullptr);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--marker-sequence")) {
+        assert(!strcmp(argv[2], "ui") || !strcmp(argv[2], "game"));
+        return marker_sequence(!strcmp(argv[2], "ui"));
+    }
     DevDisp d;
     d.dev = device;
     d.gdpa = gdpa;
