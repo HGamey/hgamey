@@ -1083,17 +1083,30 @@ fn control_properties(mode: &str) -> Result<[&'static str; 13], String> {
     }))
 }
 
+/// The display rotation `dumpsys input` reports: its touch mappers' `SurfaceOrientation: N`, or where there is none
+/// (Android 16 on HONOR and REDMAGIC prints none) the built-in display's viewport, `Viewport INTERNAL: displayId=0, …, orientation=N, …`.
+/// Other displays' viewports do not count.
 pub(crate) fn rotation_from_input(text: &str) -> Result<u32, String> {
-    let mut orientation = None;
-    for value in text.lines().filter_map(|line| line.trim().strip_prefix("SurfaceOrientation:")) {
-        let rotation = value.trim().parse::<u32>().ok().filter(|n| *n <= 3)
-            .ok_or("invalid SurfaceOrientation from dumpsys input")?;
-        if orientation.is_some_and(|prior| prior != rotation) {
-            return Err("conflicting display orientations from dumpsys input".into());
+    fn agreed<'a>(values: impl Iterator<Item = &'a str>, what: &str) -> Result<Option<u32>, String> {
+        let mut orientation = None;
+        for value in values {
+            let rotation = value.trim().parse::<u32>().ok().filter(|n| *n <= 3)
+                .ok_or(format!("invalid {what} from dumpsys input"))?;
+            if orientation.is_some_and(|prior| prior != rotation) {
+                return Err("conflicting display orientations from dumpsys input".into());
+            }
+            orientation = Some(rotation);
         }
-        orientation = Some(rotation);
+        Ok(orientation)
     }
-    orientation.ok_or("display rotation unavailable in dumpsys input".into())
+    let lines = || text.lines().map(str::trim);
+    let surface = agreed(lines().filter_map(|line| line.strip_prefix("SurfaceOrientation:")), "SurfaceOrientation")?;
+    let viewport = || lines().filter_map(|line| line.strip_prefix("Viewport INTERNAL:")).filter_map(|fields| {
+        let field = |name: &str| fields.split(',').map(str::trim).find_map(|f| f.strip_prefix(name));
+        (field("displayId=") == Some("0")).then(|| field("orientation=").unwrap_or(""))
+    });
+    surface.map_or_else(|| agreed(viewport(), "built-in display viewport orientation"), |rotation| Ok(Some(rotation)))?
+        .ok_or("display rotation unavailable in dumpsys input".into())
 }
 
 fn target_in_process_list(text: &str, package: &str) -> Result<bool, String> {
@@ -1311,6 +1324,26 @@ mod tests {
         let mut fresh = json!({"stage": "new", "properties": {}});
         with_target_original(&mut fresh);
         assert_eq!(fresh["properties"], json!({}));
+    }
+
+    #[test]
+    fn without_surface_orientation_the_built_in_display_viewport_gives_the_rotation() {
+        // Real Android 16 sections, display IDs blanked: HONOR's landscape touch screen, and REDMAGIC's portrait one
+        // with the reader's own viewport list, the same display twice.
+        let honor = include_str!("testdata/dumpsys_input_android16_honor.txt");
+        let redmagic = include_str!("testdata/dumpsys_input_android16_redmagic.txt");
+        assert!(!honor.contains("SurfaceOrientation") && !redmagic.contains("SurfaceOrientation"));
+        assert_eq!(rotation_from_input(honor).unwrap(), 1);
+        assert_eq!(rotation_from_input(redmagic).unwrap(), 0);
+        let viewport = honor.lines().find(|line| line.trim().starts_with("Viewport INTERNAL:")).unwrap();
+        let others = format!("{honor}\n{}\n{}\n", viewport.replace("displayId=0", "displayId=1").replace("orientation=1", "orientation=0"),
+            viewport.replace("INTERNAL: displayId=0", "EXTERNAL: displayId=2").replace("orientation=1", "orientation=3"));
+        assert_eq!(rotation_from_input(&others).unwrap(), 1, "only display 0 counts");
+        for text in [honor.replace("orientation=1", "orientation=4"), honor.replace("orientation=1, ", ""),
+            format!("{honor}\n{}\n", viewport.replace("orientation=1", "orientation=0")),
+            honor.replace("displayId=0", "displayId=1")] {
+            assert!(rotation_from_input(&text).is_err(), "accepted {:?}", text.lines().find(|l| l.contains("Viewport")));
+        }
     }
 
     #[test]
