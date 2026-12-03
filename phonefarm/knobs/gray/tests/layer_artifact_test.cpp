@@ -502,14 +502,14 @@ static PFN_vkVoidFunction VKAPI_CALL marker_gipa(VkInstance, const char *name) {
 }
 
 static VkResult VKAPI_CALL present_marker_frame(VkQueue, const VkPresentInfoKHR *) {
-    return VK_SUCCESS;
+    return callback_result;
 }
 
 static PFN_vkVoidFunction VKAPI_CALL marker_gdpa(VkDevice, const char *name) {
     return !strcmp(name, "vkQueuePresentKHR") ? reinterpret_cast<PFN_vkVoidFunction>(present_marker_frame) : nullptr;
 }
 
-static int marker_sequence(bool ui_presents) {
+static int marker_sequence(bool ui_presents, bool present_fails) {
     VkInstance instances[2]{};
     const char *clients[] = {"System UI fixture", "com.example.renderfixture"};
     for (unsigned i = 0; i < 2; ++i) {
@@ -541,8 +541,11 @@ static int marker_sequence(bool ui_presents) {
     present.swapchainCount = 1;
     present.pSwapchains = &swapchain;
     present.pImageIndices = &image_index;
-    assert(rk_QueuePresentKHR(queue, &present) == VK_SUCCESS);
-    puts(rk_host_marker.c_str());  // snapshot published by the successful present
+    callback_result = present_fails ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
+    rk_host_marker.clear();
+    assert(rk_QueuePresentKHR(queue, &present) == callback_result);
+    if (present_fails) assert(rk_host_marker.empty());
+    else puts(rk_host_marker.c_str());  // snapshot published by the successful present
     rk_host_marker.clear();
     rk_DestroyDevice(presenting_device, nullptr);  // publishes the final snapshot
     puts(rk_host_marker.c_str());
@@ -552,8 +555,8 @@ static int marker_sequence(bool ui_presents) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--marker-sequence")) {
-        assert(!strcmp(argv[2], "ui") || !strcmp(argv[2], "game"));
-        return marker_sequence(!strcmp(argv[2], "ui"));
+        assert(!strcmp(argv[2], "ui") || !strcmp(argv[2], "game") || !strcmp(argv[2], "failed"));
+        return marker_sequence(!strcmp(argv[2], "ui"), !strcmp(argv[2], "failed"));
     }
     DevDisp d;
     d.dev = device;

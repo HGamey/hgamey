@@ -1007,7 +1007,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL rk_CreateInstance(
         bool application = name && self_process() == name;
         std::lock_guard<std::mutex> lk(g_mtx);
         g_inst[key(*pInst)] = d;
-        g_instance_frames.emplace(*pInst, InstanceFrames{++g_instance_id, application, 0});
+        const uint64_t id = ++g_instance_id;
+        g_instance_frames.emplace(*pInst, InstanceFrames{id, application, 0});
+        const char* engine = ci->pApplicationInfo ? ci->pApplicationInfo->pEngineName : nullptr;
+        RK_LOG("instance %llu application=%s engine=%s", (unsigned long long)id,
+               name ? name : "(unset)", engine ? engine : "(unset)");
     }
     write_marker();  // 挂上就落标记 → 证明问题 1
     return r;
