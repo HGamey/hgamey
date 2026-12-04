@@ -203,22 +203,44 @@
     const index = sources.find(s => fileName(s) === INDEX && s.kind === 'job_output');
     const others = sources.filter(s => !pictures.includes(s) && !reports.some(([, r]) => r === s));
     const head = el('p', null, 'ds-record'), ran = value.provenance?.execution_node_id;
-    head.append(el('span', m.title), el('span', item.result_id, 'mono'), el('span', new Date(value.registered_at * 1000).toLocaleString()));
+    head.append(el('span', m.title), el('span', new Date(value.registered_at * 1000).toLocaleString()));
     if (ran && ran !== value.node_id) head.append(el('span', `在 ${computers.get(ran) || `电脑 ${ran.slice(0, 8)}`} 上采集`));
-    cell.replaceChildren(head);
+    const get = {rid: item.result_id, list: sources.some(s => s.name === MANIFEST)
+      ? json(`/results/${encodeURIComponent(item.result_id)}/download?list=1`).then(found => ({...found, names: new Set(found.frames.map(f => f.name))}), () => null)
+      : Promise.resolve(null)};
+    cell.replaceChildren(head, getting(get, current.get(MANIFEST)));
     const named = shots(pictures.map(source => ({path: source.path || source.filename || source.name, url: current.get(source.name)?.url})));
-    if (index) cell.append(indexed(index, current.get(index.name), pictures, current));
-    else if (named) cell.append(pairs(named));
+    if (index) cell.append(indexed(index, current.get(index.name), pictures, current, get));
+    else if (named) cell.append(pairs(named, get));
     else if (pictures.length) cell.append(previews(pictures, current));
-    cell.append(whereFrom(item, value, sources, others, current), files(reports, current));
+    const tech = el('details', null, 'ds-tech');
+    tech.append(el('summary', '技术细节'), el('p', item.result_id, 'mono ds-rid'), whereFrom(item, value, sources, others, current), files(reports, current));
+    cell.append(tech);
+  }
+  // ── Downloads (GET /results/<id>/download, from the dataset manifest): the whole version and its manifest here, a
+  // frame beside its title, a tier's original picture and raw file under it.
+  const MANIFEST = 'dataset-manifest';
+  function fileLink(text, href, name, className) {
+    const a = el('a', text, className); a.href = HGTarget.url(href); a.download = name;
+    return a;
+  }
+  const downloadUrl = (rid, query) => `${API}/results/${encodeURIComponent(rid)}/download${query ? `?${new URLSearchParams(query)}` : ''}`;
+  function getting(get, manifest) {
+    const bar = el('p', null, 'ds-get');
+    if (manifest?.url) bar.append(fileLink('下载清单', API + manifest.url, `${get.rid}-dataset-manifest.json`, 'ds-button'));
+    get.list.then(found => {
+      if (found) bar.prepend(fileLink(`下载全部（${size(found.archive_bytes)}）`, downloadUrl(get.rid), found.filename, 'ds-button primary'));
+    });
+    return bar;
   }
 
   // ── Paired previews: the same frame at every tier side by side, one channel at a time, whole or as one detail region
-  // in each tier's own pixels. Pictures are named <frame>/<W>x<H>.<channel>[.detail].<ext> (or <frame>.<W>x<H>.…),
-  // as registered picture sources or listed in a previews.json index; an index entry is job:<job>:<path>, or a path
-  // beside the index.
+  // in each tier's own pixels. Whole, each tier is as wide as its own pixels at one scale, so a bigger tier reads bigger,
+  // and opens at its original size when there is one. Pictures are named <frame>/<W>x<H>.<channel>[.detail|.original].<ext>
+  // (or <frame>.<W>x<H>.…), as registered picture sources or listed in a previews.json index; an index entry is
+  // job:<job>:<path>, or a path beside the index.
   const INDEX = 'previews.json', FIRST_FRAMES = 4;
-  const SHOT = /^(?:(.+?)\.)?(\d+)x(\d+)\.([A-Za-z0-9_-]+?)(\.detail)?\.(?:png|jpe?g|webp|gif|avif)$/i, JOB_REF = /^job:([0-9a-f]{12}):(.+)$/;
+  const SHOT = /^(?:(.+?)\.)?(\d+)x(\d+)\.([A-Za-z0-9_-]+?)(\.detail|\.original)?\.(?:png|jpe?g|webp|gif|avif)$/i, JOB_REF = /^job:([0-9a-f]{12}):(.+)$/;
   const CHANNEL = {tonemapped: '成品画面', lit_hdr: '光照', depth: '深度', albedo: '物体本色'};
   const outputUrl = (job, path) => `/jobs/${encodeURIComponent(job)}/out?${new URLSearchParams({path})}`;
   // Frames whose pictures follow the naming, in the order given; null unless some frame has two tiers or more.
@@ -230,7 +252,7 @@
       if (!m) continue;
       const key = m[1] || parts.pop() || '', tier = `${m[2]}x${m[3]}`, channel = m[4];
       if (!frames.has(key)) frames.set(key, {key, label: key, box: null, pictures: new Map()});
-      frames.get(key).pictures.set(`${tier}|${channel}|${m[5] ? 'detail' : 'whole'}`, {url, path});
+      frames.get(key).pictures.set(`${tier}|${channel}|${m[5] ? m[5].slice(1) : 'whole'}`, {url, path});
       tiers.set(tier, {tier, width: +m[2], height: +m[3]});
       if (!channels.includes(channel)) channels.push(channel);
     }
@@ -240,7 +262,7 @@
     return {frames: used, tiers: [...tiers.values()].sort((a, b) => a.width - b.width || a.height - b.height),
       channels: channels.sort((a, b) => (known.indexOf(a) + 1 || 99) - (known.indexOf(b) + 1 || 99))};
   }
-  function indexed(source, state, pictures, current) {
+  function indexed(source, state, pictures, current, get) {
     const box = el('div', null, 'ds-pairs-slot'), fallback = () => pictures.length ? previews(pictures, current) : el('span');
     (async () => {
       box.replaceChildren(el('p', '正在读取…', 'note'));
@@ -253,16 +275,16 @@
         });
         const found = shots(entries, (Array.isArray(list.frames) ? list.frames : []).filter(f => typeof f?.key === 'string'));
         if (found && Array.isArray(list.channels)) found.channels.sort((a, b) => (list.channels.indexOf(a) + 1 || 99) - (list.channels.indexOf(b) + 1 || 99));
-        box.replaceWith(found ? pairs(found) : fallback());
+        box.replaceWith(found ? pairs(found, get) : fallback());
       } catch (error) {
         const line = el('p', `预览没读出来：${error.message} `, 'task-error'), again = el('button', '重试', 'ghost');
-        again.type = 'button'; again.onclick = () => box.replaceWith(indexed(source, state, pictures, current)); line.append(again);
+        again.type = 'button'; again.onclick = () => box.replaceWith(indexed(source, state, pictures, current, get)); line.append(again);
         box.replaceChildren(line);
       }
     })();
     return box;
   }
-  function pairs(found) {
+  function pairs(found, get) {
     const box = section(`逐帧预览 · ${found.frames.length} 帧`); box.classList.add('ds-pairs');
     const detailed = found.frames.some(f => [...f.pictures.keys()].some(k => k.endsWith('|detail')));
     const view = {channel: found.channels[0], detail: false}, list = el('div', null, 'ds-pair-frames'), loaded = new Map();
@@ -288,9 +310,15 @@
       return loaded.get(url);
     };
     async function tile(figure, frame, tier) {
-      const {channel, detail} = view, picture = frame.pictures.get(`${tier.tier}|${channel}|${detail ? 'detail' : 'whole'}`), shot = el('button', null, 'ds-pair-shot');
-      const caption = el('figcaption'), size = el('span', `${tier.width}×${tier.height}`);
+      const {channel, detail} = view, shot = el('button', null, 'ds-pair-shot'), full = frame.pictures.get(`${tier.tier}|${channel}|original`);
+      const original = detail ? null : full, picture = frame.pictures.get(`${tier.tier}|${channel}|${detail ? 'detail' : 'whole'}`) || original;
+      const caption = el('figcaption'), size = el('span', `${tier.width}×${tier.height}`), name = `${frame.key}_${tier.tier}_${channel}`;
       shot.type = 'button'; caption.append(el('span', `${tier.height}p`), size);
+      if (full?.url) caption.append(fileLink('原图', API + full.url, `${name}.png`));
+      get?.list.then(found => {
+        if (found?.names.has(frame.key) && found.tiers[tier.tier]?.includes(channel))
+          caption.append(fileLink('原始文件', downloadUrl(get.rid, {frame: frame.key, tier: tier.tier, channel}), `${name}.raw`));
+      });
       figure.replaceChildren(shot, caption);
       if (!picture) { shot.textContent = '—'; shot.disabled = true; return; }
       if (!picture.url) { shot.textContent = '原件读不到'; shot.classList.add('failed'); return; }
@@ -304,18 +332,30 @@
           shot.append(mark);
         }
         image.decode().then(() => { if (detail) size.textContent = `${image.naturalWidth}×${image.naturalHeight}`; }, () => {});
-        shot.onclick = () => {
-          const zoom = $('zoom').querySelector('img');
-          zoom.src = image.src; zoom.alt = picture.path; zoom.classList.toggle('ds-pixels', detail); $('zoom').showModal();
-        };
+        shot.onclick = () => enlarge(image.src, picture.path, detail, original);
       } catch (_) { shot.textContent = '没读到，点这里重试'; shot.classList.add('failed'); shot.onclick = () => tile(figure, frame, tier); }
     }
     function draw(frame, row) {
-      row.dataset.frame = frame.key; row.replaceChildren(el('h4', frame.label));
-      const tiles = el('div', null, 'ds-pair-row');
+      const title = el('div', null, 'ds-pair-title');
+      title.append(el('h4', frame.label));
+      row.dataset.frame = frame.key; row.replaceChildren(title);
+      get?.list.then(found => {
+        const it = found?.names.has(frame.key) && found.frames.find(f => f.name === frame.key);
+        if (it) title.append(fileLink(`下载这一帧（${size(it.bytes)}）`, downloadUrl(get.rid, {frame: frame.key}), `${get.rid}-${frame.key}.tar`));
+      });
+      const tiles = el('div', null, 'ds-pair-row'), widths = found.tiers.map(t => t.width).sort((a, b) => b - a);
       tiles.style.setProperty('--tiers', found.tiers.length);
+      if (!view.detail) {
+        tiles.classList.add('ds-true-size');
+        for (const [name, value] of [['--sum', widths.reduce((a, b) => a + b, 0)], ['--pair', widths[0] + (widths[1] || 0)], ['--max', widths[0]]])
+          tiles.style.setProperty(name, value);
+      }
       row.append(tiles);
-      return Promise.all(found.tiers.map(tier => { const figure = el('figure', null, 'ds-pair-tile'); tiles.append(figure); return tile(figure, frame, tier); }));
+      return Promise.all(found.tiers.map(tier => {
+        const figure = el('figure', null, 'ds-pair-tile'); tiles.append(figure);
+        figure.style.setProperty('--w', tier.width); figure.style.setProperty('--h', tier.height);
+        return tile(figure, frame, tier);
+      }));
     }
     async function next() {
       const batch = found.frames.slice(shown, shown + FIRST_FRAMES); shown += batch.length;
@@ -399,8 +439,31 @@
     }
   }
 
+  // A tier's original picture shows one picture pixel to a screen pixel, scrolling where it is bigger than the screen;
+  // its preview stands in until it has arrived.
+  let zooming = null;
+  async function enlarge(src, alt, pixels, original) {
+    const dialog = $('zoom'), image = dialog.querySelector('img'), wanted = zooming = {};
+    image.src = src; image.alt = alt; image.classList.toggle('ds-pixels', pixels); dialog.showModal();
+    if (!original?.url) return;
+    image.classList.add('ds-loading');
+    try {
+      const blob = await (await read(original.url, {signal: AbortSignal.timeout(120000)})).blob(), full = new Image();
+      if (zooming !== wanted) return;
+      full.src = wanted.url = URL.createObjectURL(blob);
+      await full.decode();
+      if (zooming !== wanted) { URL.revokeObjectURL(wanted.url); return; }
+      image.src = full.src; image.alt = original.path; image.style.width = `${full.naturalWidth / devicePixelRatio}px`;
+      image.classList.add('ds-original');
+    } catch (_) { /* the preview stays */ }
+    if (zooming === wanted) image.classList.remove('ds-loading');
+  }
   $('zoom').addEventListener('click', () => $('zoom').close());
-  $('zoom').addEventListener('close', () => $('zoom').querySelector('img').classList.remove('ds-pixels'));
+  $('zoom').addEventListener('close', () => {
+    const image = $('zoom').querySelector('img');
+    if (zooming?.url) URL.revokeObjectURL(zooming.url);
+    zooming = null; image.classList.remove('ds-pixels', 'ds-loading', 'ds-original'); image.style.width = '';
+  });
   $('refresh').addEventListener('click', load);
   load();
 })();
