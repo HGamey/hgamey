@@ -74,6 +74,16 @@
 .ds-pair-shot.failed { cursor: pointer; color: var(--bad-ink); }
 .ds-pair-shot:disabled { cursor: default; }
 .ds-pair-shot img { display: block; width: 100%; height: auto; }
+/* 整幅: every tier as wide as its own pixels at one scale (--w of --sum), so a bigger tier reads bigger; where the box is
+   narrow the tiers fold onto more lines at a scale where the two biggest still share one (--pair), or one alone (--max). */
+.ds-pair-row.ds-true-size { display: flex; flex-wrap: wrap; align-items: flex-start; }
+.ds-true-size > .ds-pair-tile { flex: none; width: calc((100% - (var(--tiers) - 1) * var(--sp-2) - 1px) * var(--w) / var(--sum)); }
+.ds-true-size .ds-pair-shot { min-height: 0; aspect-ratio: var(--w) / var(--h); }
+@container (max-width: 860px) { .ds-true-size > .ds-pair-tile { width: calc((100% - var(--sp-2) - 1px) * var(--w) / var(--pair)); } }
+@container (max-width: 480px) { .ds-true-size > .ds-pair-tile { width: calc(100% * var(--w) / var(--max)); } }
 .ds-pair-box { position: absolute; border: 2px solid var(--bad-ink); pointer-events: none; }
 img.ds-pixels { image-rendering: pixelated; }
 .ds-zoom img.ds-pixels { width: 96vw; height: 90vh; object-fit: contain; }
+.ds-zoom { overflow: auto; }
+.ds-zoom img.ds-loading { opacity: .6; cursor: progress; }
+.ds-zoom img.ds-original { max-width: none; max-height: none; height: auto; }

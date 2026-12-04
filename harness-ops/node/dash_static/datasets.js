@@ -214,11 +214,12 @@
   }
 
   // ── Paired previews: the same frame at every tier side by side, one channel at a time, whole or as one detail region
-  // in each tier's own pixels. Pictures are named <frame>/<W>x<H>.<channel>[.detail].<ext> (or <frame>.<W>x<H>.…),
-  // as registered picture sources or listed in a previews.json index; an index entry is job:<job>:<path>, or a path
-  // beside the index.
+  // in each tier's own pixels. Whole, each tier is as wide as its own pixels at one scale, so a bigger tier reads bigger,
+  // and opens at its original size when there is one. Pictures are named <frame>/<W>x<H>.<channel>[.detail|.original].<ext>
+  // (or <frame>.<W>x<H>.…), as registered picture sources or listed in a previews.json index; an index entry is
+  // job:<job>:<path>, or a path beside the index.
   const INDEX = 'previews.json', FIRST_FRAMES = 4;
-  const SHOT = /^(?:(.+?)\.)?(\d+)x(\d+)\.([A-Za-z0-9_-]+?)(\.detail)?\.(?:png|jpe?g|webp|gif|avif)$/i, JOB_REF = /^job:([0-9a-f]{12}):(.+)$/;
+  const SHOT = /^(?:(.+?)\.)?(\d+)x(\d+)\.([A-Za-z0-9_-]+?)(\.detail|\.original)?\.(?:png|jpe?g|webp|gif|avif)$/i, JOB_REF = /^job:([0-9a-f]{12}):(.+)$/;
   const CHANNEL = {tonemapped: '成品画面', lit_hdr: '光照', depth: '深度', albedo: '物体本色'};
   const outputUrl = (job, path) => `/jobs/${encodeURIComponent(job)}/out?${new URLSearchParams({path})}`;
   // Frames whose pictures follow the naming, in the order given; null unless some frame has two tiers or more.
@@ -230,7 +231,7 @@
       if (!m) continue;
       const key = m[1] || parts.pop() || '', tier = `${m[2]}x${m[3]}`, channel = m[4];
       if (!frames.has(key)) frames.set(key, {key, label: key, box: null, pictures: new Map()});
-      frames.get(key).pictures.set(`${tier}|${channel}|${m[5] ? 'detail' : 'whole'}`, {url, path});
+      frames.get(key).pictures.set(`${tier}|${channel}|${m[5] ? m[5].slice(1) : 'whole'}`, {url, path});
       tiers.set(tier, {tier, width: +m[2], height: +m[3]});
       if (!channels.includes(channel)) channels.push(channel);
     }
@@ -288,7 +289,8 @@
       return loaded.get(url);
     };
     async function tile(figure, frame, tier) {
-      const {channel, detail} = view, picture = frame.pictures.get(`${tier.tier}|${channel}|${detail ? 'detail' : 'whole'}`), shot = el('button', null, 'ds-pair-shot');
+      const {channel, detail} = view, shot = el('button', null, 'ds-pair-shot'), original = detail ? null : frame.pictures.get(`${tier.tier}|${channel}|original`);
+      const picture = frame.pictures.get(`${tier.tier}|${channel}|${detail ? 'detail' : 'whole'}`) || original;
       const caption = el('figcaption'), size = el('span', `${tier.width}×${tier.height}`);
       shot.type = 'button'; caption.append(el('span', `${tier.height}p`), size);
       figure.replaceChildren(shot, caption);
@@ -304,18 +306,24 @@
           shot.append(mark);
         }
         image.decode().then(() => { if (detail) size.textContent = `${image.naturalWidth}×${image.naturalHeight}`; }, () => {});
-        shot.onclick = () => {
-          const zoom = $('zoom').querySelector('img');
-          zoom.src = image.src; zoom.alt = picture.path; zoom.classList.toggle('ds-pixels', detail); $('zoom').showModal();
-        };
+        shot.onclick = () => enlarge(image.src, picture.path, detail, original);
       } catch (_) { shot.textContent = '没读到，点这里重试'; shot.classList.add('failed'); shot.onclick = () => tile(figure, frame, tier); }
     }
     function draw(frame, row) {
       row.dataset.frame = frame.key; row.replaceChildren(el('h4', frame.label));
-      const tiles = el('div', null, 'ds-pair-row');
+      const tiles = el('div', null, 'ds-pair-row'), widths = found.tiers.map(t => t.width).sort((a, b) => b - a);
       tiles.style.setProperty('--tiers', found.tiers.length);
+      if (!view.detail) {
+        tiles.classList.add('ds-true-size');
+        for (const [name, value] of [['--sum', widths.reduce((a, b) => a + b, 0)], ['--pair', widths[0] + (widths[1] || 0)], ['--max', widths[0]]])
+          tiles.style.setProperty(name, value);
+      }
       row.append(tiles);
-      return Promise.all(found.tiers.map(tier => { const figure = el('figure', null, 'ds-pair-tile'); tiles.append(figure); return tile(figure, frame, tier); }));
+      return Promise.all(found.tiers.map(tier => {
+        const figure = el('figure', null, 'ds-pair-tile'); tiles.append(figure);
+        figure.style.setProperty('--w', tier.width); figure.style.setProperty('--h', tier.height);
+        return tile(figure, frame, tier);
+      }));
     }
     async function next() {
       const batch = found.frames.slice(shown, shown + FIRST_FRAMES); shown += batch.length;
@@ -399,8 +407,31 @@
     }
   }
 
+  // A tier's original picture shows one picture pixel to a screen pixel, scrolling where it is bigger than the screen;
+  // its preview stands in until it has arrived.
+  let zooming = null;
+  async function enlarge(src, alt, pixels, original) {
+    const dialog = $('zoom'), image = dialog.querySelector('img'), wanted = zooming = {};
+    image.src = src; image.alt = alt; image.classList.toggle('ds-pixels', pixels); dialog.showModal();
+    if (!original?.url) return;
+    image.classList.add('ds-loading');
+    try {
+      const blob = await (await read(original.url, {signal: AbortSignal.timeout(120000)})).blob(), full = new Image();
+      if (zooming !== wanted) return;
+      full.src = wanted.url = URL.createObjectURL(blob);
+      await full.decode();
+      if (zooming !== wanted) { URL.revokeObjectURL(wanted.url); return; }
+      image.src = full.src; image.alt = original.path; image.style.width = `${full.naturalWidth / devicePixelRatio}px`;
+      image.classList.add('ds-original');
+    } catch (_) { /* the preview stays */ }
+    if (zooming === wanted) image.classList.remove('ds-loading');
+  }
   $('zoom').addEventListener('click', () => $('zoom').close());
-  $('zoom').addEventListener('close', () => $('zoom').querySelector('img').classList.remove('ds-pixels'));
+  $('zoom').addEventListener('close', () => {
+    const image = $('zoom').querySelector('img');
+    if (zooming?.url) URL.revokeObjectURL(zooming.url);
+    zooming = null; image.classList.remove('ds-pixels', 'ds-loading', 'ds-original'); image.style.width = '';
+  });
   $('refresh').addEventListener('click', load);
   load();
 })();
