@@ -44,7 +44,7 @@ class DatasetPairsFitTests(unittest.TestCase):
             "dataset": {"name": rid, "version": "v1", "pairing": "real", "capture_method": "rerender", "frames": 66,
                         "scenes": 4, "splits": None, "size_bytes": 1000, "location": None}})[0], 201)
 
-    def paired(self, preview_width=None, originals=()):
+    def paired(self, preview_width=None, originals=(), detail_label=None):
         """Frames f1 and f2 at every tier, whole and as a detail; whole pictures at the tier's size or, like the
         center's previews, all at one smaller width; frames in originals also at their original size."""
         files = {}
@@ -57,6 +57,8 @@ class DatasetPairsFitTests(unittest.TestCase):
                     files[f"previews/{key}/{w}x{h}.tonemapped.original.png"] = png((w, h), (40 + 60 * i, 160, 90))
         index = {"schema": "hgamey/dataset-previews@1", "files": [name[len("previews/"):] for name in files],
                  "frames": [{"key": key, "label": key, "detail": [0.4, 0.3, 0.1, 0.1]} for key in ("f1", "f2")]}
+        if detail_label:
+            index["detail"] = {"format": "png", "label": detail_label}
         files["previews/previews.json"] = json.dumps(index).encode()
         for rel, raw in files.items():
             path = Path(self.jobs.path("f1f1f1f1f1f1", "out", *rel.split("/")))
@@ -133,6 +135,18 @@ class DatasetPairsFitTests(unittest.TestCase):
             page.wait_for_selector("#zoom[open]")
             self.assertEqual(page.evaluate("() => [document.querySelector('#zoom img').alt, document.querySelector('#zoom img').className]"),
                              ["previews/f2/589x266.tonemapped.png", ""], "without an original the preview opens")
+
+    def test_the_details_say_how_their_region_was_chosen_when_the_index_does(self):
+        self.paired(detail_label="各档差别最大的区域")
+        with self._browser_page() as page:
+            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.click('tr[data-result="ds-four"]')
+            page.wait_for_selector(".ds-pairs .ds-pair-frame img")
+            self.assertFalse(page.is_visible(".ds-pair-note"), "整幅 shows no detail label")
+            page.click('.ds-pairs .ds-pair-choice button:has-text("细节")')
+            self.assertEqual(page.inner_text(".ds-pair-note"), "各档差别最大的区域")
+            page.click('.ds-pairs .ds-pair-choice button:has-text("整幅")')
+            self.assertFalse(page.is_visible(".ds-pair-note"))
 
     def test_a_game_reads_by_its_common_name_not_by_a_registered_installs_title(self):
         self.register("ds-retail", {"game_id": "com.miHoYo.Yuanshen", "game_version": "7.2.0"})

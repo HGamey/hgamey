@@ -275,6 +275,7 @@
         });
         const found = shots(entries, (Array.isArray(list.frames) ? list.frames : []).filter(f => typeof f?.key === 'string'));
         if (found && Array.isArray(list.channels)) found.channels.sort((a, b) => (list.channels.indexOf(a) + 1 || 99) - (list.channels.indexOf(b) + 1 || 99));
+        if (found && typeof list.detail?.label === 'string') found.detailLabel = list.detail.label;
         box.replaceWith(found ? pairs(found, get) : fallback());
       } catch (error) {
         const line = el('p', `预览没读出来：${error.message} `, 'task-error'), again = el('button', '重试', 'ghost');
@@ -300,7 +301,10 @@
     };
     const bar = el('div', null, 'ds-pair-bar');
     if (found.channels.length > 1) bar.append(choice(found.channels.map(c => [c, CHANNEL[c] || c]), view.channel, c => { view.channel = c; redraw(); }));
-    if (detailed) bar.append(choice([[false, '整幅'], [true, '细节']], false, d => { view.detail = d; redraw(); }));
+    // An index may say how its detail regions were chosen (detail.label); it shows with the details.
+    const note = el('span', found.detailLabel || '', 'ds-pair-note'); note.hidden = true;
+    if (detailed) bar.append(choice([[false, '整幅'], [true, '细节']], false, d => { view.detail = d; note.hidden = !d; redraw(); }));
+    if (detailed && found.detailLabel) bar.append(note);
     if (bar.children.length) box.append(bar);
     let shown = 0;
     const more = el('button', '', 'ghost'); more.type = 'button';
