@@ -113,8 +113,8 @@ class DatasetPairsFitTests(unittest.TestCase):
             page.wait_for_function("() => [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].length === 8 && [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].every(i => i.complete && i.naturalWidth > 0)")
             frames = page.locator(".ds-pairs .ds-pair-frame")
             self.assertEqual(page.locator(".ds-pairs h3").text_content(), "逐帧预览 · 2 帧")
-            self.assertEqual(frames.nth(0).locator("figcaption").all_text_contents(), [f"{h}p{w}×{h}" for w, h in TIERS],
-                             "originals add no tiers")
+            self.assertEqual(frames.nth(0).locator("figcaption").evaluate_all("e => e.map(f => [...f.querySelectorAll('span')].map(s => s.textContent).join(''))"),
+                             [f"{h}p{w}×{h}" for w, h in TIERS], "originals add no tiers")
             self.assertEqual(page.locator(".ds-pairs .ds-pair-choice button").all_text_contents(), ["整幅", "细节"],
                              "originals add no channel")
             self.assertEqual(frames.nth(0).locator("img").evaluate_all("e => e.map(i => i.naturalWidth)"), [120] * 4,

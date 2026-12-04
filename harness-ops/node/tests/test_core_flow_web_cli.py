@@ -3083,6 +3083,8 @@ class CoreFlowTests(unittest.TestCase):
                 self.assertTrue(any(wanted in href for href in hrefs), (wanted, hrefs))
             self.assertIn("split.json：没有登记", page.text_content(panel))
             self.assertEqual(sorted(reads), ["preview-1.png", "preview-2.png", "qa_report.json"])
+            self.assertFalse(page.is_visible(f"{panel} .ds-links"), "job IDs and files fold under 技术细节")
+            page.click(f"{panel} .ds-tech > summary")
             page.click(f"{panel} summary:has-text('manifest.json')")
             page.wait_for_function(f"() => document.querySelector('{panel}').textContent.includes('这里只显示开头 1.0 MB')", timeout=20000)
             self.assertIn("文件 1.6 MB", page.text_content(panel))

@@ -46,6 +46,8 @@ from device_scope import (DeviceScope, validate_job as validate_device_job,
 from center_export import CenterExports, CenterExportError
 import center_import
 from node_results import NodeResults, ResultError, MAX_RECORD, MAX_IMPORT_BODY
+import dataset_download
+from email.utils import formatdate
 from node_result_compare import compare_query
 from node_result_cross_compare import cross_compare_query
 from node_research import NodeResearch, ResearchError, MAX_WRITE as MAX_RESEARCH_WRITE, ATTACHMENT_MAX, ATTACHMENT_LIMITS
@@ -1537,6 +1539,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(200, results.get(unquote(parts[1])))
                 if len(parts) == 4 and parts[0] == "results" and parts[2] == "sources":
                     return self._result_source(results.source(unquote(parts[1]), unquote(parts[3])), q)
+                if len(parts) == 3 and parts[0] == "results" and parts[2] == "download":
+                    return self._dataset_download(unquote(parts[1]), q)
                 if len(parts) == 2 and parts[0] == "result-imports":
                     return self._send(200, results.imported(unquote(parts[1])))
                 if len(parts) == 3 and parts[0] == "result-imports" and parts[2] == "source":
@@ -1743,6 +1747,46 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             stream, small_info, mime = small
             with stream:
                 return self._stream_out(stream, small_info, q, media_type=mime)
+
+        # A dataset version's raw files (dataset_download): list=1 says what there is; frame=<name>&tier=…&channel=…
+        # sends one raw file; frame=<name> that frame, and nothing the whole version, each as a tar that resumes.
+        def _dataset_download(self, rid, q):
+            dataset = dataset_download.Dataset(results, rid)
+            name = (q.get("frame") or [None])[0]
+            if "list" in q:
+                return self._send(200, dataset.listing())
+            if name is not None and ("tier" in q or "channel" in q):
+                item, filename = dataset.raw(name, (q.get("tier") or [""])[0], (q.get("channel") or [""])[0])
+                dataset.open(item).close()
+                blob, info = jobs.out_blob(item["job"], item["path"])
+                with blob:
+                    return self._stream_out(blob, info, q, filename=filename)
+            archive = dataset_download.Archive(dataset, name)
+            size, etag, start, end, status = archive.size, archive.etag, 0, archive.size, 200
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
+            if m and m.group(0) != "bytes=-" and self.headers.get("If-Range", etag).strip('" ') == etag:
+                a, b = m.groups()
+                start, end = (int(a), min(size, int(b) + 1) if b else size) if a else (max(0, size - int(b)), size)
+                if start >= size or end <= start:
+                    return self._send(416, b"", extra={"Content-Range": f"bytes */{size}"})
+                status = 206
+            archive.check()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/x-tar")
+            self.send_header("Content-Length", str(end - start))
+            self.send_header("Content-Disposition", f'attachment; filename="{archive.filename}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", f'"{etag}"')
+            self.send_header("Last-Modified", formatdate(dataset.mtime, usegmt=True))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
+            self.end_headers()
+            try:
+                archive.write(self.wfile, start, end)
+            except (OSError, ResultError):
+                # Content-Length was sent: end this response rather than leave the client waiting.
+                self.close_connection = True
 
         def _result_source(self, source, q):
             blob, info = source
@@ -2147,7 +2191,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             except (ValueError, TypeError, OverflowError) as e:
                 return self._send(400, {"code": "invalid_result", "error": str(e)})
 
-        def _stream_out(self, blob, info, q, *, media_type=None):
+        def _stream_out(self, blob, info, q, *, media_type=None, filename=None):
             ensure_unchanged(blob)
             if "meta" in q:
                 return self._send(200, info)
@@ -2181,7 +2225,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             self.send_header("Content-Length", str(end - start))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Disposition", "inline" if media_type else "attachment")
+            self.send_header("Content-Disposition", "inline" if media_type else f'attachment; filename="{filename}"' if filename else "attachment")
             if media_type:
                 self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
             self.send_header("Accept-Ranges", "bytes")
