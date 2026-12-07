@@ -164,6 +164,22 @@ def open_child(parent, name, directory=None):
     return fd
 
 
+def open_relative(root_fd, rel, directory=None):
+    parts = [p for p in relative_path(rel).split("/") if p not in ("", ".")]
+    fd = os.dup(root_fd)
+    try:
+        for index, part in enumerate(parts):
+            child = open_child(fd, part, directory=True if index < len(parts) - 1 else directory)
+            os.close(fd)
+            fd = child
+        if not parts and directory is False:
+            raise ValueError("expected a regular file")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class SafeRoot:
     """Pin an operator-configured root once; all later components use openat."""
     def __init__(self, path, json_owner=None):
@@ -199,19 +215,7 @@ class SafeRoot:
         self.close()
 
     def open_fd(self, rel, directory=None):
-        parts = [p for p in relative_path(rel).split("/") if p not in ("", ".")]
-        fd = os.dup(self.fd)
-        try:
-            for index, part in enumerate(parts):
-                child = open_child(fd, part, directory=True if index < len(parts) - 1 else directory)
-                os.close(fd)
-                fd = child
-            if not parts and directory is False:
-                raise ValueError("expected a regular file")
-            return fd
-        except BaseException:
-            os.close(fd)
-            raise
+        return open_relative(self.fd, rel, directory)
 
     def open_file(self, rel):
         return os.fdopen(self.open_fd(rel, directory=False), "rb")
@@ -472,14 +476,14 @@ def walk_directory(directory, prefix=".", depth=0, *, limits=None, _budget=None,
         raise ArtifactChanged("artifact directory changed; retry")
 
 
-def _signature_update(digest, name, st):
+def signature_update(digest, name, st):
     digest.update(json.dumps([name, stamp(st)], ensure_ascii=True).encode() + b"\n")
 
 
 def directory_signature(directory, limits=None):
     digest = hashlib.sha256()
     for name, _, st in walk_directory(directory, limits=limits):
-        _signature_update(digest, name, st)
+        signature_update(digest, name, st)
     return digest.hexdigest()
 
 
@@ -490,7 +494,7 @@ def archive_directory(directory, output, limits=None, space_fd=None):
     with tarfile.open(fileobj=writer, mode="w:gz") as archive:
         try:
             for name, fd, st in walk_directory(directory, limits=limits):
-                _signature_update(digest, name, st)
+                signature_update(digest, name, st)
                 info = tarfile.TarInfo(name)
                 info.mode = stat.S_IMODE(st.st_mode)
                 info.uid, info.gid, info.mtime = st.st_uid, st.st_gid, st.st_mtime

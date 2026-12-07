@@ -119,9 +119,10 @@ Agent 每轮从这里开始（最短完整路径）：
 - 参数里，本机存在的文件会自动上传，路径改写成 @in/N/文件名；目录也自动打包上传（含 --flag=路径 的写法）。
   打包后最多 512 MiB；发往其他电脑的作业最多 64 MiB，超了在提交时就拒绝。
 - @out 是本次任务在节点上的输出目录；任务结束后它的内容下载到 -o 指定的目录（缺省 ./pf-node-out/<id>）。
-  下载分块进行（PF_NODE_CHUNK 字节一块，缺省 2MB），断了自动续，最后校验 sha256；中途中断的进度存在
+  下载分块进行（PF_NODE_CHUNK 字节一块，流式 TAR 缺省 16 MiB，其余缺省 2 MiB），断了自动续，最后校验 sha256；中途中断的进度存在
   <目标目录的上级>/.pf-node-<id>-*.part，再跑一次 `pf-node out <id>` 接着下。
-- 目录导出先单次请求元数据；jobs.export-limits-v1 节点的政策见 node.execution.export_limits。
+- jobs.directory-tar-v1 节点直接从目录发送 TAR，支持整包、子目录和断点续传。
+  旧版 gzip 缓存的单次生成政策见 node.execution.export_limits。
   export_budget_exceeded/export_space_insufficient/export_write_space_failed/export_storage_unavailable/export_busy
   会保留原JSON原因及已有本地partial，不自动重新压缩或转为旧节点二进制下载；busy不当源变化。
   预算超限时可显式选择较小子目录或原文件；空间检查不是预留或全节点缓存配额。旧节点政策未知。
@@ -839,9 +840,9 @@ def job_events_command(args):
     print(json.dumps(value, ensure_ascii=False))
 
 
-def _extract(data_or_path, dest):
+def _extract(data_or_path, dest, mode="r:gz"):
     kw = {"fileobj": io.BytesIO(data_or_path)} if isinstance(data_or_path, bytes) else {"name": data_or_path}
-    with tarfile.open(mode="r:gz", **kw) as t:
+    with tarfile.open(mode=mode, **kw) as t:
         members = [m for m in t.getmembers() if m.name not in (".", "./")]
         if not members:
             return False
@@ -895,8 +896,10 @@ def download_out(jid, rel, part_dir, *, prefix=None, source_binding=None):
     query = {"path": rel} if rel else {}
     if source_binding:
         query["source_revision"] = source_binding["source_revision"]
+    else:
+        query["archive"] = "tar"
     base = f"{prefix or '/jobs'}/{jid}/out?" + (urllib.parse.urlencode(query) + "&" if query else "")
-    print("pf-node: 正在准备导出（首次下载目录需在节点打包）…", file=sys.stderr, flush=True)
+    print("pf-node: 正在准备导出（目录打包并校验 SHA-256）…", file=sys.stderr, flush=True)
     for restart in range(5):
         try:
             raw = call("GET", base + "meta=1", timeout=600, attempts=1, raise_errors=True)
@@ -929,9 +932,12 @@ def download_out(jid, rel, part_dir, *, prefix=None, source_binding=None):
         if have and have < size:
             print(f"pf-node: 从 {have}/{size} 字节处接着下", file=sys.stderr)
         t0, changed = time.time(), False
+        chunk_size = CHUNK
+        if meta["kind"] == "tar":
+            chunk_size = min(CHUNK, 16 << 20) if "PF_NODE_CHUNK" in os.environ else 16 << 20
         with open(part, "ab") as f:
             while have < size:
-                n = min(CHUNK, size - have)
+                n = min(chunk_size, size - have)
                 try:
                     chunk = call("GET", base + urllib.parse.urlencode({"offset": have, "length": n, "etag": etag}),
                                  timeout=120, attempts=8, raise_4xx=True, raise_errors=bool(source_binding), stop_error_codes=EXPORT_ERRORS)
@@ -952,9 +958,9 @@ def download_out(jid, rel, part_dir, *, prefix=None, source_binding=None):
                 f.write(chunk)
                 f.flush()
                 have += n
-                if size > 4 * CHUNK:
+                if size > 4 * chunk_size:
                     print(f"\rpf-node: 下载 {have * 100 // size}% ({have >> 20}/{size >> 20} MB)", end="", file=sys.stderr)
-        if size > 4 * CHUNK:
+        if size > 4 * chunk_size:
             print(f"  {time.time() - t0:.0f}s", file=sys.stderr)
         if changed:
             os.remove(part)
@@ -983,7 +989,7 @@ def fetch_out(jid, dest, rel=None, *, prefix=None, source_binding=None):
         return
     try:
         sub = os.path.join(dest, meta["path"]) if meta["path"] != "." else dest
-        if _extract(got, sub):
+        if _extract(got, sub, mode="r:" if meta["kind"] == "tar" else "r:gz"):
             print(f"pf-node: 输出已下载到 {sub}（sha256 已校验）", file=sys.stderr)
     finally:
         os.remove(got)
