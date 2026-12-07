@@ -11,7 +11,7 @@
                                  argv 里 @in/<路径> → 上传文件解开后的绝对路径；@out → 本任务输出目录
             GET  /jobs/<id>      状态 JSON（running / exit code）
             GET  /jobs/<id>/log?offset=N   stdout+stderr 增量
-            GET  /jobs/<id>/out  输出目录 tar.gz（老接口，仍可用；现在从磁盘缓存发，支持 Range）
+            GET  /jobs/<id>/out?archive=tar  目录流式 tar，支持 Range 和 offset；旧接口仍返回 tar.gz
                  /out?meta=1                → {"kind": "tar.gz"|"file", "size", "sha256", "etag"}
                  /out?offset=N&length=M&etag=E  分块下载（断了从 offset 续）；etag 对不上回 409（输出变了，重来）
                  /out?path=<相对路径>[&meta=1|&offset=..]  只下输出目录里的一个文件（目录则打成 tar.gz）
@@ -47,6 +47,7 @@ from center_export import CenterExports, CenterExportError
 import center_import
 from node_results import NodeResults, ResultError, MAX_RECORD, MAX_IMPORT_BODY
 import dataset_download
+from directory_tar import DirectoryTar
 from email.utils import formatdate
 from node_result_compare import compare_query
 from node_result_cross_compare import cross_compare_query
@@ -762,11 +763,11 @@ class Jobs:
             self.center.artifacts.require_job(jid)
             raise DirectoryError(409, "execution has no log") from None
 
-    def out_blob(self, jid, rel=None):
-        """Return an open regular file plus its metadata. Caller must close it.
+    def out_blob(self, jid, rel=None, *, stream_tar=False, hash_tar=False):
+        """Return a context-managed file or directory archive and its metadata.
 
         Every component is opened relative to the pinned jobs root. Directory
-        exports retain disk caching; tar reads opened fds rather than path names.
+        exports use a seekable tar layout or the legacy gzip cache.
         """
         import stat
         self.path(jid)
@@ -788,6 +789,13 @@ class Jobs:
                 return f, {"kind": "file", "path": os.path.normpath(rel), **info}
             except BaseException:
                 f.close()
+                raise
+        if stream_tar:
+            try:
+                archive = DirectoryTar(fd)
+                return archive, archive.metadata(rel, self._sha_cache, self._out_guard, hash_tar)
+            except BaseException:
+                os.close(fd)
                 raise
         phase, replaced = "inspect", False
         destination_fd = None
@@ -1732,7 +1740,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
 
         def _out(self, jid, q):
             rel = (q.get("path") or [""])[0] or None
-            blob, info = jobs.out_blob(jid, rel)
+            if q.get("archive") == ["tar"]:
+                blob, info = jobs.out_blob(jid, rel, stream_tar=True, hash_tar="meta" in q)
+            else:
+                blob, info = jobs.out_blob(jid, rel)
             media_type = {".mp4": "video/mp4", ".webm": "video/webm", ".png": "image/png",
                           ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}.get(os.path.splitext(rel or "")[1].lower())
             with blob:
@@ -2193,7 +2204,9 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(400, {"code": "invalid_result", "error": str(e)})
 
         def _stream_out(self, blob, info, q, *, media_type=None, filename=None):
-            ensure_unchanged(blob)
+            is_tar = info["kind"] == "tar"
+            if not is_tar:
+                ensure_unchanged(blob)
             if "meta" in q:
                 return self._send(200, info)
             size, etag = info["size"], info["etag"]
@@ -2220,9 +2233,11 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     if start >= size or end <= start:
                         return self._send(416, b"", extra={"Content-Range": f"bytes */{size}"})
                     status = 206
-            ensure_unchanged(blob)
+            if not is_tar:
+                ensure_unchanged(blob)
             self.send_response(status)
-            self.send_header("Content-Type", media_type or ("application/gzip" if info["kind"] == "tar.gz" else "application/octet-stream"))
+            mime = {"tar": "application/x-tar", "tar.gz": "application/gzip"}.get(info["kind"], "application/octet-stream")
+            self.send_header("Content-Type", media_type or mime)
             self.send_header("Content-Length", str(end - start))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -2231,11 +2246,19 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("ETag", f'"{etag}"')
-            self.send_header("X-Content-SHA256", info["sha256"])
+            if "sha256" in info:
+                self.send_header("X-Content-SHA256", info["sha256"])
             self.send_header("X-Total-Size", str(size))
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
             self.end_headers()
+            if is_tar:
+                try:
+                    blob.write(self.wfile, start, end)
+                except (ValueError, OSError):
+                    # Headers already carry Content-Length. A changed member terminates this transfer.
+                    self.close_connection = True
+                return
             blob.seek(start)
             left = end - start
             while left > 0:

@@ -2712,7 +2712,8 @@
   function openDirectory(path) { directory = path; loadArtifacts(); }
   function renderExportLimits() {
     const supported = nodeInfo?.capabilities?.includes('jobs.export-limits-v1'), policy = supported ? nodeInfo.execution?.export_limits : null;
-    message('export-policy-message', policy ? '节点声明的单次目录导出政策；不回填旧节点限值。' : '此节点未提供目录导出政策，限值未知；不会按新版限额推断。');
+    const streaming = nodeInfo?.capabilities?.includes('jobs.directory-tar-v1');
+    message('export-policy-message', streaming ? '当前目录以 TAR 流下载。下列大小和条目限值仅适用于旧版 gzip 缓存。' : policy ? '节点声明的单次目录导出政策。' : '此节点未提供目录导出政策。');
     facts('export-policy-info', [...exportCacheFacts(nodeInfo), ...(policy ? [['源文件逻辑字节上限', inputBytes(policy.source_bytes)], ['压缩输出字节上限', inputBytes(policy.compressed_bytes)],
       ['目录与文件总条目上限', policy.entries], ['目录深度上限', policy.max_depth], ['写入时最低保留空间', inputBytes(policy.min_free_bytes)],
       ['限值范围', policy.scope === 'directory_export_cache_generation' ? '目录导出缓存生成（含根目录；压缩输出含格式头尾和填充）' : text(policy.scope)]] : [])]);
@@ -2774,7 +2775,7 @@
     $('directory-export-download').removeAttribute('href');
     $('directory-export-info').hidden = true; $('directory-export-info').replaceChildren();
     $('directory-export-error').hidden = true; $('directory-export-error').textContent = '';
-    message('directory-export-message', '仅点击准备按钮才请求当前目录打包。页面离开不代表节点已停止生成缓存；不会自动重试。');
+    message('directory-export-message', '点击准备后读取当前目录的归档信息。');
   }
   async function prepareDirectoryExport() {
     if (historical() || !selected || $('prepare-directory-export').disabled || exportController) return;
@@ -2784,17 +2785,17 @@
     $('directory-export-download').hidden = true; $('directory-export-download').removeAttribute('href');
     $('directory-export-info').hidden = true; $('directory-export-info').replaceChildren();
     $('directory-export-error').hidden = true; $('directory-export-error').textContent = '';
-    message('directory-export-message', `正在准备 ${path || '输出根目录'}；只发送一次元数据请求，可能需要等待压缩完成。`);
-    const query = new URLSearchParams({path, meta: '1'});
+    message('directory-export-message', `正在准备 ${path || '输出根目录'}；正在核对归档大小和 SHA-256。`);
+    const query = new URLSearchParams({path, meta: '1', archive: 'tar'});
     try {
       const meta = await json(`${API}/jobs/${encodeURIComponent(id)}/out?${query}`, target, {controller, timeoutMs: 600000});
       if (revision !== exportRevision || selected !== id || directory !== path) return;
-      if (meta?.kind !== 'tar.gz' || meta.path !== (path || '.') || !Number.isSafeInteger(meta.size) || meta.size < 0 || typeof meta.etag !== 'string' || !meta.etag) throw new Error('目录元数据未确认，未提供下载链接。');
-      facts('directory-export-info', [['已准备目录', path || '输出根目录'], ['压缩文件大小', inputBytes(meta.size)], ['本页收到回包', new Date().toLocaleString()]]);
+      if (!['tar', 'tar.gz'].includes(meta?.kind) || meta.path !== (path || '.') || !Number.isSafeInteger(meta.size) || meta.size < 0 || typeof meta.etag !== 'string' || !meta.etag) throw new Error('目录元数据未确认，未提供下载链接。');
+      facts('directory-export-info', [['已准备目录', path || '输出根目录'], ['归档大小', inputBytes(meta.size)], ['本页收到回包', new Date().toLocaleString()]]);
       $('directory-export-info').hidden = false;
       const link = $('directory-export-download');
-      link.href = HGTarget.url(`${API}/jobs/${encodeURIComponent(id)}/out?${new URLSearchParams({path, etag: meta.etag})}`, target);
-      link.download = `${id}-${path.split('/').pop() || 'out'}.tar.gz`; link.hidden = false;
+      link.href = HGTarget.url(`${API}/jobs/${encodeURIComponent(id)}/out?${new URLSearchParams({path, archive: 'tar', etag: meta.etag})}`, target);
+      link.download = `${id}-${path.split('/').pop() || 'out'}.${meta.kind}`; link.hidden = false;
       message('directory-export-message', '目录已准备，可通过链接下载；不会把 tar 读入页面内存。源文件变化后可能需重新显式准备。');
     } catch (error) {
       if (revision !== exportRevision || selected !== id || directory !== path) return;

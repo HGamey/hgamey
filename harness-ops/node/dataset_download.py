@@ -19,11 +19,11 @@ import tarfile
 
 from artifact_io import relative_path
 from node_results import ResultError
+from range_tar import RangeTar
 
 SOURCE, MANIFEST_LIMIT = "dataset-manifest", 64 << 20
 JOB_REF, NAME = re.compile(r"job:([0-9a-f]{12}):(.+)\Z"), re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,8}\Z")
-BLOCK, RECORD = 512, 10240
 
 
 def invalid(message):
@@ -110,7 +110,7 @@ class Dataset:
         return stream
 
 
-class Archive:
+class Archive(RangeTar):
     """The tar of one frame (name) or of the whole version (None), as segments: bytes, or (file item) to copy."""
 
     def __init__(self, dataset, name):
@@ -127,42 +127,18 @@ class Archive:
             members.append((f"{folder}/frame.json", (json.dumps({"dataset": dataset.rid, "name": frame, **listed},
                                                                 ensure_ascii=False, indent=1) + "\n").encode()))
             members += [(f"{folder}/{f['file']}", f) for f in files]
-        self.segments = []
-        for arcname, data in members:
-            info = tarfile.TarInfo(arcname)
-            info.size, info.mtime, info.mode = len(data) if isinstance(data, bytes) else data["bytes"], dataset.mtime, 0o644
-            self.segments.append(info.tobuf(tarfile.PAX_FORMAT, "utf-8", "surrogateescape"))
-            self.segments.append(data)
-            if info.size % BLOCK:
-                self.segments.append(bytes(BLOCK - info.size % BLOCK))
-        used = sum(len(s) if isinstance(s, bytes) else s["bytes"] for s in self.segments) + 2 * BLOCK
-        self.segments.append(bytes(2 * BLOCK + (-used) % RECORD))
-        self.size = used + (-used) % RECORD
+        def entries():
+            for arcname, data in members:
+                info = tarfile.TarInfo(arcname)
+                info.size = len(data) if isinstance(data, bytes) else data["bytes"]
+                info.mtime, info.mode = dataset.mtime, 0o644
+                yield info, data
+
+        # Include zero-length members in the existence/size check as well.
+        self.files = [data for _, data in members if isinstance(data, dict)]
+        super().__init__(entries(), dataset.open)
 
     def check(self):
         """Every file is there at its declared size, before the first byte goes out."""
-        for segment in self.segments:
-            if isinstance(segment, dict):
-                self.dataset.open(segment).close()
-
-    def write(self, out, start, end):
-        at = 0
-        for segment in self.segments:
-            size = len(segment) if isinstance(segment, bytes) else segment["bytes"]
-            lo, hi = max(start, at), min(end, at + size)
-            if lo < hi:
-                if isinstance(segment, bytes):
-                    out.write(segment[lo - at:hi - at])
-                else:
-                    with self.dataset.open(segment) as stream:
-                        stream.seek(lo - at)
-                        left = hi - lo
-                        while left:
-                            block = stream.read(min(left, 1 << 20))
-                            if not block:
-                                raise OSError(f"{segment['job']}:{segment['path']} ended early")
-                            out.write(block)
-                            left -= len(block)
-            at += size
-            if at >= end:
-                break
+        for item in self.files:
+            self.dataset.open(item).close()

@@ -70,19 +70,20 @@ class ExportCacheTests(unittest.TestCase):
             jobs._write_meta(JID, {"id": JID, "bin": "fixture", "started": 1, "exit": 0})
             errors = root / "stderr"
             seen_before_packing = []
-            archive = node_service.archive_directory
+            metadata = node_service.DirectoryTar.metadata
 
-            def packing(*args, **kwargs):
+            def preparing(archive, rel, cache, lock, need_hash):
                 # The CLI cannot receive metadata until this returns. Observe a
                 # real stderr file here, so a buffered or late message fails too.
-                seen_before_packing.append(errors.read_text())
-                return archive(*args, **kwargs)
+                if need_hash:
+                    seen_before_packing.append(errors.read_text())
+                return metadata(archive, rel, cache, lock, need_hash)
 
             with endpoint(jobs) as (url, request):
                 identity = json.loads(request("/node")[2])
                 env = {"PATH": os.defpath, "HOME": str(root), "NO_PROXY": "*", "LANG": "C.UTF-8",
                        "PF_NODE_URL": url, "PF_NODE_ID": identity["node_id"], "PF_NODE_TOKEN": TOKEN}
-                with errors.open("w") as stderr, patch.object(node_service, "archive_directory", packing):
+                with errors.open("w") as stderr, patch.object(node_service.DirectoryTar, "metadata", preparing):
                     cli = subprocess.run([sys.executable, str(NODE / "pf-node"), "--out-dir",
                                           str(root / "download"), "out", JID], env=env, cwd=root,
                                          stdout=subprocess.PIPE, stderr=stderr, timeout=10)

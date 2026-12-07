@@ -233,7 +233,8 @@ class ArtifactIOTests(unittest.TestCase):
                    "PF_NODE_TOKEN": readonly_token(admin), "PYTHONDONTWRITEBYTECODE": "1"}
             for reject_call in (1, 2):
                 calls = []
-                def busy_export(*args):
+                def busy_export(*args, **kwargs):
+                    # Old servers ignore archive=tar and can still report a busy gzip builder.
                     calls.append(args)
                     if len(calls) >= reject_call:
                         raise artifact_io.ExportError(409, "export_busy", "fixture builder is occupied")
