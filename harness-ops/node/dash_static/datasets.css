@@ -62,6 +62,7 @@
 .ds-detail > td > .ds-pairs { max-width: calc(100cqw - 42px); }
 .ds-pair-bar { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); margin-bottom: var(--sp-3); }
 .ds-pair-choice { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.ds-pair-note { align-self: center; font-size: var(--fs-sm); color: var(--ink2); }
 .ds-pair-choice button[aria-pressed="true"] { color: var(--ink); background: var(--wash); border-color: var(--ink2); font-weight: 600; }
 .ds-pair-frame { margin-bottom: var(--sp-4); }
 .ds-pair-frame h4 { margin: 0; font-size: var(--fs-sm); font-weight: 600; color: var(--ink2); }
