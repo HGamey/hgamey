@@ -51,10 +51,10 @@ description: 在 HGamey 的真机上采同帧多分辨率原生配对数据：�
 命令见手册 4.4。
 
 - 每局 `--batch 6–10`，`--nav-seed` 每局都要不同。
-- 前两段用 `--tone-check 2` 做诊断：游戏渲染尺寸那一档的 tonemap 读游戏自己的输入，成品必须和游戏的逐字节相同。不一致脚本会停批；诊断段不进数据集。
+- 换了层的版本后，第一局前两段用 `--tone-check 2` 做诊断（层没换就用 0）：游戏渲染尺寸那一档的 tonemap 读游戏自己的输入，成品必须和游戏的逐字节相同。不一致脚本会停批；诊断段不进数据集。
 - `--heights` 默认 `540,720,1080,1440`，加 `2160` 就有 4K。
 - 加 `--ui` 会多出 ui 通道。诊断段里原生档的 ui 按送显尺寸画，在设备上和同一帧送显比字节，结果写进 report 的 `ui_present`。
-- 每局结束、电池降到 37 °C 以下，再提交下一局。
+- 上一局结束就立刻提交下一局，不等降温；温度只记日志，不设上限。
 
 ## 原神：连拍（连续帧）
 
@@ -63,7 +63,7 @@ pf-node --experiment <提交> --research gi-native-multires-20261125 --direction
   --resource device:<串号> --max-runtime-seconds 2400 --timeout-action graceful --detach \
   experiment dataset/gi_replay.py <串号> --so libVkLayer_refknobs.so --beauty --beauty-stage full \
   --heights 540,1080 --burst 240 --burst-read tone,depth,mv --burst-check 4 \
-  --fan --enter-timeout 240 --att-rule "" --nav-seed <S> --nav-run-prob 0 --max-battery-c 40
+  --fan --enter-timeout 240 --att-rule "" --nav-seed <S> --roam --revive --max-battery-c 99
 ```
 
 - 角色站着不动，脚本在采集期间来回拖镜头，拖到采完为止。每帧都记送显时间 `present_ns` 和帧间隔 `interval_ns`；连拍会拖慢游戏，相邻帧的真实间隔要看这两个字段。
