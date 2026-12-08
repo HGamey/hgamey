@@ -327,12 +327,45 @@ class ExperimentJobTests(unittest.TestCase):
             self.assertEqual(fetched, [str(self.remote)])
 
             unreached = commit("not yet in the mirror\n")
-            with patch.object(self.jobs, "experiment_url", str(self.tmp / "unreachable.git")):
+            with patch.object(self.jobs, "experiment_url", str(self.tmp / "unreachable.git")), \
+                    patch.object(job_experiment, "OUTSIDE_SYNC_WAIT_S", 0):
                 status = run(unreached)
                 self.assertEqual(status["outcome"], "failed", status)
                 self.assertIn(f"实验提交 {unreached} 不在实验仓库", json.dumps(status, ensure_ascii=False))
                 self.assertEqual(run(pushed)["exit"], 0, "what the mirror reaches still runs while the repository is away")
             self.assertEqual(fetched, [str(self.remote), str(self.tmp / "unreachable.git")])
+
+    def test_with_the_repository_away_a_job_waits_for_the_outside_sync_to_bring_its_commit(self):
+        """The outside sync takes the same mirror lock. A job whose fetch fails lets go of the lock and keeps looking
+        until the sync has brought the commit, then runs it."""
+        import fcntl
+        import job_experiment
+        mirror, bundle, source = self.jobs.experiment_mirror, self.tmp / "refs.bundle", self.tmp / "experiments"
+        os.makedirs(os.path.dirname(mirror))
+        git("init", "--bare", "-q", mirror)
+        (source / "probe" / "step.txt").write_text("pushed while the repository is away\n")
+        git("add", ".", cwd=source)
+        git("commit", "-qm", "late", cwd=source)
+        git("push", "-q", str(self.remote), "main", cwd=source)
+        late = git("rev-parse", "HEAD", cwd=source)
+        git("-C", str(self.remote), "bundle", "create", "-q", str(bundle), "--branches", "--tags")
+
+        def outside_sync():
+            time.sleep(1.5)
+            with open(mirror + ".lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                git("-C", mirror, "fetch", "-q", "--prune", str(bundle), *job_experiment.REFSPECS)
+
+        sync = threading.Thread(target=outside_sync)
+        with patch.object(self.jobs, "experiment_url", str(self.tmp / "unreachable.git")), \
+                patch.object(job_experiment, "OUTSIDE_SYNC_WAIT_S", 30), patch.object(job_experiment, "OUTSIDE_SYNC_POLL_S", 0.2):
+            sync.start()
+            job = self.jobs.start({"bin": "experiment", "argv": ["probe/run.py"], "device_access": "none",
+                                   "experiment": {"commit": late}}, b"")
+            status = self.finished(job["job"]["id"] if "job" in job else job["id"])
+        sync.join()
+        self.assertEqual((status["exit"], status["experiment"]), (0, {"commit": late}), status)
+
 
 if __name__ == "__main__":
     unittest.main()
