@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 DEFAULT_URL = "https://github.com/HGamey/experiments.git"
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -23,6 +24,10 @@ CHECKOUT = "experiment"
 # Branches and tags of the experiments repository, kept under their own namespace in the mirror.
 REFS = "refs/experiments/"
 REFSPECS = ("+refs/heads/*:" + REFS + "heads/*", "+refs/tags/*:" + REFS + "tags/*")
+# When the repository cannot be reached, how long a job waits for the outside sync to bring its commit into the mirror.
+# 12-08: a job failed 16 s before the sync delivered its commit, because the sync was waiting for the lock the job held.
+OUTSIDE_SYNC_WAIT_S = 240
+OUTSIDE_SYNC_POLL_S = 10
 
 
 def validate(spec):
@@ -84,7 +89,7 @@ def materialize(mirror, url, commit, dest, timeout=300):
             try:
                 fetch_refs(mirror, url, timeout=timeout)
             except ValueError as error:  # offline: refs fetched earlier still decide, they came from the same URL
-                if not os.path.isdir(mirror) or not containing_refs(mirror, commit):
+                if not wait_for_outside_sync(lock, mirror, commit):
                     raise ValueError(f"{error}；{unreachable(url, commit)}") from None
             if not containing_refs(mirror, commit):
                 raise ValueError(unreachable(url, commit))
@@ -98,6 +103,21 @@ def materialize(mirror, url, commit, dest, timeout=300):
         if archive.wait() or untar.returncode:
             raise ValueError(f"experiment commit {commit} could not be unpacked: "
                              f"{(problem or untar.stderr).decode(errors='replace').strip()[-300:]}")
+
+
+def wait_for_outside_sync(lock, mirror, commit):
+    """With the repository out of reach, release the mirror lock (the outside sync takes it too) and look again every
+    few seconds until a branch or tag of the mirror reaches `commit` or OUTSIDE_SYNC_WAIT_S runs out. Returns with the
+    lock held again."""
+    deadline = time.monotonic() + OUTSIDE_SYNC_WAIT_S
+    while True:
+        if os.path.isdir(mirror) and containing_refs(mirror, commit):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        time.sleep(min(OUTSIDE_SYNC_POLL_S, max(0.0, deadline - time.monotonic())))
+        fcntl.flock(lock, fcntl.LOCK_EX)
 
 
 REV = re.compile(r"[0-9a-f]{7,40}")
