@@ -218,7 +218,7 @@
     cell.append(tech);
   }
   // ── Downloads (GET /results/<id>/download, from the dataset manifest): the whole version and its manifest here, a
-  // frame beside its title, a tier's original picture and raw file under it.
+  // frame beside its title, a tier's original picture and its file under it: raw, or a lossless .png / .exr.
   const MANIFEST = 'dataset-manifest';
   function fileLink(text, href, name, className) {
     const a = el('a', text, className); a.href = HGTarget.url(href); a.download = name;
@@ -320,8 +320,10 @@
       shot.type = 'button'; caption.append(el('span', `${tier.height}p`), size);
       if (full?.url) caption.append(fileLink('原图', API + full.url, `${name}.png`));
       get?.list.then(found => {
-        if (found?.names.has(frame.key) && found.tiers[tier.tier]?.includes(channel))
-          caption.append(fileLink('原始文件', downloadUrl(get.rid, {frame: frame.key, tier: tier.tier, channel}), `${name}.raw`));
+        if (!found?.names.has(frame.key) || !found.tiers[tier.tier]?.includes(channel)) return;
+        const extension = found.extensions[`${tier.tier}/${channel}`];   // none when frames differ: the server names it
+        caption.append(fileLink(extension === '.raw' ? '原始文件' : '文件', downloadUrl(get.rid, {frame: frame.key, tier: tier.tier, channel}),
+          extension ? name + extension : ''));
       });
       figure.replaceChildren(shot, caption);
       if (!picture) { shot.textContent = '—'; shot.disabled = true; return; }
