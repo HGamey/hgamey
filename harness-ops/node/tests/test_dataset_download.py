@@ -1,8 +1,8 @@
 """A dataset version downloads from its page: the whole version and its manifest at the top, a frame beside its title,
-a tier's original picture and raw file under it, and the technical details folded away. The whole version and a frame
-come as a tar laid out from the dataset manifest, so a broken download resumes with Range and If-Range; a raw file
-comes on its own. Files a manifest names as archive:<path> come the same way from the center's dataset archive. All
-files here are synthetic."""
+a tier's original picture and its file under it (原始文件 for raw, 文件 for a lossless .png / .exr), and the technical
+details folded away. The whole version and a frame come as a tar laid out from the dataset manifest, so a broken
+download resumes with Range and If-Range; a file comes on its own. Files a manifest names as archive:<path> come the
+same way from the center's dataset archive. All files here are synthetic."""
 import hashlib
 import http.client
 import io
@@ -108,6 +108,7 @@ class DatasetDownloadTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(listing["frames"], [{"name": name, "bytes": 2 * (8 * 4 + 16 * 8) * 4} for name in NAMES])
         self.assertEqual((listing["tiers"], listing["files"], listing["filename"]), ({"8x4": CHANNELS, "16x8": CHANNELS}, 8, "ds-get.tar"))
+        self.assertEqual(listing["extensions"], {f"{w}x{h}/{c}": ".raw" for w, h in TIERS for c in CHANNELS})
 
         status, headers, whole = self.get()
         self.assertEqual(status, 200)
@@ -178,6 +179,7 @@ class DatasetDownloadTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(listing["frames"], [{"name": name, "bytes": sum(len(data) for (n, _, _), data in self.raws.items() if n == name)}
                                              for name in NAMES])
+        self.assertEqual(listing["extensions"], {}, "raw in one frame, .png / .exr in the other: the server names each file")
 
         status, headers, whole = self.get()
         self.assertEqual((status, len(whole)), (200, listing["archive_bytes"]))
@@ -282,6 +284,28 @@ class DatasetDownloadTests(unittest.TestCase):
             panel.locator(".ds-tech > summary").click()
             self.assertTrue(panel.locator(".ds-tech .ds-links").is_visible())
             self.assertIn("ds-get", panel.locator(".ds-tech .ds-rid").inner_text())
+
+    def test_an_archived_file_is_offered_under_its_own_extension(self):
+        self.register(archived=set(NAMES))
+        self.serve_archive()
+        self.assertEqual(json.loads(self.get("?list=1")[2])["extensions"], {f"{w}x{h}/{c}": COMPACT[c] for w, h in TIERS for c in CHANNELS})
+        captions = "f => [...f.querySelectorAll('figcaption')].map(c => [...c.querySelectorAll('a')].map(a => [a.textContent, a.getAttribute('download')]))"
+        with self._browser_page() as page:
+            page.set_viewport_size({"width": 1366, "height": 900})
+            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.click('tr[data-result="ds-get"]')
+            page.wait_for_function("() => document.querySelectorAll('.ds-pair-tile figcaption a').length === 6")
+            frames = page.locator(".ds-pair-frame")
+            self.assertEqual(frames.nth(0).evaluate(captions),
+                             [[["原图", f"{NAMES[0]}_{w}x{h}_tonemapped.png"], ["文件", f"{NAMES[0]}_{w}x{h}_tonemapped.png"]] for w, h in TIERS])
+            self.assertEqual(frames.nth(1).evaluate(captions), [[["文件", f"{NAMES[1]}_{w}x{h}_tonemapped.png"]] for w, h in TIERS])
+            page.click(".ds-pair-choice button[data-value='depth']")
+            page.wait_for_function("() => document.querySelectorAll('.ds-pair-tile figcaption a[download$=\".exr\"]').length === 4")
+            self.assertEqual(frames.nth(1).evaluate(captions), [[["文件", f"{NAMES[1]}_{w}x{h}_depth.exr"]] for w, h in TIERS])
+            href = frames.nth(1).locator("figcaption a").nth(1).get_attribute("href")
+            got = page.request.get("http://%s:%d" % self.address + href if href.startswith("/") else href)
+            self.assertEqual((got.headers["content-disposition"], got.body()),
+                             (f'attachment; filename="{NAMES[1]}_16x8_depth.exr"', self.raws[NAMES[1], "16x8", "depth"]))
 
 
 if __name__ == "__main__":

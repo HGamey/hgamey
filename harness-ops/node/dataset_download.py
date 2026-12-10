@@ -90,16 +90,20 @@ class Dataset:
         return item, f"{name}_{tier}_{channel}{os.path.splitext(item['file'])[1]}"
 
     def listing(self):
+        """What there is: frames with their sizes, tiers with their channels, and each <tier>/<channel>'s file
+        extension (.raw, .png, .exr, …) where every frame has the same one."""
         archive = Archive(self, None)
-        tiers = {}
+        tiers, found = {}, {}
         for _, files in self.frames.values():
             for f in files:
                 tiers.setdefault(f["tier"], [])
                 if f["channel"] not in tiers[f["tier"]]:
                     tiers[f["tier"]].append(f["channel"])
+                found.setdefault(f"{f['tier']}/{f['channel']}", set()).add(os.path.splitext(f["file"])[1])
         return {"result_id": self.rid, "frames": [{"name": name, "bytes": sum(f["bytes"] for f in files)}
                                                   for name, (_, files) in self.frames.items()],
-                "tiers": tiers, "files": sum(len(files) for _, files in self.frames.values()),
+                "tiers": tiers, "extensions": {key: kinds.pop() for key, kinds in found.items() if len(kinds) == 1},
+                "files": sum(len(files) for _, files in self.frames.values()),
                 "bytes": sum(f["bytes"] for _, files in self.frames.values() for f in files),
                 "archive_bytes": archive.size, "filename": archive.filename}
 
