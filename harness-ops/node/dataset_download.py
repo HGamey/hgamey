@@ -1,15 +1,17 @@
 """Downloading a registered dataset version: one raw file, one frame, or the whole version.
 
 The files come from the result's dataset manifest, its source named dataset-manifest: JSON whose frames each list
-tiers → channels → {"path": "job:<job>:<path>", "bytes": n, …}. A frame is named <job[:8]>-<frame> after its own job
-and frame fields, as the previews index names it, or frame-<n> without them.
+tiers → channels → {"path": "job:<job>:<path>", "bytes": n, …}. A path may instead be archive:<path>, a file under the
+dataset archive the center is started with (--dataset-archive), e.g. a lossless compact copy kept after the job's raw
+output was removed; one manifest may mix both. A frame is named <job[:8]>-<frame> after its own job and frame fields,
+as the previews index names it, or frame-<n> without them.
 
 A frame or the whole version comes as a tar laid out from the manifest alone (fixed headers, the declared byte counts),
 so its length is known before the first byte and any range of it can be sent from any offset: a broken download
 resumes with Range and If-Range on the same ETag. Under one folder named after the version (and the frame) the archive
 holds dataset-manifest.json (whole version only), each frame's frame.json (its manifest entry, each file with its place
-in the archive) and the raw files as <frame>/<tier>/<channel>.<ext>. A file whose size is not the declared one stops
-the download before anything is sent.
+in the archive) and the files as <frame>/<tier>/<channel>.<ext>, the extension that of the file's path. A file whose
+size is not the declared one stops the download before anything is sent.
 """
 import hashlib
 import json
@@ -22,7 +24,7 @@ from node_results import ResultError
 from range_tar import RangeTar
 
 SOURCE, MANIFEST_LIMIT = "dataset-manifest", 64 << 20
-JOB_REF, NAME = re.compile(r"job:([0-9a-f]{12}):(.+)\Z"), re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+REF, NAME = re.compile(r"(?:job:([0-9a-f]{12})|archive):(.+)\Z"), re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,8}\Z")
 
 
@@ -36,7 +38,7 @@ def safe(value):
 
 class Dataset:
     def __init__(self, results, rid):
-        self.results, self.rid = results, rid
+        self.results, self.rid, self.archive = results, rid, results.jobs.dataset_archive
         stream, info = results.source(rid, SOURCE)
         with stream:
             if info["size"] > MANIFEST_LIMIT:
@@ -66,10 +68,10 @@ class Dataset:
             if not NAME.match(tier) or not isinstance(channels, dict):
                 raise invalid(f"frame {name}: tier {tier!r} is not a plain name")
             for channel, item in channels.items():
-                ref = JOB_REF.match(item.get("path", "")) if isinstance(item, dict) else None
+                ref = REF.match(item.get("path", "")) if isinstance(item, dict) else None
                 size = item.get("bytes") if isinstance(item, dict) else None
                 if not NAME.match(channel) or ref is None or type(size) is not int or size < 0:
-                    raise invalid(f"frame {name}: {tier}/{channel} needs a job: path and its bytes")
+                    raise invalid(f"frame {name}: {tier}/{channel} needs a job: or archive: path and its bytes")
                 extension = os.path.splitext(ref.group(2))[1]
                 files.append({"tier": tier, "channel": channel, "job": ref.group(1), "path": relative_path(ref.group(2)),
                               "bytes": size, "file": f"{tier}/{channel}{extension if EXTENSION.match(extension) else ''}"})
@@ -102,11 +104,16 @@ class Dataset:
                 "archive_bytes": archive.size, "filename": archive.filename}
 
     def open(self, item):
-        """The raw file, checked against its declared size."""
-        stream = self.results.jobs.center.artifacts.open_output(item["job"], item["path"])
+        """The file, checked against its declared size: a job's output, or (job None) a file under the archive."""
+        if item["job"] is not None:
+            stream = self.results.jobs.center.artifacts.open_output(item["job"], item["path"])
+        elif self.archive is None:
+            raise ResultError(409, "dataset_archive_unset", f"archive:{item['path']} needs the center started with --dataset-archive")
+        else:
+            stream = self.archive.open_file(item["path"])
         if os.fstat(stream.fileno()).st_size != item["bytes"]:
             stream.close()
-            raise ResultError(409, "dataset_file_changed", f"{item['job']}:{item['path']} is not the size the manifest declares")
+            raise ResultError(409, "dataset_file_changed", f"{item['job'] or 'archive'}:{item['path']} is not the size the manifest declares")
         return stream
 
 

@@ -1,7 +1,8 @@
 """A dataset version downloads from its page: the whole version and its manifest at the top, a frame beside its title,
 a tier's original picture and raw file under it, and the technical details folded away. The whole version and a frame
 come as a tar laid out from the dataset manifest, so a broken download resumes with Range and If-Range; a raw file
-comes on its own. All files here are synthetic."""
+comes on its own. Files a manifest names as archive:<path> come the same way from the center's dataset archive. All
+files here are synthetic."""
 import hashlib
 import http.client
 import io
@@ -13,12 +14,14 @@ from pathlib import Path
 from PIL import Image
 
 import test_core_flow_web_cli as core   # puts the node directory on sys.path
+from artifact_io import SafeRoot
 
 TIERS = [(8, 4), (16, 8)]
 CHANNELS = ["tonemapped", "depth"]
 CAPTURE, INDEX = "a1a1a1a1a1a1", "b2b2b2b2b2b2"
 FRAMES = ["f0001", "f0002"]
 NAMES = [f"{CAPTURE[:8]}-{frame}" for frame in FRAMES]
+COMPACT = {"tonemapped": ".png", "depth": ".exr"}   # an archived channel's extension
 
 
 def raw(w, h, seed):
@@ -43,18 +46,27 @@ class DatasetDownloadTests(unittest.TestCase):
             path.write_bytes(data)
         self.jobs._write_meta(jid, {"id": jid, "bin": "custom", "argv": ["publish"], "started": 1, "exit": 0})
 
-    def register(self):
-        """ds-get: two frames at two tiers and two channels; frame 1 also has its originals."""
-        self.raws, frames, previews = {}, [], {}
+    def register(self, archived=(), paths=None):
+        """ds-get: two frames at two tiers and two channels; frame 1 also has its originals. The frames named in
+        archived keep their files under the dataset archive (a compact file per channel) rather than in the capture
+        job's output; paths replaces a file's manifest path, by (frame name, tier, channel)."""
+        self.raws, frames, previews, self.archive = {}, [], {}, self.tmp / "dataset-archive"
         for n, frame in enumerate(FRAMES):
             tiers = {}
             for i, (w, h) in enumerate(TIERS):
                 for c, channel in enumerate(CHANNELS):
-                    rel, data = f"capture/{frame}_{channel}_{w}x{h}.raw", raw(w, h, 10 * n + 3 * i + c)
+                    if NAMES[n] in archived:
+                        rel, data = f"frames/{NAMES[n]}/{w}x{h}/{channel}{COMPACT[channel]}", png((w, h), (n, i, c))
+                        (self.archive / rel).parent.mkdir(parents=True, exist_ok=True)
+                        (self.archive / rel).write_bytes(data)
+                        path = f"archive:{rel}"
+                    else:
+                        rel, data = f"capture/{frame}_{channel}_{w}x{h}.raw", raw(w, h, 10 * n + 3 * i + c)
+                        path = f"job:{CAPTURE}:{rel}"
                     self.raws[NAMES[n], f"{w}x{h}", channel] = data
                     tiers.setdefault(f"{w}x{h}", {})[channel] = {
-                        "path": f"job:{CAPTURE}:{rel}", "size": [w, h], "format": "R8G8B8A8_UNORM", "bytes": len(data),
-                        "sha256": hashlib.sha256(data).hexdigest()}
+                        "path": (paths or {}).get((NAMES[n], f"{w}x{h}", channel), path), "size": [w, h],
+                        "format": "R8G8B8A8_UNORM", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
                     previews[f"frames/{NAMES[n]}/{w}x{h}.{channel}.png"] = png((w, h), (40 * i, 80 * c, 90))
                     if n == 0:
                         previews[f"frames/{NAMES[n]}/{w}x{h}.{channel}.original.png"] = png((w, h), (40 * i, 80 * c, 120))
@@ -62,9 +74,11 @@ class DatasetDownloadTests(unittest.TestCase):
         self.manifest = json.dumps({"schema": "fixture", "frames": frames}, ensure_ascii=False).encode()
         index = {"schema": "hgamey/dataset-previews@1", "files": list(previews),
                  "frames": [{"key": key, "label": f"草地 · {key}"} for key in NAMES]}
-        self.job(CAPTURE, {rel.split(":", 2)[2]: self.raws[name, tier, channel] for name, frame in zip(NAMES, frames)
-                           for tier, channels in frame["tiers"].items() for channel, item in channels.items()
-                           for rel in [item["path"]]})
+        captured = {rel.split(":", 2)[2]: self.raws[name, tier, channel] for name, frame in zip(NAMES, frames)
+                    for tier, channels in frame["tiers"].items() for channel, item in channels.items()
+                    for rel in [item["path"]] if rel.startswith("job:")}
+        if captured:   # a fully archived version needs no capture job any more
+            self.job(CAPTURE, captured)
         self.job(INDEX, {"index/dataset-manifest.json": self.manifest, "index/previews.json": json.dumps(index).encode(),
                          **{f"index/{rel}": data for rel, data in previews.items()}})
         source = lambda name, path: {"name": name, "kind": "job_output", "job_id": INDEX, "path": path}   # noqa: E731
@@ -150,6 +164,84 @@ class DatasetDownloadTests(unittest.TestCase):
             status, _, body = self.get(query)
             self.assertEqual((status, json.loads(body)["code"]), (409, "dataset_file_changed"), query)
         self.assertEqual(self.get(f"?frame={NAMES[0]}")[0], 200, "the other frame still downloads")
+
+    def serve_archive(self):
+        """Start the center as with --dataset-archive pointing at the archive register() writes."""
+        self.jobs.dataset_archive = SafeRoot(str(self.archive))
+        self.addCleanup(self.jobs.dataset_archive.close)
+
+    def test_archived_files_download_like_job_output_and_mix_with_it_in_one_manifest(self):
+        self.register(archived={NAMES[1]})
+        self.serve_archive()
+        status, _, body = self.get("?list=1")
+        listing = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertEqual(listing["frames"], [{"name": name, "bytes": sum(len(data) for (n, _, _), data in self.raws.items() if n == name)}
+                                             for name in NAMES])
+
+        status, headers, whole = self.get()
+        self.assertEqual((status, len(whole)), (200, listing["archive_bytes"]))
+        files = self.members(whole)
+        self.assertEqual(list(files), ["ds-get/dataset-manifest.json"]
+                         + [f"ds-get/{NAMES[0]}/frame.json"] + [f"ds-get/{NAMES[0]}/{w}x{h}/{c}.raw" for w, h in TIERS for c in CHANNELS]
+                         + [f"ds-get/{NAMES[1]}/frame.json"] + [f"ds-get/{NAMES[1]}/{w}x{h}/{c}{COMPACT[c]}" for w, h in TIERS for c in CHANNELS])
+        for (name, tier, channel), data in self.raws.items():
+            self.assertEqual(files[f"ds-get/{name}/{tier}/{channel}{COMPACT[channel] if name == NAMES[1] else '.raw'}"], data)
+        listed = json.loads(files[f"ds-get/{NAMES[1]}/frame.json"])
+        self.assertEqual((listed["tiers"]["16x8"]["depth"]["file"], listed["tiers"]["16x8"]["depth"]["path"]),
+                         ("16x8/depth.exr", f"archive:frames/{NAMES[1]}/16x8/depth.exr"))
+        inside = whole.index(self.raws[NAMES[1], "16x8", "tonemapped"]) + 5
+        status, _, part = self.get(headers={"Range": f"bytes={inside}-", "If-Range": headers["etag"]})
+        self.assertEqual((status, part), (206, whole[inside:]))
+
+        status, _, body = self.get(f"?frame={NAMES[1]}")
+        self.assertEqual(sorted(self.members(body)), [f"ds-get-{NAMES[1]}/{w}x{h}/{c}{COMPACT[c]}" for w, h in reversed(TIERS) for c in reversed(CHANNELS)]
+                         + [f"ds-get-{NAMES[1]}/frame.json"])
+        data = self.raws[NAMES[1], "16x8", "depth"]
+        status, headers, body = self.get(f"?frame={NAMES[1]}&tier=16x8&channel=depth")
+        self.assertEqual((status, headers["content-disposition"], headers["x-content-sha256"], body),
+                         (200, f'attachment; filename="{NAMES[1]}_16x8_depth.exr"', hashlib.sha256(data).hexdigest(), data))
+        status, _, part = self.get(f"?frame={NAMES[1]}&tier=16x8&channel=depth", {"Range": "bytes=3-9"})
+        self.assertEqual((status, part), (206, data[3:10]))
+        status, _, body = self.get(f"?frame={NAMES[0]}&tier=16x8&channel=depth")
+        self.assertEqual((status, body), (200, self.raws[NAMES[0], "16x8", "depth"]))
+
+    def test_an_archived_file_not_its_declared_size_stops_the_download_before_any_byte(self):
+        self.register(archived=set(NAMES))
+        self.serve_archive()
+        (self.archive / "frames" / NAMES[1] / "16x8" / "depth.exr").write_bytes(b"short")
+        for query in ("", f"?frame={NAMES[1]}", f"?frame={NAMES[1]}&tier=16x8&channel=depth"):
+            status, _, body = self.get(query)
+            self.assertEqual((status, json.loads(body)["code"]), (409, "dataset_file_changed"), query)
+        self.assertEqual(self.get(f"?frame={NAMES[0]}")[0], 200, "the other frame still downloads")
+
+    def test_a_manifest_path_climbing_out_of_the_archive_is_refused(self):
+        self.register(archived={NAMES[1]}, paths={(NAMES[1], "16x8", "depth"): "archive:../outside.exr"})
+        self.serve_archive()
+        (self.tmp / "outside.exr").write_bytes(self.raws[NAMES[1], "16x8", "depth"])
+        for query in ("?list=1", "", f"?frame={NAMES[0]}"):
+            status, _, body = self.get(query)
+            self.assertEqual((status, json.loads(body)["code"]), (400, "invalid_request"), query)
+
+    def test_a_link_in_the_archive_is_not_followed(self):
+        self.register(archived={NAMES[1]})
+        self.serve_archive()
+        linked, outside = self.archive / "frames" / NAMES[1] / "16x8" / "depth.exr", self.tmp / "outside.exr"
+        outside.write_bytes(linked.read_bytes())
+        linked.unlink()
+        linked.symlink_to(outside)
+        for query in ("", f"?frame={NAMES[1]}", f"?frame={NAMES[1]}&tier=16x8&channel=depth"):
+            status, _, body = self.get(query)
+            self.assertEqual((status, json.loads(body)["code"]), (400, "invalid_request"), query)
+        self.assertEqual(self.get(f"?frame={NAMES[0]}")[0], 200, "the other frame still downloads")
+
+    def test_archived_files_need_the_center_started_with_a_dataset_archive(self):
+        self.register(archived={NAMES[1]})
+        self.assertEqual(self.get("?list=1")[0], 200)
+        for query in ("", f"?frame={NAMES[1]}", f"?frame={NAMES[1]}&tier=16x8&channel=depth"):
+            status, _, body = self.get(query)
+            self.assertEqual((status, json.loads(body)["code"]), (409, "dataset_archive_unset"), query)
+        self.assertEqual(self.get(f"?frame={NAMES[0]}")[0], 200, "a frame from job output still downloads")
 
     def test_the_opened_version_leads_with_its_downloads_and_folds_the_technical_details(self):
         self.register()

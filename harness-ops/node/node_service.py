@@ -337,8 +337,9 @@ def read_host_capacity(path):
 class Jobs:
     def __init__(self, root, bins, data_dir=None, max_running=2, worker_prefix=None, host_capacity=None,
                  history_sources=None, export_cache_root=None,
-                 require_device_binding=False, experiment_url=None):
+                 require_device_binding=False, experiment_url=None, dataset_archive=None):
         self.root, self.bins = root, bins
+        self.dataset_archive = dataset_archive  # SafeRoot of the files that dataset manifests name as archive:<path>
         self.history_sources = history_sources if history_sources is not None else []
         self.data_root = os.path.abspath(data_dir or root)
         self.node_id = load_identity(self.data_root)
@@ -1769,9 +1770,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(200, dataset.listing())
             if name is not None and ("tier" in q or "channel" in q):
                 item, filename = dataset.raw(name, (q.get("tier") or [""])[0], (q.get("channel") or [""])[0])
-                dataset.open(item).close()
-                blob, info = jobs.out_blob(item["job"], item["path"])
-                with blob:
+                with dataset.open(item) as blob:
+                    info = {"kind": "file", **describe_file(blob, jobs._sha_cache, jobs._out_guard)}
                     return self._stream_out(blob, info, q, filename=filename)
             archive = dataset_download.Archive(dataset, name)
             size, etag, start, end, status = archive.size, archive.etag, 0, archive.size, 200
@@ -2906,6 +2906,7 @@ def argument_parser():
     ap.add_argument("--canonical-host", help="对外正式域名；浏览器访问其它公网域名的 / 与 /dash 页面时 308 跳到这里，API、POST 和带 Authorization 的请求不跳")
     ap.add_argument("--experiments-url", default=os.environ.get("HGAMEY_EXPERIMENTS_URL") or job_experiment.DEFAULT_URL,
                     help="实验仓库地址；bin experiment 的任务按提交号从这里取代码")
+    ap.add_argument("--dataset-archive", help="数据集存档目录；数据集清单里 archive:<相对路径> 的文件从这里读，不设则这类文件下载报 409")
     return ap
 
 
@@ -2917,6 +2918,7 @@ def main():
         host_capacity = read_host_capacity(a.host_capacity)
         jobs_root = os.path.join(os.path.abspath(a.data_dir or a.phonefarm), "jobs" if a.data_dir else "_jobs")
         validate_export_cache_root(a.export_cache_root, jobs_root, history_sources)
+        dataset_archive = SafeRoot(a.dataset_archive) if a.dataset_archive else None
     except (OSError, ValueError) as error:
         ap.error(str(error))
     # 兼容直接 shell 后台启动：继承的 SIGINT 忽略态会穿过 exec，让作业收不到停止信号。
@@ -2941,7 +2943,7 @@ def main():
     jobs = Jobs(root, bins, data_dir=a.data_dir, max_running=a.max_running, worker_prefix=a.worker_prefix,
                 host_capacity=host_capacity, history_sources=history_sources, export_cache_root=a.export_cache_root,
                 require_device_binding=a.require_device_binding,
-                experiment_url=a.experiments_url)
+                experiment_url=a.experiments_url, dataset_archive=dataset_archive)
     if a.contained_phonefarm:
         if jobs.worker_entry is None:
             ap.error("--worker-prefix 的 worker 不支持 jobs.execution-reconcile-v1, 不能跑 contained")
