@@ -9,6 +9,11 @@
   const PREVIEW = /\.(png|jpe?g|webp|gif|avif)$/i, MIME = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif'};
   const REPORTS = ['qa_report.json', 'manifest.json', 'split.json'], FIRST_PREVIEWS = 8, TEXT_LIMIT = 1 << 20;
   const opened = new Set(), unfolded = new Set();   // result IDs and replaced dataset names open across a refresh
+  let hashResult = (() => {
+    const m = /^#result=([^&]+)/.exec(location.hash || '');
+    return m ? decodeURIComponent(m[1]) : null;
+  })();
+  if (hashResult) opened.add(hashResult);
   let computers = new Map(), models = new Map(), games = new Map(), specsById = new Map();   // node ID → name; phone serial or alias → model; package → game; result_id → computed manifest specs
 
   // The device a person reads: phone serials and commits are technical details, folded with the separator before them;
@@ -129,7 +134,7 @@
         const fold = el('button', name, 'ds-fold'), by = [...new Set(list.map(item => byId.has(item.superseded_by) ? nameOf(byId.get(item.superseded_by)) : item.superseded_by))];
         const show = open => { body.classList.toggle('open', open); fold.setAttribute('aria-expanded', String(open)); if (open) unfolded.add(name); else unfolded.delete(name); };
         fold.type = 'button'; fold.addEventListener('click', () => show(!body.classList.contains('open')));
-        body.classList.add('ds-replaced'); show(unfolded.has(name));
+        body.classList.add('ds-replaced'); show(unfolded.has(name) || list.some(item => opened.has(item.result_id)));
         th.append(fold, el('small', `${list.length} 个版本`), el('small', `已被 ${by.join('、')} 取代`, 'ds-replaced-by'));
       } else th.append(el('span', name), el('small', `${list.length} 个版本`));
       const purpose = list.find(item => item.dataset.purpose)?.dataset.purpose || about(list[0]);   // the newest version that says it
@@ -143,6 +148,11 @@
       table.append(body);
     }
     box.replaceChildren(table);
+    if (hashResult) {
+      const target = [...table.querySelectorAll('tr.ds-version')].find(r => r.dataset.result === hashResult);
+      hashResult = null;
+      if (target) target.scrollIntoView({block: 'center'});
+    }
     showSamples(table);
     showSpecs(table);
   }
