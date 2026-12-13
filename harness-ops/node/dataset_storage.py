@@ -800,6 +800,29 @@ class DatasetStorage:
     def targets(self):
         return [public_target(t) for t in self._targets]
 
+    def has_archive_fallback(self):
+        return any(t["kind"] == "directory" and t["layout"] == "archive_frames" for t in self._targets)
+
+    def open_archive_fallback(self, rel):
+        """Open `rel` under configured directory+archive_frames targets in config order (SafeRoot, no symlinks)."""
+        clean = relative_path(rel)
+        for target in self._targets:
+            if target["kind"] != "directory" or target["layout"] != "archive_frames":
+                continue
+            if not os.path.isdir(target["path"]):
+                continue
+            try:
+                root = SafeRoot(target["path"])
+            except OSError:
+                continue
+            try:
+                return root.open_file(clean)
+            except FileNotFoundError:
+                continue
+            finally:
+                root.close()
+        raise FileNotFoundError(clean)
+
     def _storage_jobs_for(self, rid):
         out = []
         queue = self.jobs.dispatch.queue

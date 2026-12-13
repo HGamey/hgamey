@@ -108,13 +108,26 @@ class Dataset:
                 "archive_bytes": archive.size, "filename": archive.filename}
 
     def open(self, item):
-        """The file, checked against its declared size: a job's output, or (job None) a file under the archive."""
+        """The file, checked against its declared size: a job's output, or (job None) a file under the archive
+        (falling back to configured directory+archive_frames storage targets in config order)."""
         if item["job"] is not None:
             stream = self.results.jobs.center.artifacts.open_output(item["job"], item["path"])
-        elif self.archive is None:
-            raise ResultError(409, "dataset_archive_unset", f"archive:{item['path']} needs the center started with --dataset-archive")
         else:
-            stream = self.archive.open_file(item["path"])
+            storage = getattr(self.results.jobs, "dataset_storage", None)
+            has_fallback = storage is not None and storage.has_archive_fallback()
+            if self.archive is None and not has_fallback:
+                raise ResultError(409, "dataset_archive_unset", f"archive:{item['path']} needs the center started with --dataset-archive")
+            stream = None
+            if self.archive is not None:
+                try:
+                    stream = self.archive.open_file(item["path"])
+                except FileNotFoundError:
+                    stream = None
+            if stream is None:
+                if has_fallback:
+                    stream = storage.open_archive_fallback(item["path"])
+                else:
+                    raise FileNotFoundError(item["path"])
         if os.fstat(stream.fileno()).st_size != item["bytes"]:
             stream.close()
             raise ResultError(409, "dataset_file_changed", f"{item['job'] or 'archive'}:{item['path']} is not the size the manifest declares")

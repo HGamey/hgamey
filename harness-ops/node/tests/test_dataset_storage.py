@@ -4,7 +4,9 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -99,6 +101,15 @@ class DatasetStorageTests(unittest.TestCase):
             resp = conn.getresponse()
             raw = resp.read()
             return resp.status, json.loads(raw) if raw else None
+        finally:
+            conn.close()
+
+    def _raw_get(self, path, headers=None):
+        conn = http.client.HTTPConnection(*self.address, timeout=30)
+        try:
+            conn.request("GET", path, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read()
         finally:
             conn.close()
 
@@ -308,6 +319,41 @@ class DatasetStorageTests(unittest.TestCase):
         self.assertEqual(cold["removed_source_files"], 2)
         self.assertEqual(cold["protected_files"], 2)
         self.assertEqual(len(after["history"]), 2)
+
+        # 5. After moving to cold storage (frame 2 removed from center archive), BOTH whole-version
+        #    and single-frame downloads still succeed via cold storage archive_frames fallback!
+        expected_f2 = (self.cold_dir / "frames" / NAMES[1] / "8x4" / "tonemapped.png").read_bytes()
+        code, _, whole_tar = self._raw_get("/results/ds-compact/download",
+                                           headers={"Authorization": f"Bearer {core.ADMIN}"})
+        self.assertEqual(code, 200)
+        with tarfile.open(fileobj=io.BytesIO(whole_tar), mode="r:") as tf:
+            names = tf.getnames()
+            self.assertIn(f"ds-compact/{NAMES[0]}/8x4/tonemapped.png", names)
+            self.assertIn(f"ds-compact/{NAMES[1]}/8x4/tonemapped.png", names)
+            self.assertEqual(tf.extractfile(f"ds-compact/{NAMES[1]}/8x4/tonemapped.png").read(), expected_f2)
+
+        code, _, frame_tar = self._raw_get(f"/results/ds-compact/download?frame={NAMES[1]}",
+                                           headers={"Authorization": f"Bearer {core.ADMIN}"})
+        self.assertEqual(code, 200)
+        with tarfile.open(fileobj=io.BytesIO(frame_tar), mode="r:") as tf:
+            self.assertEqual(tf.extractfile(f"ds-compact-{NAMES[1]}/8x4/tonemapped.png").read(), expected_f2)
+
+        code, _, one_file = self._raw_get(
+            f"/results/ds-compact/download?frame={NAMES[1]}&tier=8x4&channel=tonemapped",
+            headers={"Authorization": f"Bearer {core.ADMIN}"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(one_file, expected_f2)
+
+        # Symlink placed inside cold fallback target must still be refused (SafeRoot O_NOFOLLOW).
+        moved_file = self.cold_dir / "frames" / NAMES[1] / "8x4" / "tonemapped.png"
+        real_copy = self.tmp / "outside.png"
+        real_copy.write_bytes(expected_f2)
+        moved_file.unlink()
+        os.symlink(real_copy, moved_file)
+        code, _, _ = self._raw_get(f"/results/ds-compact/download?frame={NAMES[1]}",
+                                   headers={"Authorization": f"Bearer {core.ADMIN}"})
+        self.assertEqual(code, 400)
 
     def test_datasets_page_storage_sync_and_move_ui(self):
         self._register_compact_dataset("ds-store-ui")
