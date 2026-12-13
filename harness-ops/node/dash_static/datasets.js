@@ -9,7 +9,7 @@
   const PREVIEW = /\.(png|jpe?g|webp|gif|avif)$/i, MIME = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif'};
   const REPORTS = ['qa_report.json', 'manifest.json', 'split.json'], FIRST_PREVIEWS = 8, TEXT_LIMIT = 1 << 20;
   const opened = new Set(), unfolded = new Set();   // result IDs and replaced dataset names open across a refresh
-  let computers = new Map(), models = new Map(), games = new Map();   // node ID → name; phone serial or alias → model; package → game
+  let computers = new Map(), models = new Map(), games = new Map(), specsById = new Map();   // node ID → name; phone serial or alias → model; package → game; result_id → computed manifest specs
 
   // The device a person reads: phone serials and commits are technical details, folded with the separator before them;
   // a serial the phones on this center know becomes its model when the label does not name it already.
@@ -144,6 +144,35 @@
     }
     box.replaceChildren(table);
     showSamples(table);
+    showSpecs(table);
+  }
+  function specRowText(s) {
+    const parts = [];
+    if (s.tiers?.length) parts.push(s.tiers.map(t => t.label).join('/'));
+    if (s.channels?.length) parts.push(s.channels.map(c => c.label).join('/'));
+    if (s.segments) {
+      parts.push(s.segments.is_sequence ? `${count(s.segments.contiguous_runs)} 连续段` : '单帧离散');
+    }
+    parts.push(s.timing?.present ? '含时间戳' : '无时间戳');
+    if (s.qc?.available) parts.push(s.qc.verdict === 'passed' ? `QC 通过 (${count(s.qc.kept)}/${count(s.qc.evaluated)})` : `QC 告警 (${count(s.qc.kept)}/${count(s.qc.evaluated)})`);
+    else parts.push('无 QC');
+    return parts.join(' · ');
+  }
+  async function showSpecs(table) {
+    let found;
+    try { found = (await json('/datasets/specs')).items || {}; } catch (_) { return; }
+    specsById = new Map(Object.entries(found));
+    for (const tr of table.querySelectorAll('tr.ds-version')) {
+      const rid = tr.dataset.result, s = specsById.get(rid);
+      if (!s) continue;
+      // Frame count and scene count on the row reflect the manifest directly (not hand-filled).
+      if (tr.children[5]) tr.children[5].textContent = count(s.frames);
+      if (tr.children[6]) tr.children[6].textContent = count(s.scenes?.count);
+      const firstCell = tr.children[0];
+      if (firstCell && !firstCell.querySelector('.ds-row-specs')) {
+        firstCell.append(el('div', specRowText(s), 'ds-row-specs'));
+      }
+    }
   }
   // Under each name, a sample from its newest version that has one: a low-res / high-res pair, or one picture, from
   // files the center holds. A picture that does not load is left out.
@@ -214,7 +243,7 @@
       ? json(`/results/${encodeURIComponent(item.result_id)}/download?list=1`).then(found => ({...found, names: new Set(found.frames.map(f => f.name))}), () => null)
       : Promise.resolve(null)};
     const getBar = getting(get, current.get(MANIFEST));
-    getBar.append(compactPanel(item.result_id, current), storagePanel(item.result_id));
+    getBar.append(specsPanel(item.result_id), compactPanel(item.result_id, current), storagePanel(item.result_id));
     cell.replaceChildren(head, getBar);
     const named = shots(pictures.map(source => ({path: source.path || source.filename || source.name, url: current.get(source.name)?.url})));
     if (index) cell.append(indexed(index, current.get(index.name), pictures, current, get));
@@ -239,6 +268,69 @@
       if (found) bar.prepend(fileLink(`下载全部（${size(found.archive_bytes)}）`, downloadUrl(get.rid), found.filename, 'ds-button primary'));
     });
     return bar;
+  }
+
+  // ── Computed dataset specifications (from dataset-manifest.json & release-qc.json; never hand-filled) ──
+  function specsPanel(rid) {
+    const slot = el('div', null, 'ds-specs');
+    function draw(s) {
+      if (!s) return;
+      const dl = el('dl', null, 'ds-specs-grid');
+      const add = (label, nodeOrText) => {
+        dl.append(el('dt', label));
+        const dd = el('dd');
+        if (nodeOrText instanceof Node) dd.append(nodeOrText); else dd.textContent = String(nodeOrText);
+        dl.append(dd);
+      };
+      add('分辨率档位', s.tiers?.length ? s.tiers.map(t => `${t.label} (${t.tier})`).join('、') : DASH);
+      add('通道', s.channels?.length ? s.channels.map(c => {
+        const ext = c.extensions?.length ? ` [${c.extensions.map(e => e.replace(/^\./, '').toUpperCase()).join('/')}]` : '';
+        return `${c.label}${ext}`;
+      }).join('、') : DASH);
+      add('帧数', `${count(s.frames)} 帧（${count(s.storage?.files)} 个文件）`);
+      const sceneList = Object.entries(s.scenes?.counts || {}).map(([k, v]) => `${k} ${count(v)}`).join('、');
+      add('场景数', sceneList ? `${count(s.scenes?.count)}（${sceneList}）` : count(s.scenes?.count));
+      if (s.segments) {
+        add('连续段数', s.segments.is_sequence
+          ? `${count(s.segments.contiguous_runs)} 段（最长连续 ${count(s.segments.longest_run)} 帧）`
+          : `单帧离散（${count(s.frames)} 帧，无连续段）`);
+      }
+      if (s.timing?.present) {
+        const parts = [`${count(s.timing.frames_with_timestamp)}/${count(s.frames)} 帧`];
+        if (s.timing.interval_ms) {
+          parts.push(`间隔中位 ${s.timing.interval_ms.median} ms，p95 ${s.timing.interval_ms.p95} ms，最大 ${s.timing.interval_ms.max} ms`);
+        }
+        if (s.timing.has_engine_dt) parts.push('含引擎 dt');
+        add('时间戳 / 帧间隔', `有（${parts.join('，')}）`);
+      } else {
+        add('时间戳 / 帧间隔', '无');
+      }
+      const qcBox = el('span', null, 'ds-specs-qc');
+      if (s.qc?.available) {
+        qcBox.append(el('span', s.qc.verdict === 'passed' ? 'QC 通过' : 'QC 有告警',
+          `tag ${s.qc.verdict === 'passed' ? 'ok' : 'warn'}`));
+        const qcParts = [`保留 ${count(s.qc.kept)} / ${count(s.qc.evaluated)} 帧`];
+        if (s.qc.rejected > 0) qcParts.push(`剔除 ${count(s.qc.rejected)} 帧`);
+        if (s.qc.native_history_kept > 0) qcParts.push(`含首帧原生历史 ${count(s.qc.native_history_kept)} 帧`);
+        if (s.qc.fence_failed > 0) qcParts.push(`围栏失败 ${count(s.qc.fence_failed)} 帧`);
+        if (s.qc.unreplayed_kept > 0) qcParts.push(`未重放光照 ${count(s.qc.unreplayed_kept)} 帧`);
+        const reasons = Object.entries(s.qc.rejected_reasons || {}).map(([k, v]) => `${k}: ${count(v)}`);
+        if (reasons.length) qcParts.push(`剔除原因：${reasons.join('、')}`);
+        const lap = Object.values(s.qc.native_lap_ratio || {}).map(r => `${r.label} ${r.min}–${r.max}（中位 ${r.median}）`);
+        if (lap.length) qcParts.push(`原生清晰度比：${lap.join('；')}`);
+        qcBox.append(' ', el('span', qcParts.join(' · ')));
+      } else {
+        qcBox.append(el('span', '无 QC 记录', 'note'));
+      }
+      add('QC 结论', qcBox);
+      slot.replaceChildren(dl);
+    }
+    if (specsById.has(rid)) {
+      draw(specsById.get(rid));
+    } else {
+      json(`/results/${encodeURIComponent(rid)}/specs`).then(res => { if (slot.isConnected && res?.specs) { specsById.set(rid, res.specs); draw(res.specs); } }).catch(() => {});
+    }
+    return slot;
   }
 
   // ── Compaction (lossless PNG/EXR job + verification summary) & confirmed, audited raw deletion ──

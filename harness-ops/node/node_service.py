@@ -48,6 +48,7 @@ import center_import
 from node_results import NodeResults, ResultError, MAX_RECORD, MAX_IMPORT_BODY
 import dataset_compact
 import dataset_download
+import dataset_specs
 import dataset_storage
 from directory_tar import DirectoryTar
 from email.utils import formatdate
@@ -1155,6 +1156,9 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
         jobs.dataset_storage = (None if jobs.connection else
                                 dataset_storage.DatasetStorage(jobs, results, config_path=jobs.dataset_storage_config))
     dataset_storage_svc = jobs.dataset_storage
+    if not hasattr(jobs, "dataset_specs"):
+        jobs.dataset_specs = None if jobs.connection else dataset_specs.DatasetSpecs(jobs, results)
+    dataset_specs_svc = jobs.dataset_specs
     if not hasattr(jobs, "research"):
         jobs.research = None if jobs.connection else NodeResearch(results, node.node_id)
     research = jobs.research
@@ -1387,7 +1391,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                                         "steer_configured": bool(board._steer_pass())})
             # Dashboard and token clients share contracts. Only explicit /fleet reads
             # activate device metadata sampling; node/jobs reads stay host-only.
-            if board and parts[:2] == ["dash", "api"] and parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"]):
+            if board and parts[:2] == ["dash", "api"] and (
+                parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"], ["dataset-storage"])
+                or parts[2:4] == ["datasets", "specs"]
+            ):
                 if not board.authed(self):
                     return self._send(401, {"code": "unauthorized", "error": "需要查看密码"})
                 return self._read_get(parts[2:], parse_qs(u.query), dashboard=True)
@@ -1580,8 +1587,12 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._dataset_download(unquote(parts[1]), q)
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "compact":
                     return self._send(200, dataset_compact_svc.status(unquote(parts[1])))
+                if parts == ["datasets", "specs"]:
+                    return self._send(200, dataset_specs_svc.all_datasets())
                 if parts == ["dataset-storage", "targets"]:
                     return self._send(200, {"schema_version": 1, "targets": dataset_storage_svc.targets()})
+                if len(parts) == 3 and parts[0] == "results" and parts[2] == "specs":
+                    return self._send(200, dataset_specs_svc.get(unquote(parts[1])))
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "storage":
                     return self._send(200, dataset_storage_svc.status(unquote(parts[1])))
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "purge-raw":

@@ -83,6 +83,13 @@
 .ds-button:disabled { opacity: .55; cursor: default; }
 .ds-compact { flex-basis: 100%; margin-top: 2px; }
 .ds-compact:empty { display: none; }
+.ds-row-specs { margin-top: 2px; padding-left: 14px; font-size: var(--fs-xs); font-weight: 400; color: var(--muted); white-space: normal; max-width: 26em; line-height: 1.35; }
+.ds-specs { flex-basis: 100%; margin-top: 2px; }
+.ds-specs:empty { display: none; }
+.ds-specs-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px var(--sp-3); margin: 0; padding: var(--sp-2) var(--sp-3); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--card); font-size: var(--fs-xs); }
+.ds-specs-grid dt { color: var(--muted); font-weight: 500; }
+.ds-specs-grid dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+.ds-specs-qc { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .ds-storage { flex-basis: 100%; margin-top: 2px; }
 .ds-storage:empty { display: none; }
 .ds-storage-list { display: flex; flex-direction: column; gap: 6px; }
