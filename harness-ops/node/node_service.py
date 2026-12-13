@@ -339,8 +339,7 @@ class Jobs:
     def __init__(self, root, bins, data_dir=None, max_running=2, worker_prefix=None, host_capacity=None,
                  history_sources=None, export_cache_root=None,
                  require_device_binding=False, experiment_url=None, dataset_archive=None):
-        self.root = root
-        self.bins = {**bins, "dataset_compact": (sys.executable, os.path.dirname(os.path.abspath(__file__)))}
+        self.root, self.bins = root, bins
         self.dataset_archive = dataset_archive  # SafeRoot of the files that dataset manifests name as archive:<path>
         self.history_sources = history_sources if history_sources is not None else []
         self.data_root = os.path.abspath(data_dir or root)
@@ -413,7 +412,7 @@ class Jobs:
         spec, research_devices = request["spec"], request["research_devices"]
         policy = require_policy(spec)
         binname, argv = spec.get("bin"), spec.get("argv") or []
-        if binname not in self.bins:
+        if binname not in self.bins and binname != "dataset_compact":
             raise ValueError(f"bin 只能是 {sorted(self.bins)}")
         if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
             raise ValueError("argv 必须是字符串数组")
@@ -535,7 +534,8 @@ class Jobs:
             a = a.replace("@out", jout)
             return re.sub(r"@in/", jin + "/", a)
 
-        exe, cwd = self.bins[binname]
+        exe, cwd = (self.bins[binname] if binname in self.bins
+                    else (sys.executable, os.path.dirname(os.path.abspath(__file__))))
         # A call naming one phone holds that phone's lane only; the whole farm is for calls naming none.
         if binname == "adb":
             lock_serial, adb_command = _adb_call(argv)
@@ -2984,7 +2984,9 @@ def main():
             # 节点自己下载 APK 并装到手机（大安装包不经开发机）
             "fetch_apk": (os.path.join(os.path.dirname(os.path.abspath(__file__)), "fetch_apk.sh"), os.path.dirname(root)),
             # 实验仓库里的脚本；解释器和工作目录在准备时按固定的提交确定
-            "experiment": (sys.executable, root)}
+            "experiment": (sys.executable, root),
+            # 中心数据集精简作业；调用 HGamey/experiments 的 export_compact 与 release
+            "dataset_compact": (sys.executable, os.path.dirname(os.path.abspath(__file__)))}
     if a.contained_phonefarm and not a.worker_prefix:
         ap.error("--contained-phonefarm 需要 --worker-prefix(管理员安装的固定 worker)")
     jobs = Jobs(root, bins, data_dir=a.data_dir, max_running=a.max_running, worker_prefix=a.worker_prefix,
