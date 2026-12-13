@@ -76,6 +76,39 @@ def unreachable(url, commit):
             f"只能运行实验仓库分支或标签里的提交：先推到实验仓库的分支（外部账号用 ext/<团队>/<主题>），再按分支名或提交号提交")
 
 
+def resolve_ref(mirror, url, ref="main", timeout=300):
+    """Resolve a branch/tag name (default 'main') or 40-char commit in the experiments mirror.
+
+    For a branch/tag, refreshes refs from `url` and falls back to the already-synced mirror when offline.
+    For a 40-char commit, ensures a branch/tag reaches it (same reachability rule as `materialize`).
+    """
+    if not isinstance(ref, str) or not ref or len(ref) > 128 or any(c.isspace() or ord(c) < 32 for c in ref):
+        raise ValueError("invalid experiment ref")
+    os.makedirs(os.path.dirname(mirror), exist_ok=True)
+    with open(mirror + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if COMMIT.fullmatch(ref):
+            if not (os.path.isdir(mirror) and containing_refs(mirror, ref)):
+                try:
+                    fetch_refs(mirror, url, timeout=timeout)
+                except ValueError as error:
+                    if not wait_for_outside_sync(lock, mirror, ref):
+                        raise ValueError(f"{error}；{unreachable(url, ref)}") from None
+                if not containing_refs(mirror, ref):
+                    raise ValueError(unreachable(url, ref))
+            return ref
+        try:
+            fetch_refs(mirror, url, timeout=timeout)
+        except ValueError as error:
+            if not os.path.isdir(mirror):
+                raise ValueError(f"{error}；本地也没有实验仓库镜像") from None
+        for candidate in (f"{REFS}heads/{ref}", f"{REFS}tags/{ref}"):
+            done = _git("-C", mirror, "rev-parse", "--verify", "--quiet", candidate + "^{commit}", check=False)
+            if not done.returncode and COMMIT.fullmatch(done.stdout.strip()):
+                return done.stdout.strip()
+        raise ValueError(f"实验仓库 {url} 里没有分支或标签 {ref!r}")
+
+
 def materialize(mirror, url, commit, dest, timeout=300):
     """Unpack `commit` of the experiments repository into `dest` after checking a branch or tag reaches it.
 

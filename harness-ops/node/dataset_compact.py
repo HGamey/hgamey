@@ -1,16 +1,14 @@
-"""Lossless dataset compaction (raw -> PNG / OpenEXR with bit-exact readback verification),
-automatic compact result registration, and confirmed, audited raw frame deletion.
+"""Dataset compaction orchestration, automatic result registration, and confirmed, audited raw deletion.
 
-As a center job (`bin="dataset_compact"`), this module runs in a detached Python worker
-without `-I` so center-installed numpy, Pillow and OpenEXR are available. Each frame is
-written atomically into `<dataset-archive>/frames/<frame>/` via `.<frame>.partial` and
-verified bit-for-bit before renaming; re-running skips frames already converted from the
-same raw digests (checkpoint resume).
+All raw decoding, PNG/OpenEXR encoding, bit-exact readback verification and compact manifest
+generation live in HGamey/experiments (`dataset/export_compact.py` and `dataset/release.py`).
+This module only orchestrates the platform job (`bin="dataset_compact"`): materializing a pinned
+experiments commit via `job_experiment`, running `export_compact.py` and `release.py compact-manifest`
+with plain Python (no `-I`, so center user site-packages such as OpenEXR work), recording the
+verification report, registering the new compact result, and performing confirmed/audited raw deletion.
 """
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -18,230 +16,26 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import time
-from pathlib import Path, PurePosixPath
-
-from PIL import Image
+from pathlib import Path
 
 from artifact_io import SafeRoot, relative_path
 import dataset_download
+import job_experiment
 from node_results import NodeResults, ResultError, identifier, manifest as validate_result_manifest
 
-try:
-    import numpy as np
-except ImportError:
-    np = None
 
-try:
-    import OpenEXR
-except ImportError:
-    OpenEXR = None
-
-
-RGBA8_CHANNELS = ("tonemapped", "albedo", "ui")
-EXR_CHANNEL_NAMES = ("lit_hdr", "depth", "motion_vectors")
-FORMATS = {
-    "tonemapped": "R8G8B8A8_",
-    "albedo": "R8G8B8A8_",
-    "ui": "R8G8B8A8_",
-    "lit_hdr": "B10G11R11_UFLOAT",
-    "depth": "D24_UNORM_S8_UINT",
-    "motion_vectors": "A2R10G10B10_UNORM",
-}
-WHAT = {
-    "tonemapped": "成品画面 (tonemap 之后)",
-    "albedo": "物体本色, sRGB 编码的值",
-    "ui": "带界面的画面",
-}
-PNG_LEVEL = 6
 JOB_REF = re.compile(r"job:([0-9a-f]{12}):(.+)\Z")
 ARCHIVE_REF = re.compile(r"archive:(.+)\Z")
 ACTIVE_STATES = ("preparing", "queued", "claimed", "blocked")
 
-README = """\
-# 多分辨率帧（无损精简版）
-
-由平台数据集精简作业（`dataset_compact`）从原始 raw 无损转成 PNG / OpenEXR。每个文件写出后都读回并与 raw
-解码结果逐位比较，完全一致。
-
-    <帧>/frame.json                 这一帧的元数据；tiers 下每个文件记录格式、尺寸、数值含义、行序与原 raw 的 sha256
-    <帧>/<宽>x<高>/<通道>.png|.exr   每档一个目录
-
-所有图像均为从上往下的行序（第 0 行在画面最上方，x 向右，y 向下）。
-"""
-
 
 class CompactError(Exception):
     pass
-
-
-# ── Lossless decoding, encoding and bit-exact readback verification ──
-
-def _decode_lit(raw, w, h):
-    u = np.frombuffer(raw, dtype="<u4").reshape(h, w)
-
-    def f11(x):
-        x = x.astype(np.uint32)
-        exp = (x >> 6) & 0x1F
-        man = x & 0x3F
-        out = np.zeros(x.shape, np.float64)
-        norm = exp > 0
-        out[norm] = (1.0 + man[norm] / 64.0) * np.exp2(exp[norm].astype(np.float64) - 15.0)
-        sub = (exp == 0) & (man > 0)
-        out[sub] = (man[sub] / 64.0) * np.exp2(-14.0)
-        return out
-
-    def f10(x):
-        x = x.astype(np.uint32)
-        exp = (x >> 5) & 0x1F
-        man = x & 0x1F
-        out = np.zeros(x.shape, np.float64)
-        norm = exp > 0
-        out[norm] = (1.0 + man[norm] / 32.0) * np.exp2(exp[norm].astype(np.float64) - 15.0)
-        sub = (exp == 0) & (man > 0)
-        out[sub] = (man[sub] / 32.0) * np.exp2(-14.0)
-        return out
-
-    return np.stack([f11(u & 0x7FF), f11((u >> 11) & 0x7FF), f10((u >> 22) & 0x3FF)], -1)[::-1].astype(np.float32)
-
-
-def _decode_depth(raw, w, h):
-    words = np.frombuffer(raw, dtype="<u4").reshape(h, w)
-    stencil = words >> 24
-    if stencil.any():
-        raise CompactError(f"depth stencil 不全为 0（{int(np.count_nonzero(stencil))} 个像素），不能无损转换")
-    return ((words & 0x00FFFFFF).astype(np.float64) / float(0x00FFFFFF))[::-1].astype(np.float32)
-
-
-def _decode_mv(raw, w, h):
-    words = np.frombuffer(raw, dtype="<u4").reshape(h, w)[::-1]
-    if (words >> 30).any():
-        raise CompactError("motion_vectors 的 2 位 A 分量不全为 0，不能无损转换")
-    uv = np.empty((h, w, 2), dtype=np.float64)
-    for k, shift in enumerate((20, 10)):
-        c = ((words >> shift) & 1023).astype(np.float64) - 509.0
-        uv[..., k] = np.sign(c) * (c / 511.5) ** 2
-    rx = (uv[..., 0] * w).astype(np.float32)
-    ry = (-uv[..., 1] * h).astype(np.float32)
-    rb = ((words & 1023).astype(np.float32) / np.float32(1023))
-    return rx, ry, rb
-
-
-def _check_raw_header(channel, item, data):
-    size = item.get("size")
-    if not isinstance(size, list) or len(size) != 2 or not all(isinstance(v, int) and v > 0 for v in size):
-        raise CompactError(f"{channel}: 无效的尺寸 {size!r}")
-    w, h = size
-    fmt = item.get("format", "")
-    prefix = FORMATS.get(channel)
-    if prefix is None or not fmt.startswith(prefix):
-        raise CompactError(f"不支持的通道或格式: {channel} {fmt!r}")
-    if len(data) != w * h * 4:
-        raise CompactError(f"{channel}: {len(data)} 字节，{w}x{h} 应为 {w * h * 4}")
-    if "bytes" in item and len(data) != item["bytes"]:
-        raise CompactError(f"{channel}: {len(data)} 字节，清单声明 {item['bytes']}")
-    if item.get("sha256") and hashlib.sha256(data).hexdigest() != item["sha256"]:
-        raise CompactError(f"{channel}: sha256 与清单不一致")
-    return w, h
-
-
-def _write_png_verified(channel, item, data, dst):
-    w, h = _check_raw_header(channel, item, data)
-    img = Image.frombytes("RGBA", (w, h), data)
-    if item.get("row_order") != "top_first":
-        img = img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-    a_min, _ = img.getchannel("A").getextrema()
-    if a_min == 255:
-        out_img = img.convert("RGB")
-        fmt, meaning = "PNG 8 位 RGB", f"{WHAT[channel]}; 值是 raw 的 R G B 字节原样。raw 的 alpha 全是 255, 没存"
-    else:
-        out_img = img
-        fmt, meaning = "PNG 8 位 RGBA", f"{WHAT[channel]}; 值是 raw 的 R G B A 字节原样"
-    expected_bytes = out_img.tobytes()
-    expected_mode = out_img.mode
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    out_img.save(dst, format="PNG", compress_level=PNG_LEVEL)
-    with Image.open(dst) as back:
-        if back.mode != expected_mode or back.size != (w, h) or back.tobytes() != expected_bytes:
-            raise CompactError(f"{dst.name}: PNG 回读校验与原 raw 解码不一致")
-    return fmt, meaning
-
-
-def _write_exr_verified(channel, item, data, dst):
-    if np is None:
-        raise CompactError(f"通道 {channel} 需要 numpy 才能转 EXR")
-    if OpenEXR is None:
-        raise CompactError(f"通道 {channel} 需要 OpenEXR 才能写 EXR")
-    w, h = _check_raw_header(channel, item, data)
-    if channel == "lit_hdr":
-        lit = _decode_lit(data, w, h)
-        with np.errstate(over="ignore"):
-            exact = np.array_equal(lit.astype(np.float16).astype(np.float32).view(np.uint32), lit.view(np.uint32))
-        dtype = np.float16 if exact else np.float32
-        kind = "half" if exact else "float32 (有 half 表示不了的值)"
-        expected = {c: np.ascontiguousarray(lit[..., k], dtype=np.float32) for k, c in enumerate("RGB")}
-        fmt = f"OpenEXR ZIP, R G B {kind}"
-        meaning = "光照, 线性 RGB, 没有 tonemap; B10G11R11_UFLOAT 的原值"
-    elif channel == "depth":
-        dep = _decode_depth(data, w, h)
-        dtype = np.float32
-        expected = {"Y": np.ascontiguousarray(dep, dtype=np.float32)}
-        fmt = "OpenEXR ZIP, Y float32"
-        meaning = "深度, D24 的低 24 位除以 2^24−1, 0–1, reverse-Z: 越近越大, 0 是远平面 (天空)。raw 的 stencil 全是 0, 没存"
-    elif channel == "motion_vectors":
-        rx, ry, rb = _decode_mv(data, w, h)
-        dtype = np.float32
-        expected = {
-            "R": np.ascontiguousarray(rx, dtype=np.float32),
-            "G": np.ascontiguousarray(ry, dtype=np.float32),
-            "B": np.ascontiguousarray(rb, dtype=np.float32),
-        }
-        fmt = "OpenEXR ZIP, R G B float32"
-        meaning = (
-            "运动矢量。R、G: 本档像素的位移, 屏幕坐标 (x 向右, y 向下), 像素 (x, y) 在上一帧的位置是 (x − R, y − G)。"
-            "B: raw 的 10 位 B 分量 / 1023 (实拍只有 0 和 1, 1 落在角色、怪物这类会动的物体上)"
-        )
-    else:
-        raise CompactError(f"不支持的 EXR 通道: {channel}")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    stored = {name: np.ascontiguousarray(arr, dtype=dtype) for name, arr in expected.items()}
-    with OpenEXR.File({"compression": OpenEXR.ZIP_COMPRESSION, "type": OpenEXR.scanlineimage}, stored) as f:
-        f.write(str(dst))
-    with OpenEXR.File(str(dst), separate_channels=True) as f:
-        back = {name: c.pixels for name, c in f.channels().items()}
-    if sorted(back) != sorted(expected):
-        raise CompactError(f"{dst.name}: EXR 回读通道集合不一致")
-    for name, exp in expected.items():
-        got = back[name]
-        if got.dtype != dtype or got.shape != exp.shape or np.ascontiguousarray(got, dtype=np.float32).tobytes() != exp.tobytes():
-            raise CompactError(f"{dst.name}: EXR 通道 {name} 回读校验与原 raw 解码不一致")
-    return fmt, meaning
-
-
-def export_channel_file(channel, item, data, folder, tier):
-    if channel in RGBA8_CHANNELS:
-        rel = PurePosixPath(tier) / f"{channel}.png"
-        fmt, meaning = _write_png_verified(channel, item, data, folder / rel)
-    elif channel in EXR_CHANNEL_NAMES:
-        rel = PurePosixPath(tier) / f"{channel}.exr"
-        fmt, meaning = _write_exr_verified(channel, item, data, folder / rel)
-    else:
-        raise CompactError(f"不认识的通道 {channel}")
-    body = (folder / rel).read_bytes()
-    raw_meta = {k: item[k] for k in ("format", "bytes", "sha256", "row_order", "path") if k in item}
-    return {
-        "file": rel.as_posix(),
-        "size": list(item["size"]),
-        "format": fmt,
-        "meaning": meaning,
-        "row_order": "top_first",
-        "bytes": len(body),
-        "sha256": hashlib.sha256(body).hexdigest(),
-        "raw": raw_meta,
-    }
 
 
 def frame_name(entry, number):
@@ -249,113 +43,6 @@ def frame_name(entry, number):
     if isinstance(job, str) and frame is not None:
         return f"{job[:8]}-{dataset_download.safe(frame)}"
     return f"frame-{number:04d}"
-
-
-def _resolve_raw_path(job_id, rel, jobs_dir, history_dirs):
-    clean = relative_path(rel)
-    for root in (jobs_dir, *history_dirs):
-        candidate = Path(root) / job_id / "out" / clean
-        if candidate.is_file() and not candidate.is_symlink():
-            return candidate
-    raise CompactError(f"找不到原始文件 job:{job_id}:{clean}")
-
-
-def _verify_existing_frame(frames_root, name, entry):
-    """If <frames_root>/<name>/frame.json already exists, verify its raw digests and output files match.
-    Returns parsed frame.json when reusable, None when not yet converted, or raises CompactError on mismatch."""
-    folder = Path(frames_root) / name
-    meta_path = folder / "frame.json"
-    if not meta_path.is_file():
-        return None
-    try:
-        existing = json.loads(meta_path.read_text(encoding="utf-8"))
-        done_tiers = existing["tiers"]
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise CompactError(f"{name}: 已有精简帧 frame.json 损坏（{exc}）") from None
-    wanted = {}
-    for tier, channels in entry["tiers"].items():
-        for channel, item in channels.items():
-            raw_info = item.get("raw", item)
-            wanted[(tier, channel)] = (raw_info.get("sha256"), raw_info.get("bytes"))
-    listed = {(t, c) for t, chs in done_tiers.items() for c in chs}
-    if listed != set(wanted):
-        raise CompactError(f"{name}: 已有精简帧的档位/通道与当前清单不一致")
-    for (tier, channel), (want_sha, want_bytes) in wanted.items():
-        rec = done_tiers[tier][channel]
-        raw_rec = rec.get("raw") or {}
-        if want_sha and raw_rec.get("sha256") != want_sha:
-            raise CompactError(f"{name}: 已有精简帧 {tier}/{channel} 的原 raw sha256 与当前清单不同，拒绝复用")
-        if want_bytes is not None and raw_rec.get("bytes") != want_bytes:
-            raise CompactError(f"{name}: 已有精简帧 {tier}/{channel} 的原 raw 字节数与当前清单不同，拒绝复用")
-        out_rel = relative_path(rec["file"])
-        out_file = folder / out_rel
-        if not out_file.is_file() or out_file.stat().st_size != rec.get("bytes"):
-            raise CompactError(f"{name}: 已有精简帧缺少或损坏了输出文件 {out_rel}")
-    return existing
-
-
-def _convert_one_frame(task):
-    """Subprocess worker: convert one frame atomically into <frames_root>/<name>/."""
-    name, entry, raw_paths, frames_root, source_rid = task
-    final = Path(frames_root) / name
-    partial = final.with_name(f".{name}.partial.{os.getpid()}")
-    start = time.monotonic()
-    try:
-        if partial.exists():
-            shutil.rmtree(partial)
-        partial.mkdir(parents=True)
-        out_entry = {k: v for k, v in entry.items() if k != "tiers"}
-        out_entry["dataset"] = source_rid
-        out_entry["name"] = name
-        out_entry["export"] = {
-            "by": "HGamey dataset_compact",
-            "row_order": "top_first",
-            "lossless": "每个文件读回后与 raw 解码结果逐位相同",
-        }
-        out_entry["tiers"] = {}
-        stats = {}
-        for tier, channels in entry["tiers"].items():
-            for channel, item in channels.items():
-                data = Path(raw_paths[(tier, channel)]).read_bytes()
-                rec = export_channel_file(channel, item, data, partial, tier)
-                out_entry["tiers"].setdefault(tier, {})[channel] = rec
-                ch_stat = stats.setdefault(channel, [0, 0, 0])
-                ch_stat[0] += len(data)
-                ch_stat[1] += rec["bytes"]
-                ch_stat[2] += 1
-                del data
-        (partial / "frame.json").write_text(
-            json.dumps(out_entry, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
-        )
-        try:
-            partial.rename(final)
-        except OSError:
-            # Another process may have completed the exact same frame; verify before accepting.
-            shutil.rmtree(partial, ignore_errors=True)
-            if _verify_existing_frame(frames_root, name, entry) is None:
-                raise
-    except Exception as exc:
-        shutil.rmtree(partial, ignore_errors=True)
-        raise CompactError(f"{name}: {exc}") from None
-    return name, stats, time.monotonic() - start
-
-
-def _compact_tiers_from_frame_json(folder, archive_root):
-    meta = json.loads((folder / "frame.json").read_text(encoding="utf-8"))
-    at = folder.resolve().relative_to(Path(archive_root).resolve())
-    tiers = {}
-    for tier, members in meta["tiers"].items():
-        for channel, item in members.items():
-            out_rel = relative_path(item["file"])
-            out_file = folder / out_rel
-            size = out_file.stat().st_size
-            if size != item["bytes"]:
-                raise CompactError(f"{out_file}: {size} 字节，frame.json 记录 {item['bytes']}")
-            tiers.setdefault(tier, {})[channel] = {
-                "path": f"archive:{(at / out_rel).as_posix()}",
-                **{k: item[k] for k in ("bytes", "sha256", "format", "size", "row_order", "meaning", "raw") if k in item},
-            }
-    return tiers
 
 
 def default_compact_result_id(rid):
@@ -373,6 +60,83 @@ def _human_bytes(n):
             return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}" if val < 100 else f"{val:.0f} {unit}"
         val /= 1024.0
     return f"{n} B"
+
+
+def _resolve_raw_path(job_id, rel, jobs_dir, history_dirs):
+    clean = relative_path(rel)
+    for root in (jobs_dir, *history_dirs):
+        candidate = Path(root) / job_id / "out" / clean
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    raise CompactError(f"找不到原始文件 job:{job_id}:{clean}")
+
+
+def _frame_already_converted(frames_root, name, entry):
+    """True when `<frames_root>/<name>/frame.json` already exists with matching raw sha256s."""
+    meta_path = Path(frames_root) / name / "frame.json"
+    if not meta_path.is_file():
+        return False
+    try:
+        existing = json.loads(meta_path.read_text(encoding="utf-8"))
+        done_tiers = existing["tiers"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    wanted = {
+        (t, c): item.get("raw", item).get("sha256")
+        for t, chs in entry["tiers"].items()
+        for c, item in chs.items()
+    }
+    listed = {(t, c) for t, chs in done_tiers.items() for c in chs}
+    if listed != set(wanted):
+        return False
+    return all(
+        (not want_sha) or (done_tiers[t][c].get("raw") or {}).get("sha256") == want_sha
+        for (t, c), want_sha in wanted.items()
+    )
+
+
+def _stage_frames(manifest_doc, source_rid, stage_dir, frames_root, jobs_dir, history_dirs):
+    """Stage raw frames as `<stage_dir>/<frame_name>/frame.json` + symlinks for `export_compact.py`."""
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged_count = 0
+    already_converted = 0
+    already_archived = 0
+    for number, entry in enumerate(manifest_doc["frames"], 1):
+        name = frame_name(entry, number)
+        has_job_file = any(
+            JOB_REF.match(item.get("path", ""))
+            for channels in entry["tiers"].values()
+            for item in channels.values()
+        )
+        if not has_job_file:
+            already_archived += 1
+            continue
+        is_done = _frame_already_converted(frames_root, name, entry)
+        if is_done:
+            already_converted += 1
+        listed = json.loads(json.dumps(entry))
+        folder = stage_dir / name
+        folder.mkdir(parents=True, exist_ok=True)
+        for tier, channels in entry["tiers"].items():
+            for channel, item in channels.items():
+                m = JOB_REF.match(item["path"])
+                if not m:
+                    raise CompactError(f"{name}/{tier}/{channel}: 混合帧暂不支持非 job: 路径 {item['path']!r}")
+                ext = os.path.splitext(m.group(2))[1]
+                rel = f"{tier}/{channel}{ext}"
+                listed["tiers"][tier][channel]["file"] = rel
+                if not is_done:
+                    target = _resolve_raw_path(m.group(1), m.group(2), jobs_dir, history_dirs)
+                    link = folder / rel
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    if not link.is_symlink():
+                        os.symlink(target, link)
+        (folder / "frame.json").write_text(
+            json.dumps({"dataset": source_rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n",
+            encoding="utf-8",
+        )
+        staged_count += 1
+    return staged_count, already_converted, already_archived
 
 
 # ── Worker minimal local adapter for NodeResults registration ──
@@ -442,8 +206,9 @@ class _WorkerJobs:
 def _build_compact_result_manifest(source_manifest, compact_manifest_doc, report, compact_job_id, target_rid, supersede):
     """Build the phonefarm/result@1 document for the newly created compact dataset version."""
     ratio = report["ratio"]
+    short_commit = (report.get("experiment_commit") or "")[:8]
     claim = (
-        f"无损精简版（作业 {compact_job_id}，源自 {source_manifest['result_id']}）："
+        f"无损精简版（作业 {compact_job_id}，experiments {short_commit}，源自 {source_manifest['result_id']}）："
         f"共 {report['total_frames']} 帧（新转 {report['converted_frames']}、跳过已校验 {report['skipped_frames']}），"
         f"{report['verified_files']} 个文件全部逐位回读校验一致；"
         f"精简后 {_human_bytes(report['compact_bytes'])}（原 raw {_human_bytes(report['raw_bytes'])}，{ratio:.2f}×）。"
@@ -487,7 +252,8 @@ def _build_compact_result_manifest(source_manifest, compact_manifest_doc, report
     if isinstance(compact_manifest_doc.get("scenes"), list):
         dataset["scenes"] = len(compact_manifest_doc["scenes"])
     dataset["location"] = (
-        f"精简存档 frames/（见 dataset-manifest.json 的 archive: 路径和 sha256，由作业 {compact_job_id} 无损转换并逐位校验）"
+        f"精简存档 frames/（见 dataset-manifest.json 的 archive: 路径和 sha256，"
+        f"由作业 {compact_job_id} / experiments {short_commit} 无损转换并逐位校验）"
     )
 
     claims = [claim, *(source_manifest.get("claims") or [])][:64]
@@ -512,14 +278,20 @@ def _build_compact_result_manifest(source_manifest, compact_manifest_doc, report
     return doc
 
 
-def run_compact_job(source_rid, target_rid, workers, supersede, out_dir,
-                    data_root, jobs_dir, archive_root, node_id, job_id, history_dirs=()):
-    """Execute the full compact job: convert + bit-exact verify + write manifest & report + register result."""
+def run_compact_job(source_rid, target_rid, experiment_commit, workers, supersede, out_dir,
+                    data_root, jobs_dir, archive_root, node_id, job_id, checkout_dir, history_dirs=()):
+    """Orchestrate compaction using the materialized experiments checkout (`export_compact.py` + `release.py`)."""
     try:
         os.nice(10)
     except OSError:
         pass
     start_all = time.monotonic()
+    checkout = Path(checkout_dir)
+    export_script = checkout / "dataset" / "export_compact.py"
+    release_script = checkout / "dataset" / "release.py"
+    if not export_script.is_file() or not release_script.is_file():
+        raise CompactError(f"experiments 提交 {experiment_commit} 缺少 dataset/export_compact.py 或 dataset/release.py")
+
     worker_jobs = _WorkerJobs(data_root, jobs_dir, history_dirs, archive_root)
     try:
         results = NodeResults(worker_jobs, node_id)
@@ -530,156 +302,83 @@ def run_compact_job(source_rid, target_rid, workers, supersede, out_dir,
         manifest_doc = json.loads(ds.manifest.decode("utf-8"))
         frames_root = Path(archive_root) / "frames"
         frames_root.mkdir(parents=True, exist_ok=True)
-        readme_path = frames_root / "README.md"
-        if not readme_path.exists():
-            readme_path.write_text(README, encoding="utf-8")
+        out_path = Path(out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        out_manifest_path = out_path / "dataset-manifest.json"
 
-        todo = []
-        skipped_frames = 0
-        already_archived = 0
-        frame_names = []
-        channel_totals = {}
-
-        for number, entry in enumerate(manifest_doc["frames"], 1):
-            name = frame_name(entry, number)
-            frame_names.append(name)
-            has_job_file = any(
-                JOB_REF.match(item.get("path", ""))
-                for channels in entry["tiers"].values()
-                for item in channels.values()
+        with tempfile.TemporaryDirectory(prefix=f"compact-{job_id}-") as work_tmp:
+            work = Path(work_tmp)
+            old_manifest_path = work / "old-dataset-manifest.json"
+            old_manifest_path.write_bytes(ds.manifest)
+            stage_dir = work / "stage"
+            staged_count, already_converted, already_archived = _stage_frames(
+                manifest_doc, source_rid, stage_dir, frames_root, jobs_dir, history_dirs
             )
-            if not has_job_file:
-                # Frame already points to archive: files; verify existence and size.
-                for tier, channels in entry["tiers"].items():
-                    for channel, item in channels.items():
-                        m = ARCHIVE_REF.match(item["path"])
-                        if not m:
-                            raise CompactError(f"{name}/{tier}/{channel}: 无法识别的路径 {item['path']!r}")
-                        rel = relative_path(m.group(1))
-                        archived = Path(archive_root) / rel
-                        if not archived.is_file() or archived.stat().st_size != item["bytes"]:
-                            raise CompactError(f"{name}/{tier}/{channel}: 存档文件缺失或大小不符")
-                        raw_bytes = (item.get("raw") or {}).get("bytes", item["bytes"])
-                        ch_stat = channel_totals.setdefault(channel, [0, 0, 0])
-                        ch_stat[0] += raw_bytes
-                        ch_stat[1] += item["bytes"]
-                        ch_stat[2] += 1
-                already_archived += 1
-                skipped_frames += 1
-                continue
+            total_frames = len(manifest_doc["frames"])
+            skipped_frames = already_converted + already_archived
+            converted_frames = staged_count - already_converted
+            print(
+                f"精简任务 {job_id}: {source_rid} -> {target_rid} | experiments={experiment_commit[:12]} | "
+                f"共 {total_frames} 帧（跳过已校验 {skipped_frames} 帧，待转 {converted_frames} 帧，并发 {workers}）",
+                flush=True,
+            )
 
-            existing = _verify_existing_frame(frames_root, name, entry)
-            if existing is not None:
-                for tier, channels in existing["tiers"].items():
-                    for channel, rec in channels.items():
-                        raw_bytes = (rec.get("raw") or {}).get("bytes", rec["bytes"])
-                        ch_stat = channel_totals.setdefault(channel, [0, 0, 0])
-                        ch_stat[0] += raw_bytes
-                        ch_stat[1] += rec["bytes"]
-                        ch_stat[2] += 1
-                skipped_frames += 1
-                continue
+            # 1. Delegate conversion + bit-exact readback verification to experiments/dataset/export_compact.py (no -I).
+            if staged_count > 0:
+                export_cmd = [
+                    sys.executable, "-u", str(export_script),
+                    str(stage_dir), "--out", str(frames_root), "--workers", str(workers),
+                ]
+                done = subprocess.run(export_cmd)
+                if done.returncode != 0:
+                    raise CompactError(f"export_compact.py 退出码 {done.returncode}")
 
-            raw_paths = {}
-            for tier, channels in entry["tiers"].items():
-                for channel, item in channels.items():
-                    m = JOB_REF.match(item["path"])
-                    if not m:
-                        raise CompactError(f"{name}/{tier}/{channel}: 混合帧暂不支持非 job: 路径 {item['path']!r}")
-                    raw_paths[(tier, channel)] = str(_resolve_raw_path(m.group(1), m.group(2), jobs_dir, history_dirs))
-            todo.append((name, entry, raw_paths, str(frames_root), source_rid))
+            # 2. Delegate archive: manifest assembly & digest/size checks to experiments/dataset/release.py compact-manifest.
+            # Unpacked git archives have no .git directory; stub publish_command (we register the result directly).
+            release_runner = (
+                "import argparse, sys; sys.path.insert(0, sys.argv[1]); "
+                "import release; release.publish_command = lambda _d: ''; "
+                "release.compact_manifest(argparse.Namespace("
+                "old=release.Path(sys.argv[2]), root=release.Path(sys.argv[3]), "
+                "add_frames=[], out=release.Path(sys.argv[4])))"
+            )
+            release_cmd = [
+                sys.executable, "-c", release_runner,
+                str(checkout / "dataset"), str(old_manifest_path), str(archive_root), str(out_manifest_path),
+            ]
+            done = subprocess.run(release_cmd)
+            if done.returncode != 0:
+                raise CompactError(f"release.py compact-manifest 退出码 {done.returncode}")
 
-        total_frames = len(manifest_doc["frames"])
-        print(
-            f"精简任务 {job_id}: {source_rid} -> {target_rid} | 共 {total_frames} 帧，"
-            f"跳过已校验 {skipped_frames} 帧，待转 {len(todo)} 帧，并发 {workers}",
-            flush=True,
-        )
-
-        converted_frames = 0
-        if todo:
-            if workers <= 1 or len(todo) == 1:
-                gen = (_convert_one_frame(task) for task in todo)
-                for idx, (name, stats, secs) in enumerate(gen, 1):
-                    converted_frames += 1
-                    r_b = sum(v[0] for v in stats.values())
-                    c_b = sum(v[1] for v in stats.values())
-                    for ch, (rb, cb, cnt) in stats.items():
-                        t = channel_totals.setdefault(ch, [0, 0, 0])
-                        t[0] += rb
-                        t[1] += cb
-                        t[2] += cnt
-                    print(
-                        f"[{idx}/{len(todo)}] {name}: {_human_bytes(r_b)} -> {_human_bytes(c_b)} "
-                        f"({r_b / max(c_b, 1):.2f}x), {secs:.1f}s [逐位校验通过]",
-                        flush=True,
-                    )
-            else:
-                with ProcessPoolExecutor(max_workers=workers) as pool:
-                    futures = {pool.submit(_convert_one_frame, task): task[0] for task in todo}
-                    try:
-                        for idx, future in enumerate(as_completed(futures), 1):
-                            name, stats, secs = future.result()
-                            converted_frames += 1
-                            r_b = sum(v[0] for v in stats.values())
-                            c_b = sum(v[1] for v in stats.values())
-                            for ch, (rb, cb, cnt) in stats.items():
-                                t = channel_totals.setdefault(ch, [0, 0, 0])
-                                t[0] += rb
-                                t[1] += cb
-                                t[2] += cnt
-                            print(
-                                f"[{idx}/{len(todo)}] {name}: {_human_bytes(r_b)} -> {_human_bytes(c_b)} "
-                                f"({r_b / max(c_b, 1):.2f}x), {secs:.1f}s [逐位校验通过]",
-                                flush=True,
-                            )
-                    finally:
-                        pool.shutdown(cancel_futures=True)
-
-        # Assemble compact dataset-manifest.json verifying every frame directory and output file size.
-        new_frames = []
-        raw_total = 0
-        compact_total = 0
+        # 3. Enrich compact manifest metadata & write compact-report.json.
+        new_manifest = json.loads(out_manifest_path.read_text(encoding="utf-8"))
         verified_files = 0
+        channel_totals = {}
         formats_seen = {}
-        for number, (entry, name) in enumerate(zip(manifest_doc["frames"], frame_names), 1):
-            has_job_file = any(
-                JOB_REF.match(item.get("path", ""))
-                for channels in entry["tiers"].values()
-                for item in channels.values()
-            )
-            if has_job_file:
-                tiers = _compact_tiers_from_frame_json(frames_root / name, archive_root)
-                old_sha = {(t, c): item.get("raw", item).get("sha256") for t, chs in entry["tiers"].items() for c, item in chs.items()}
-                new_sha = {(t, c): (item.get("raw") or {}).get("sha256") for t, chs in tiers.items() for c, item in chs.items()}
-                if any(want and new_sha.get(k) != want for k, want in old_sha.items()):
-                    raise CompactError(f"{name}: 最终清单校验 raw sha256 不匹配")
-                new_frames.append({**entry, "tiers": tiers})
-            else:
-                tiers = entry["tiers"]
-                new_frames.append(entry)
-            for members in tiers.values():
+        for frame in new_manifest["frames"]:
+            for members in frame["tiers"].values():
                 for ch, item in members.items():
-                    compact_total += item["bytes"]
-                    raw_total += (item.get("raw") or {}).get("bytes", item["bytes"])
                     verified_files += 1
+                    cb = item["bytes"]
+                    rb = (item.get("raw") or {}).get("bytes", cb)
+                    totals = channel_totals.setdefault(ch, [0, 0, 0])
+                    totals[0] += rb
+                    totals[1] += cb
+                    totals[2] += 1
                     if item.get("format"):
                         formats_seen[ch] = item["format"]
 
-        duration_s = round(time.monotonic() - start_all, 3)
+        compact_total = new_manifest["size_bytes"]
+        raw_total = (new_manifest.get("compact") or {}).get("raw_size_bytes")
+        if raw_total is None:
+            raw_total = sum(v[0] for v in channel_totals.values())
         ratio = round(raw_total / compact_total, 4) if compact_total else 1.0
-        new_manifest = dict(manifest_doc)
-        new_manifest["frames"] = new_frames
-        new_manifest["size_bytes"] = compact_total
-        if formats_seen:
-            new_manifest["channels"] = {**new_manifest.get("channels", {}), **formats_seen}
-        new_manifest["compact"] = {
-            "by": "HGamey dataset_compact",
+        duration_s = round(time.monotonic() - start_all, 3)
+
+        new_manifest.setdefault("compact", {}).update({
             "job_id": job_id,
             "source_result_id": source_rid,
-            "formats": "PNG / OpenEXR",
-            "lossless": "每个文件由 raw 无损转换，读回后与 raw 解码结果逐位相同",
-            "row_order": "top_first",
+            "experiment_commit": experiment_commit,
             "bit_exact": True,
             "total_frames": total_frames,
             "converted_frames": converted_frames,
@@ -688,17 +387,15 @@ def run_compact_job(source_rid, target_rid, workers, supersede, out_dir,
             "raw_size_bytes": raw_total,
             "compact_size_bytes": compact_total,
             "ratio": ratio,
-            "files": "frames 里每个文件记转换后的格式、数值含义、字节数和 sha256，原 raw 的格式、字节数、sha256、位置记在 raw 里",
-        }
+        })
+        if formats_seen:
+            new_manifest["channels"] = {**new_manifest.get("channels", {}), **formats_seen}
+        out_manifest_path.write_text(json.dumps(new_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-        out_path = Path(out_dir)
-        out_path.mkdir(parents=True, exist_ok=True)
-        (out_path / "dataset-manifest.json").write_text(
-            json.dumps(new_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
         report = {
             "schema": "hgamey/dataset-compact-report@1",
             "job_id": job_id,
+            "experiment_commit": experiment_commit,
             "source_result_id": source_rid,
             "target_result_id": target_rid,
             "bit_exact": True,
@@ -727,6 +424,7 @@ def run_compact_job(source_rid, target_rid, workers, supersede, out_dir,
             json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
 
+        # 4. Register the new compact result (with verification claims & metrics bound to compact-report).
         result_doc = _build_compact_result_manifest(
             source_manifest, new_manifest, report, job_id, target_rid, supersede
         )
@@ -815,6 +513,7 @@ class DatasetCompact:
                 "outcome": proj.get("outcome"),
                 "source_result_id": src,
                 "target_result_id": dst,
+                "experiment_commit": self._arg_value(argv, "--experiment-commit"),
                 "started": row["submitted_at"],
                 "ended": proj.get("ended"),
                 "note": proj.get("note"),
@@ -844,6 +543,7 @@ class DatasetCompact:
             return {
                 "schema": "manifest-compact",
                 "job_id": c.get("job_id"),
+                "experiment_commit": c.get("experiment_commit"),
                 "source_result_id": c.get("source_result_id"),
                 "bit_exact": bool(c.get("bit_exact", True)),
                 "total_frames": c.get("total_frames") or len(manifest_meta.get("frames") or []),
@@ -904,7 +604,6 @@ class DatasetCompact:
         except ResultError:
             return False, f"精简版 {compact_rid} 缺少有效的 dataset-manifest"
         comp_doc = json.loads(comp_ds.manifest.decode("utf-8"))
-        # Must be archive-backed (no job: files for frames of src_ds)
         archive_root = Path(self.jobs.dataset_archive.path)
         verified_frames = 0
         for name, (src_entry, src_files) in src_ds.frames.items():
@@ -933,7 +632,6 @@ class DatasetCompact:
             s.get("name") == "compact-report" for s in (self.results.manifest(compact_rid).get("sources") or [])
         )
         if not has_compact_meta:
-            # Also check frame.json in archive for each frame when manifest lacks compact block
             for name in src_ds.frames:
                 if not (archive_root / "frames" / name / "frame.json").is_file():
                     return False, f"精简版 {compact_rid} 缺少校验记录"
@@ -1001,10 +699,7 @@ class DatasetCompact:
             "already_missing_files": 0,
             "history": history,
         }
-        try:
-            src_manifest = self.results.manifest(rid)
-        except ResultError:
-            raise
+        src_manifest = self.results.manifest(rid)
         if not src_manifest.get("dataset"):
             base["reason"] = "该结果不是数据集"
             return base, []
@@ -1052,7 +747,6 @@ class DatasetCompact:
             if not stat.S_ISREG(st.st_mode):
                 missing_count += 1
                 continue
-            # Ensure resolved parent stays inside active jobs_dir (never touch history roots)
             if jobs_root not in target.resolve().parents:
                 missing_count += 1
                 continue
@@ -1202,7 +896,7 @@ class DatasetCompact:
         options = options or {}
         if not isinstance(options, dict):
             raise ValueError("compact request must be a JSON object")
-        unknown = set(options) - {"result_id", "workers", "supersede"}
+        unknown = set(options) - {"result_id", "workers", "supersede", "experiment_commit"}
         if unknown:
             raise ValueError("unsupported compact option(s): " + ", ".join(sorted(unknown)))
         if self.jobs.dataset_archive is None:
@@ -1238,9 +932,15 @@ class DatasetCompact:
         if type(supersede) is not bool:
             raise ValueError("supersede must be a boolean")
 
+        requested_ref = options.get("experiment_commit") or "main"
+        experiment_commit = job_experiment.resolve_ref(
+            self.jobs.experiment_mirror, self.jobs.experiment_url, requested_ref
+        )
+
         argv = [
             "--source-result", rid,
             "--target-result", target_rid,
+            "--experiment-commit", experiment_commit,
             "--workers", str(workers),
             "--out", "@out",
             "--supersede" if supersede else "--no-supersede",
@@ -1253,7 +953,6 @@ class DatasetCompact:
             "resources": [f"dataset-compact:{rid}"],
             **({"actor_id": actor} if actor else {}),
         }
-        # Attach research/direction only if they still exist on this center.
         labels = src_manifest.get("labels") or {}
         research_store = getattr(self.jobs, "research", None)
         if research_store is not None and labels.get("research_id"):
@@ -1271,33 +970,43 @@ class DatasetCompact:
             "schema_version": 1,
             "source_result_id": rid,
             "target_result_id": target_rid,
+            "experiment_commit": experiment_commit,
             "job": job,
         }
 
 
 def validate_compact_argv(argv):
     """Validate argv for built-in bin `dataset_compact` so arbitrary scripts/paths cannot be executed."""
-    if not isinstance(argv, list) or len(argv) != 9:
+    if not isinstance(argv, list) or len(argv) != 11:
         raise ValueError("dataset_compact requires exact internal arguments")
     if (
         argv[0] != "--source-result"
         or argv[2] != "--target-result"
-        or argv[4] != "--workers"
-        or argv[6] != "--out"
-        or argv[7] != "@out"
-        or argv[8] not in ("--supersede", "--no-supersede")
+        or argv[4] != "--experiment-commit"
+        or argv[6] != "--workers"
+        or argv[8] != "--out"
+        or argv[9] != "@out"
+        or argv[10] not in ("--supersede", "--no-supersede")
     ):
         raise ValueError("invalid dataset_compact arguments")
     identifier(argv[1])
     identifier(argv[3])
-    if not re.fullmatch(r"[0-9]{1,2}", argv[5]) or not 1 <= int(argv[5]) <= 16:
+    if not job_experiment.COMMIT.fullmatch(argv[5]):
+        raise ValueError("dataset_compact requires a 40-character experiment commit")
+    if not re.fullmatch(r"[0-9]{1,2}", argv[7]) or not 1 <= int(argv[7]) <= 16:
         raise ValueError("dataset_compact workers must be 1..16")
 
 
+def extract_experiment_commit(argv):
+    validate_compact_argv(argv)
+    return argv[5]
+
+
 def _main(argv=None):
-    ap = argparse.ArgumentParser(description="Center worker: lossless dataset compaction and result registration")
+    ap = argparse.ArgumentParser(description="Center worker: dataset compaction via HGamey/experiments")
     ap.add_argument("--source-result", required=True)
     ap.add_argument("--target-result", required=True)
+    ap.add_argument("--experiment-commit", required=True)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--out", required=True)
     ap.add_argument("--supersede", action="store_true", default=True)
@@ -1309,14 +1018,17 @@ def _main(argv=None):
     archive_root = os.environ.get("HG_DATASET_ARCHIVE")
     node_id = os.environ.get("PF_NODE_ID")
     job_id = os.environ.get("PF_JOB_ID")
-    if not all((data_root, jobs_dir, archive_root, node_id, job_id)):
+    job_in = os.environ.get("PF_JOB_IN")
+    if not all((data_root, jobs_dir, archive_root, node_id, job_id, job_in)):
         sys.exit("dataset_compact: missing required node environment variables")
+    checkout_dir = os.path.join(job_in, job_experiment.CHECKOUT)
     history_raw = os.environ.get("HG_HISTORY_ROOTS")
     history_dirs = json.loads(history_raw) if history_raw else []
     try:
         run_compact_job(
             args.source_result,
             args.target_result,
+            args.experiment_commit,
             args.workers,
             args.supersede,
             args.out,
@@ -1325,6 +1037,7 @@ def _main(argv=None):
             archive_root,
             node_id,
             job_id,
+            checkout_dir,
             history_dirs=history_dirs,
         )
     except (CompactError, ResultError, OSError, ValueError) as exc:

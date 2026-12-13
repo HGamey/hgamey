@@ -567,6 +567,9 @@ class Jobs:
         if binname == "fetch_apk":
             command = [exe, "--cache-root", os.path.join(self.data_root, "_games", "cache")] + command[1:]
         if binname == "dataset_compact":
+            checkout = os.path.join(jin, job_experiment.CHECKOUT)
+            commit = dataset_compact.extract_experiment_commit(argv)
+            job_experiment.materialize(self.experiment_mirror, self.experiment_url, commit, checkout)
             command = [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset_compact.py")] + command[1:]
         if binname == "adb" and not spec.get("exe"):
             # The job's own adb call is recorded like any adb its scripts run (job_dispatch.record_adb): the recorder
