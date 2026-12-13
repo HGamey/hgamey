@@ -46,6 +46,7 @@ from device_scope import (DeviceScope, validate_job as validate_device_job,
 from center_export import CenterExports, CenterExportError
 import center_import
 from node_results import NodeResults, ResultError, MAX_RECORD, MAX_IMPORT_BODY
+import dataset_compact
 import dataset_download
 from directory_tar import DirectoryTar
 from email.utils import formatdate
@@ -338,7 +339,8 @@ class Jobs:
     def __init__(self, root, bins, data_dir=None, max_running=2, worker_prefix=None, host_capacity=None,
                  history_sources=None, export_cache_root=None,
                  require_device_binding=False, experiment_url=None, dataset_archive=None):
-        self.root, self.bins = root, bins
+        self.root = root
+        self.bins = {**bins, "dataset_compact": (sys.executable, os.path.dirname(os.path.abspath(__file__)))}
         self.dataset_archive = dataset_archive  # SafeRoot of the files that dataset manifests name as archive:<path>
         self.history_sources = history_sources if history_sources is not None else []
         self.data_root = os.path.abspath(data_dir or root)
@@ -433,6 +435,10 @@ class Jobs:
             raise ValueError("adb/fetch_apk 不支持 exe 替换；lease helper 请走 phonefarm 路线并自行持有 lease")
         if binname == "fetch_apk" and (len(argv) != 4 or any(a.startswith("--cache-root") for a in argv)):
             raise ValueError("fetch_apk requires source, byte size, explicit serial and sha256; cache root is node-owned")
+        if binname == "dataset_compact":
+            if spec.get("exe"):
+                raise ValueError("dataset_compact does not support exe replacement")
+            dataset_compact.validate_compact_argv(argv)
         access = device_access(spec)
         if access not in {"none", "write", "recovery"}:
             raise ValueError("device_access must be none, write or recovery")
@@ -560,6 +566,8 @@ class Jobs:
             command += ["--device-binding", json.dumps(spec["device_binding"], separators=(",", ":"))]
         if binname == "fetch_apk":
             command = [exe, "--cache-root", os.path.join(self.data_root, "_games", "cache")] + command[1:]
+        if binname == "dataset_compact":
+            command = [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset_compact.py")] + command[1:]
         if binname == "adb" and not spec.get("exe"):
             # The job's own adb call is recorded like any adb its scripts run (job_dispatch.record_adb): the recorder
             # runs this same adb with the same arguments, input and output, and returns its exit status.
@@ -1128,6 +1136,9 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
     if not hasattr(jobs, "results"):
         jobs.results = None if jobs.connection else NodeResults(jobs, node.node_id)
     results = jobs.results
+    if not hasattr(jobs, "dataset_compact"):
+        jobs.dataset_compact = None if jobs.connection else dataset_compact.DatasetCompact(jobs, results)
+    dataset_compact_svc = jobs.dataset_compact
     if not hasattr(jobs, "research"):
         jobs.research = None if jobs.connection else NodeResearch(results, node.node_id)
     research = jobs.research
@@ -1551,6 +1562,12 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._result_source(results.source(unquote(parts[1]), unquote(parts[3])), q)
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "download":
                     return self._dataset_download(unquote(parts[1]), q)
+                if len(parts) == 3 and parts[0] == "results" and parts[2] == "compact":
+                    return self._send(200, dataset_compact_svc.status(unquote(parts[1])))
+                if len(parts) == 3 and parts[0] == "results" and parts[2] == "purge-raw":
+                    compact_rid = (q.get("compact_result_id") or [None])[0]
+                    plan, _ = dataset_compact_svc.purge_plan(unquote(parts[1]), compact_result_id=compact_rid)
+                    return self._send(200, plan)
                 if len(parts) == 2 and parts[0] == "result-imports":
                     return self._send(200, results.imported(unquote(parts[1])))
                 if len(parts) == 3 and parts[0] == "result-imports" and parts[2] == "source":
@@ -2176,26 +2193,53 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return
             try:
                 adding = len(parts) == 3 and parts[0] == "results" and parts[2] == "supersedes"
-                if parts not in (["results"], ["result-imports"]) and not adding:
+                compacting = len(parts) == 3 and parts[0] == "results" and parts[2] == "compact"
+                purging = len(parts) == 3 and parts[0] == "results" and parts[2] == "purge-raw"
+                if parts not in (["results"], ["result-imports"]) and not (adding or compacting or purging):
                     raise ResultError(404, "result_operation_not_found", "no such result operation")
-                if not (self.headers.get("X-Expected-Node-ID") or
+                if purging and not dashboard and self.agent:
+                    raise ResultError(403, "admin_required", "删除原始帧需要管理员权限")
+                if not (compacting or purging) and not (self.headers.get("X-Expected-Node-ID") or
                         parse_qs(urlparse(self.path).query).get("expected_node_id")):
                     raise ResultError(400, "target_required", "result registration requires an expected node identity")
                 maximum = MAX_IMPORT_BODY if parts == ["result-imports"] else MAX_RECORD
-                length = self._upload_length(maximum, 1)
-                if self.headers.get_content_type() != "application/json":
+                length = self._upload_length(maximum, 0 if compacting else 1)
+                if length and self.headers.get_content_type() != "application/json":
                     raise ValueError("result writes require application/json")
                 self.connection.settimeout(30)
-                raw = self.rfile.read(length)
-                if len(raw) != length:
+                raw = self.rfile.read(length) if length else b"{}"
+                if len(raw) != length and length:
                     raise ValueError("result request body was interrupted; query the original ID")
                 payload = json.loads(raw)
+                if compacting:
+                    actor = self.agent or ("dashboard" if dashboard else "admin")
+                    value = dataset_compact_svc.start(
+                        unquote(parts[1]), payload, actor=actor, request_id=self.headers.get("X-Request-ID")
+                    )
+                    return self._send(202, value)
+                if purging:
+                    if not isinstance(payload, dict):
+                        raise ValueError("purge-raw request must be a JSON object")
+                    unknown = set(payload) - {"confirm_result_id", "compact_result_id", "note"}
+                    if unknown:
+                        raise ValueError("unsupported purge-raw field(s): " + ", ".join(sorted(unknown)))
+                    actor = "dashboard" if dashboard else "admin"
+                    value = dataset_compact_svc.purge_raw(
+                        unquote(parts[1]),
+                        payload.get("confirm_result_id"),
+                        compact_result_id=payload.get("compact_result_id"),
+                        actor=actor,
+                        note=payload.get("note"),
+                    )
+                    return self._send(200, value)
                 if adding:
                     return self._send(200, results.supersede(unquote(parts[1]), payload))
                 value = results.import_report(payload) if parts == ["result-imports"] else results.register(payload)
                 return self._send(201, value)
             except ResultError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
+            except RequestConflict as e:
+                return self._send(409, {"code": "request_conflict", "error": str(e)})
             except AssetUploadError as e:
                 return self._send(e.status, {"code": "invalid_result_request", "error": e.message})
             except (OSError, sqlite3.Error):

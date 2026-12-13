@@ -451,6 +451,15 @@ class JobDispatch:
         if spec["bin"] == "install_secrets":
             # The fixed PF profile omits service credentials and ambient paths.
             env["HG_CONFIG_DIR"] = self.jobs.update_config_dir
+        if spec["bin"] == "dataset_compact":
+            env["HG_DATA_ROOT"] = self.jobs.data_root
+            env["HG_JOBS_DIR"] = self.jobs.dir
+            if self.jobs.dataset_archive is not None:
+                env["HG_DATASET_ARCHIVE"] = self.jobs.dataset_archive.path
+            if self.jobs.history_sources:
+                env["HG_HISTORY_ROOTS"] = json.dumps(
+                    [s["jobs_root"] for s in self.jobs.history_sources if s.get("jobs_root")]
+                )
         env.pop("PF_RECOVERY_OUT", None)
         if execution_binding and not execution_binding.get("legacy_serial"):
             env.pop("DEVLOCK_INSTANCE_ID", None)

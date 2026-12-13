@@ -184,6 +184,7 @@ class SafeRoot:
     """Pin an operator-configured root once; all later components use openat."""
     def __init__(self, path, json_owner=None):
         self.fd = None
+        self.path = os.path.realpath(path)
         if json_owner is not None:
             if (not isinstance(json_owner, (tuple, list)) or len(json_owner) != 2
                     or any(type(value) is not int or value < 0 for value in json_owner)):
