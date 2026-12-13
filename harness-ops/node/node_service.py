@@ -1169,7 +1169,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
         jobs.requirements = None if jobs.connection else meeting_requirements.MeetingRequirements(jobs, results)
     requirements_svc = jobs.requirements
     if not hasattr(jobs, "tethering"):
-        jobs.tethering = phone_tethering.PhoneTethering(
+        jobs.tethering = None if jobs.connection else phone_tethering.PhoneTethering(
             jobs,
             fleet,
             gnirehtet_bin=jobs.gnirehtet_bin,
@@ -1615,6 +1615,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if len(parts) == 2 and parts[0] == "requirements":
                     return self._send(200, requirements_svc.get(unquote(parts[1])))
                 if parts == ["tethering"]:
+                    if tethering_svc is None:
+                        return self._send(404, {"code": "not_found", "error": "tethering lives on the center"})
                     return self._send(200, tethering_svc.status(refresh=q.get("refresh") == ["1"]))
                 if parts == ["dataset-storage", "targets"]:
                     return self._send(200, {"schema_version": 1, "targets": dataset_storage_svc.targets()})
@@ -2451,6 +2453,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             self.close_connection = True
             if not self._upload_write_auth(dashboard):
                 return
+            if tethering_svc is None:
+                return self._send(404, {"code": "not_found", "error": "tethering lives on the center"})
             try:
                 actor = self.agent or ("dashboard" if dashboard else "admin")
                 if parts == ["tethering", "relay", "start"]:

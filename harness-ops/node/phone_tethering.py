@@ -143,7 +143,7 @@ class PhoneTethering:
         self._lock = threading.RLock()
         self._cache = None
         self._cache_at = 0.0
-        self._init_db()
+        self._db_ready = False
 
     @contextmanager
     def _db(self):
@@ -174,14 +174,18 @@ class PhoneTethering:
             )
 
     def _record_audit(self, actor, action, serial, ok, detail=""):
-        with self._lock, self._db() as db:
-            db.execute(
-                """
-                INSERT INTO tethering_audit (at, actor, action, serial, ok, detail)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (time.time(), actor or "admin", action, serial, 1 if ok else 0, (detail or "")[:400]),
-            )
+        with self._lock:
+            if not self._db_ready:
+                self._init_db()
+                self._db_ready = True
+            with self._db() as db:
+                db.execute(
+                    """
+                    INSERT INTO tethering_audit (at, actor, action, serial, ok, detail)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (time.time(), actor or "admin", action, serial, 1 if ok else 0, (detail or "")[:400]),
+                )
 
     def _adb_bin(self):
         entry = self.jobs.bins.get("adb")
