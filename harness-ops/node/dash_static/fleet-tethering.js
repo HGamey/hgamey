@@ -1,9 +1,11 @@
-// 经中心上网 (gnirehtet): center relay service status + per-phone reverse/tun0 checks and enable/disable controls.
+// 经中心上网 (gnirehtet): center relay service status + per-phone reverse/tun0 checks and leased enable/disable jobs.
 (() => {
   'use strict';
   const API = '/dash/api', $ = id => document.getElementById(id);
   const STATE_LABEL = {active: ['已开启', 'ok'], partial: ['部分就绪', 'warn'], off: ['未开启', 'unknown'], offline: ['离线', 'unknown']};
-  let busy = false, pendingUnlock = null;
+  const JOB_STATE = {preparing: '准备中', queued: '排队中', claimed: '执行中', blocked: '等待设备'};
+  const recentJobs = new Map();  // serial -> {job_id, job_url, action}
+  let busy = false, pendingUnlock = null, pollTimer = null;
 
   function el(tag, text, cls) {
     const n = document.createElement(tag);
@@ -12,10 +14,17 @@
     return n;
   }
 
-  function showMessage(text, isErr) {
+  function showMessage(text, isErr, link) {
     const box = $('tethering-message');
-    box.textContent = text || '';
-    box.hidden = !text;
+    box.replaceChildren();
+    if (text) box.append(document.createTextNode(text));
+    if (link) {
+      if (text) box.append(document.createTextNode(' '));
+      const a = el('a', link.label, 'workspace-link tether-job-link');
+      a.href = HGTarget.url(link.href);
+      box.append(a);
+    }
+    box.hidden = !text && !link;
     box.classList.toggle('task-error', !!isErr);
   }
 
@@ -90,6 +99,12 @@
     startBtn.hidden = !(!relay.running && relay.can_start);
   }
 
+  function schedulePoll(hasActive) {
+    clearTimeout(pollTimer);
+    if (!hasActive) return;
+    pollTimer = setTimeout(() => load(true), 1200);
+  }
+
   function renderPhone(phone, relay) {
     const li = el('li', null, 'tether-row');
     li.dataset.serial = phone.serial;
@@ -114,45 +129,54 @@
     }
 
     const actions = el('div', null, 'tether-actions');
-    if (phone.adb_connected) {
+    const aj = phone.active_job;
+    if (aj) {
+      const verb = aj.action === 'enable' ? '开启' : '关闭';
+      const jLink = el('a', `${verb}${JOB_STATE[aj.state] || aj.state} · 作业 ${aj.job_id}`, 'workspace-link tether-job-link');
+      jLink.href = HGTarget.url(aj.job_url || `/dash/jobs#job=${encodeURIComponent(aj.job_id)}`);
+      actions.append(jLink);
+    } else if (phone.adb_connected) {
+      const submitAction = (action, btn) => {
+        const verb = action === 'enable' ? '开启' : '关闭';
+        const run = async () => {
+          btn.disabled = true;
+          showMessage(`正在提交${verb}作业…`, false);
+          try {
+            const res = await postJson(`/tethering/phones/${encodeURIComponent(phone.serial)}/${action}`, {});
+            if (res?.job_id) recentJobs.set(phone.serial, res);
+            showMessage(
+              `已提交${verb}作业（排队/按手机租约执行）：`,
+              false,
+              res?.job_id ? {label: `作业 ${res.job_id}`, href: res.job_url || `/dash/jobs#job=${encodeURIComponent(res.job_id)}`} : null,
+            );
+            await load(true);
+            schedulePoll(true);
+          } catch (err) {
+            btn.disabled = false;
+            if (err.steer) { showMessage('需要操作口令', true); showUnlock(run); }
+            else showMessage(err.message, true);
+          }
+        };
+        return run;
+      };
       if (!phone.active) {
         const onBtn = el('button', '开启', 'ghost tether-enable');
         onBtn.type = 'button';
         onBtn.disabled = !relay?.bin_available;
-        const doEnable = async () => {
-          onBtn.disabled = true;
-          showMessage(`正在为 ${phone.label || phone.serial} 开启经中心上网…`, false);
-          try {
-            const res = await postJson(`/tethering/phones/${encodeURIComponent(phone.serial)}/enable`, {});
-            await load(true);
-            showMessage(res?.note || `${phone.label || phone.serial} 已开启经中心上网`, false);
-          } catch (err) {
-            onBtn.disabled = false;
-            if (err.steer) { showMessage('需要操作口令', true); showUnlock(doEnable); }
-            else showMessage(err.message, true);
-          }
-        };
-        onBtn.addEventListener('click', doEnable);
+        onBtn.addEventListener('click', submitAction('enable', onBtn));
         actions.append(onBtn);
       }
       if (phone.active || phone.reverse || phone.tun0) {
         const offBtn = el('button', '关闭', 'ghost tether-disable');
         offBtn.type = 'button';
-        const doDisable = async () => {
-          offBtn.disabled = true;
-          showMessage(`正在关闭 ${phone.label || phone.serial} 经中心上网…`, false);
-          try {
-            await postJson(`/tethering/phones/${encodeURIComponent(phone.serial)}/disable`, {});
-            await load(true);
-            showMessage(`${phone.label || phone.serial} 已关闭经中心上网`, false);
-          } catch (err) {
-            offBtn.disabled = false;
-            if (err.steer) { showMessage('需要操作口令', true); showUnlock(doDisable); }
-            else showMessage(err.message, true);
-          }
-        };
-        offBtn.addEventListener('click', doDisable);
+        offBtn.addEventListener('click', submitAction('disable', offBtn));
         actions.append(offBtn);
+      }
+      const recent = recentJobs.get(phone.serial);
+      if (recent?.job_id) {
+        const rLink = el('a', `最近作业 ${recent.job_id}`, 'workspace-link tether-job-link tech');
+        rLink.href = HGTarget.url(recent.job_url || `/dash/jobs#job=${encodeURIComponent(recent.job_id)}`);
+        actions.append(rLink);
       }
     }
 
@@ -176,6 +200,7 @@
       return;
     }
     list.replaceChildren(...phones.map(p => renderPhone(p, data.relay)));
+    schedulePoll(phones.some(p => !!p.active_job));
   }
 
   async function load(force) {

@@ -422,7 +422,7 @@ class Jobs:
         spec, research_devices = request["spec"], request["research_devices"]
         policy = require_policy(spec)
         binname, argv = spec.get("bin"), spec.get("argv") or []
-        if binname not in self.bins and binname not in {"dataset_compact", "dataset_storage"}:
+        if binname not in self.bins and binname not in {"dataset_compact", "dataset_storage", "phone_tethering"}:
             raise ValueError(f"bin 只能是 {sorted(self.bins)}")
         if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
             raise ValueError("argv 必须是字符串数组")
@@ -452,6 +452,12 @@ class Jobs:
             if spec.get("exe"):
                 raise ValueError("dataset_storage does not support exe replacement")
             dataset_storage.validate_storage_argv(argv)
+        if binname == "phone_tethering":
+            if spec.get("exe"):
+                raise ValueError("phone_tethering does not support exe replacement")
+            phone_tethering.validate_tethering_argv(argv)
+            if device_access(spec) != "write":
+                raise ValueError("phone_tethering requires device_access=write")
         access = device_access(spec)
         if access not in {"none", "write", "recovery"}:
             raise ValueError("device_access must be none, write or recovery")
@@ -587,6 +593,29 @@ class Jobs:
             command = [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset_compact.py")] + command[1:]
         if binname == "dataset_storage":
             command = [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset_storage.py")] + command[1:]
+        if binname == "phone_tethering":
+            tether_svc = getattr(self, "tethering", None)
+            adb_path = (tether_svc.adb_bin() if tether_svc is not None
+                        else (self.bins["adb"][0] if "adb" in self.bins else "")) or ""
+            gnir_path = (tether_svc.gnirehtet_bin() if tether_svc is not None
+                         else phone_tethering._default_gnirehtet_bin(self.gnirehtet_bin)) or ""
+            service_name = (tether_svc.service_name if tether_svc is not None
+                            else self.gnirehtet_service or phone_tethering.DEFAULT_SERVICE)
+            port = str(tether_svc.port if tether_svc is not None
+                       else self.gnirehtet_port or phone_tethering.DEFAULT_PORT)
+            command = [
+                exe,
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "phone_tethering.py"),
+                *command[1:],
+                "--data-root", self.data_root,
+                "--service", service_name,
+                "--port", port,
+                *(["--adb", adb_path] if adb_path else []),
+                *(["--gnirehtet-bin", gnir_path] if gnir_path else []),
+            ]
+            lock_serial = serial_from_argv(argv)
+            if "devlock" in self.bins and os.path.isfile(self.bins["devlock"][0]):
+                external_lock = True
         if binname == "adb" and not spec.get("exe"):
             # The job's own adb call is recorded like any adb its scripts run (job_dispatch.record_adb): the recorder
             # runs this same adb with the same arguments, input and output, and returns its exit status.
@@ -2457,17 +2486,24 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(404, {"code": "not_found", "error": "tethering lives on the center"})
             try:
                 actor = self.agent or ("dashboard" if dashboard else "admin")
+                req_id = self.headers.get("X-Request-ID")
                 if parts == ["tethering", "relay", "start"]:
                     return self._send(200, tethering_svc.start_relay(actor=actor))
                 if len(parts) == 4 and parts[:2] == ["tethering", "phones"] and parts[3] == "enable":
-                    return self._send(200, tethering_svc.enable(unquote(parts[2]), actor=actor))
+                    return self._send(202, tethering_svc.enable(unquote(parts[2]), actor=actor, request_id=req_id))
                 if len(parts) == 4 and parts[:2] == ["tethering", "phones"] and parts[3] == "disable":
-                    return self._send(200, tethering_svc.disable(unquote(parts[2]), actor=actor))
+                    return self._send(202, tethering_svc.disable(unquote(parts[2]), actor=actor, request_id=req_id))
                 return self._send(404, {"code": "not_found", "error": "no such tethering operation"})
             except phone_tethering.TetheringError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
+            except RequestConflict as e:
+                return self._send(409, {"code": "conflict", "error": str(e)})
+            except CapacityExceeded as e:
+                return self._send(e.status, e.payload)
             except sqlite3.Error:
                 return self._send(503, {"code": "node_storage_unavailable", "error": "tethering audit write failed"})
+            except ValueError as e:
+                return self._send(400, {"code": "invalid_request", "error": str(e)})
 
         def _requirements_delete(self, parts, dashboard):
             self.close_connection = True
@@ -3176,7 +3212,9 @@ def main():
             # 中心数据集精简作业；调用 HGamey/experiments 的 export_compact 与 release
             "dataset_compact": (sys.executable, os.path.dirname(os.path.abspath(__file__))),
             # 中心数据集存储同步与挪动作业（局域网副本、冷存储）
-            "dataset_storage": (sys.executable, os.path.dirname(os.path.abspath(__file__)))}
+            "dataset_storage": (sys.executable, os.path.dirname(os.path.abspath(__file__))),
+            # 中心本机手机反向网络共享开关作业（带设备写租约）
+            "phone_tethering": (sys.executable, os.path.dirname(os.path.abspath(__file__)))}
     if a.contained_phonefarm and not a.worker_prefix:
         ap.error("--contained-phonefarm 需要 --worker-prefix(管理员安装的固定 worker)")
     jobs = Jobs(root, bins, data_dir=a.data_dir, max_running=a.max_running, worker_prefix=a.worker_prefix,
