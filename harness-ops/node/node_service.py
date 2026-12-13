@@ -48,6 +48,7 @@ import center_import
 from node_results import NodeResults, ResultError, MAX_RECORD, MAX_IMPORT_BODY
 import dataset_compact
 import dataset_download
+import dataset_storage
 from directory_tar import DirectoryTar
 from email.utils import formatdate
 from node_result_compare import compare_query
@@ -338,9 +339,11 @@ def read_host_capacity(path):
 class Jobs:
     def __init__(self, root, bins, data_dir=None, max_running=2, worker_prefix=None, host_capacity=None,
                  history_sources=None, export_cache_root=None,
-                 require_device_binding=False, experiment_url=None, dataset_archive=None):
+                 require_device_binding=False, experiment_url=None, dataset_archive=None,
+                 dataset_storage_config=None):
         self.root, self.bins = root, bins
         self.dataset_archive = dataset_archive  # SafeRoot of the files that dataset manifests name as archive:<path>
+        self.dataset_storage_config = dataset_storage_config
         self.history_sources = history_sources if history_sources is not None else []
         self.data_root = os.path.abspath(data_dir or root)
         self.node_id = load_identity(self.data_root)
@@ -412,7 +415,7 @@ class Jobs:
         spec, research_devices = request["spec"], request["research_devices"]
         policy = require_policy(spec)
         binname, argv = spec.get("bin"), spec.get("argv") or []
-        if binname not in self.bins and binname != "dataset_compact":
+        if binname not in self.bins and binname not in {"dataset_compact", "dataset_storage"}:
             raise ValueError(f"bin 只能是 {sorted(self.bins)}")
         if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
             raise ValueError("argv 必须是字符串数组")
@@ -438,6 +441,10 @@ class Jobs:
             if spec.get("exe"):
                 raise ValueError("dataset_compact does not support exe replacement")
             dataset_compact.validate_compact_argv(argv)
+        if binname == "dataset_storage":
+            if spec.get("exe"):
+                raise ValueError("dataset_storage does not support exe replacement")
+            dataset_storage.validate_storage_argv(argv)
         access = device_access(spec)
         if access not in {"none", "write", "recovery"}:
             raise ValueError("device_access must be none, write or recovery")
@@ -571,6 +578,8 @@ class Jobs:
             commit = dataset_compact.extract_experiment_commit(argv)
             job_experiment.materialize(self.experiment_mirror, self.experiment_url, commit, checkout)
             command = [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset_compact.py")] + command[1:]
+        if binname == "dataset_storage":
+            command = [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset_storage.py")] + command[1:]
         if binname == "adb" and not spec.get("exe"):
             # The job's own adb call is recorded like any adb its scripts run (job_dispatch.record_adb): the recorder
             # runs this same adb with the same arguments, input and output, and returns its exit status.
@@ -1142,6 +1151,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
     if not hasattr(jobs, "dataset_compact"):
         jobs.dataset_compact = None if jobs.connection else dataset_compact.DatasetCompact(jobs, results)
     dataset_compact_svc = jobs.dataset_compact
+    if not hasattr(jobs, "dataset_storage"):
+        jobs.dataset_storage = (None if jobs.connection else
+                                dataset_storage.DatasetStorage(jobs, results, config_path=jobs.dataset_storage_config))
+    dataset_storage_svc = jobs.dataset_storage
     if not hasattr(jobs, "research"):
         jobs.research = None if jobs.connection else NodeResearch(results, node.node_id)
     research = jobs.research
@@ -1567,6 +1580,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._dataset_download(unquote(parts[1]), q)
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "compact":
                     return self._send(200, dataset_compact_svc.status(unquote(parts[1])))
+                if parts == ["dataset-storage", "targets"]:
+                    return self._send(200, {"schema_version": 1, "targets": dataset_storage_svc.targets()})
+                if len(parts) == 3 and parts[0] == "results" and parts[2] == "storage":
+                    return self._send(200, dataset_storage_svc.status(unquote(parts[1])))
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "purge-raw":
                     compact_rid = (q.get("compact_result_id") or [None])[0]
                     plan, _ = dataset_compact_svc.purge_plan(unquote(parts[1]), compact_result_id=compact_rid)
@@ -2198,11 +2215,13 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 adding = len(parts) == 3 and parts[0] == "results" and parts[2] == "supersedes"
                 compacting = len(parts) == 3 and parts[0] == "results" and parts[2] == "compact"
                 purging = len(parts) == 3 and parts[0] == "results" and parts[2] == "purge-raw"
-                if parts not in (["results"], ["result-imports"]) and not (adding or compacting or purging):
+                storing = (len(parts) == 4 and parts[0] == "results" and parts[2] == "storage"
+                           and parts[3] in ("sync", "move"))
+                if parts not in (["results"], ["result-imports"]) and not (adding or compacting or purging or storing):
                     raise ResultError(404, "result_operation_not_found", "no such result operation")
-                if purging and not dashboard and self.agent:
-                    raise ResultError(403, "admin_required", "删除原始帧需要管理员权限")
-                if not (compacting or purging) and not (self.headers.get("X-Expected-Node-ID") or
+                if (purging or (storing and parts[3] == "move")) and not dashboard and self.agent:
+                    raise ResultError(403, "admin_required", "该操作需要管理员权限")
+                if not (compacting or purging or storing) and not (self.headers.get("X-Expected-Node-ID") or
                         parse_qs(urlparse(self.path).query).get("expected_node_id")):
                     raise ResultError(400, "target_required", "result registration requires an expected node identity")
                 maximum = MAX_IMPORT_BODY if parts == ["result-imports"] else MAX_RECORD
@@ -2214,6 +2233,24 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if len(raw) != length and length:
                     raise ValueError("result request body was interrupted; query the original ID")
                 payload = json.loads(raw)
+                if storing:
+                    if not isinstance(payload, dict):
+                        raise ValueError("storage request must be a JSON object")
+                    mode = parts[3]
+                    allowed = {"target_id"} | ({"confirm_result_id"} if mode == "move" else set())
+                    unknown = set(payload) - allowed
+                    if unknown:
+                        raise ValueError("unsupported storage field(s): " + ", ".join(sorted(unknown)))
+                    actor = self.agent or ("dashboard" if dashboard else "admin")
+                    value = dataset_storage_svc.start(
+                        unquote(parts[1]),
+                        payload.get("target_id"),
+                        mode,
+                        confirm_result_id=payload.get("confirm_result_id"),
+                        actor=actor,
+                        request_id=self.headers.get("X-Request-ID"),
+                    )
+                    return self._send(202, value)
                 if compacting:
                     actor = self.agent or ("dashboard" if dashboard else "admin")
                     value = dataset_compact_svc.start(
@@ -2954,6 +2991,7 @@ def argument_parser():
     ap.add_argument("--experiments-url", default=os.environ.get("HGAMEY_EXPERIMENTS_URL") or job_experiment.DEFAULT_URL,
                     help="实验仓库地址；bin experiment 的任务按提交号从这里取代码")
     ap.add_argument("--dataset-archive", help="数据集存档目录；数据集清单里 archive:<相对路径> 的文件从这里读，不设则这类文件下载报 409")
+    ap.add_argument("--dataset-storage-config", help="中心额外的存储目标配置文件绝对路径（hgamey/dataset-storage@1，仅存中心机，不进仓库）")
     return ap
 
 
@@ -2966,6 +3004,8 @@ def main():
         jobs_root = os.path.join(os.path.abspath(a.data_dir or a.phonefarm), "jobs" if a.data_dir else "_jobs")
         validate_export_cache_root(a.export_cache_root, jobs_root, history_sources)
         dataset_archive = SafeRoot(a.dataset_archive) if a.dataset_archive else None
+        if a.dataset_storage_config:
+            dataset_storage.load_storage_config(a.dataset_storage_config)
     except (OSError, ValueError) as error:
         ap.error(str(error))
     # 兼容直接 shell 后台启动：继承的 SIGINT 忽略态会穿过 exec，让作业收不到停止信号。
@@ -2986,13 +3026,16 @@ def main():
             # 实验仓库里的脚本；解释器和工作目录在准备时按固定的提交确定
             "experiment": (sys.executable, root),
             # 中心数据集精简作业；调用 HGamey/experiments 的 export_compact 与 release
-            "dataset_compact": (sys.executable, os.path.dirname(os.path.abspath(__file__)))}
+            "dataset_compact": (sys.executable, os.path.dirname(os.path.abspath(__file__))),
+            # 中心数据集存储同步与挪动作业（局域网副本、冷存储）
+            "dataset_storage": (sys.executable, os.path.dirname(os.path.abspath(__file__)))}
     if a.contained_phonefarm and not a.worker_prefix:
         ap.error("--contained-phonefarm 需要 --worker-prefix(管理员安装的固定 worker)")
     jobs = Jobs(root, bins, data_dir=a.data_dir, max_running=a.max_running, worker_prefix=a.worker_prefix,
                 host_capacity=host_capacity, history_sources=history_sources, export_cache_root=a.export_cache_root,
                 require_device_binding=a.require_device_binding,
-                experiment_url=a.experiments_url, dataset_archive=dataset_archive)
+                experiment_url=a.experiments_url, dataset_archive=dataset_archive,
+                dataset_storage_config=a.dataset_storage_config)
     if a.contained_phonefarm:
         if jobs.worker_entry is None:
             ap.error("--worker-prefix 的 worker 不支持 jobs.execution-reconcile-v1, 不能跑 contained")
