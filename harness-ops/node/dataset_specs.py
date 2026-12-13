@@ -1,0 +1,476 @@
+"""Compute dataset version specifications directly from `dataset-manifest.json` and `release-qc.json`.
+
+Nothing here is hand-filled: resolution tiers, channels (彩色/HDR/本色/深度/运动矢量/界面),
+frame count, scene count, contiguous segment count, timestamp/frame-interval presence,
+and QC verdict (kept/rejected counts, rejection reasons, native sharpness ratio) are all
+derived from the registered manifest and QC documents, cached by their content SHA-256 digests.
+"""
+from collections import Counter
+from contextlib import contextmanager
+import json
+import math
+import os
+import re
+import sqlite3
+import threading
+import time
+
+from artifact_io import SafeRoot
+from node_results import ResultError, identifier
+
+MANIFEST_SOURCE = "dataset-manifest"
+QC_SOURCE = "release-qc"
+MANIFEST_LIMIT = 64 << 20
+QC_LIMIT = 32 << 20
+CACHE_VERSION = 1
+
+CHANNEL_ORDER = ("tonemapped", "lit_hdr", "albedo", "depth", "motion_vectors", "ui")
+CHANNEL_LABELS = {
+    "tonemapped": "彩色",
+    "lit_hdr": "HDR",
+    "albedo": "本色",
+    "depth": "深度",
+    "motion_vectors": "运动矢量",
+    "ui": "界面",
+}
+TIER_RE = re.compile(r"(\d+)x(\d+)\Z")
+FRAME_INT_RE = re.compile(r"(?:f)?(\d+)\Z", re.I)
+
+
+def _percentile(sorted_vals, pct):
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    k = (len(sorted_vals) - 1) * (pct / 100.0)
+    lo = math.floor(k)
+    hi = min(len(sorted_vals) - 1, math.ceil(k))
+    if lo == hi:
+        return sorted_vals[lo]
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo)
+
+
+def _frame_number(value):
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        m = FRAME_INT_RE.fullmatch(value.strip())
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _normalize_reason(reason):
+    text = str(reason or "").strip()
+    if not text:
+        return "unknown"
+    if text.startswith("near_duplicate"):
+        return "near_duplicate"
+    if text.startswith("excluded:"):
+        return "excluded"
+    if "unreplayed lighting draw" in text:
+        return "unreplayed lighting draws"
+    return text[:80]
+
+
+def _compute_segments(frames):
+    """Compute contiguous frame runs and distinct segments from manifest frames."""
+    if not frames:
+        return {"contiguous_runs": 0, "longest_run": 0, "distinct_segments": 0, "is_sequence": False}
+
+    distinct_segs = set()
+    by_job_num = {}
+    non_numeric = []
+    for idx, entry in enumerate(frames):
+        job = entry.get("job") or ""
+        seg = entry.get("segment")
+        if seg is not None:
+            distinct_segs.add((job, str(seg)))
+        num = _frame_number(entry.get("frame"))
+        if num is not None:
+            by_job_num.setdefault(job, []).append(num)
+        else:
+            non_numeric.append((job, str(seg) if seg is not None else f"#{idx}"))
+
+    run_lengths = []
+    for nums in by_job_num.values():
+        ordered = sorted(set(nums))
+        if not ordered:
+            continue
+        cur = 1
+        for prev, nxt in zip(ordered, ordered[1:]):
+            if nxt == prev + 1:
+                cur += 1
+            else:
+                run_lengths.append(cur)
+                cur = 1
+        run_lengths.append(cur)
+
+    if non_numeric:
+        counts = Counter(non_numeric)
+        run_lengths.extend(counts.values())
+
+    longest = max(run_lengths) if run_lengths else 0
+    return {
+        "contiguous_runs": len(run_lengths),
+        "longest_run": longest,
+        "distinct_segments": len(distinct_segs),
+        "is_sequence": longest > 1,
+    }
+
+
+def _compute_timing(manifest_doc, frames):
+    ts_frames = 0
+    interval_frames = 0
+    engine_dt_frames = 0
+    intervals_ms = []
+    for entry in frames:
+        if entry.get("present_ns") is not None or entry.get("timestamp_ns") is not None or entry.get("t_ns") is not None:
+            ts_frames += 1
+        dt_ns = entry.get("interval_ns")
+        if dt_ns is None:
+            dt_ns = entry.get("dt_ns")
+        if isinstance(dt_ns, (int, float)) and not isinstance(dt_ns, bool) and dt_ns >= 0:
+            interval_frames += 1
+            if dt_ns > 0:
+                intervals_ms.append(float(dt_ns) / 1e6)
+        if any(entry.get(k) is not None for k in ("engine_dt", "engine_dt_s", "engine_dt_ms", "delta_time")):
+            engine_dt_frames += 1
+
+    has_timing = bool(ts_frames or interval_frames or isinstance(manifest_doc.get("timing"), dict))
+    interval_summary = None
+    if intervals_ms:
+        intervals_ms.sort()
+        interval_summary = {
+            "median": round(_percentile(intervals_ms, 50), 2),
+            "p95": round(_percentile(intervals_ms, 95), 2),
+            "max": round(intervals_ms[-1], 2),
+        }
+    return {
+        "present": has_timing,
+        "frames_with_timestamp": ts_frames,
+        "frames_with_interval": interval_frames,
+        "has_engine_dt": engine_dt_frames > 0,
+        "frames_with_engine_dt": engine_dt_frames,
+        "interval_ms": interval_summary,
+    }
+
+
+def _compute_qc(frames, qc_doc):
+    records = None
+    source = None
+    if isinstance(qc_doc, dict) and isinstance(qc_doc.get("frames"), list):
+        records = [r for r in qc_doc["frames"] if isinstance(r, dict)]
+        source = QC_SOURCE
+    else:
+        embedded = [entry["qc"] for entry in frames if isinstance(entry.get("qc"), dict)]
+        if embedded:
+            records = embedded
+            source = "manifest-frames"
+
+    if not records:
+        return {
+            "available": False,
+            "source": None,
+            "evaluated": 0,
+            "kept": 0,
+            "rejected": 0,
+            "verdict": "none",
+            "fence_failed": 0,
+            "native_history_kept": 0,
+            "unreplayed_kept": 0,
+            "rejected_reasons": {},
+            "native_lap_ratio": {},
+        }
+
+    kept_records = [r for r in records if r.get("keep", True)]
+    rejected_records = [r for r in records if not r.get("keep", True)]
+    rejected_reasons = Counter()
+    for r in rejected_records:
+        reasons = r.get("reasons") or []
+        if not reasons:
+            rejected_reasons["rejected"] += 1
+        else:
+            for item in reasons:
+                rejected_reasons[_normalize_reason(item)] += 1
+
+    fence_failed = sum(1 for r in kept_records if r.get("fence_ok") is False)
+    native_history_kept = sum(1 for r in kept_records if r.get("native_history"))
+    unreplayed_kept = sum(1 for r in kept_records if (r.get("unreplayed") or 0) > 0)
+
+    # Aggregate native sharpness ratio (Laplacian variance ratio) over kept frames.
+    lap_values = {}
+    for r in kept_records:
+        ratios = r.get("native_lap_ratio")
+        if not isinstance(ratios, dict):
+            continue
+        for ch, val in ratios.items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                lap_values.setdefault(ch, []).append(float(val))
+    native_lap_ratio = {}
+    for ch in sorted(lap_values, key=lambda c: (CHANNEL_ORDER.index(c) if c in CHANNEL_ORDER else 99, c)):
+        vals = sorted(lap_values[ch])
+        native_lap_ratio[ch] = {
+            "label": CHANNEL_LABELS.get(ch, ch),
+            "min": round(vals[0], 2),
+            "median": round(_percentile(vals, 50), 2),
+            "max": round(vals[-1], 2),
+            "count": len(vals),
+        }
+
+    verdict = "passed" if (len(kept_records) > 0 and fence_failed == 0 and unreplayed_kept == 0) else "warn"
+    top_reasons = dict(rejected_reasons.most_common(12))
+    return {
+        "available": True,
+        "source": source,
+        "evaluated": len(records),
+        "kept": len(kept_records),
+        "rejected": len(rejected_records),
+        "verdict": verdict,
+        "fence_failed": fence_failed,
+        "native_history_kept": native_history_kept,
+        "unreplayed_kept": unreplayed_kept,
+        "rejected_reasons": top_reasons,
+        "native_lap_ratio": native_lap_ratio,
+    }
+
+
+def compute_specs(manifest_doc, qc_doc=None):
+    """Compute full dataset specs purely from manifest JSON and optional release-qc JSON."""
+    if not isinstance(manifest_doc, dict) or not isinstance(manifest_doc.get("frames"), list):
+        raise ValueError("dataset manifest has no frames list")
+    frames = [f for f in manifest_doc["frames"] if isinstance(f, dict)]
+
+    tier_sizes = {}
+    channel_info = {}
+    scene_counts = Counter()
+    total_files = 0
+    total_bytes = 0
+    raw_bytes = 0
+    job_files = 0
+    archive_files = 0
+
+    for entry in frames:
+        scene = entry.get("scene")
+        if isinstance(scene, str) and scene.strip():
+            scene_counts[scene.strip()] += 1
+        tiers = entry.get("tiers") or {}
+        if not isinstance(tiers, dict):
+            continue
+        frame_channels = set()
+        for tier_name, channels in tiers.items():
+            if not isinstance(channels, dict):
+                continue
+            for ch_name, item in channels.items():
+                if not isinstance(item, dict):
+                    continue
+                total_files += 1
+                b = item.get("bytes")
+                if isinstance(b, int) and b >= 0:
+                    total_bytes += b
+                rb = (item.get("raw") or {}).get("bytes") if isinstance(item.get("raw"), dict) else None
+                raw_bytes += rb if isinstance(rb, int) and rb >= 0 else (b if isinstance(b, int) and b >= 0 else 0)
+                path = item.get("path") or ""
+                if path.startswith("archive:"):
+                    archive_files += 1
+                elif path.startswith("job:"):
+                    job_files += 1
+
+                if tier_name not in tier_sizes:
+                    sz = item.get("size")
+                    if isinstance(sz, list) and len(sz) == 2 and all(isinstance(v, int) and v > 0 for v in sz):
+                        tier_sizes[tier_name] = (sz[0], sz[1])
+                    else:
+                        m = TIER_RE.fullmatch(str(tier_name))
+                        if m:
+                            tier_sizes[tier_name] = (int(m.group(1)), int(m.group(2)))
+
+                info = channel_info.setdefault(ch_name, {"formats": set(), "extensions": set(), "frames": 0})
+                if isinstance(item.get("format"), str) and item["format"]:
+                    info["formats"].add(item["format"])
+                ext = os.path.splitext(path)[1].lower()
+                if ext:
+                    info["extensions"].add(ext)
+                frame_channels.add(ch_name)
+        for ch_name in frame_channels:
+            channel_info[ch_name]["frames"] += 1
+
+    tiers_out = [
+        {"tier": name, "width": w, "height": h, "label": f"{h}p"}
+        for name, (w, h) in sorted(tier_sizes.items(), key=lambda kv: (kv[1][1], kv[1][0], kv[0]))
+    ]
+    ordered_channels = sorted(
+        channel_info,
+        key=lambda c: (CHANNEL_ORDER.index(c) if c in CHANNEL_ORDER else 99, c),
+    )
+    channels_out = [
+        {
+            "key": ch,
+            "label": CHANNEL_LABELS.get(ch, ch),
+            "formats": sorted(channel_info[ch]["formats"]),
+            "extensions": sorted(channel_info[ch]["extensions"]),
+            "frames": channel_info[ch]["frames"],
+        }
+        for ch in ordered_channels
+    ]
+
+    qc_out = _compute_qc(frames, qc_doc)
+    computed_from = [MANIFEST_SOURCE]
+    if qc_out["source"] == QC_SOURCE:
+        computed_from.append(QC_SOURCE)
+
+    return {
+        "computed_from": computed_from,
+        "frames": len(frames),
+        "tiers": tiers_out,
+        "channels": channels_out,
+        "scenes": {"count": len(scene_counts), "counts": dict(scene_counts.most_common(32))},
+        "segments": _compute_segments(frames),
+        "timing": _compute_timing(manifest_doc, frames),
+        "storage": {
+            "files": total_files,
+            "size_bytes": total_bytes,
+            "raw_size_bytes": raw_bytes if archive_files else total_bytes,
+            "is_compact": archive_files > 0 and job_files == 0,
+        },
+        "qc": qc_out,
+    }
+
+
+class DatasetSpecs:
+    """Digest-cached specification calculator for registered datasets on the center."""
+
+    def __init__(self, jobs, results):
+        self.jobs = jobs
+        self.results = results
+        self._guard = threading.Lock()
+        self._mem = {}
+        root = SafeRoot(jobs.data_root)
+        try:
+            root.mkdir("_results")
+        finally:
+            root.close()
+        self.db_path = os.path.join(jobs.data_root, "_results", "dataset_ops.sqlite3")
+        with self._db(True) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS dataset_specs_cache (
+                result_id TEXT PRIMARY KEY,
+                cache_version INTEGER NOT NULL,
+                manifest_sha256 TEXT NOT NULL,
+                qc_sha256 TEXT,
+                specs_json TEXT NOT NULL,
+                computed_at REAL NOT NULL
+            )""")
+
+    @contextmanager
+    def _db(self, write=False):
+        db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _read_json_source(self, rid, source_name, limit):
+        try:
+            stream, info = self.results.source(rid, source_name)
+        except (ResultError, OSError, ValueError):
+            return None, None
+        with stream:
+            if info["size"] > limit:
+                return None, None
+            raw = stream.read()
+        try:
+            return json.loads(raw.decode("utf-8")), info["sha256"]
+        except (ValueError, UnicodeError):
+            return None, None
+
+    def _source_digest(self, rid, source_name, limit):
+        """Read a source's sha256 without parsing JSON when checking cache validity."""
+        try:
+            stream, info = self.results.source(rid, source_name)
+        except (ResultError, OSError, ValueError):
+            return None
+        with stream:
+            if info["size"] > limit:
+                return None
+            return info["sha256"]
+
+    def get(self, rid):
+        rid = identifier(rid)
+        self.results.manifest(rid)  # ensures 404 for unknown result_id
+        manifest_sha = self._source_digest(rid, MANIFEST_SOURCE, MANIFEST_LIMIT)
+        if manifest_sha is None:
+            return {"schema_version": 1, "result_id": rid, "has_manifest": False, "specs": None}
+        qc_sha = self._source_digest(rid, QC_SOURCE, QC_LIMIT)
+        key = (rid, CACHE_VERSION, manifest_sha, qc_sha)
+        with self._guard:
+            cached = self._mem.get(key)
+        if cached is not None:
+            return {"schema_version": 1, "result_id": rid, "has_manifest": True, "specs": cached}
+
+        with self._db() as db:
+            row = db.execute(
+                "SELECT specs_json FROM dataset_specs_cache WHERE result_id=? AND cache_version=? AND manifest_sha256=? AND qc_sha256 IS ?",
+                (rid, CACHE_VERSION, manifest_sha, qc_sha),
+            ).fetchone()
+        if row is not None:
+            specs = json.loads(row["specs_json"])
+            with self._guard:
+                if len(self._mem) >= 512:
+                    self._mem.clear()
+                self._mem[key] = specs
+            return {"schema_version": 1, "result_id": rid, "has_manifest": True, "specs": specs}
+
+        manifest_doc, m_sha = self._read_json_source(rid, MANIFEST_SOURCE, MANIFEST_LIMIT)
+        if manifest_doc is None:
+            return {"schema_version": 1, "result_id": rid, "has_manifest": False, "specs": None}
+        qc_doc, q_sha = self._read_json_source(rid, QC_SOURCE, QC_LIMIT)
+        try:
+            specs = compute_specs(manifest_doc, qc_doc)
+        except ValueError:
+            return {"schema_version": 1, "result_id": rid, "has_manifest": False, "specs": None}
+
+        encoded = json.dumps(specs, ensure_ascii=False, separators=(",", ":"))
+        with self._db(True) as db:
+            db.execute(
+                """INSERT INTO dataset_specs_cache (result_id, cache_version, manifest_sha256, qc_sha256, specs_json, computed_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(result_id) DO UPDATE SET
+                       cache_version=excluded.cache_version,
+                       manifest_sha256=excluded.manifest_sha256,
+                       qc_sha256=excluded.qc_sha256,
+                       specs_json=excluded.specs_json,
+                       computed_at=excluded.computed_at""",
+                (rid, CACHE_VERSION, m_sha, q_sha, encoded, time.time()),
+            )
+        with self._guard:
+            if len(self._mem) >= 512:
+                self._mem.clear()
+            self._mem[(rid, CACHE_VERSION, m_sha, q_sha)] = specs
+        return {"schema_version": 1, "result_id": rid, "has_manifest": True, "specs": specs}
+
+    def all_datasets(self):
+        items, cursor = {}, None
+        while True:
+            query = {"datasets": ["1"], "limit": ["100"]}
+            if cursor:
+                query["cursor"] = [cursor]
+            page = self.results.list(query)
+            for item in page["items"]:
+                rid = item["result_id"]
+                try:
+                    res = self.get(rid)
+                    if res["has_manifest"] and res["specs"] is not None:
+                        items[rid] = res["specs"]
+                except (ResultError, OSError, ValueError):
+                    continue
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return {"schema_version": 1, "items": items}
