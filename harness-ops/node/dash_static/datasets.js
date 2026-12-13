@@ -65,9 +65,14 @@
     const response = await HGTarget.fetch(API + path, {credentials: 'same-origin', cache: 'no-store', ...init});
     if (response.ok) return response;
     const body = await response.json().catch(() => null), reason = typeof body?.error === 'string' ? body.error : body?.error?.message;
-    throw new Error(reason || `HTTP ${response.status}`);
+    const err = new Error(reason || `HTTP ${response.status}`);
+    err.status = response.status; err.steer = !!body?.need_steer;
+    throw err;
   }
   const json = async path => (await read(path)).json();
+  const postJson = async (path, data) => (await read(path, {
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-HG': '1'}, body: JSON.stringify(data || {})
+  })).json();
   async function all() {
     const items = [];
     for (let cursor = null; ;) {
@@ -208,7 +213,9 @@
     const get = {rid: item.result_id, list: sources.some(s => s.name === MANIFEST)
       ? json(`/results/${encodeURIComponent(item.result_id)}/download?list=1`).then(found => ({...found, names: new Set(found.frames.map(f => f.name))}), () => null)
       : Promise.resolve(null)};
-    cell.replaceChildren(head, getting(get, current.get(MANIFEST)));
+    const getBar = getting(get, current.get(MANIFEST));
+    getBar.append(compactPanel(item.result_id, current));
+    cell.replaceChildren(head, getBar);
     const named = shots(pictures.map(source => ({path: source.path || source.filename || source.name, url: current.get(source.name)?.url})));
     if (index) cell.append(indexed(index, current.get(index.name), pictures, current, get));
     else if (named) cell.append(pairs(named, get));
@@ -232,6 +239,195 @@
       if (found) bar.prepend(fileLink(`下载全部（${size(found.archive_bytes)}）`, downloadUrl(get.rid), found.filename, 'ds-button primary'));
     });
     return bar;
+  }
+
+  // ── Compaction (lossless PNG/EXR job + verification summary) & confirmed, audited raw deletion ──
+  function compactPanel(rid, current) {
+    const slot = el('div', null, 'ds-compact');
+    let poll = null, unlockedAction = null;
+    const stopPoll = () => { if (poll) { clearTimeout(poll); poll = null; } };
+    const fmtTime = ts => ts ? new Date(ts * 1000).toLocaleString('zh-CN', {hour12: false}) : DASH;
+
+    function showUnlock(msgEl, retryFn) {
+      unlockedAction = retryFn;
+      let form = slot.querySelector('.ds-unlock');
+      if (!form) {
+        form = el('form', null, 'ds-unlock');
+        const input = el('input'); input.type = 'password'; input.placeholder = '输入操作口令以执行'; input.autocomplete = 'off'; input.required = true;
+        const submit = el('button', '解锁并继续', 'ds-button primary'); submit.type = 'submit';
+        const cancel = el('button', '取消', 'ds-button'); cancel.type = 'button';
+        cancel.onclick = () => { form.remove(); unlockedAction = null; };
+        form.append(el('span', '需要操作口令：', 'note'), input, submit, cancel);
+        form.onsubmit = async ev => {
+          ev.preventDefault();
+          const pw = input.value; input.value = '';
+          submit.disabled = true;
+          try {
+            await postJson('/steer/unlock', {pw});
+            form.remove();
+            msgEl.textContent = '';
+            const fn = unlockedAction; unlockedAction = null;
+            if (fn) await fn();
+          } catch (err) {
+            msgEl.textContent = `解锁失败：${err.message}`;
+            submit.disabled = false;
+          }
+        };
+        slot.append(form);
+      }
+      form.querySelector('input')?.focus();
+    }
+
+    async function refresh(fromPoll = false) {
+      stopPoll();
+      let info;
+      try { info = await json(`/results/${encodeURIComponent(rid)}/compact`); }
+      catch (_) { return; }
+      if (!slot.isConnected) return;
+      if (fromPoll && !info.active_job && info.compact_result_id) {
+        // Compact job finished and registered a new result; reload table so the new version appears.
+        load();
+        return;
+      }
+      slot.replaceChildren();
+      const bar = el('div', null, 'ds-compact-bar'), msg = el('p', null, 'ds-compact-msg note');
+      msg.hidden = true;
+      const setMsg = (text, isErr = false) => { msg.textContent = text || ''; msg.hidden = !text; msg.classList.toggle('task-error', isErr); };
+
+      if (info.is_compact || info.compact_report) {
+        const rep = info.compact_report || {};
+        bar.append(el('span', rep.bit_exact === false ? '精简版（校验未通过）' : '无损精简版 · 逐位校验通过',
+          `tag ${rep.bit_exact === false ? 'bad' : 'ok'}`));
+        const parts = [];
+        if (rep.verified_files != null) parts.push(`${count(rep.verified_files)} 个文件`);
+        else if (rep.total_frames != null) parts.push(`${count(rep.total_frames)} 帧`);
+        if (rep.raw_bytes != null && rep.compact_bytes != null) {
+          const r = rep.ratio ? `，${Number(rep.ratio).toFixed(2)}×` : '';
+          parts.push(`raw ${size(rep.raw_bytes)} → ${size(rep.compact_bytes)}${r}`);
+        }
+        if (rep.converted_frames != null && rep.skipped_frames != null && rep.skipped_frames > 0) {
+          parts.push(`新转 ${count(rep.converted_frames)} / 跳过已校验 ${count(rep.skipped_frames)} 帧`);
+        }
+        if (parts.length) bar.append(el('span', parts.join(' · '), 'ds-compact-summary'));
+        if (rep.job_id) {
+          const jbtn = el('button', '查看精简作业', 'ds-button');
+          jbtn.type = 'button';
+          jbtn.onclick = () => { location.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(rep.job_id)}`); };
+          bar.append(jbtn);
+        }
+        const repSrc = current.get('compact-report');
+        if (repSrc?.url) {
+          const rbtn = el('button', '下载校验报告', 'ds-button');
+          rbtn.type = 'button';
+          rbtn.onclick = () => { location.href = HGTarget.url(API + repSrc.url); };
+          bar.append(rbtn);
+        }
+      } else if (info.has_manifest) {
+        if (info.active_job) {
+          bar.append(el('span', '精简作业进行中', 'tag warn'));
+          const jbtn = el('button', '查看精简作业', 'ds-button');
+          jbtn.type = 'button';
+          jbtn.onclick = () => { location.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(info.active_job.job_id)}`); };
+          bar.append(jbtn);
+          poll = setTimeout(() => refresh(true), 2500);
+        } else if (info.can_compact) {
+          const btn = el('button', info.resumable ? '继续精简（断点续跑）' : '生成精简版', 'ds-button');
+          btn.type = 'button';
+          const runCompact = async () => {
+            btn.disabled = true; setMsg('正在提交精简作业…');
+            try {
+              const res = await postJson(`/results/${encodeURIComponent(rid)}/compact`, {});
+              setMsg(`已启动精简作业 ${res.job.id} → ${res.target_result_id}`);
+              await refresh();
+            } catch (err) {
+              btn.disabled = false;
+              if (err.steer) { setMsg('需要操作口令才能启动精简作业。', true); showUnlock(msg, runCompact); }
+              else setMsg(`启动精简失败：${err.message}`, true);
+            }
+          };
+          btn.onclick = runCompact;
+          bar.append(btn);
+        } else if (!info.archive_configured) {
+          bar.append(el('span', '中心未配置 --dataset-archive，不能生成精简版', 'note'));
+        } else if (info.compact_result_id) {
+          bar.append(el('span', '已有精简版', 'tag ok'));
+        }
+
+        const purge = info.purge;
+        if (purge?.eligible) {
+          const delBtn = el('button', `删除原始帧（可释放 ${size(purge.deletable_bytes)}）`, 'ds-button ds-danger');
+          delBtn.type = 'button';
+          delBtn.onclick = () => {
+            let box = slot.querySelector('.ds-purge-confirm');
+            if (box) { box.remove(); return; }
+            box = el('div', null, 'ds-purge-confirm');
+            const desc = [
+              `确认删除 ${rid} 的 ${count(purge.deletable_files)} 个原始帧文件（共 ${size(purge.deletable_bytes)}）？`,
+              `已逐位核对替代精简版：${purge.compact_result_id}（${count(purge.verified_frames)} / ${count(purge.total_frames)} 帧）。`,
+            ];
+            if (purge.protected_files > 0) desc.push(`另有 ${count(purge.protected_files)} 个文件仍被其他未替代版本引用，将保留。`);
+            box.append(el('p', desc.join(' ')));
+            const actions = el('div', null, 'ds-purge-actions');
+            const confirmBtn = el('button', '确认删除原始帧', 'ds-button ds-danger'); confirmBtn.type = 'button';
+            const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
+            cancelBtn.onclick = () => box.remove();
+            const doPurge = async () => {
+              confirmBtn.disabled = true; setMsg('正在删除原始帧…');
+              try {
+                const rec = await postJson(`/results/${encodeURIComponent(rid)}/purge-raw`, {confirm_result_id: rid});
+                box.remove();
+                setMsg(`已删除 ${count(rec.deleted_files)} 个原始文件（释放 ${size(rec.deleted_bytes)}），已记入审计日志。`);
+                await refresh();
+              } catch (err) {
+                confirmBtn.disabled = false;
+                if (err.steer) { setMsg('删除原始帧需要管理员操作口令。', true); showUnlock(msg, doPurge); }
+                else setMsg(`删除原始帧失败：${err.message}`, true);
+              }
+            };
+            confirmBtn.onclick = doPurge;
+            actions.append(confirmBtn, cancelBtn);
+            box.append(actions);
+            slot.append(box);
+          };
+          bar.append(delBtn);
+        } else if (info.compact_result_id && purge?.reason && !(purge.history?.length)) {
+          bar.append(el('span', purge.reason, 'note'));
+        }
+      }
+
+      if (bar.children.length) slot.append(bar);
+      slot.append(msg);
+
+      const pastJobs = (info.jobs || []).filter(j => j.job_id !== info.active_job?.job_id && j.source_result_id === rid);
+      if (pastJobs.length && !info.is_compact) {
+        const jlist = el('div', null, 'ds-compact-jobs');
+        for (const j of pastJobs.slice(0, 3)) {
+          const line = el('p', null, 'note');
+          const b = el('button', '查看上次精简作业', 'ghost');
+          b.type = 'button';
+          b.onclick = () => { location.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(j.job_id)}`); };
+          line.append(b, ` · ${j.outcome || j.state} · ${fmtTime(j.ended || j.started)}`);
+          if (j.note) line.append(` · ${j.note}`);
+          jlist.append(line);
+        }
+        slot.append(jlist);
+      }
+
+      if (info.purge?.history?.length) {
+        const hbox = el('div', null, 'ds-purge-history');
+        hbox.append(el('p', '原始帧删除记录：', 'note'));
+        for (const h of info.purge.history) {
+          hbox.append(el('p',
+            `${fmtTime(h.at)} · ${h.actor} 删除 ${count(h.deleted_files)} 个文件（释放 ${size(h.deleted_bytes)}）`
+            + (h.protected_files ? `，保留 ${count(h.protected_files)} 个共享文件` : '')
+            + ` · 替代版本 ${h.compact_result_id}`,
+            'note mono'));
+        }
+        slot.append(hbox);
+      }
+    }
+    refresh();
+    return slot;
   }
 
   // ── Paired previews: the same frame at every tier side by side, one channel at a time, whole or as one detail region
