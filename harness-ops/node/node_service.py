@@ -50,6 +50,7 @@ import dataset_compact
 import dataset_download
 import dataset_specs
 import dataset_storage
+import meeting_requirements
 from directory_tar import DirectoryTar
 from email.utils import formatdate
 from node_result_compare import compare_query
@@ -1159,6 +1160,9 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
     if not hasattr(jobs, "dataset_specs"):
         jobs.dataset_specs = None if jobs.connection else dataset_specs.DatasetSpecs(jobs, results)
     dataset_specs_svc = jobs.dataset_specs
+    if not hasattr(jobs, "requirements"):
+        jobs.requirements = None if jobs.connection else meeting_requirements.MeetingRequirements(jobs, results)
+    requirements_svc = jobs.requirements
     if not hasattr(jobs, "research"):
         jobs.research = None if jobs.connection else NodeResearch(results, node.node_id)
     research = jobs.research
@@ -1247,7 +1251,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 # subsequent API/media requests carry the pin and are checked.
                 page = parsed.path.rstrip("/") in {
                     "/dash", "/dash/gol", "/dash/jobs", "/dash/games", "/dash/fleet",
-                    "/dash/control", "/dash/doctor", "/dash/live", "/dash/maint", "/dash/results", "/dash/research", "/dash/login",
+                    "/dash/control", "/dash/doctor", "/dash/live", "/dash/maint", "/dash/results", "/dash/datasets", "/dash/requirements", "/dash/research", "/dash/login",
                 }
                 if (page and self.command == "GET" and not headers
                         or parsed.path == "/dash/login" and not headers
@@ -1392,7 +1396,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             # Dashboard and token clients share contracts. Only explicit /fleet reads
             # activate device metadata sampling; node/jobs reads stay host-only.
             if board and parts[:2] == ["dash", "api"] and (
-                parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"], ["dataset-storage"])
+                parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"], ["dataset-storage"], ["requirements"])
                 or parts[2:4] == ["datasets", "specs"]
             ):
                 if not board.authed(self):
@@ -1589,6 +1593,13 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(200, dataset_compact_svc.status(unquote(parts[1])))
                 if parts == ["datasets", "specs"]:
                     return self._send(200, dataset_specs_svc.all_datasets())
+                if parts == ["requirements"]:
+                    return self._send(200, requirements_svc.list(
+                        group=(q.get("group") or [None])[0],
+                        status=(q.get("status") or [None])[0],
+                    ))
+                if len(parts) == 2 and parts[0] == "requirements":
+                    return self._send(200, requirements_svc.get(unquote(parts[1])))
                 if parts == ["dataset-storage", "targets"]:
                     return self._send(200, {"schema_version": 1, "targets": dataset_storage_svc.targets()})
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "specs":
@@ -1756,6 +1767,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             except (ResearchError, MediaError, RegistryError, JobEventError, HistoryError) as e:
                 return self._send(e.status, e.payload)
             except ResultError as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
+            except meeting_requirements.RequirementError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
             except sqlite3.Error:
                 return self._send(503, {"code": "node_storage_unavailable", "error": "node records could not be read; retain the original ID"})
@@ -2289,6 +2302,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(201, value)
             except ResultError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
+            except meeting_requirements.RequirementError as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
             except RequestConflict as e:
                 return self._send(409, {"code": "request_conflict", "error": str(e)})
             except AssetUploadError as e:
@@ -2366,6 +2381,65 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 self.wfile.write(b)
                 left -= len(b)
 
+        def _requirements_post(self, parts, dashboard):
+            self.close_connection = True
+            if not self._upload_write_auth(dashboard):
+                return
+            if requirements_svc is None:
+                return self._send(404, {"code": "not_found", "error": "requirements live on the center"})
+            try:
+                rerunning = len(parts) == 3 and parts[0] == "requirements" and parts[2] == "rerun"
+                if parts != ["requirements"] and not rerunning:
+                    raise meeting_requirements.RequirementError(404, "not_found", "no such requirement operation")
+                length = self._upload_length(meeting_requirements.MAX_BODY_BYTES, 0 if rerunning else 1)
+                if length and self.headers.get_content_type() != "application/json":
+                    raise ValueError("requirement writes require application/json")
+                self.connection.settimeout(30)
+                raw = self.rfile.read(length) if length else b"{}"
+                if length and len(raw) != length:
+                    raise ValueError("requirement request body was interrupted")
+                payload = json.loads(raw)
+                actor = self.agent or ("dashboard" if dashboard else "admin")
+                if rerunning:
+                    value = requirements_svc.rerun(
+                        unquote(parts[1]),
+                        payload,
+                        actor=actor,
+                        request_id=self.headers.get("X-Request-ID"),
+                    )
+                    return self._send(202, value)
+                value = requirements_svc.upsert(payload, actor=actor)
+                return self._send(200, value)
+            except meeting_requirements.RequirementError as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
+            except ResultError as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
+            except RequestConflict as e:
+                return self._send(409, {"code": "conflict", "error": str(e)})
+            except CapacityExceeded as e:
+                return self._send(e.status, e.payload)
+            except (AssetUploadError, DirectoryError) as e:
+                return self._send(e.status, getattr(e, "payload", {"code": "invalid_request", "error": str(e)}))
+            except sqlite3.Error:
+                return self._send(503, {"code": "node_storage_unavailable", "error": "requirement write could not be confirmed"})
+            except ValueError as e:
+                return self._send(400, {"code": "invalid_request", "error": str(e)})
+
+        def _requirements_delete(self, parts, dashboard):
+            self.close_connection = True
+            if not self._upload_write_auth(dashboard):
+                return
+            if requirements_svc is None:
+                return self._send(404, {"code": "not_found", "error": "requirements live on the center"})
+            if len(parts) != 2 or parts[0] != "requirements":
+                return self._send(404, {"code": "not_found", "error": "no such requirement operation"})
+            try:
+                return self._send(200, requirements_svc.delete(unquote(parts[1])))
+            except meeting_requirements.RequirementError as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
+            except sqlite3.Error:
+                return self._send(503, {"code": "node_storage_unavailable", "error": "requirement delete could not be confirmed"})
+
         def do_DELETE(self):
             if node_connection_http.handle(self, "DELETE",
                     [p for p in urlparse(self.path).path.split("/") if p], directory, board, MAX_UPLOAD, jobs.center):
@@ -2380,6 +2454,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return
             if board and parts[:3] == ["dash", "api", "center-export"]:
                 return self._center_export("DELETE", [unquote(p) for p in parts[3:]])
+            if parts[:1] == ["requirements"]:
+                return self._requirements_delete(parts, False)
+            if board and parts[:3] == ["dash", "api", "requirements"]:
+                return self._requirements_delete(parts[2:], True)
             if self._authed():
                 self._send(404, {"code": "not_found", "error": "route not found"})
 
@@ -2682,6 +2760,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._result_post(parts, False)
             if board and parts[:2] == ["dash", "api"] and parts[2:3] in (["results"], ["result-imports"]):
                 return self._result_post(parts[2:], True)
+            if parts[:1] == ["requirements"]:
+                return self._requirements_post(parts, False)
+            if board and parts[:3] == ["dash", "api", "requirements"]:
+                return self._requirements_post(parts[2:], True)
             if parts[:1] == ["uploads"]:
                 return self._upload_post(parts, False)
             if board and parts[:3] == ["dash", "api", "uploads"]:

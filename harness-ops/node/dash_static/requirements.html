@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light dark">
+<title>要求对照 · HGamey</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/dash/static/app.css"><link rel="stylesheet" href="/dash/static/jobs.css"><link rel="stylesheet" href="/dash/static/requirements.css">
+<link rel="stylesheet" href="/dash/static/shell.css">
+</head>
+<body class="jobs-view req-view">
+<a class="skip-link" href="#req-heading">跳到要求对照</a>
+<header class="top"><div class="top-right"><button id="req-edit-toggle" class="ghost" type="button" aria-pressed="false">编辑</button><button id="req-add" class="ghost" type="button" hidden>新增</button><button id="refresh" class="ghost" type="button">刷新</button></div></header><script src="/dash/static/shell.js"></script>
+<main class="jobs-page req-page">
+  <div class="page-heading">
+    <div><h1 id="req-heading" tabindex="-1">要求对照</h1></div>
+    <div id="req-summary" class="req-summary" role="group" aria-label="状态筛选"></div>
+  </div>
+  <div id="req-unlock-slot"></div>
+  <p id="message" class="note" role="status" hidden></p>
+  <div id="req-board" class="req-scroll" hidden></div>
+</main>
+<dialog id="req-dialog" class="req-dialog" aria-labelledby="req-dialog-title">
+  <form id="req-form" method="dialog">
+    <h2 id="req-dialog-title">编辑条目</h2>
+    <div class="req-fields">
+      <label>ID<input name="id" required pattern="[a-z0-9][a-z0-9_.\-]{0,63}" autocomplete="off"></label>
+      <label>分组<input name="group" required maxlength="80"></label>
+      <label>组序<input name="group_order" type="number" value="0"></label>
+      <label>项序<input name="item_order" type="number" value="0"></label>
+      <label class="req-wide">项<input name="title" required maxlength="160"></label>
+      <label>状态<select name="status">
+        <option value="met">已满足</option>
+        <option value="in_progress">待完成</option>
+        <option value="research">待研究</option>
+        <option value="unsupported">不支持</option>
+        <option value="blocked">受阻</option>
+      </select></label>
+      <label class="req-wide">事实标签<input name="fact" maxlength="160"></label>
+      <label class="req-wide">证据 JSON<textarea name="evidence" rows="4" spellcheck="false">[]</textarea></label>
+      <label class="req-wide">重跑 JSON<textarea name="rerun" rows="4" spellcheck="false"></textarea></label>
+    </div>
+    <p id="req-form-msg" class="note" role="status" hidden></p>
+    <div class="req-dialog-actions">
+      <button type="submit" id="req-save">保存</button>
+      <button type="button" id="req-cancel" class="ghost">取消</button>
+    </div>
+  </form>
+</dialog>
+<script src="/dash/static/target.js"></script><script src="/dash/static/requirements.js"></script>
+</body>
+</html>
