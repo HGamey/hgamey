@@ -460,6 +460,17 @@ class JobDispatch:
                 env["HG_HISTORY_ROOTS"] = json.dumps(
                     [s["jobs_root"] for s in self.jobs.history_sources if s.get("jobs_root")]
                 )
+        if spec["bin"] == "dataset_storage":
+            env["HG_DATA_ROOT"] = self.jobs.data_root
+            env["HG_JOBS_DIR"] = self.jobs.dir
+            if self.jobs.dataset_archive is not None:
+                env["HG_DATASET_ARCHIVE"] = self.jobs.dataset_archive.path
+            if getattr(self.jobs, "dataset_storage_config", None):
+                env["HG_DATASET_STORAGE_CONFIG"] = self.jobs.dataset_storage_config
+            if self.jobs.history_sources:
+                env["HG_HISTORY_ROOTS"] = json.dumps(
+                    [s["jobs_root"] for s in self.jobs.history_sources if s.get("jobs_root")]
+                )
         env.pop("PF_RECOVERY_OUT", None)
         if execution_binding and not execution_binding.get("legacy_serial"):
             env.pop("DEVLOCK_INSTANCE_ID", None)

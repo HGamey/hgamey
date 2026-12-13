@@ -214,7 +214,7 @@
       ? json(`/results/${encodeURIComponent(item.result_id)}/download?list=1`).then(found => ({...found, names: new Set(found.frames.map(f => f.name))}), () => null)
       : Promise.resolve(null)};
     const getBar = getting(get, current.get(MANIFEST));
-    getBar.append(compactPanel(item.result_id, current));
+    getBar.append(compactPanel(item.result_id, current), storagePanel(item.result_id));
     cell.replaceChildren(head, getBar);
     const named = shots(pictures.map(source => ({path: source.path || source.filename || source.name, url: current.get(source.name)?.url})));
     if (index) cell.append(indexed(index, current.get(index.name), pictures, current, get));
@@ -425,6 +425,169 @@
         }
         slot.append(hbox);
       }
+    }
+    refresh();
+    return slot;
+  }
+
+  // ── Extra storage locations (LAN replica, cold storage): per-version presence, file/byte verification, sync & move jobs ──
+  function storagePanel(rid) {
+    const slot = el('div', null, 'ds-storage');
+    let poll = null, unlockedAction = null;
+    const stopPoll = () => { if (poll) { clearTimeout(poll); poll = null; } };
+    const fmtTime = ts => ts ? new Date(ts * 1000).toLocaleString('zh-CN', {hour12: false}) : DASH;
+    const CENTER_KIND = {archive: '中心存档', job_output: '中心原始作业', mixed: '中心存档与作业'};
+
+    function showUnlock(msgEl, retryFn) {
+      unlockedAction = retryFn;
+      let form = slot.querySelector('.ds-unlock');
+      if (!form) {
+        form = el('form', null, 'ds-unlock');
+        const input = el('input'); input.type = 'password'; input.placeholder = '输入操作口令以执行'; input.autocomplete = 'off'; input.required = true;
+        const submit = el('button', '解锁并继续', 'ds-button primary'); submit.type = 'submit';
+        const cancel = el('button', '取消', 'ds-button'); cancel.type = 'button';
+        cancel.onclick = () => { form.remove(); unlockedAction = null; };
+        form.append(el('span', '需要操作口令：', 'note'), input, submit, cancel);
+        form.onsubmit = async ev => {
+          ev.preventDefault();
+          const pw = input.value; input.value = '';
+          submit.disabled = true;
+          try {
+            await postJson('/steer/unlock', {pw});
+            form.remove();
+            msgEl.textContent = '';
+            const fn = unlockedAction; unlockedAction = null;
+            if (fn) await fn();
+          } catch (err) {
+            msgEl.textContent = `解锁失败：${err.message}`;
+            submit.disabled = false;
+          }
+        };
+        slot.append(form);
+      }
+      form.querySelector('input')?.focus();
+    }
+
+    async function refresh() {
+      stopPoll();
+      let info;
+      try { info = await json(`/results/${encodeURIComponent(rid)}/storage`); }
+      catch (_) { return; }
+      if (!slot.isConnected) return;
+      slot.replaceChildren();
+      if (!info.has_manifest) return;
+      const targets = info.targets || [];
+      if (!targets.length && info.center?.status === 'present') return;
+
+      const list = el('div', null, 'ds-storage-list'), msg = el('p', null, 'ds-compact-msg note');
+      msg.hidden = true;
+      const setMsg = (text, isErr = false) => { msg.textContent = text || ''; msg.hidden = !text; msg.classList.toggle('task-error', isErr); };
+
+      if (info.center) {
+        const c = info.center, row = el('div', null, 'ds-storage-row');
+        const label = CENTER_KIND[c.kind] || '中心存储';
+        const tone = c.status === 'present' ? 'ok' : c.status === 'partial' ? 'warn' : 'off';
+        const stateText = c.status === 'present' ? '已核对' : c.status === 'partial' ? '部分在盘' : '已挪走 / 不在盘';
+        row.append(
+          el('span', `${label} · ${stateText}`, `tag ${tone}`),
+          el('span', `${count(c.present_files)}/${count(c.expected_files)} 个数据文件，${size(c.present_bytes)}`, 'ds-compact-summary'),
+        );
+        list.append(row);
+      }
+
+      let anyRunning = false;
+      for (const t of targets) {
+        const row = el('div', null, 'ds-storage-row');
+        let tone = 'off', stateWord = '未同步';
+        if (t.status === 'running') { anyRunning = true; tone = 'warn'; stateWord = t.mode === 'move' ? '挪动中' : '同步中'; }
+        else if ((t.status === 'synced' || t.status === 'moved') && t.verified) {
+          tone = 'ok'; stateWord = t.status === 'moved' ? '已挪动并核对' : '已同步并核对';
+        } else if (t.status === 'failed') { tone = 'bad'; stateWord = '上次失败'; }
+        row.append(el('span', `${t.name} · ${stateWord}`, `tag ${tone}`));
+
+        const summaryParts = [];
+        if (t.actual_files != null && t.expected_files != null) {
+          summaryParts.push(`文件 ${count(t.actual_files)}/${count(t.expected_files)}`);
+        }
+        if (t.actual_bytes != null && t.expected_bytes != null) {
+          summaryParts.push(`数据 ${size(t.actual_bytes)}/${size(t.expected_bytes)}`);
+        }
+        if (t.verified && t.verified_at) summaryParts.push(`核对于 ${fmtTime(t.verified_at)}`);
+        if (t.removed_source_files > 0) summaryParts.push(`已清中心 ${count(t.removed_source_files)} 个文件`);
+        if (t.protected_files > 0) summaryParts.push(`保留共享 ${count(t.protected_files)} 个`);
+        if (t.error) summaryParts.push(t.error);
+        if (!t.available && t.unavailable_reason) summaryParts.push(t.unavailable_reason);
+        if (summaryParts.length) row.append(el('span', summaryParts.join(' · '), 'ds-compact-summary'));
+
+        if (t.job_id) {
+          const jbtn = el('button', t.status === 'running' ? '查看进行中作业' : '查看存储作业', 'ds-button');
+          jbtn.type = 'button';
+          jbtn.onclick = () => { location.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(t.job_id)}`); };
+          row.append(jbtn);
+        }
+
+        const canAct = t.available && t.status !== 'running' && info.center?.status === 'present';
+        if (canAct && t.modes?.includes('sync')) {
+          const syncBtn = el('button', t.verified ? `重新同步到${t.name}` : `同步到${t.name}`, 'ds-button');
+          syncBtn.type = 'button';
+          const doSync = async () => {
+            syncBtn.disabled = true; setMsg(`正在提交同步到${t.name}的作业…`);
+            try {
+              await postJson(`/results/${encodeURIComponent(rid)}/storage/sync`, {target_id: t.id});
+              setMsg(`已启动同步到${t.name}的作业。`);
+              await refresh();
+            } catch (err) {
+              syncBtn.disabled = false;
+              if (err.steer) { setMsg('需要操作口令才能启动同步作业。', true); showUnlock(msg, doSync); }
+              else setMsg(`同步失败：${err.message}`, true);
+            }
+          };
+          syncBtn.onclick = doSync;
+          row.append(syncBtn);
+        }
+
+        if (canAct && t.modes?.includes('move')) {
+          const moveBtn = el('button', `挪动到${t.name}`, 'ds-button ds-danger');
+          moveBtn.type = 'button';
+          moveBtn.onclick = () => {
+            let box = slot.querySelector(`.ds-move-confirm[data-target="${CSS.escape(t.id)}"]`);
+            if (box) { box.remove(); return; }
+            for (const old of slot.querySelectorAll('.ds-move-confirm')) old.remove();
+            box = el('div', null, 'ds-purge-confirm ds-move-confirm');
+            box.dataset.target = t.id;
+            box.append(el('p',
+              `确认将 ${rid} 的 ${count(info.center.present_files)} 个数据文件（${size(info.center.present_bytes)}）挪动到${t.name}？`
+              + '系统会先完整复制并核对文件数和字节数，校验通过后才清理中心源文件；被其他未替代数据集引用的共享文件会自动保留。'));
+            const actions = el('div', null, 'ds-purge-actions');
+            const okBtn = el('button', `确认挪动到${t.name}`, 'ds-button ds-danger'); okBtn.type = 'button';
+            const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
+            cancelBtn.onclick = () => box.remove();
+            const doMove = async () => {
+              okBtn.disabled = true; setMsg(`正在提交挪动到${t.name}的作业…`);
+              try {
+                await postJson(`/results/${encodeURIComponent(rid)}/storage/move`, {target_id: t.id, confirm_result_id: rid});
+                box.remove();
+                setMsg(`已启动挪动到${t.name}的作业。`);
+                await refresh();
+              } catch (err) {
+                okBtn.disabled = false;
+                if (err.steer) { setMsg('挪动数据需要管理员操作口令。', true); showUnlock(msg, doMove); }
+                else setMsg(`挪动失败：${err.message}`, true);
+              }
+            };
+            okBtn.onclick = doMove;
+            actions.append(okBtn, cancelBtn);
+            box.append(actions);
+            slot.append(box);
+          };
+          row.append(moveBtn);
+        }
+        list.append(row);
+      }
+
+      if (list.children.length) slot.append(list);
+      slot.append(msg);
+      if (anyRunning) poll = setTimeout(refresh, 2500);
     }
     refresh();
     return slot;

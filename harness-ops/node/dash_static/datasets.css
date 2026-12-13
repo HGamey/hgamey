@@ -83,6 +83,10 @@
 .ds-button:disabled { opacity: .55; cursor: default; }
 .ds-compact { flex-basis: 100%; margin-top: 2px; }
 .ds-compact:empty { display: none; }
+.ds-storage { flex-basis: 100%; margin-top: 2px; }
+.ds-storage:empty { display: none; }
+.ds-storage-list { display: flex; flex-direction: column; gap: 6px; }
+.ds-storage-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .ds-compact-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .ds-compact-summary { font-size: var(--fs-xs); color: var(--ink2); }
 .ds-compact-link { font-size: var(--fs-xs); color: var(--blue-ink); text-underline-offset: 3px; }
