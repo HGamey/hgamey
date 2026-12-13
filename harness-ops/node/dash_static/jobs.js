@@ -904,7 +904,7 @@
     $('lease-state').textContent = state[0];
     $('lease-state').className = `task-state ${state[1]}`;
     if (error || storageBlocked || !lease || lease.error) {
-      message('lease-message', error || (storageBlocked ? `存储不可用：${lease.storage.error}` : !lease ? '此节点尚未返回实际 lease 记录，不能据此判断设备空闲。' : `读取异常：${lease.error}`), !!error || !!lease?.error || storageBlocked);
+      message('lease-message', error || (storageBlocked ? `存储不可用：${lease.storage.error}` : !lease ? '此节点尚未返回手机占用记录，不能据此判断设备空闲。' : `读取异常：${lease.error}`), !!error || !!lease?.error || storageBlocked);
     } else {
       // Whether phones are held reads first; how the barrier was judged is a technical detail.
       message('lease-message', leaseHeld(lease));
@@ -959,7 +959,7 @@
     message('queue-message', '正在读取队列…');
     renderLease(null);
     renderHostCapacity(null, '正在读取宿主调度容量…');
-    message('lease-message', '正在读取实际设备 lease…');
+    message('lease-message', '正在读取手机占用…');
     try {
       const queue = await json(`${API}/queue`);
       if (revision !== queueRevision) return;
