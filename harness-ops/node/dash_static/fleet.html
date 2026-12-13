@@ -35,6 +35,21 @@
     <ul id="all-phones-list" class="phone-list" aria-label="全部手机"></ul>
     <p id="all-phones-message" class="note" role="status">正在读取…</p>
   </section>
+  <section id="phone-tethering" class="directory-panel phone-tethering" aria-labelledby="tethering-heading" hidden>
+    <div class="section-heading">
+      <div class="tether-head">
+        <h2 id="tethering-heading">经中心上网</h2>
+        <span id="tethering-relay" class="tether-relay"></span>
+      </div>
+      <div class="directory-actions">
+        <button id="tethering-relay-start" class="ghost" type="button" hidden>启动 relay</button>
+        <button id="tethering-refresh" class="ghost" type="button">刷新状态</button>
+      </div>
+    </div>
+    <div id="tethering-unlock"></div>
+    <p id="tethering-message" class="note" role="status" hidden></p>
+    <ul id="tethering-list" class="tether-list" aria-label="手机经中心上网状态"></ul>
+  </section>
   <section class="directory-panel" aria-labelledby="directory-heading">
     <div class="section-heading"><h2 id="directory-heading">节点目录</h2><div class="directory-actions"><button id="join-open" class="ghost" type="button" hidden disabled>接入中心</button><button id="invite-open" class="ghost" type="button" disabled>生成电脑加入码</button></div></div>
     <p id="directory-message" class="note" role="status">正在读取目录…</p>
@@ -165,5 +180,6 @@
 <script src="/dash/static/fleet.js"></script>
 <script src="/dash/static/phone-state.js"></script>
 <script src="/dash/static/fleet-phones.js"></script>
+<script src="/dash/static/fleet-tethering.js"></script>
 </body>
 </html>
