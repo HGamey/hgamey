@@ -44,6 +44,12 @@ PROGRAMS = (("phonefarm", "phonefarm/src", "phonefarm"), ("game_opt_loop", "game
 GRAY_LAYER = ("libVkLayer_refknobs.so", "VkLayer_refknobs.json")
 BUSY = ("claimed", "preparing", "blocked")
 KEEP = 5
+KILLMODE_DROPIN_NAME = "10-hgamey-killmode.conf"
+KILLMODE_DROPIN_CONTENT = (
+    "# Managed by hgamey deploy.py: keep detached job_runtime workers alive across service restarts.\n"
+    "[Service]\n"
+    "KillMode=process\n"
+)
 
 
 class DeployError(RuntimeError):
@@ -370,6 +376,87 @@ def idle_window(config, automatic):
         yield not paused and not any(job['state'] in ('claimed', 'preparing') for job in busy(config))
 
 
+def _systemd_stop_targets(stop_commands):
+    """Extract `(systemctl_prefix, is_user, units)` from `systemctl [...] stop <unit>...` entries."""
+    targets = []
+    for argv in stop_commands or []:
+        if not isinstance(argv, (list, tuple)) or not argv:
+            continue
+        cmd = [str(a) for a in argv]
+        ctl_idx = next((i for i, tok in enumerate(cmd) if os.path.basename(tok) == "systemctl"), None)
+        if ctl_idx is None:
+            continue
+        try:
+            stop_idx = cmd.index("stop", ctl_idx + 1)
+        except ValueError:
+            continue
+        prefix = cmd[:stop_idx]
+        is_user = "--user" in prefix[ctl_idx + 1:]
+        units = [arg if "." in arg else arg + ".service" for arg in cmd[stop_idx + 1:] if not arg.startswith("-")]
+        if units:
+            targets.append((prefix, is_user, units))
+    return targets
+
+
+def ensure_systemd_killmode(config, *, home=None, runner=None):
+    """Ensure every systemd unit in `config['stop']` has `KillMode=process` before stopping it.
+
+    If a unit's effective KillMode is not `process`, install `<unit>.d/10-hgamey-killmode.conf` setting
+    `KillMode=process` and run `daemon-reload` so detached `job_runtime.py` workers survive the restart.
+    Units that already report `KillMode=process` are left untouched.
+    """
+    targets = _systemd_stop_targets(config.get("stop"))
+    if not targets:
+        return []
+    exec_run = runner or subprocess.run
+    user_base = (
+        Path(home) / ".config/systemd/user"
+        if home is not None
+        else Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "systemd/user"
+    )
+    updated = []
+    reload_prefixes = []
+    for prefix, is_user, units in targets:
+        scope_changed = False
+        for unit in units:
+            probe = exec_run([*prefix, "show", "-p", "LoadState", "-p", "KillMode", unit],
+                             capture_output=True, text=True, check=False)
+            if probe.returncode != 0:
+                say(f"warning: could not inspect KillMode of {unit}: {(probe.stderr or probe.stdout).strip()}")
+                continue
+            props = {}
+            for line in probe.stdout.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    props[k.strip()] = v.strip()
+            if props.get("LoadState") != "loaded":
+                continue
+            current = props.get("KillMode", "")
+            if current == "process":
+                continue
+            dropin_dir = (user_base if is_user else Path("/etc/systemd/system")) / f"{unit}.d"
+            dropin = dropin_dir / KILLMODE_DROPIN_NAME
+            dropin_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=dropin_dir, delete=False, encoding="utf-8") as tmp:
+                tmp.write(KILLMODE_DROPIN_CONTENT)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                tmp_path = tmp.name
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, dropin)
+            say(f"installed {dropin} (was KillMode={current or 'unknown'} -> process)")
+            updated.append({"unit": unit, "previous": current, "dropin": str(dropin)})
+            scope_changed = True
+        if scope_changed and prefix not in reload_prefixes:
+            reload_prefixes.append(prefix)
+    for prefix in reload_prefixes:
+        if runner is not None:
+            runner([*prefix, "daemon-reload"], check=True)
+        else:
+            run([*prefix, "daemon-reload"])
+    return updated
+
+
 def publish(name, config, sha, ref, started, before, source, built, work, automatic):
     root = path(config['root'])
     backup = work / "backups" / time.strftime("%Y%m%dT%H%M%S")
@@ -378,6 +465,7 @@ def publish(name, config, sha, ref, started, before, source, built, work, automa
     cursor = root / "harness-ops"
     release_before = os.readlink(cursor).split("/")[1] if cursor.is_symlink() else None
     started_new = False
+    ensure_systemd_killmode(config)
     for argv in config["stop"]:
         run(argv)
     try:
