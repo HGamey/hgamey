@@ -1,0 +1,514 @@
+"""Tests for registered Vulkan gray-layer versions: registry API, auth, audit,
+job default/explicit selection, @layer substitution, idempotent replay,
+pf-node CLI, multi-node center->worker distribution, and /dash/games + /dash/jobs UI."""
+import base64
+import hashlib
+import http.client
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import test_core_flow_web_cli as core  # puts harness-ops/node on sys.path
+import test_execution_node_role as role
+import dash
+import gray_layers
+from http_server_fixture import start_http_server
+from node_service import Jobs, make_handler
+
+
+def make_elf(tag: bytes, size: int = 4096) -> bytes:
+    header = b"\x7fELF\x02\x01\x01\x00" + tag
+    if len(header) >= size:
+        return header[:size]
+    pad = (tag + b"\x00") * ((size - len(header)) // (len(tag) + 1) + 1)
+    return header + pad[: size - len(header)]
+
+
+FAKE_PF = r"""
+import hashlib, json, os, pathlib, sys
+args = sys.argv[1:]
+if args[:1] == ["lease"]:
+    print(json.dumps({"schema_version": 1, "status": "clear", "entries": []}))
+    sys.exit(0)
+so = os.environ.get("PF_GRAY_LAYER_SO")
+so_sha = hashlib.sha256(pathlib.Path(so).read_bytes()).hexdigest() if so and os.path.isfile(so) else None
+out_dir = pathlib.Path(os.environ["PF_JOB_OUT"])
+(out_dir / "observed.json").write_text(json.dumps({
+    "argv": args,
+    "pf_gray_layer_so": so,
+    "pf_gray_layer_id": os.environ.get("PF_GRAY_LAYER_ID"),
+    "pf_gray_layer_commit": os.environ.get("PF_GRAY_LAYER_COMMIT"),
+    "pf_gray_layer_sha256": os.environ.get("PF_GRAY_LAYER_SHA256"),
+    "so_sha256": so_sha,
+}), encoding="utf-8")
+print("ok")
+"""
+
+
+class GrayLayerLocalTests(unittest.TestCase):
+    cli = core.CoreFlowTests.cli
+    _browser_page = core.CoreFlowTests._browser_page
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+        root = str(self.tmp / "node")
+        os.makedirs(root, exist_ok=True)
+        pf = self.tmp / "fake-pf"
+        pf.write_text("#!" + sys.executable + "\n" + FAKE_PF, encoding="utf-8")
+        pf.chmod(0o755)
+        self.jobs = Jobs(root, {"phonefarm": (str(pf), root)}, data_dir=root)
+        self.addCleanup(self.jobs.dispatch.close)
+        self.addCleanup(self.jobs._read_root.close)
+        self.jobs.leases.snapshot = lambda **kw: {"status": "clear", "entries": [], "error": None}
+        board = dash.Dash.__new__(dash.Dash)
+        board._pass = lambda: core.VIEW
+        board._steer_pass = lambda: core.STEER
+        board.job_service = self.jobs
+        board.last_view, board.wake, board.monitor = 0, threading.Event(), core.NoDevices()
+        board.showcase_dir = str(self.tmp / "showcase")
+        self.board = board
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(core.NoDevices(), self.jobs, core.ADMIN, board))
+        thread = start_http_server(server)
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+        self.addCleanup(stop)
+        self.address = server.server_address
+        self.url = f"http://{self.address[0]}:{self.address[1]}"
+        self.node_id = self.jobs.node_id
+        self.admin_headers = {
+            "Authorization": f"Bearer {core.ADMIN}",
+            "X-Expected-Node-ID": self.node_id,
+        }
+        self.view_cookie = f"{dash.COOKIE}={board._cookie_val(core.VIEW)}"
+        self.steer_cookie = f"{dash.STEER_COOKIE}={board._cookie_val(core.STEER, b'hgamey-steer-v1')}"
+
+    def request_raw(self, method, path, body=b"", headers=None):
+        conn = http.client.HTTPConnection(*self.address, timeout=60)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, dict(resp.getheaders()), raw
+        finally:
+            conn.close()
+
+    def request_json(self, method, path, body=None, headers=None):
+        hdrs = dict(headers or {})
+        raw_body = b""
+        if body is not None:
+            raw_body = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        status, _, raw = self.request_raw(method, path, raw_body, hdrs)
+        return status, json.loads(raw) if raw else None
+
+    def register_binary(self, data: bytes, meta: dict, headers=None):
+        meta_b64 = base64.b64encode(json.dumps(meta, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        hdrs = {
+            **(self.admin_headers if headers is None else headers),
+            "Content-Type": "application/octet-stream",
+            "X-Gray-Layer-Meta-B64": meta_b64,
+        }
+        status, _, raw = self.request_raw("POST", "/gray-layers", data, hdrs)
+        return status, json.loads(raw)
+
+    def submit_and_wait(self, spec, request_id=None, headers=None):
+        hdrs = {
+            **(self.admin_headers if headers is None else headers),
+            "X-Job": json.dumps(spec),
+        }
+        if request_id:
+            hdrs["X-Request-ID"] = request_id
+        status, _, raw = self.request_raw("POST", "/jobs", b"", hdrs)
+        data = json.loads(raw)
+        if status != 200:
+            return status, data, None
+        jid = data["id"]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            st_code, st = self.request_json("GET", f"/jobs/{jid}", headers=self.admin_headers)
+            self.assertEqual(st_code, 200)
+            if st.get("state") == "finished" and (st.get("queue") or {}).get("state") == "done":
+                obs_path = Path(self.jobs.dir) / jid / "out" / "observed.json"
+                obs = json.loads(obs_path.read_text(encoding="utf-8")) if obs_path.is_file() else None
+                return status, st, obs
+            time.sleep(0.05)
+        self.fail(f"job {jid} did not finish in time")
+
+    def test_registry_crud_auth_audit_and_download(self):
+        so_a = make_elf(b"layer-1111aaaa", 8192)
+        sha_a = hashlib.sha256(so_a).hexdigest()
+
+        # Non-ELF rejected
+        code, err = self.register_binary(b"not-an-elf-binary", {"source_commit": "1111aaaa"})
+        self.assertEqual(code, 400)
+        self.assertEqual(err["code"], "invalid_binary")
+
+        # Register via binary upload with Chinese note & evidence jobs
+        code, res = self.register_binary(so_a, {
+            "source_commit": "1111aaaa",
+            "note": "默认生产层，回归通过",
+            "evidence_jobs": ["111111111111", "222222222222"],
+            "set_default": True,
+        })
+        self.assertEqual(code, 201, res)
+        self.assertTrue(res["created"])
+        layer = res["layer"]
+        self.assertEqual(layer["layer_id"], "1111aaaa")
+        self.assertEqual(layer["source_commit"], "1111aaaa")
+        self.assertEqual(layer["sha256"], sha_a)
+        self.assertEqual(layer["size_bytes"], len(so_a))
+        self.assertEqual(layer["evidence_jobs"], ["111111111111", "222222222222"])
+        self.assertTrue(layer["is_default"])
+        self.assertTrue(layer["blob_present"])
+
+        # Identical re-registration is idempotent (200)
+        code, res2 = self.register_binary(so_a, {
+            "source_commit": "1111aaaa",
+            "note": "默认生产层，回归通过",
+            "evidence_jobs": ["111111111111", "222222222222"],
+        })
+        self.assertEqual(code, 200)
+        self.assertFalse(res2["created"])
+
+        # Conflicting content for same layer_id -> 409
+        code, err = self.register_binary(make_elf(b"other-bytes", 8192), {"source_commit": "1111aaaa"})
+        self.assertEqual(code, 409)
+        self.assertEqual(err["code"], "layer_conflict")
+
+        # Register second version via JSON base64 (not default)
+        so_b = make_elf(b"layer-2222bbbb", 6000)
+        sha_b = hashlib.sha256(so_b).hexdigest()
+        code, res_b = self.request_json("POST", "/gray-layers", {
+            "source_commit": "2222bbbb",
+            "note": "候选版本，待回归",
+            "evidence_jobs": ["333333333333"],
+            "so_base64": base64.b64encode(so_b).decode("ascii"),
+        }, headers=self.admin_headers)
+        self.assertEqual(code, 201, res_b)
+        self.assertFalse(res_b["layer"]["is_default"])
+        self.assertEqual(res_b["layer"]["sha256"], sha_b)
+
+        # Download binary and verify exact bytes
+        code, _, dl_bytes = self.request_raw("GET", "/gray-layers/2222bbbb/download", headers=self.admin_headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(dl_bytes, so_b)
+
+        # Agent token cannot register or switch default (403 admin_required), but can read
+        self.jobs.agents.create({"name": "tester-agent", "note": "test"})
+        agent_tok = self.jobs.agents.issue_token("tester-agent")["token"]
+        agent_headers = {
+            "Authorization": f"Bearer {agent_tok}",
+            "X-Expected-Node-ID": self.node_id,
+        }
+        code, listed = self.request_json("GET", "/gray-layers", headers=agent_headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(listed["default_layer_id"], "1111aaaa")
+        self.assertEqual(len(listed["items"]), 2)
+
+        code, err = self.register_binary(make_elf(b"agent-try", 4096), {"source_commit": "deadbeef"}, headers=agent_headers)
+        self.assertEqual(code, 403)
+        self.assertEqual(err["code"], "admin_required")
+
+        code, err = self.request_json("POST", "/gray-layers/default", {"layer_id": "2222bbbb"}, headers=agent_headers)
+        self.assertEqual(code, 403)
+        self.assertEqual(err["code"], "admin_required")
+
+        # Admin switches default to 2222bbbb, then clears default back to fallback
+        code, sw = self.request_json("POST", "/gray-layers/default", {"layer_id": "2222bbbb", "note": "回归通过"}, headers=self.admin_headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(sw["previous_layer_id"], "1111aaaa")
+        self.assertEqual(sw["default_layer_id"], "2222bbbb")
+
+        code, clr = self.request_json("POST", "/gray-layers/default", {"layer_id": None, "note": "临时回退"}, headers=self.admin_headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(clr["action"], "clear_default")
+        self.assertIsNone(clr["default_layer_id"])
+
+        code, final_list = self.request_json("GET", "/gray-layers", headers=self.admin_headers)
+        self.assertEqual(code, 200)
+        self.assertIsNone(final_list["default_layer_id"])
+        actions = [a["action"] for a in final_list["audit"]]
+        self.assertEqual(actions[:4], ["clear_default", "set_default", "register", "set_default"])
+
+    def test_job_fallback_default_explicit_placeholder_and_idempotency(self):
+        # 1. No default configured -> gray-layer job falls back (no PF_GRAY_LAYER_SO, no gray_layer field)
+        code, st0, obs0 = self.submit_and_wait({"bin": "phonefarm", "argv": ["gray-layer", "probe", "com.example.game"]})
+        self.assertEqual(code, 200, st0)
+        self.assertNotIn("gray_layer", st0)
+        self.assertIsNone(obs0["pf_gray_layer_so"])
+
+        # Register two versions; set v1 as default
+        so1 = make_elf(b"prod-v1-1111aaaa", 10240)
+        sha1 = hashlib.sha256(so1).hexdigest()
+        so2 = make_elf(b"next-v2-2222bbbb", 12288)
+        sha2 = hashlib.sha256(so2).hexdigest()
+        self.assertEqual(self.register_binary(so1, {"source_commit": "1111aaaa", "set_default": True})[0], 201)
+        self.assertEqual(self.register_binary(so2, {"source_commit": "2222bbbb"})[0], 201)
+
+        # 2. Default version auto-selected for gray-layer probe
+        code, st1, obs1 = self.submit_and_wait(
+            {"bin": "phonefarm", "argv": ["gray-layer", "probe", "com.example.game"]},
+            request_id="req-default-idem-1",
+        )
+        self.assertEqual(code, 200, st1)
+        self.assertEqual(st1["gray_layer"]["layer_id"], "1111aaaa")
+        self.assertEqual(st1["gray_layer"]["source_commit"], "1111aaaa")
+        self.assertEqual(st1["gray_layer"]["sha256"], sha1)
+        self.assertEqual(st1["gray_layer"]["selection"], "default")
+        self.assertEqual(obs1["so_sha256"], sha1)
+        self.assertEqual(obs1["pf_gray_layer_id"], "1111aaaa")
+        self.assertIn("/in/.gray-layer/libVkLayer_refknobs.so", obs1["pf_gray_layer_so"])
+
+        # 3. Read-only gray-layer status does NOT attach gray_layer
+        code, st_status, obs_status = self.submit_and_wait({"bin": "phonefarm", "argv": ["gray-layer", "status"]})
+        self.assertEqual(code, 200, st_status)
+        self.assertNotIn("gray_layer", st_status)
+        self.assertIsNone(obs_status["pf_gray_layer_so"])
+
+        # 4. Explicit --so path is respected without forcing default gray_layer
+        code, st_custom, obs_custom = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "--so", "/custom/local.so", "com.example.game"],
+        })
+        self.assertEqual(code, 200, st_custom)
+        self.assertNotIn("gray_layer", st_custom)
+        self.assertIsNone(obs_custom["pf_gray_layer_so"])
+
+        # 5. Explicit spec["gray_layer"] overrides default + @layer placeholder resolves to materialized path
+        code, st2, obs2 = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "--so", "@layer", "com.example.game"],
+            "gray_layer": "2222bbbb",
+        })
+        self.assertEqual(code, 200, st2)
+        self.assertEqual(st2["gray_layer"]["layer_id"], "2222bbbb")
+        self.assertEqual(st2["gray_layer"]["sha256"], sha2)
+        self.assertEqual(st2["gray_layer"]["selection"], "explicit")
+        self.assertEqual(obs2["so_sha256"], sha2)
+        self.assertEqual(obs2["argv"][obs2["argv"].index("--so") + 1], obs2["pf_gray_layer_so"])
+
+        # 6. Conflicting explicit gray_layer + custom --so rejected with 400
+        code, err_conflict, _ = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "--so", "/other/layer.so", "com.example.game"],
+            "gray_layer": "2222bbbb",
+        })
+        self.assertEqual(code, 400, err_conflict)
+
+        # 7. Switch default to 2222bbbb, then replay req-default-idem-1 -> idempotent return of original job!
+        self.assertEqual(self.request_json("POST", "/gray-layers/default", {"layer_id": "2222bbbb"}, headers=self.admin_headers)[0], 200)
+        code, st1_replay, _ = self.submit_and_wait(
+            {"bin": "phonefarm", "argv": ["gray-layer", "probe", "com.example.game"]},
+            request_id="req-default-idem-1",
+        )
+        self.assertEqual(code, 200, st1_replay)
+        self.assertEqual(st1_replay["id"], st1["id"])
+        self.assertEqual(st1_replay["gray_layer"]["layer_id"], "1111aaaa")
+
+    def test_pf_node_cli_gray_layers_and_job_flag(self):
+        so_path = self.tmp / "libVkLayer_refknobs.so"
+        so_data = make_elf(b"cli-layer-1111aaaa", 8192)
+        so_path.write_bytes(so_data)
+        token_file = self.tmp / "admin.token"
+        token_file.write_text(core.ADMIN, encoding="utf-8")
+        token_file.chmod(0o600)
+        pf_node = str(core.NODE / "pf-node")
+        base_cmd = [sys.executable, pf_node, "--url", self.url, "--node-id", self.node_id, "--token-file", str(token_file)]
+
+        reg = subprocess.run(
+            base_cmd + ["gray-layers", "register", str(so_path), "--commit", "1111aaaa",
+                        "--note", "CLI 登记", "--evidence", "1234567890ab", "--default"],
+            capture_output=True, text=True, check=True,
+        )
+        reg_json = json.loads(reg.stdout)
+        self.assertTrue(reg_json["created"])
+        self.assertTrue(reg_json["layer"]["is_default"])
+
+        listed = subprocess.run(base_cmd + ["gray-layers", "list"], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(listed.stdout)["default_layer_id"], "1111aaaa")
+
+        submit = subprocess.run(
+            base_cmd + ["--detach", "--gray-layer", "1111aaaa", "phonefarm", "gray-layer", "probe", "com.example.game"],
+            capture_output=True, text=True, check=True,
+        )
+        jid = submit.stdout.strip()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            _, st = self.request_json("GET", f"/jobs/{jid}", headers=self.admin_headers)
+            if st["state"] == "finished":
+                self.assertEqual(st["gray_layer"]["layer_id"], "1111aaaa")
+                self.assertEqual(st["gray_layer"]["selection"], "explicit")
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("CLI submitted job did not finish")
+
+    def test_games_and_jobs_dashboard_ui(self):
+        # Register one version first + run one job using it so we can test both /dash/games and /dash/jobs
+        so_a = make_elf(b"ui-layer-1111aaaa", 8192)
+        sha_a = hashlib.sha256(so_a).hexdigest()
+        self.assertEqual(self.register_binary(so_a, {
+            "source_commit": "1111aaaa",
+            "note": "默认生产层",
+            "evidence_jobs": ["abcdef123456"],
+            "set_default": True,
+        })[0], 201)
+        code, st_job, _ = self.submit_and_wait({"bin": "phonefarm", "argv": ["gray-layer", "probe", "com.example.game"]})
+        self.assertEqual(code, 200)
+        jid = st_job["id"]
+
+        so_b_path = self.tmp / "libVkLayer_2222bbbb.so"
+        so_b_path.write_bytes(make_elf(b"ui-layer-2222bbbb", 9216))
+
+        with self._browser_page() as page:
+            page.context.add_cookies([
+                {"name": dash.COOKIE, "value": self.board._cookie_val(core.VIEW), "url": self.url},
+                {"name": dash.STEER_COOKIE, "value": self.board._cookie_val(core.STEER, b"hgamey-steer-v1"), "url": self.url},
+            ])
+            page.on("dialog", lambda dialog: dialog.accept())
+
+            page.goto(f"{self.url}/dash/games", wait_until="networkidle")
+            page.wait_for_selector("#gl-tbody tr")
+            self.assertIn("1111aaaa", page.locator("#gl-default-summary").inner_text())
+            self.assertIn("默认版本", page.locator("#gl-tbody").inner_text())
+            ev_link = page.locator("#gl-tbody a.gl-job-link").first
+            ev_href = ev_link.get_attribute("href")
+            self.assertTrue(ev_href.startswith("/dash/jobs"), ev_href)
+            self.assertTrue(ev_href.endswith("#job=abcdef123456"), ev_href)
+
+            # Register a second version through the UI form
+            page.locator("#gl-register-details summary").click()
+            page.set_input_files("#gl-file", str(so_b_path))
+            page.fill("#gl-commit", "2222bbbb")
+            page.fill("#gl-note", "UI 上传测试层")
+            page.fill("#gl-evidence", jid)
+            page.click("#gl-register-submit")
+            page.wait_for_function("() => document.querySelectorAll('#gl-tbody tr').length === 2")
+            self.assertIn("2222bbbb", page.locator("#gl-tbody").inner_text())
+
+            # Switch default to 2222bbbb via UI button
+            page.locator("button.gl-set-default-btn[data-layer-id='2222bbbb']").click()
+            page.wait_for_function("() => document.getElementById('gl-default-summary').textContent.includes('当前默认版本：2222bbbb')")
+            page.locator("#gl-audit-details summary").click()
+            self.assertIn("设为默认", page.locator("#gl-audit-list").inner_text())
+
+            # Check /dash/jobs shows 灰层版本 for the job that ran with 1111aaaa
+            page.goto(f"{self.url}/dash/jobs#job={jid}", wait_until="networkidle")
+            page.wait_for_function(f"() => document.getElementById('job-info').textContent.includes('{sha_a[:12]}')")
+            job_info_text = page.locator("#job-info").inner_text()
+            self.assertIn("灰层版本", job_info_text)
+            self.assertIn("1111aaaa", job_info_text)
+            self.assertIn("默认版本", job_info_text)
+
+
+class GrayLayerMultiNodeTests(unittest.TestCase):
+    def setUp(self):
+        class Executor(role.ExecutionNodeRoleTests):
+            def execution_bins(self):
+                helper = self.root / "fake-pf"
+                helper.write_text("#!" + sys.executable + "\n" + FAKE_PF, encoding="utf-8")
+                helper.chmod(0o700)
+                return {**super().execution_bins(), "phonefarm": (str(helper), str(self.root))}
+
+        self.flow = Executor()
+        self.flow.setUp()
+        self.addCleanup(self.flow.doCleanups)
+        self.center, self.worker = self.flow.center, self.flow.jobs
+        self.addCleanup(self.center.jobs.center.close)
+        leases = patch.object(self.worker.leases, "snapshot", return_value={"status": "clear", "entries": []})
+        leases.start()
+        self.addCleanup(leases.stop)
+
+    def _run_remote_job(self, spec):
+        done = threading.Event()
+        commit = self.worker.dispatch._commit_completion
+
+        def committed(*args, **kwargs):
+            value = commit(*args, **kwargs)
+            done.set()
+            return value
+
+        with patch.object(self.worker.dispatch, "_commit_completion", side_effect=committed):
+            code, job = self.center.call("POST", "/jobs", None, headers={"X-Job": json.dumps(spec)})
+            self.assertEqual(code, 200, job)
+            self.assertTrue(done.wait(20), job)
+        code, st = self.center.call("GET", "/jobs/" + job["id"])
+        self.assertEqual(code, 200)
+        obs = json.loads((Path(self.worker.dir) / job["id"] / "out" / "observed.json").read_text(encoding="utf-8"))
+        return st, obs
+
+    def test_worker_fetches_verifies_caches_and_isolates_gray_layer_blob(self):
+        # 2.5 MiB binary exercises multi-chunk (1 MiB) /node-connect/gray-layers transfer
+        so_data = make_elf(b"multinode-1111aaaa", (2 << 20) + 512000)
+        sha = hashlib.sha256(so_data).hexdigest()
+        rec, created = self.center.jobs.gray_layers.register(
+            so_data,
+            source_commit="1111aaaa",
+            note="remote worker test",
+            evidence_jobs=["001122334455"],
+            set_default=True,
+            actor="admin",
+        )
+        self.assertTrue(created)
+        self.assertEqual(rec["sha256"], sha)
+
+        # Worker does not own a registry
+        self.assertIsNone(self.worker.gray_layers)
+
+        # 1. Submit gray-layer job routed to the remote worker
+        spec = {
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.game"],
+            "execution_node_id": self.worker.node_id,
+            "device_access": "none",
+        }
+        st1, obs1 = self._run_remote_job(spec)
+        self.assertEqual(st1["execution_node_id"], self.worker.node_id)
+        self.assertEqual(st1["gray_layer"]["layer_id"], "1111aaaa")
+        self.assertEqual(st1["gray_layer"]["sha256"], sha)
+        self.assertEqual(st1["gray_layer"]["selection"], "default")
+        self.assertEqual(obs1["so_sha256"], sha)
+        self.assertEqual(obs1["pf_gray_layer_commit"], "1111aaaa")
+
+        # Blob is now cached on worker by sha256
+        worker_blob = Path(self.worker.data_root) / "_gray_layers" / "blobs" / f"{sha}.so"
+        self.assertTrue(worker_blob.is_file())
+        self.assertEqual(worker_blob.stat().st_size, len(so_data))
+
+        # 2. Second job hits local worker cache without calling _fetch_blob_from_center
+        with patch.object(gray_layers, "_fetch_blob_from_center", side_effect=AssertionError("should use cache")):
+            st2, obs2 = self._run_remote_job(spec)
+        self.assertEqual(obs2["so_sha256"], sha)
+        self.assertEqual(st2["gray_layer"]["sha256"], sha)
+
+        # 3. Direct /node-connect/gray-layers fetch for wrong sha256 or unknown job is refused (404)
+        cfg = self.worker.connection
+        from node_connector import exchange
+        bad_sha = exchange(
+            cfg["url"], "GET", f"/node-connect/gray-layers/{st1['id']}/{'0' * 64}",
+            headers={"Authorization": "Bearer " + cfg["token"], "X-Expected-Node-ID": cfg["center_id"]},
+        )
+        self.assertEqual(bad_sha["status"], 404)
+        bad_job = exchange(
+            cfg["url"], "GET", f"/node-connect/gray-layers/ffffffffffff/{sha}",
+            headers={"Authorization": "Bearer " + cfg["token"], "X-Expected-Node-ID": cfg["center_id"]},
+        )
+        self.assertEqual(bad_job["status"], 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

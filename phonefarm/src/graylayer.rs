@@ -466,8 +466,16 @@ fn deactivate(
     }
 }
 
-/// 层 .so 的解析: knobs/gray/build/out/ (build_layer.sh 的产物位)。
+/// 层 .so 的解析: 优先平台注入的 PF_GRAY_LAYER_SO，其次回退到 knobs/gray/build/out/ (build_layer.sh 的产物位)。
 pub(crate) fn layer_so_path() -> String {
+    let env_override = std::env::var("PF_GRAY_LAYER_SO").ok();
+    layer_so_path_with(env_override.as_deref())
+}
+
+fn layer_so_path_with(env_override: Option<&str>) -> String {
+    if let Some(p) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return p.to_string();
+    }
     match resolve_path("knobs/gray/build/out/libVkLayer_refknobs.so") {
         Some(p) => p.to_string_lossy().into_owned(),
         None => "knobs/gray/build/out/libVkLayer_refknobs.so".into(),
@@ -841,5 +849,17 @@ mod npuop_props_tests {
     fn layer_so_is_recognised_by_its_prop_string() {
         assert!(so_supports_npuop(b"\x7fELF....debug.knobs.npuop_wait_ms\0..."));
         assert!(!so_supports_npuop(b"\x7fELF....debug.knobs.upop\0..."));
+    }
+
+    #[test]
+    fn layer_so_path_prefers_env_override_and_falls_back() {
+        use super::layer_so_path_with;
+        assert_eq!(
+            layer_so_path_with(Some("  /tmp/job/in/.gray-layer/libVkLayer_refknobs.so  ")),
+            "/tmp/job/in/.gray-layer/libVkLayer_refknobs.so"
+        );
+        let fallback_none = layer_so_path_with(None);
+        assert!(fallback_none.ends_with("knobs/gray/build/out/libVkLayer_refknobs.so"));
+        assert_eq!(layer_so_path_with(Some("   ")), fallback_none);
     }
 }

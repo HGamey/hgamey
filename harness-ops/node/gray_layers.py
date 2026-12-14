@@ -1,0 +1,739 @@
+"""Registered Vulkan gray-layer (.so) versions, default selection, audit log, and worker materialization."""
+from contextlib import closing
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import threading
+import time
+from urllib.parse import urlencode
+
+from artifact_io import SafeRoot
+
+
+SCHEMA_VERSION = 1
+MAX_SO_BYTES = 64 << 20  # 64 MiB
+DEFAULT_FILENAME = "libVkLayer_refknobs.so"
+ELF_MAGIC = b"\x7fELF"
+WORKER_CHUNK_BYTES = 1 << 20  # 1 MiB chunks for remote worker fetch
+
+LAYER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+JOB_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.so$")
+
+_NON_LAYER_GRAY_SUBS = frozenset({
+    "status", "off", "session-status", "session-action",
+    "session-recover", "refbench-recover", "npuop-restore",
+    "help", "-h", "--help",
+})
+
+
+class GrayLayerError(Exception):
+    def __init__(self, status, code, message, details=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+    @property
+    def payload(self):
+        out = {"code": self.code, "error": self.message}
+        if self.details:
+            out["details"] = self.details
+        return out
+
+
+def _clean_text(value, field, *, max_len=2000, required=False):
+    if value is None:
+        if required:
+            raise GrayLayerError(400, "invalid_request", f"{field} is required")
+        return ""
+    if not isinstance(value, str):
+        raise GrayLayerError(400, "invalid_request", f"{field} must be a string")
+    text = value.strip()
+    if required and not text:
+        raise GrayLayerError(400, "invalid_request", f"{field} must be non-empty")
+    if len(text) > max_len:
+        raise GrayLayerError(400, "invalid_request", f"{field} exceeds {max_len} characters")
+    return text
+
+
+def _validate_commit(value):
+    if not isinstance(value, str):
+        raise GrayLayerError(400, "invalid_request", "source_commit must be a lowercase hex git SHA (7-40 chars)")
+    commit = value.strip().lower()
+    if not COMMIT_RE.fullmatch(commit):
+        raise GrayLayerError(400, "invalid_request", "source_commit must be 7-40 hex characters")
+    return commit
+
+
+def _validate_layer_id(value, fallback_commit):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return fallback_commit
+    if not isinstance(value, str):
+        raise GrayLayerError(400, "invalid_request", "layer_id must be a string")
+    lid = value.strip()
+    if lid.lower() == "default" or not LAYER_ID_RE.fullmatch(lid):
+        raise GrayLayerError(400, "invalid_request",
+                             "layer_id must be 1-64 letters, digits, dots, underscores, or hyphens (and not 'default')")
+    return lid
+
+
+def _validate_filename(value):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return DEFAULT_FILENAME
+    if not isinstance(value, str):
+        raise GrayLayerError(400, "invalid_request", "filename must be a string")
+    name = os.path.basename(value.strip())
+    if not FILENAME_RE.fullmatch(name):
+        raise GrayLayerError(400, "invalid_request", "filename must be a simple *.so filename")
+    return name
+
+
+def _validate_evidence_jobs(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = [p for p in re.split(r"[\s,;]+", value.strip()) if p]
+    elif isinstance(value, list):
+        parts = value
+    else:
+        raise GrayLayerError(400, "invalid_request", "evidence_jobs must be a list of 12-hex job IDs")
+    if len(parts) > 32:
+        raise GrayLayerError(400, "invalid_request", "evidence_jobs accepts at most 32 job IDs")
+    cleaned = []
+    seen = set()
+    for item in parts:
+        if not isinstance(item, str) or not JOB_ID_RE.fullmatch(item.strip()):
+            raise GrayLayerError(400, "invalid_request", f"invalid evidence job ID: {item!r}")
+        jid = item.strip()
+        if jid not in seen:
+            seen.add(jid)
+            cleaned.append(jid)
+    return cleaned
+
+
+def _validate_so_bytes(data):
+    if not isinstance(data, (bytes, bytearray)):
+        raise GrayLayerError(400, "invalid_request", "binary payload is required")
+    data = bytes(data)
+    if not data:
+        raise GrayLayerError(400, "invalid_binary", "uploaded .so file is empty")
+    if len(data) > MAX_SO_BYTES:
+        raise GrayLayerError(413, "binary_too_large", f".so exceeds {MAX_SO_BYTES >> 20} MiB limit")
+    if not data.startswith(ELF_MAGIC):
+        raise GrayLayerError(400, "invalid_binary", "uploaded file is not an ELF shared object (missing \\x7fELF magic)")
+    return data
+
+
+def _extract_so_arg(argv):
+    """Return (has_so, value) from an argv list."""
+    for idx, arg in enumerate(argv):
+        if arg == "--so":
+            return True, (argv[idx + 1] if idx + 1 < len(argv) else "")
+        if arg.startswith("--so="):
+            return True, arg[len("--so="):]
+    return False, None
+
+
+def _uses_layer_placeholder(argv):
+    return any("@layer" in a for a in argv)
+
+
+def _needs_default_gray_layer(binname, argv):
+    if not isinstance(argv, list):
+        return False
+    if _uses_layer_placeholder(argv):
+        return True
+    if binname != "phonefarm" or not argv:
+        return False
+    if any(a in ("--help", "-h") for a in argv):
+        return False
+    sub = argv[0]
+    if sub == "gray-layer":
+        if len(argv) < 2:
+            return False
+        if argv[1] in _NON_LAYER_GRAY_SUBS:
+            return False
+        return True
+    if sub in ("frame-audit", "eval"):
+        if len(argv) >= 2 and argv[1] in ("help", "-h", "--help"):
+            return False
+        return True
+    return False
+
+
+def validate_frozen_spec(value):
+    """Validate a center-resolved gray_layer object attached to a job spec."""
+    if not isinstance(value, dict):
+        raise ValueError("gray_layer must be a resolved layer object")
+    required = {"layer_id", "source_commit", "sha256", "size_bytes", "filename", "selection"}
+    if set(value) != required:
+        raise ValueError("gray_layer object has invalid fields")
+    lid = value["layer_id"]
+    commit = value["source_commit"]
+    sha = value["sha256"]
+    size = value["size_bytes"]
+    filename = value["filename"]
+    selection = value["selection"]
+    if not isinstance(lid, str) or not LAYER_ID_RE.fullmatch(lid):
+        raise ValueError("gray_layer.layer_id is invalid")
+    if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
+        raise ValueError("gray_layer.source_commit is invalid")
+    if not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):
+        raise ValueError("gray_layer.sha256 is invalid")
+    if not isinstance(size, int) or isinstance(size, bool) or not (1 <= size <= MAX_SO_BYTES):
+        raise ValueError("gray_layer.size_bytes is invalid")
+    if not isinstance(filename, str) or not FILENAME_RE.fullmatch(filename):
+        raise ValueError("gray_layer.filename is invalid")
+    if selection not in ("default", "explicit"):
+        raise ValueError("gray_layer.selection must be 'default' or 'explicit'")
+    return {
+        "layer_id": lid,
+        "source_commit": commit,
+        "sha256": sha,
+        "size_bytes": size,
+        "filename": filename,
+        "selection": selection,
+    }
+
+
+def _blob_dir(data_root):
+    return os.path.join(data_root, "_gray_layers", "blobs")
+
+
+def _blob_path(data_root, sha256):
+    if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256):
+        raise ValueError("invalid gray layer sha256")
+    return os.path.join(_blob_dir(data_root), sha256 + ".so")
+
+
+def _verify_file(path, expected_sha256, expected_size):
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return False
+    if st.st_size != expected_size:
+        return False
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        head = fh.read(4)
+        if head != ELF_MAGIC:
+            return False
+        digest.update(head)
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == expected_sha256
+
+
+def _install_blob_atomic(data_root, sha256, data):
+    bdir = _blob_dir(data_root)
+    os.makedirs(bdir, mode=0o755, exist_ok=True)
+    target = _blob_path(data_root, sha256)
+    if _verify_file(target, sha256, len(data)):
+        return target
+    fd, tmp = tempfile.mkstemp(prefix=f".tmp-{sha256[:12]}-", dir=bdir)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _fetch_blob_from_center(jobs, jid, sha256, expected_size):
+    from node_connector import exchange
+    config = jobs.connection
+    bdir = _blob_dir(jobs.data_root)
+    os.makedirs(bdir, mode=0o755, exist_ok=True)
+    target = _blob_path(jobs.data_root, sha256)
+    if _verify_file(target, sha256, expected_size):
+        return target
+    fd, tmp = tempfile.mkstemp(prefix=f".fetch-{sha256[:12]}-", dir=bdir)
+    digest = hashlib.sha256()
+    written = 0
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            offset = 0
+            while offset < expected_size:
+                length = min(WORKER_CHUNK_BYTES, expected_size - offset)
+                response = exchange(
+                    config["url"],
+                    "GET",
+                    f"/node-connect/gray-layers/{jid}/{sha256}?" + urlencode({"offset": offset, "length": length}),
+                    headers={
+                        "Authorization": "Bearer " + config["token"],
+                        "X-Expected-Node-ID": config["center_id"],
+                    },
+                    max_bytes=length,
+                )
+                if response["status"] != 200:
+                    raise ValueError(f"center gray-layer download returned HTTP {response['status']}")
+                chunk = response["body"]
+                if not chunk:
+                    raise ValueError("center gray-layer download ended prematurely")
+                if offset == 0 and not chunk.startswith(ELF_MAGIC):
+                    raise ValueError("downloaded gray layer is not a valid ELF file")
+                fh.write(chunk)
+                digest.update(chunk)
+                written += len(chunk)
+                offset += len(chunk)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if written != expected_size or digest.hexdigest() != sha256:
+            raise ValueError("downloaded gray layer failed sha256/size verification")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def prepare_for_job(jobs, jid, layer_meta):
+    """Ensure the job's gray layer .so is cached locally and materialize a job-local copy under in/.gray-layer/."""
+    layer = validate_frozen_spec(layer_meta)
+    sha256 = layer["sha256"]
+    size_bytes = layer["size_bytes"]
+    filename = layer["filename"]
+    cached = _blob_path(jobs.data_root, sha256)
+    if not _verify_file(cached, sha256, size_bytes):
+        if jobs.connection:
+            cached = _fetch_blob_from_center(jobs, jid, sha256, size_bytes)
+        else:
+            raise ValueError(f"gray layer blob {layer['layer_id']} ({sha256[:12]}) is missing or corrupted on center")
+    dest_dir = jobs.path(jid, "in", ".gray-layer")
+    os.makedirs(dest_dir, mode=0o755, exist_ok=True)
+    dest_path = os.path.join(dest_dir, filename)
+    shutil.copyfile(cached, dest_path)
+    os.chmod(dest_path, 0o644)
+    return dest_path
+
+
+class GrayLayers:
+    """Center-owned registry of Vulkan gray-layer binaries, default pointer, and durable audit history."""
+
+    def __init__(self, jobs):
+        self.jobs = jobs
+        self.data_root = jobs.data_root
+        self.db_path = os.path.join(self.data_root, "_results", "dataset_ops.sqlite3")
+        self.blob_dir = _blob_dir(self.data_root)
+        self._lock = threading.Lock()
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        os.makedirs(self.blob_dir, mode=0o755, exist_ok=True)
+        with self._connect() as conn:
+            self._init_schema(conn)
+
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def _init_schema(self, conn):
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS gray_layer_versions (
+                layer_id TEXT PRIMARY KEY,
+                source_commit TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                filename TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                evidence_jobs_json TEXT NOT NULL DEFAULT '[]',
+                registered_by TEXT NOT NULL,
+                registered_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS gray_layer_default (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                layer_id TEXT,
+                updated_by TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS gray_layer_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action TEXT NOT NULL,
+                layer_id TEXT,
+                previous_layer_id TEXT,
+                source_commit TEXT,
+                sha256 TEXT,
+                actor TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                at REAL NOT NULL
+            );
+        """)
+        conn.commit()
+
+    def _row_to_dict(self, row, default_id):
+        evidence = json.loads(row["evidence_jobs_json"] or "[]")
+        sha = row["sha256"]
+        size = int(row["size_bytes"])
+        blob_present = os.path.isfile(_blob_path(self.data_root, sha))
+        return {
+            "layer_id": row["layer_id"],
+            "source_commit": row["source_commit"],
+            "sha256": sha,
+            "size_bytes": size,
+            "filename": row["filename"],
+            "note": row["note"] or "",
+            "evidence_jobs": evidence,
+            "registered_by": row["registered_by"],
+            "registered_at": float(row["registered_at"]),
+            "is_default": row["layer_id"] == default_id,
+            "blob_present": blob_present,
+        }
+
+    def _default_row(self, conn):
+        return conn.execute(
+            "SELECT layer_id, updated_by, updated_at, note FROM gray_layer_default WHERE singleton = 1"
+        ).fetchone()
+
+    def list(self, *, audit_limit=50):
+        with self._lock, closing(self._connect()) as conn:
+            drow = self._default_row(conn)
+            default_id = drow["layer_id"] if drow else None
+            rows = conn.execute(
+                "SELECT * FROM gray_layer_versions ORDER BY registered_at DESC, layer_id ASC"
+            ).fetchall()
+            items = [self._row_to_dict(r, default_id) for r in rows]
+            audit_rows = conn.execute(
+                "SELECT id, action, layer_id, previous_layer_id, source_commit, sha256, actor, note, at "
+                "FROM gray_layer_audit ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(audit_limit), 200)),),
+            ).fetchall()
+            audit = [
+                {
+                    "id": int(r["id"]),
+                    "action": r["action"],
+                    "layer_id": r["layer_id"],
+                    "previous_layer_id": r["previous_layer_id"],
+                    "source_commit": r["source_commit"],
+                    "sha256": r["sha256"],
+                    "actor": r["actor"],
+                    "note": r["note"] or "",
+                    "at": float(r["at"]),
+                }
+                for r in audit_rows
+            ]
+            default_info = (
+                {
+                    "layer_id": drow["layer_id"],
+                    "updated_by": drow["updated_by"],
+                    "updated_at": float(drow["updated_at"]),
+                    "note": drow["note"] or "",
+                }
+                if drow
+                else None
+            )
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "node_id": self.jobs.node_id,
+                "default_layer_id": default_id,
+                "default": default_info,
+                "fallback": "knobs/gray/build/out/libVkLayer_refknobs.so",
+                "items": items,
+                "audit": audit,
+            }
+
+    def get(self, layer_id):
+        if not isinstance(layer_id, str) or not LAYER_ID_RE.fullmatch(layer_id):
+            raise GrayLayerError(404, "layer_not_found", f"no such gray layer: {layer_id!r}")
+        with self._lock, closing(self._connect()) as conn:
+            drow = self._default_row(conn)
+            default_id = drow["layer_id"] if drow else None
+            row = conn.execute(
+                "SELECT * FROM gray_layer_versions WHERE layer_id = ?", (layer_id,)
+            ).fetchone()
+            if row is None:
+                raise GrayLayerError(404, "layer_not_found", f"no such gray layer: {layer_id}")
+            return self._row_to_dict(row, default_id)
+
+    def default(self):
+        with self._lock, closing(self._connect()) as conn:
+            drow = self._default_row(conn)
+            if not drow or not drow["layer_id"]:
+                return None
+            row = conn.execute(
+                "SELECT * FROM gray_layer_versions WHERE layer_id = ?", (drow["layer_id"],)
+            ).fetchone()
+            if row is None:
+                return None
+            return self._row_to_dict(row, drow["layer_id"])
+
+    def register(
+        self,
+        so_bytes,
+        *,
+        source_commit,
+        layer_id=None,
+        note="",
+        evidence_jobs=None,
+        filename=None,
+        set_default=False,
+        actor="admin",
+    ):
+        data = _validate_so_bytes(so_bytes)
+        commit = _validate_commit(source_commit)
+        lid = _validate_layer_id(layer_id, commit)
+        clean_note = _clean_text(note, "note", max_len=2000)
+        evidence = _validate_evidence_jobs(evidence_jobs)
+        fname = _validate_filename(filename)
+        if not isinstance(set_default, bool):
+            raise GrayLayerError(400, "invalid_request", "set_default must be a boolean")
+        sha256 = hashlib.sha256(data).hexdigest()
+        size_bytes = len(data)
+        now = time.time()
+
+        with self._lock, closing(self._connect()) as conn:
+            existing = conn.execute(
+                "SELECT * FROM gray_layer_versions WHERE layer_id = ?", (lid,)
+            ).fetchone()
+            created = False
+            if existing is not None:
+                same_content = (
+                    existing["sha256"] == sha256
+                    and existing["source_commit"] == commit
+                    and existing["filename"] == fname
+                    and (existing["note"] or "") == clean_note
+                    and json.loads(existing["evidence_jobs_json"] or "[]") == evidence
+                )
+                if not same_content:
+                    raise GrayLayerError(
+                        409,
+                        "layer_conflict",
+                        f"gray layer {lid!r} already exists with different content; use a new layer_id",
+                        {"existing_sha256": existing["sha256"], "existing_source_commit": existing["source_commit"]},
+                    )
+                _install_blob_atomic(self.data_root, sha256, data)
+            else:
+                _install_blob_atomic(self.data_root, sha256, data)
+                conn.execute(
+                    "INSERT INTO gray_layer_versions "
+                    "(layer_id, source_commit, sha256, size_bytes, filename, note, evidence_jobs_json, registered_by, registered_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (lid, commit, sha256, size_bytes, fname, clean_note, json.dumps(evidence), actor, now),
+                )
+                conn.execute(
+                    "INSERT INTO gray_layer_audit "
+                    "(action, layer_id, previous_layer_id, source_commit, sha256, actor, note, at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("register", lid, None, commit, sha256, actor, clean_note, now),
+                )
+                created = True
+
+            if set_default:
+                drow = self._default_row(conn)
+                prev = drow["layer_id"] if drow else None
+                if prev != lid:
+                    conn.execute(
+                        "INSERT INTO gray_layer_default (singleton, layer_id, updated_by, updated_at, note) "
+                        "VALUES (1, ?, ?, ?, ?) "
+                        "ON CONFLICT(singleton) DO UPDATE SET layer_id=excluded.layer_id, "
+                        "updated_by=excluded.updated_by, updated_at=excluded.updated_at, note=excluded.note",
+                        (lid, actor, now, clean_note),
+                    )
+                    conn.execute(
+                        "INSERT INTO gray_layer_audit "
+                        "(action, layer_id, previous_layer_id, source_commit, sha256, actor, note, at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("set_default", lid, prev, commit, sha256, actor, clean_note, now),
+                    )
+            conn.commit()
+            drow = self._default_row(conn)
+            default_id = drow["layer_id"] if drow else None
+            row = conn.execute("SELECT * FROM gray_layer_versions WHERE layer_id = ?", (lid,)).fetchone()
+            return self._row_to_dict(row, default_id), created
+
+    def set_default(self, layer_id, *, note="", actor="admin"):
+        clean_note = _clean_text(note, "note", max_len=2000)
+        if layer_id is not None:
+            if not isinstance(layer_id, str) or not LAYER_ID_RE.fullmatch(layer_id.strip()):
+                raise GrayLayerError(400, "invalid_request", "layer_id must be a valid layer ID or null")
+            layer_id = layer_id.strip()
+        now = time.time()
+        with self._lock, closing(self._connect()) as conn:
+            target_row = None
+            if layer_id is not None:
+                target_row = conn.execute(
+                    "SELECT * FROM gray_layer_versions WHERE layer_id = ?", (layer_id,)
+                ).fetchone()
+                if target_row is None:
+                    raise GrayLayerError(404, "layer_not_found", f"no such gray layer: {layer_id}")
+                if not _verify_file(_blob_path(self.data_root, target_row["sha256"]),
+                                    target_row["sha256"], int(target_row["size_bytes"])):
+                    raise GrayLayerError(409, "layer_blob_missing",
+                                         f"gray layer {layer_id} binary is missing or corrupted on center")
+            drow = self._default_row(conn)
+            prev = drow["layer_id"] if drow else None
+            conn.execute(
+                "INSERT INTO gray_layer_default (singleton, layer_id, updated_by, updated_at, note) "
+                "VALUES (1, ?, ?, ?, ?) "
+                "ON CONFLICT(singleton) DO UPDATE SET layer_id=excluded.layer_id, "
+                "updated_by=excluded.updated_by, updated_at=excluded.updated_at, note=excluded.note",
+                (layer_id, actor, now, clean_note),
+            )
+            action = "set_default" if layer_id is not None else "clear_default"
+            conn.execute(
+                "INSERT INTO gray_layer_audit "
+                "(action, layer_id, previous_layer_id, source_commit, sha256, actor, note, at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    action,
+                    layer_id,
+                    prev,
+                    target_row["source_commit"] if target_row else None,
+                    target_row["sha256"] if target_row else None,
+                    actor,
+                    clean_note,
+                    now,
+                ),
+            )
+            conn.commit()
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "node_id": self.jobs.node_id,
+                "default_layer_id": layer_id,
+                "previous_layer_id": prev,
+                "action": action,
+                "actor": actor,
+                "note": clean_note,
+                "at": now,
+                "layer": self._row_to_dict(target_row, layer_id) if target_row else None,
+            }
+
+    def open_blob(self, sha256):
+        if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256):
+            raise FileNotFoundError("invalid gray layer sha256")
+        root = SafeRoot(self.blob_dir)
+        try:
+            stream = root.open_file(sha256 + ".so")
+        except Exception:
+            root.close()
+            raise
+        return root, stream
+
+    def resolve_for_spec(self, spec, *, resolve_default=True):
+        """Resolve explicit or default registered gray layer into a frozen metadata object on spec."""
+        if not isinstance(spec, dict):
+            return spec
+        binname = spec.get("bin")
+        argv = spec.get("argv") if isinstance(spec.get("argv"), list) else []
+        raw = spec.get("gray_layer")
+        has_so, so_val = _extract_so_arg(argv)
+        uses_placeholder = _uses_layer_placeholder(argv)
+        explicit_custom_so = has_so and so_val != "@layer"
+
+        if raw is None:
+            if explicit_custom_so or not resolve_default or not _needs_default_gray_layer(binname, argv):
+                return spec
+            rec = self.default()
+            if rec is None:
+                if uses_placeholder:
+                    raise ValueError("argv uses @layer, but no default gray layer version is configured")
+                return spec
+            return {**spec, "gray_layer": self._freeze(rec, "default")}
+
+        if isinstance(raw, dict):
+            return {**spec, "gray_layer": validate_frozen_spec(raw)}
+
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("gray_layer must be a registered layer_id string")
+
+        if explicit_custom_so:
+            raise ValueError("gray_layer cannot be combined with an explicit --so path (use --so @layer or omit --so)")
+
+        requested = raw.strip()
+        if requested.lower() == "default":
+            rec = self.default()
+            if rec is None:
+                raise ValueError("no default gray layer version is configured")
+            return {**spec, "gray_layer": self._freeze(rec, "default")}
+
+        try:
+            rec = self.get(requested)
+        except GrayLayerError as error:
+            raise ValueError(error.message) from None
+        if not _verify_file(_blob_path(self.data_root, rec["sha256"]), rec["sha256"], rec["size_bytes"]):
+            raise ValueError(f"gray layer {requested} binary is missing or corrupted on center")
+        return {**spec, "gray_layer": self._freeze(rec, "explicit")}
+
+    @staticmethod
+    def _freeze(rec, selection):
+        return {
+            "layer_id": rec["layer_id"],
+            "source_commit": rec["source_commit"],
+            "sha256": rec["sha256"],
+            "size_bytes": rec["size_bytes"],
+            "filename": rec["filename"],
+            "selection": selection,
+        }
+
+
+def parse_register_request(headers, body):
+    """Parse POST /gray-layers body (application/octet-stream + header meta, or application/json with so_base64)."""
+    ctype = (headers.get_content_type() or "").lower()
+    if ctype == "application/json":
+        try:
+            payload = json.loads(body)
+        except ValueError as error:
+            raise GrayLayerError(400, "invalid_request", f"invalid JSON body: {error}") from None
+        if not isinstance(payload, dict):
+            raise GrayLayerError(400, "invalid_request", "JSON body must be an object")
+        allowed = {"layer_id", "source_commit", "note", "evidence_jobs", "filename", "set_default", "so_base64"}
+        unknown = set(payload) - allowed
+        if unknown:
+            raise GrayLayerError(400, "invalid_request", "unsupported field(s): " + ", ".join(sorted(unknown)))
+        raw_b64 = payload.get("so_base64")
+        if not isinstance(raw_b64, str) or not raw_b64:
+            raise GrayLayerError(400, "invalid_request", "so_base64 is required for application/json uploads")
+        try:
+            so_bytes = base64.b64decode(raw_b64, validate=True)
+        except ValueError as error:
+            raise GrayLayerError(400, "invalid_request", f"invalid so_base64: {error}") from None
+        meta = {k: v for k, v in payload.items() if k != "so_base64"}
+        return so_bytes, meta
+
+    if ctype in ("application/octet-stream", "application/x-sharedlib"):
+        meta_b64 = headers.get("X-Gray-Layer-Meta-B64")
+        meta_raw = headers.get("X-Gray-Layer-Meta")
+        if meta_b64:
+            try:
+                meta = json.loads(base64.b64decode(meta_b64, validate=True).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError) as error:
+                raise GrayLayerError(400, "invalid_request", f"invalid X-Gray-Layer-Meta-B64: {error}") from None
+        elif meta_raw:
+            try:
+                meta = json.loads(meta_raw)
+            except ValueError as error:
+                raise GrayLayerError(400, "invalid_request", f"invalid X-Gray-Layer-Meta: {error}") from None
+        else:
+            raise GrayLayerError(400, "invalid_request", "binary upload requires X-Gray-Layer-Meta or X-Gray-Layer-Meta-B64")
+        if not isinstance(meta, dict):
+            raise GrayLayerError(400, "invalid_request", "gray layer metadata must be a JSON object")
+        allowed = {"layer_id", "source_commit", "note", "evidence_jobs", "filename", "set_default"}
+        unknown = set(meta) - allowed
+        if unknown:
+            raise GrayLayerError(400, "invalid_request", "unsupported metadata field(s): " + ", ".join(sorted(unknown)))
+        return body, meta
+
+    raise GrayLayerError(400, "invalid_request",
+                         "POST /gray-layers requires application/octet-stream or application/json")

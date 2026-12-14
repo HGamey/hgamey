@@ -94,6 +94,7 @@ class JobDispatch:
                 **({"research_id": spec["research_id"]} if "research_id" in spec else {}),
                 **({"direction_id": spec["direction_id"]} if "direction_id" in spec else {}),
                 **({"experiment": dict(spec["experiment"])} if "experiment" in spec else {}),
+                **({"gray_layer": dict(spec["gray_layer"])} if "gray_layer" in spec else {}),
                 **request_facts(spec),
                 "request_id": row["request_id"], "started": row["submitted_at"],
                 "device_access": device_access(spec), "recovery_for": spec.get("recovery_for"),
@@ -434,6 +435,12 @@ class JobDispatch:
             env["PF_JOB_ACTOR"] = spec["actor_id"]
         if spec.get("research_id"):
             env["PF_JOB_RESEARCH"] = spec["research_id"]
+        if prepared.get("gray_layer_path") and isinstance(spec.get("gray_layer"), dict):
+            gl = spec["gray_layer"]
+            env["PF_GRAY_LAYER_SO"] = prepared["gray_layer_path"]
+            env["PF_GRAY_LAYER_ID"] = gl["layer_id"]
+            env["PF_GRAY_LAYER_COMMIT"] = gl["source_commit"]
+            env["PF_GRAY_LAYER_SHA256"] = gl["sha256"]
         execution_scope = scope(spec, observation)
         execution_binding = execution_scope.get("binding", {})
         if execution_binding and not execution_binding.get("legacy_serial"):

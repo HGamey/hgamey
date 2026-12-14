@@ -32,7 +32,7 @@ class JobCenter:
         self._delivering = Counter()   # jobs whose transfer is still waiting for the node
         self._closed = False
 
-    def prepare_request(self, spec):
+    def prepare_request(self, spec, *, resolve_default_layer=True):
         """Resolve business references once, before selecting an execution source."""
         if not isinstance(spec, dict):
             raise ValueError('job spec must be an object')
@@ -63,10 +63,20 @@ class JobCenter:
                     raise ValueError('direction_id must belong to research_id')
             except ValueError as error:
                 raise ValueError(f'direction_id must name a direction on research {research_id}: {error}') from None
+        layers = getattr(self.local, 'gray_layers', None)
+        if layers is not None:
+            spec = layers.resolve_for_spec(spec, resolve_default=resolve_default_layer)
+        elif 'gray_layer' in spec:
+            import gray_layers
+            spec['gray_layer'] = gray_layers.validate_frozen_spec(spec['gray_layer'])
         return {'spec': spec, 'research_devices': list(research_devices)}
 
-    def select_request(self, spec, *, infer_access=True):
-        return job_selection.select(self.local, self.prepare_request(spec), infer_access=infer_access)
+    def select_request(self, spec, *, infer_access=True, resolve_default_layer=True):
+        return job_selection.select(
+            self.local,
+            self.prepare_request(spec, resolve_default_layer=resolve_default_layer),
+            infer_access=infer_access,
+        )
 
     def start(self, spec, body, request_id=None, *, admit=None, selection=None):
         key = self.local.dispatch.request_key(request_id or uuid.uuid4().hex)
@@ -79,9 +89,18 @@ class JobCenter:
                 return self.status(previous['id'])
             return self.transfer(previous, body)
         # Requests already in the local queue retain their original defaults,
-        # even if an argv item has become a registered alias since submission.
+        # even if an argv item has become a registered alias or default gray layer changed since submission.
+        prior_local = self.local.dispatch.queue.by_request(key)
+        effective_spec = spec
+        resolve_default_layer = True
+        if prior_local is not None and 'gray_layer' not in spec:
+            prior_gl = prior_local['spec'].get('gray_layer')
+            if prior_gl is not None:
+                effective_spec = {**spec, 'gray_layer': prior_gl}
+            else:
+                resolve_default_layer = False
         node_id, request, phone = selection or self.select_request(
-            spec, infer_access=self.local.dispatch.queue.by_request(key) is None)
+            effective_spec, infer_access=prior_local is None, resolve_default_layer=resolve_default_layer)
         if node_id == self.local.node_id and phone is None:
             return self.local.accept(request, body, key, job_id=secrets.token_hex(6), admit=admit)
         # The center's queue never reserves the worker's CPU or phone.
@@ -204,7 +223,7 @@ class JobCenter:
                 value.update(state='finished', phase='finished', outcome='cancelled', ended=record['stop']['at'],
                              queue={'state': 'done', 'resources': []},
                              recovery={'status': 'not_needed', 'reason': 'cancelled before delivery'})
-        for key in ('actor_id', 'research_id', 'direction_id'):
+        for key in ('actor_id', 'research_id', 'direction_id', 'gray_layer'):
             if key in record['request']['spec']:
                 value.setdefault(key, record['request']['spec'][key])
         value.update(request_id=record['request_id'], execution_node_id=record['execution_node_id'],

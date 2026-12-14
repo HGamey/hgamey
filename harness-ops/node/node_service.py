@@ -50,6 +50,7 @@ import dataset_compact
 import dataset_download
 import dataset_specs
 import dataset_storage
+import gray_layers
 import job_discard
 import meeting_requirements
 import phone_tethering
@@ -385,6 +386,7 @@ class Jobs:
         self.device_scopes = DeviceScope(self)
         self.dispatch = JobDispatch(self, max_running, host_capacity=host_capacity)
         self._out_guard, self._sha_cache = threading.Lock(), {}
+        self.gray_layers = None if self.connection else gray_layers.GrayLayers(self)
         self.center = JobCenter(self)
 
     def path(self, jid, *p):
@@ -432,6 +434,7 @@ class Jobs:
         if (binname == "experiment") != ("experiment" in spec):
             raise ValueError("bin experiment and the experiment field go together")
         experiment = job_experiment.validate(spec) if binname == "experiment" else None
+        gray_layer = gray_layers.validate_frozen_spec(spec["gray_layer"]) if "gray_layer" in spec else None
         asset_refs = spec.get("asset_refs")
         if asset_refs is not None:
             import re as _re
@@ -510,6 +513,7 @@ class Jobs:
                 **({"research_id": research_id} if research_id is not None else {}),
                 **({"direction_id": direction_id} if direction_id is not None else {}),
                 **({"experiment": experiment} if experiment else {}),
+                **({"gray_layer": gray_layer} if gray_layer else {}),
                 **({"asset_refs": asset_refs} if asset_refs else {}), "resources": sorted(set(resources)),
                 **({"inputs": inputs} if inputs is not None else {}),
                 **({"execution_policy": policy} if "execution_policy" in spec else {}),
@@ -550,9 +554,13 @@ class Jobs:
         job_preparation.prepare(self, jid, body, spec.get("inputs"))
         if binname == 'phonefarm' and argv[:3] == ['game-deploy', '--request', '@in/manifest.json']:
             self.deployments.prepare_assets(jid)
+        gray_layer_path = (gray_layers.prepare_for_job(self, jid, spec["gray_layer"])
+                           if spec.get("gray_layer") else None)
 
         def sub(a):
             a = a.replace("@out", jout)
+            if gray_layer_path is not None:
+                a = a.replace("@layer", gray_layer_path)
             return re.sub(r"@in/", jin + "/", a)
 
         exe, cwd = (self.bins[binname] if binname in self.bins
@@ -627,7 +635,10 @@ class Jobs:
         if external_lock:
             command = [self.bins["devlock"][0], "run", owner, *(["--serial", lock_serial] if lock_serial else []),
                        "--"] + command
-        self._read_root.write_json(jid + "/prepared.json", {"command": command, "cwd": cwd})
+        self._read_root.write_json(jid + "/prepared.json", {
+            "command": command, "cwd": cwd,
+            **({"gray_layer_path": gray_layer_path} if gray_layer_path else {}),
+        })
         meta = self._read_meta(jid)
         meta["phase"] = "queued"
         self._write_meta(jid, meta)
@@ -1454,7 +1465,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             # Dashboard and token clients share contracts. Only explicit /fleet reads
             # activate device metadata sampling; node/jobs reads stay host-only.
             if board and parts[:2] == ["dash", "api"] and (
-                parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"], ["dataset-storage"], ["requirements"], ["tethering"])
+                parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["gray-layers"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"], ["dataset-storage"], ["requirements"], ["tethering"])
                 or parts[2:4] in (["datasets", "specs"], ["datasets", "storage"])
             ):
                 if not board.authed(self):
@@ -1680,6 +1691,29 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._result_source(results.imported(unquote(parts[1]), source=True), q)
                 if parts == ["games"]:
                     return self._send(200, games.list())
+                if parts[:1] == ["gray-layers"]:
+                    if jobs.gray_layers is None:
+                        return self._send(404, {"code": "not_found", "error": "gray layers live on the center"})
+                    try:
+                        if len(parts) == 1:
+                            limit = int((q.get("audit_limit") or ["50"])[0])
+                            return self._send(200, jobs.gray_layers.list(audit_limit=limit))
+                        if len(parts) == 2:
+                            return self._send(200, jobs.gray_layers.get(unquote(parts[1])))
+                        if len(parts) == 3 and parts[2] == "download":
+                            rec = jobs.gray_layers.get(unquote(parts[1]))
+                            store, stream = jobs.gray_layers.open_blob(rec["sha256"])
+                            try:
+                                with stream:
+                                    info = {"kind": "file", **describe_file(stream, jobs._sha_cache, jobs._out_guard)}
+                                    return self._stream_out(stream, info, q, media_type="application/octet-stream")
+                            finally:
+                                store.close()
+                        return self._send(404, {"code": "not_found", "error": "no such gray-layers route"})
+                    except gray_layers.GrayLayerError as error:
+                        return self._send(error.status, error.payload)
+                    except FileNotFoundError:
+                        return self._send(404, {"code": "layer_blob_missing", "error": "gray layer binary is missing on center"})
                 if len(parts) == 2 and parts[0] == "uploads":
                     return self._send(200, uploads.get(unquote(parts[1])))
                 if len(parts) == 4 and parts[0] == "games" and parts[2] == "versions":
@@ -2282,6 +2316,75 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(400, {"code": "invalid_request", "error": str(error)})
             except (OSError, sqlite3.Error) as error:
                 return self._send(503, {"code": "discard_storage_error", "error": str(error)})
+
+        def _gray_layers_post(self, parts, dashboard):
+            self.close_connection = True
+            if not self._upload_write_auth(dashboard):
+                return
+            if not dashboard and self.agent:
+                return self._send(403, {"code": "admin_required", "error": "灰层版本管理需要管理员权限"})
+            if jobs.gray_layers is None:
+                return self._send(404, {"code": "not_found", "error": "gray layers live on the center"})
+            actor = "dashboard" if dashboard else "admin"
+            try:
+                if parts == ["gray-layers"]:
+                    max_body = gray_layers.MAX_SO_BYTES + (24 << 20)
+                    length = self._upload_length(max_body, 1)
+                    self.connection.settimeout(120)
+                    chunks = []
+                    remaining = length
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(remaining, 1 << 20))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    raw = b"".join(chunks)
+                    if len(raw) != length:
+                        raise gray_layers.GrayLayerError(400, "upload_incomplete", "gray layer upload body was interrupted")
+                    so_bytes, meta = gray_layers.parse_register_request(self.headers, raw)
+                    record, created = jobs.gray_layers.register(
+                        so_bytes,
+                        source_commit=meta.get("source_commit"),
+                        layer_id=meta.get("layer_id"),
+                        note=meta.get("note") or "",
+                        evidence_jobs=meta.get("evidence_jobs"),
+                        filename=meta.get("filename"),
+                        set_default=meta.get("set_default", False),
+                        actor=actor,
+                    )
+                    return self._send(201 if created else 200, {
+                        "schema_version": gray_layers.SCHEMA_VERSION,
+                        "node_id": node.node_id,
+                        "created": created,
+                        "layer": record,
+                    })
+                if parts == ["gray-layers", "default"]:
+                    length = self._upload_length(MAX_REQUEST, 1)
+                    if self.headers.get_content_type() != "application/json":
+                        raise ValueError("gray-layers/default requires application/json")
+                    self.connection.settimeout(30)
+                    raw = self.rfile.read(length)
+                    if len(raw) != length:
+                        raise ValueError("gray-layers/default request body was interrupted")
+                    payload = json.loads(raw)
+                    if not isinstance(payload, dict) or "layer_id" not in payload:
+                        raise ValueError("gray-layers/default requires a JSON object with layer_id (string or null)")
+                    unknown = set(payload) - {"layer_id", "note"}
+                    if unknown:
+                        raise ValueError("unsupported field(s): " + ", ".join(sorted(unknown)))
+                    return self._send(200, jobs.gray_layers.set_default(
+                        payload["layer_id"],
+                        note=payload.get("note") or "",
+                        actor=actor,
+                    ))
+                return self._send(404, {"code": "not_found", "error": "no such gray-layers write operation"})
+            except gray_layers.GrayLayerError as error:
+                return self._send(error.status, error.payload)
+            except AssetUploadError as error:
+                return self._send(error.status, error.payload)
+            except ValueError as error:
+                return self._send(400, {"code": "invalid_request", "error": str(error)})
 
         def _attachment_post(self, parts, dashboard):
             self.close_connection = True
@@ -2919,6 +3022,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._tethering_post(parts, False)
             if board and parts[:3] == ["dash", "api", "tethering"]:
                 return self._tethering_post(parts[2:], True)
+            if parts[:1] == ["gray-layers"]:
+                return self._gray_layers_post(parts, False)
+            if board and parts[:3] == ["dash", "api", "gray-layers"]:
+                return self._gray_layers_post(parts[2:], True)
             if parts[:1] == ["uploads"]:
                 return self._upload_post(parts, False)
             if board and parts[:3] == ["dash", "api", "uploads"]:

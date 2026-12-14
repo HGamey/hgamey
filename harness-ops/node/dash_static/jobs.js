@@ -213,6 +213,15 @@
     if (d.note) parts.push(`说明：${d.note}`);
     return `输出已丢弃（${parts.join(' · ')}）`;
   }
+  function grayLayerSummary(gl) {
+    if (!gl || typeof gl !== 'object') return '';
+    const sel = gl.selection === 'explicit' ? '显式指定' : gl.selection === 'default' ? '默认版本' : (gl.selection || '');
+    const parts = [gl.layer_id || gl.source_commit || '未记录'];
+    if (gl.source_commit && gl.source_commit !== gl.layer_id) parts.push(`commit ${gl.source_commit}`);
+    if (gl.sha256) parts.push(`sha256 ${gl.sha256.slice(0, 12)}`);
+    if (sel) parts.push(sel);
+    return parts.join(' · ');
+  }
   const inputBytes = value => Number.isFinite(value) ? `${bytes(value)}（${value} 字节）` : '未记录';
   function inputLimitFacts(policy) {
     return [['压缩归档上限', inputBytes(policy.compressed_bytes)], ['展开 payload 上限', inputBytes(policy.expanded_bytes)],
@@ -1737,7 +1746,7 @@
         discardNotice.textContent = '';
         discardNotice.hidden = true;
       }
-      facts('job-info', [['作业 ID', job.id], ...(job.request_id ? [['请求 ID', job.request_id]] : []), ['命令', job.bin], ['提交 / 旧开始字段', time(job.started)], [job.storage_error || job.phase === 'finalizing' && job.queue?.state !== 'done' ? '候选结束时间（未保存）' : '结束', time(job.ended)], ['记录说明', job.note || '无'], ...(discardInfo ? [['输出状态', discardSummary(discardInfo)]] : [])]);
+      facts('job-info', [['作业 ID', job.id], ...(job.request_id ? [['请求 ID', job.request_id]] : []), ['命令', job.bin], ...(job.gray_layer ? [['灰层版本', grayLayerSummary(job.gray_layer)]] : []), ['提交 / 旧开始字段', time(job.started)], [job.storage_error || job.phase === 'finalizing' && job.queue?.state !== 'done' ? '候选结束时间（未保存）' : '结束', time(job.ended)], ['记录说明', job.note || '无'], ...(discardInfo ? [['输出状态', discardSummary(discardInfo)]] : [])]);
       renderCommitted(job);
       renderInputPreparation(job);
       $('job-command').textContent = JSON.stringify({bin: job.bin, argv: job.argv || []}, null, 2);
