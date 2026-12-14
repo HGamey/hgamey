@@ -33,6 +33,7 @@ ACTIVE_STATES = ("preparing", "queued", "claimed", "blocked")
 VALID_ROLES = {"replica", "cold", "archive", "other"}
 VALID_KINDS = {"directory", "ssh_tar"}
 VALID_MODES = {"sync", "move"}
+VALID_JOB_MODES = {"sync", "move", "delete"}
 VALID_LAYOUTS = {"dataset_tar", "archive_frames"}
 VALID_VERIFY_SHELLS = {"powershell", "posix"}
 
@@ -166,6 +167,7 @@ def public_target(target):
         "kind": target["kind"],
         "layout": target["layout"],
         "modes": list(target["modes"]),
+        "can_delete": target["layout"] == "dataset_tar",
         "available": available,
         "unavailable_reason": reason,
     }
@@ -224,6 +226,8 @@ def _open_ops_db(data_root):
             removed_source_files INTEGER NOT NULL DEFAULT 0,
             removed_source_bytes INTEGER NOT NULL DEFAULT 0,
             protected_files INTEGER NOT NULL DEFAULT 0,
+            removed_target_files INTEGER NOT NULL DEFAULT 0,
+            removed_target_bytes INTEGER NOT NULL DEFAULT 0,
             error TEXT,
             updated_at REAL NOT NULL,
             PRIMARY KEY (result_id, target_id)
@@ -246,8 +250,15 @@ def _open_ops_db(data_root):
             removed_source_files INTEGER NOT NULL DEFAULT 0,
             removed_source_bytes INTEGER NOT NULL DEFAULT 0,
             protected_files INTEGER NOT NULL DEFAULT 0,
+            removed_target_files INTEGER NOT NULL DEFAULT 0,
+            removed_target_bytes INTEGER NOT NULL DEFAULT 0,
             error TEXT
         )""")
+        for tbl in ("dataset_storage_locations", "dataset_storage_ops"):
+            cols = {row["name"] for row in db.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            for col in ("removed_target_files", "removed_target_bytes"):
+                if col not in cols:
+                    db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
         db.execute("CREATE INDEX IF NOT EXISTS dataset_storage_ops_by_result ON dataset_storage_ops(result_id, at DESC)")
     return db_path
 
@@ -270,13 +281,16 @@ def _db_tx(db_path, write=False):
 
 
 def _record_storage_result(db_path, record):
+    rt_files = int(record.get("removed_target_files") or 0)
+    rt_bytes = int(record.get("removed_target_bytes") or 0)
     with _db_tx(db_path, write=True) as db:
         db.execute(
             """INSERT INTO dataset_storage_locations (
                    result_id, target_id, target_name, target_role, status, mode, verified, verified_at,
                    actual_files, expected_files, actual_bytes, expected_bytes, job_id,
-                   removed_source_files, removed_source_bytes, protected_files, error, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   removed_source_files, removed_source_bytes, protected_files,
+                   removed_target_files, removed_target_bytes, error, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(result_id, target_id) DO UPDATE SET
                    target_name=excluded.target_name, target_role=excluded.target_role,
                    status=excluded.status, mode=excluded.mode, verified=excluded.verified,
@@ -285,28 +299,32 @@ def _record_storage_result(db_path, record):
                    expected_bytes=excluded.expected_bytes, job_id=excluded.job_id,
                    removed_source_files=excluded.removed_source_files,
                    removed_source_bytes=excluded.removed_source_bytes,
-                   protected_files=excluded.protected_files, error=excluded.error,
+                   protected_files=excluded.protected_files,
+                   removed_target_files=excluded.removed_target_files,
+                   removed_target_bytes=excluded.removed_target_bytes,
+                   error=excluded.error,
                    updated_at=excluded.updated_at""",
             (
                 record["result_id"], record["target_id"], record["target_name"], record["target_role"],
                 record["status"], record["mode"], 1 if record["verified"] else 0, record["verified_at"],
                 record["actual_files"], record["expected_files"], record["actual_bytes"], record["expected_bytes"],
                 record["job_id"], record["removed_source_files"], record["removed_source_bytes"],
-                record["protected_files"], record["error"], record["updated_at"],
+                record["protected_files"], rt_files, rt_bytes, record["error"], record["updated_at"],
             ),
         )
         db.execute(
             """INSERT INTO dataset_storage_ops (
                    op_id, result_id, target_id, target_name, mode, at, actor, job_id, status, verified,
                    actual_files, expected_files, actual_bytes, expected_bytes,
-                   removed_source_files, removed_source_bytes, protected_files, error
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   removed_source_files, removed_source_bytes, protected_files,
+                   removed_target_files, removed_target_bytes, error
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 "so-" + secrets.token_hex(6), record["result_id"], record["target_id"], record["target_name"],
                 record["mode"], record["updated_at"], record["actor"], record["job_id"], record["status"],
                 1 if record["verified"] else 0, record["actual_files"], record["expected_files"],
                 record["actual_bytes"], record["expected_bytes"], record["removed_source_files"],
-                record["removed_source_bytes"], record["protected_files"], record["error"],
+                record["removed_source_bytes"], record["protected_files"], rt_files, rt_bytes, record["error"],
             ),
         )
 
@@ -715,6 +733,169 @@ def _sync_ssh_tar(ds, target):
     return _compare_manifest_files(expected, actual)
 
 
+def _safe_version_dirname(rid):
+    """Validate that `rid` is a single safe directory name (never `.`, `..`, path separators, or shell chars)."""
+    clean = identifier(rid)
+    if (
+        not clean
+        or clean in (".", "..")
+        or "/" in clean
+        or "\\" in clean
+        or any(c in clean for c in '"\'`$;\r\n\x00')
+    ):
+        raise StorageError(f"非法的版本目录名：{rid!r}")
+    return clean
+
+
+def _delete_directory_dataset_tar(rid, target):
+    """Delete ONLY `<target.path>/<rid>/` on a local directory target without touching sibling versions."""
+    clean_rid = _safe_version_dirname(rid)
+    base = Path(target["path"]).resolve()
+    if not base.is_dir():
+        raise StorageError("存储目标根目录不存在")
+    dst_root = Path(target["path"]) / clean_rid
+    try:
+        st = os.lstat(dst_root)
+    except FileNotFoundError:
+        return {
+            "verified": True,
+            "already_absent": True,
+            "removed_files": 0,
+            "removed_bytes": 0,
+            "expected_files": 0,
+            "actual_files": 0,
+            "expected_bytes": 0,
+            "actual_bytes": 0,
+        }
+    if stat.S_ISLNK(st.st_mode):
+        raise StorageError("目标版本路径是符号链接，拒绝删除")
+    if not stat.S_ISDIR(st.st_mode):
+        raise StorageError("目标版本路径不是目录，拒绝删除")
+    resolved = dst_root.resolve()
+    if resolved == base or resolved.parent != base:
+        raise StorageError("目标版本目录越界，拒绝删除")
+
+    removed_files = 0
+    removed_bytes = 0
+    for root_dir, _, filenames in os.walk(dst_root):
+        for fn in filenames:
+            p = Path(root_dir) / fn
+            try:
+                fst = os.lstat(p)
+                if stat.S_ISREG(fst.st_mode):
+                    removed_files += 1
+                    removed_bytes += fst.st_size
+            except OSError:
+                continue
+    shutil.rmtree(dst_root)
+    if os.path.lexists(dst_root):
+        raise StorageError("删除后目标版本目录仍然存在")
+    return {
+        "verified": True,
+        "already_absent": False,
+        "removed_files": removed_files,
+        "removed_bytes": removed_bytes,
+        "expected_files": 0,
+        "actual_files": 0,
+        "expected_bytes": 0,
+        "actual_bytes": 0,
+    }
+
+
+def _parse_remote_delete_output(stdout):
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        raise StorageError("远端删除未返回确认输出")
+    last = lines[-1]
+    if last == "ABSENT":
+        return {"verified": True, "already_absent": True, "removed_files": 0, "removed_bytes": 0}
+    parts = last.split("\t")
+    if len(parts) == 3 and parts[0] == "DELETED" and parts[1].isdigit() and parts[2].isdigit():
+        return {
+            "verified": True,
+            "already_absent": False,
+            "removed_files": int(parts[1]),
+            "removed_bytes": int(parts[2]),
+        }
+    raise StorageError(f"远端删除返回格式无效：{last[:120]}")
+
+
+def _delete_ssh_tar(rid, target):
+    """Delete ONLY `<remote_dir>/<rid>` over SSH (Windows PowerShell or POSIX), never touching sibling dirs."""
+    clean_rid = _safe_version_dirname(rid)
+    ssh_cmd = _ssh_base_cmd(target)
+    remote_dir = target["remote_dir"]
+    if target["verify_shell"] == "powershell":
+        win_base = remote_dir.replace("/", "\\").rstrip("\\").replace("'", "''")
+        ps_rid = clean_rid.replace("'", "''")
+        ps_script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"$base = (Resolve-Path -LiteralPath '{win_base}').Path.TrimEnd('\\'); "
+            f"$target = Join-Path $base '{ps_rid}'; "
+            "if (-not (Test-Path -LiteralPath $target)) { [Console]::Out.WriteLine('ABSENT'); exit 0 } "
+            "$item = Get-Item -LiteralPath $target -Force; "
+            "if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'refusing to delete reparse point' } "
+            "if (-not $item.PSIsContainer) { throw 'target path is not a directory' } "
+            "if ([IO.Path]::GetDirectoryName($item.FullName.TrimEnd('\\')) -ne $base) { throw 'target path escapes remote_dir' } "
+            "$files = 0; $bytes = [int64]0; "
+            "Get-ChildItem -LiteralPath $item.FullName -Recurse -File -Force | ForEach-Object { $files += 1; $bytes += $_.Length }; "
+            "Remove-Item -LiteralPath $item.FullName -Recurse -Force; "
+            "if (Test-Path -LiteralPath $item.FullName) { throw 'directory still exists after removal' } "
+            "[Console]::Out.WriteLine(\"DELETED`t$files`t$bytes\")"
+        )
+        encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+        del_cmd = f"powershell -NoProfile -EncodedCommand {encoded}"
+    else:
+        py_del = (
+            "import os, shutil, stat, sys\n"
+            "base = os.path.realpath(sys.argv[1])\n"
+            "rid = sys.argv[2]\n"
+            "if not rid or rid in ('.', '..') or '/' in rid or '\\\\' in rid:\n"
+            "    sys.exit('invalid version dirname')\n"
+            "target = os.path.join(base, rid)\n"
+            "if not os.path.lexists(target):\n"
+            "    print('ABSENT')\n"
+            "    sys.exit(0)\n"
+            "st = os.lstat(target)\n"
+            "if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):\n"
+            "    sys.exit('refusing to delete symlink or non-directory')\n"
+            "if os.path.dirname(os.path.realpath(target)) != base:\n"
+            "    sys.exit('target path escapes remote_dir')\n"
+            "files = 0\n"
+            "total = 0\n"
+            "for r, _, fs in os.walk(target):\n"
+            "    for f in fs:\n"
+            "        p = os.path.join(r, f)\n"
+            "        try:\n"
+            "            pst = os.lstat(p)\n"
+            "            if stat.S_ISREG(pst.st_mode):\n"
+            "                files += 1\n"
+            "                total += pst.st_size\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "shutil.rmtree(target)\n"
+            "if os.path.lexists(target):\n"
+            "    sys.exit('directory still exists after removal')\n"
+            "print(f'DELETED\\t{files}\\t{total}')\n"
+        )
+        del_cmd = f"python3 -c {shlex.quote(py_del)} {shlex.quote(remote_dir)} {shlex.quote(clean_rid)}"
+
+    proc = subprocess.run([*ssh_cmd, del_cmd], capture_output=True, text=True)
+    if proc.returncode != 0:
+        tail = _format_stdio_tail((proc.stderr or "").encode(), (proc.stdout or "").encode())
+        detail = f"退出码 {proc.returncode}" + (f"；stderr：{tail}" if tail else "")
+        raise StorageError(f"远端删除失败（{detail}）")
+    parsed = _parse_remote_delete_output(proc.stdout)
+    return {
+        **parsed,
+        "expected_files": 0,
+        "actual_files": 0,
+        "expected_bytes": 0,
+        "actual_bytes": 0,
+    }
+
+
 def _protected_source_items(results, exclude_rid):
     """All (job_or_none, rel_path) files referenced by any OTHER active (not superseded) dataset."""
     protected = set()
@@ -801,7 +982,7 @@ def _remove_moved_sources(ds, results, jobs_dir, archive_root):
 
 def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_root,
                     storage_config_path, node_id, job_id, actor, history_dirs=()):
-    """Execute a sync or move storage platform job and persist verification results."""
+    """Execute a sync, move, or delete storage platform job and persist verification/audit results."""
     try:
         os.nice(10)
     except OSError:
@@ -812,12 +993,62 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
     target = targets.get(target_id)
     if target is None:
         raise StorageError(f"未找到存储目标 {target_id}")
-    if mode not in target["modes"]:
+    if mode == "delete":
+        if target["layout"] != "dataset_tar":
+            raise StorageError(f"存储目标 {target['name']} 使用 {target['layout']} 布局，不支持按版本目录删除")
+    elif mode not in target["modes"]:
         raise StorageError(f"存储目标 {target['name']} 不支持 {mode} 模式")
 
     worker_jobs = _WorkerJobs(data_root, jobs_dir, history_dirs, archive_root)
     try:
         results = NodeResults(worker_jobs, node_id)
+        if mode == "delete":
+            results.manifest(rid)
+            print(
+                f"存储任务 {job_id}: delete {rid} @ {target['name']} ({target_id}, {target['kind']}/{target['layout']})",
+                flush=True,
+            )
+            if target["kind"] == "directory":
+                res = _delete_directory_dataset_tar(rid, target)
+            elif target["kind"] == "ssh_tar":
+                res = _delete_ssh_tar(rid, target)
+            else:
+                raise StorageError(f"不支持的目标类型 {target['kind']}")
+            now = time.time()
+            duration_s = round(time.monotonic() - start_all, 3)
+            record = {
+                "result_id": rid, "target_id": target_id, "target_name": target["name"],
+                "target_role": target["role"], "status": "deleted", "mode": "delete", "verified": True,
+                "verified_at": now, "actual_files": 0, "expected_files": 0,
+                "actual_bytes": 0, "expected_bytes": 0,
+                "job_id": job_id, "removed_source_files": 0, "removed_source_bytes": 0,
+                "protected_files": 0,
+                "removed_target_files": res["removed_files"],
+                "removed_target_bytes": res["removed_bytes"],
+                "error": None, "updated_at": now, "actor": actor,
+            }
+            _record_storage_result(db_path, record)
+            report = {
+                "schema": "hgamey/dataset-storage-report@1",
+                **{k: v for k, v in record.items() if k != "actor"},
+                "already_absent": bool(res.get("already_absent")),
+                "duration_s": duration_s,
+            }
+            out_path = Path(out_dir)
+            out_path.mkdir(parents=True, exist_ok=True)
+            (out_path / "storage-report.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            if res.get("already_absent"):
+                print(f"完成从 {target['name']} 删除 {rid}：目标目录已不存在，耗时 {duration_s:.1f}s", flush=True)
+            else:
+                print(
+                    f"完成从 {target['name']} 删除 {rid}：已删除 {res['removed_files']} 个文件"
+                    f"（释放 {_human_bytes(res['removed_bytes'])}），耗时 {duration_s:.1f}s",
+                    flush=True,
+                )
+            return report
+
         ds = dataset_download.Dataset(results, rid)
         print(
             f"存储任务 {job_id}: {mode} {rid} -> {target['name']} ({target_id}, {target['kind']}/{target['layout']}) "
@@ -1087,6 +1318,8 @@ class DatasetStorage:
                 "removed_source_files": saved["removed_source_files"] if saved else 0,
                 "removed_source_bytes": saved["removed_source_bytes"] if saved else 0,
                 "protected_files": saved["protected_files"] if saved else 0,
+                "removed_target_files": saved["removed_target_files"] if saved else 0,
+                "removed_target_bytes": saved["removed_target_bytes"] if saved else 0,
                 "error": saved["error"] if saved else None,
                 "updated_at": saved["updated_at"] if saved else None,
             })
@@ -1102,6 +1335,7 @@ class DatasetStorage:
                 "kind": "unconfigured",
                 "layout": None,
                 "modes": [],
+                "can_delete": False,
                 "available": False,
                 "unavailable_reason": "该存储目标已不在当前中心配置中",
                 "status": saved["status"],
@@ -1117,6 +1351,8 @@ class DatasetStorage:
                 "removed_source_files": saved["removed_source_files"],
                 "removed_source_bytes": saved["removed_source_bytes"],
                 "protected_files": saved["protected_files"],
+                "removed_target_files": saved["removed_target_files"],
+                "removed_target_bytes": saved["removed_target_bytes"],
                 "error": saved["error"],
                 "updated_at": saved["updated_at"],
             })
@@ -1139,6 +1375,8 @@ class DatasetStorage:
                 "removed_source_files": r["removed_source_files"],
                 "removed_source_bytes": r["removed_source_bytes"],
                 "protected_files": r["protected_files"],
+                "removed_target_files": r["removed_target_files"],
+                "removed_target_bytes": r["removed_target_bytes"],
                 "error": r["error"],
             }
             for r in op_rows
@@ -1153,6 +1391,104 @@ class DatasetStorage:
             "history": history,
         }
 
+    def all_datasets(self):
+        """Fast summary of per-version external storage states (from SQLite + active storage jobs)."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM dataset_storage_locations ORDER BY result_id ASC, updated_at DESC"
+            ).fetchall()
+
+        active_map = {}
+        queue = self.jobs.dispatch.queue
+        with queue._transaction() as db:
+            qrows = db.execute("SELECT * FROM jobs ORDER BY sequence DESC").fetchall()
+        for raw_row in qrows:
+            row = queue._row(raw_row)
+            if row["state"] not in ACTIVE_STATES:
+                continue
+            spec = row["spec"]
+            if spec.get("bin") != "dataset_storage":
+                continue
+            argv = spec.get("argv") or []
+            j_rid = self._arg(argv, "--result-id")
+            j_tid = self._arg(argv, "--target-id")
+            j_mode = self._arg(argv, "--mode")
+            if j_rid and j_tid and (j_rid, j_tid) not in active_map:
+                active_map[(j_rid, j_tid)] = {
+                    "job_id": row["job_id"],
+                    "mode": j_mode,
+                    "queue_state": row["state"],
+                }
+
+        pub_by_id = {t["id"]: public_target(t) for t in self._targets}
+        items = {}
+        seen = set()
+        for r in rows:
+            rid = r["result_id"]
+            tid = r["target_id"]
+            seen.add((rid, tid))
+            pub = pub_by_id.get(tid)
+            active = active_map.get((rid, tid))
+            items.setdefault(rid, []).append({
+                "id": tid,
+                "name": pub["name"] if pub else r["target_name"],
+                "role": pub["role"] if pub else r["target_role"],
+                "kind": pub["kind"] if pub else "unconfigured",
+                "layout": pub["layout"] if pub else None,
+                "can_delete": pub["can_delete"] if pub else False,
+                "available": pub["available"] if pub else False,
+                "unavailable_reason": pub["unavailable_reason"] if pub else "该存储目标已不在当前中心配置中",
+                "status": "running" if active else r["status"],
+                "mode": active["mode"] if active else r["mode"],
+                "verified": bool(r["verified"]),
+                "verified_at": r["verified_at"],
+                "actual_files": r["actual_files"],
+                "expected_files": r["expected_files"],
+                "actual_bytes": r["actual_bytes"],
+                "expected_bytes": r["expected_bytes"],
+                "removed_target_files": r["removed_target_files"],
+                "removed_target_bytes": r["removed_target_bytes"],
+                "job_id": active["job_id"] if active else r["job_id"],
+                "error": r["error"],
+                "updated_at": r["updated_at"],
+            })
+
+        for (rid, tid), active in active_map.items():
+            if (rid, tid) in seen:
+                continue
+            pub = pub_by_id.get(tid)
+            if pub is None:
+                continue
+            items.setdefault(rid, []).append({
+                "id": tid,
+                "name": pub["name"],
+                "role": pub["role"],
+                "kind": pub["kind"],
+                "layout": pub["layout"],
+                "can_delete": pub["can_delete"],
+                "available": pub["available"],
+                "unavailable_reason": pub["unavailable_reason"],
+                "status": "running",
+                "mode": active["mode"],
+                "verified": False,
+                "verified_at": None,
+                "actual_files": None,
+                "expected_files": None,
+                "actual_bytes": None,
+                "expected_bytes": None,
+                "removed_target_files": 0,
+                "removed_target_bytes": 0,
+                "job_id": active["job_id"],
+                "error": None,
+                "updated_at": None,
+            })
+
+        return {
+            "schema_version": 1,
+            "targets": list(pub_by_id.values()),
+            "items": items,
+        }
+
     @contextmanager
     def _db(self, write=False):
         with _db_tx(self.db_path, write=write) as db:
@@ -1162,14 +1498,22 @@ class DatasetStorage:
         rid = identifier(rid)
         if not isinstance(target_id, str) or not TARGET_ID.fullmatch(target_id):
             raise ValueError("invalid target_id")
-        if mode not in VALID_MODES:
-            raise ValueError("mode must be sync or move")
+        if mode not in VALID_JOB_MODES:
+            raise ValueError("mode must be sync, move, or delete")
         if mode == "move" and confirm_result_id != rid:
             raise ResultError(400, "confirmation_required", "挪动数据会清理中心源文件，必须显式确认 confirm_result_id")
+        if mode == "delete" and confirm_result_id != rid:
+            raise ResultError(400, "confirmation_required", "从存储目标删除版本目录必须显式确认 confirm_result_id")
         target = self._by_id.get(target_id)
         if target is None:
             raise ResultError(404, "storage_target_not_found", f"中心未配置存储目标 {target_id}")
-        if mode not in target["modes"]:
+        if mode == "delete":
+            if target["layout"] != "dataset_tar":
+                raise ResultError(
+                    409, "storage_delete_unsupported",
+                    f"存储目标 {target['name']} 使用共享帧目录布局（{target['layout']}），不支持按版本目录删除",
+                )
+        elif mode not in target["modes"]:
             raise ResultError(409, "storage_mode_unsupported", f"存储目标 {target['name']} 不支持 {mode}")
         available, reason = _target_availability(target)
         if not available:
@@ -1178,13 +1522,14 @@ class DatasetStorage:
         src_manifest = self.results.manifest(rid)
         if not src_manifest.get("dataset"):
             raise ResultError(409, "not_a_dataset", "该结果不是数据集")
-        ds = dataset_download.Dataset(self.results, rid)
-        center = self._center_presence(ds)
-        if center["status"] != "present":
-            raise ResultError(
-                409, "dataset_source_incomplete",
-                f"中心磁盘缺少该版本的全部文件（当前 {center['present_files']}/{center['expected_files']}），无法{('挪动' if mode == 'move' else '同步')}"
-            )
+        if mode != "delete":
+            ds = dataset_download.Dataset(self.results, rid)
+            center = self._center_presence(ds)
+            if center["status"] != "present":
+                raise ResultError(
+                    409, "dataset_source_incomplete",
+                    f"中心磁盘缺少该版本的全部文件（当前 {center['present_files']}/{center['expected_files']}），无法{('挪动' if mode == 'move' else '同步')}"
+                )
 
         active = [
             j for j in self._storage_jobs_for(rid)
@@ -1193,12 +1538,16 @@ class DatasetStorage:
         if active:
             raise ResultError(409, "storage_job_running", f"该版本到 {target['name']} 已有存储作业进行中：{active[0]['job_id']}")
 
-        verb = "挪动" if mode == "move" else "同步"
+        if mode == "delete":
+            label = f"从{target['name']}删除数据集：{rid}"
+        else:
+            verb = "挪动" if mode == "move" else "同步"
+            label = f"{verb}数据集：{rid} → {target['name']}"
         argv = ["--result-id", rid, "--target-id", target_id, "--mode", mode, "--out", "@out"]
         spec = {
             "bin": "dataset_storage",
             "argv": argv,
-            "label": f"{verb}数据集：{rid} → {target['name']}",
+            "label": label,
             "device_access": "none",
             "resources": [f"dataset-storage:{rid}:{target_id}"],
             **({"actor_id": actor} if actor else {}),
@@ -1228,15 +1577,15 @@ def validate_storage_argv(argv):
     identifier(argv[1])
     if not TARGET_ID.fullmatch(argv[3]):
         raise ValueError("invalid dataset_storage target_id")
-    if argv[5] not in VALID_MODES:
-        raise ValueError("dataset_storage mode must be sync or move")
+    if argv[5] not in VALID_JOB_MODES:
+        raise ValueError("dataset_storage mode must be sync, move, or delete")
 
 
 def _main(argv=None):
-    ap = argparse.ArgumentParser(description="Center worker: dataset storage sync/move and verification")
+    ap = argparse.ArgumentParser(description="Center worker: dataset storage sync/move/delete and verification")
     ap.add_argument("--result-id", required=True)
     ap.add_argument("--target-id", required=True)
-    ap.add_argument("--mode", choices=("sync", "move"), required=True)
+    ap.add_argument("--mode", choices=("sync", "move", "delete"), required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 

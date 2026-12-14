@@ -1443,7 +1443,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             # activate device metadata sampling; node/jobs reads stay host-only.
             if board and parts[:2] == ["dash", "api"] and (
                 parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"], ["dataset-storage"], ["requirements"], ["tethering"])
-                or parts[2:4] == ["datasets", "specs"]
+                or parts[2:4] in (["datasets", "specs"], ["datasets", "storage"])
             ):
                 if not board.authed(self):
                     return self._send(401, {"code": "unauthorized", "error": "需要查看密码"})
@@ -1639,6 +1639,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(200, dataset_compact_svc.status(unquote(parts[1])))
                 if parts == ["datasets", "specs"]:
                     return self._send(200, dataset_specs_svc.all_datasets())
+                if parts == ["datasets", "storage"]:
+                    return self._send(200, dataset_storage_svc.all_datasets())
                 if parts == ["requirements"]:
                     return self._send(200, requirements_svc.list(
                         group=(q.get("group") or [None])[0],
@@ -2292,10 +2294,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 compacting = len(parts) == 3 and parts[0] == "results" and parts[2] == "compact"
                 purging = len(parts) == 3 and parts[0] == "results" and parts[2] == "purge-raw"
                 storing = (len(parts) == 4 and parts[0] == "results" and parts[2] == "storage"
-                           and parts[3] in ("sync", "move"))
+                           and parts[3] in ("sync", "move", "delete"))
                 if parts not in (["results"], ["result-imports"]) and not (adding or compacting or purging or storing):
                     raise ResultError(404, "result_operation_not_found", "no such result operation")
-                if (purging or (storing and parts[3] == "move")) and not dashboard and self.agent:
+                if (purging or (storing and parts[3] in ("move", "delete"))) and not dashboard and self.agent:
                     raise ResultError(403, "admin_required", "该操作需要管理员权限")
                 if not (compacting or purging or storing) and not (self.headers.get("X-Expected-Node-ID") or
                         parse_qs(urlparse(self.path).query).get("expected_node_id")):
@@ -2313,7 +2315,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     if not isinstance(payload, dict):
                         raise ValueError("storage request must be a JSON object")
                     mode = parts[3]
-                    allowed = {"target_id"} | ({"confirm_result_id"} if mode == "move" else set())
+                    allowed = {"target_id"} | ({"confirm_result_id"} if mode in ("move", "delete") else set())
                     unknown = set(payload) - allowed
                     if unknown:
                         raise ValueError("unsupported storage field(s): " + ", ".join(sorted(unknown)))

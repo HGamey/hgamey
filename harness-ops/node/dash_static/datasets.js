@@ -15,6 +15,7 @@
   })();
   if (hashResult) opened.add(hashResult);
   let computers = new Map(), models = new Map(), games = new Map(), specsById = new Map();   // node ID → name; phone serial or alias → model; package → game; result_id → computed manifest specs
+  let currentItems = [], currentTable = null, stalePoll = null;
 
   // The device a person reads: phone serials and commits are technical details, folded with the separator before them;
   // a serial the phones on this center know becomes its model when the label does not name it already.
@@ -147,6 +148,8 @@
       for (const item of list) body.append(...row(item));
       table.append(body);
     }
+    currentItems = items;
+    currentTable = table;
     box.replaceChildren(table);
     if (hashResult) {
       const target = [...table.querySelectorAll('tr.ds-version')].find(r => r.dataset.result === hashResult);
@@ -155,6 +158,157 @@
     }
     showSamples(table);
     showSpecs(table);
+    showStorage(table, items);
+  }
+  const isReplicaPresent = t => !!(t?.can_delete && (t.status === 'synced' || t.status === 'moved' || (t.status === 'failed' && t.mode === 'delete')));
+  const isReplicaDeleting = t => !!(t?.status === 'running' && t.mode === 'delete');
+  function refreshStaleReplicas() {
+    if (currentTable && currentTable.isConnected) showStorage(currentTable, currentItems);
+  }
+  async function showStorage(table, items) {
+    if (stalePoll) { clearTimeout(stalePoll); stalePoll = null; }
+    let found;
+    try { found = await json('/datasets/storage'); } catch (_) { return; }
+    if (!table.isConnected) return;
+    const byRid = found.items || {};
+
+    for (const old of table.querySelectorAll('.ds-stale-tag')) old.remove();
+    const oldBanner = $('ds-stale-replicas');
+    if (oldBanner) oldBanner.remove();
+
+    const stale = [];
+    const byId = new Map(items.map(it => [it.result_id, it]));
+    for (const item of items) {
+      if (!item.superseded_by) continue;
+      const locs = byRid[item.result_id] || [];
+      const activeLocs = locs.filter(t => isReplicaPresent(t) || isReplicaDeleting(t));
+      if (!activeLocs.length) continue;
+      const tr = table.querySelector(`tr.ds-version[data-result="${CSS.escape(item.result_id)}"]`);
+      const firstCell = tr?.children[0];
+      for (const t of activeLocs) {
+        stale.push({item, t});
+        if (firstCell) {
+          const tag = el('span', isReplicaDeleting(t) ? `正在从 ${t.name} 删除` : `仍在 ${t.name}`, 'tag warn ds-stale-tag');
+          const specsEl = firstCell.querySelector('.ds-row-specs');
+          if (specsEl) firstCell.insertBefore(tag, specsEl); else firstCell.append(tag);
+        }
+      }
+      const groupBody = tr?.closest('tbody.ds-group.ds-replaced');
+      const groupTh = groupBody?.querySelector('tr.ds-name th');
+      if (groupTh && !groupTh.querySelector('.ds-stale-tag')) {
+        groupTh.append(el('span', '有旧副本待清理', 'tag warn ds-stale-tag'));
+      }
+    }
+
+    if (!stale.length) return;
+    const banner = el('section', null, 'ds-stale-banner');
+    banner.id = 'ds-stale-replicas';
+    banner.append(el('h3', `待清理副本：${count(stale.length)} 个已被取代的旧版本仍在存储副本上`));
+    const list = el('div', null, 'ds-stale-list');
+    const msg = el('p', null, 'ds-compact-msg note'); msg.hidden = true;
+    const setMsg = (text, isErr = false) => { msg.textContent = text || ''; msg.hidden = !text; msg.classList.toggle('task-error', isErr); };
+    let unlockedAction = null;
+    function showBannerUnlock(retryFn) {
+      unlockedAction = retryFn;
+      let form = banner.querySelector('.ds-unlock');
+      if (!form) {
+        form = el('form', null, 'ds-unlock');
+        const input = el('input'); input.type = 'password'; input.placeholder = '输入操作口令以执行'; input.autocomplete = 'off'; input.required = true;
+        const submit = el('button', '解锁并继续', 'ds-button primary'); submit.type = 'submit';
+        const cancel = el('button', '取消', 'ds-button'); cancel.type = 'button';
+        cancel.onclick = () => { form.remove(); unlockedAction = null; };
+        form.append(el('span', '需要操作口令：', 'note'), input, submit, cancel);
+        form.onsubmit = async ev => {
+          ev.preventDefault();
+          const pw = input.value; input.value = ''; submit.disabled = true;
+          try {
+            await postJson('/steer/unlock', {pw});
+            form.remove(); setMsg('');
+            const fn = unlockedAction; unlockedAction = null;
+            if (fn) await fn();
+          } catch (err) {
+            setMsg(`解锁失败：${err.message}`, true);
+            submit.disabled = false;
+          }
+        };
+        banner.append(form);
+      }
+      form.querySelector('input')?.focus();
+    }
+
+    let anyDeleting = false;
+    for (const {item, t} of stale) {
+      const rid = item.result_id;
+      const repName = byId.has(item.superseded_by) ? `${nameOf(byId.get(item.superseded_by))} ${byId.get(item.superseded_by).dataset?.version ?? ''}`.trim() : item.superseded_by;
+      const line = el('div', null, 'ds-stale-item');
+      line.dataset.result = rid;
+      line.dataset.target = t.id;
+      line.append(
+        el('strong', `${nameOf(item)} ${item.dataset?.version ?? ''}`.trim()),
+        el('span', rid, 'mono note'),
+        el('span', `已被 ${repName} 取代`, 'note'),
+        el('span', `${t.name}${t.actual_bytes != null ? ` · ${size(t.actual_bytes)}` : ''}`, 'tag warn'),
+      );
+      if (t.status === 'failed' && t.error) {
+        line.append(el('span', `上次删除失败：${t.error}`, 'note task-error'));
+      }
+      if (isReplicaDeleting(t)) {
+        anyDeleting = true;
+        line.append(el('span', '正在删除…', 'note'));
+        if (t.job_id) {
+          const jbtn = el('button', '查看删除作业', 'ds-button'); jbtn.type = 'button';
+          jbtn.onclick = () => { location.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(t.job_id)}`); };
+          line.append(jbtn);
+        }
+      } else if (t.available) {
+        const delBtn = el('button', `从${t.name}删除`, 'ds-button ds-danger');
+        delBtn.type = 'button';
+        delBtn.onclick = () => {
+          const key = `${rid}::${t.id}`;
+          let box = banner.querySelector(`.ds-stale-confirm[data-key="${CSS.escape(key)}"]`);
+          if (box) { box.remove(); return; }
+          for (const old of banner.querySelectorAll('.ds-stale-confirm')) old.remove();
+          box = el('div', null, 'ds-purge-confirm ds-stale-confirm');
+          box.dataset.key = key;
+          box.append(el('p',
+            `确认从${t.name}删除已被取代的版本 ${rid}？`
+            + (t.actual_files != null ? `（上次核对 ${count(t.actual_files)} 个文件 / ${size(t.actual_bytes)}）` : '')
+            + `只删除该版本在${t.name}上的独立目录，不影响其他版本和中心数据。`));
+          const actions = el('div', null, 'ds-purge-actions');
+          const okBtn = el('button', `确认从${t.name}删除`, 'ds-button ds-danger'); okBtn.type = 'button';
+          const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
+          cancelBtn.onclick = () => box.remove();
+          const doDelete = async () => {
+            okBtn.disabled = true; setMsg(`正在提交从${t.name}删除 ${rid} 的作业…`);
+            try {
+              await postJson(`/results/${encodeURIComponent(rid)}/storage/delete`, {target_id: t.id, confirm_result_id: rid});
+              box.remove();
+              setMsg(`已启动从${t.name}删除 ${rid} 的作业。`);
+              document.dispatchEvent(new CustomEvent('hg-storage-changed', {detail: {rid}}));
+              await showStorage(table, items);
+            } catch (err) {
+              okBtn.disabled = false;
+              if (err.steer) { setMsg('从副本删除版本需要管理员操作口令。', true); showBannerUnlock(doDelete); }
+              else setMsg(`删除失败：${err.message}`, true);
+            }
+          };
+          okBtn.onclick = doDelete;
+          actions.append(okBtn, cancelBtn);
+          box.append(actions);
+          banner.append(box);
+        };
+        line.append(delBtn);
+      } else {
+        line.append(el('span', t.unavailable_reason || '存储目标当前不可用', 'note'));
+      }
+      list.append(line);
+    }
+    banner.append(list, msg);
+    const dsBox = $('datasets');
+    dsBox.parentNode.insertBefore(banner, dsBox);
+    if (anyDeleting) {
+      stalePoll = setTimeout(() => showStorage(table, items), 2500);
+    }
   }
   function specRowText(s) {
     const parts = [];
@@ -608,22 +762,35 @@
       for (const t of targets) {
         const row = el('div', null, 'ds-storage-row');
         let tone = 'off', stateWord = '未同步';
-        if (t.status === 'running') { anyRunning = true; tone = 'warn'; stateWord = t.mode === 'move' ? '挪动中' : '同步中'; }
-        else if ((t.status === 'synced' || t.status === 'moved') && t.verified) {
+        if (t.status === 'running') {
+          anyRunning = true; tone = 'warn';
+          stateWord = t.mode === 'move' ? '挪动中' : t.mode === 'delete' ? '删除中' : '同步中';
+        } else if ((t.status === 'synced' || t.status === 'moved') && t.verified) {
           tone = 'ok'; stateWord = t.status === 'moved' ? '已挪动并核对' : '已同步并核对';
+        } else if (t.status === 'deleted') {
+          tone = 'off'; stateWord = '已从目标删除';
         } else if (t.status === 'failed') { tone = 'bad'; stateWord = '上次失败'; }
         row.append(el('span', `${t.name} · ${stateWord}`, `tag ${tone}`));
 
         const summaryParts = [];
-        if (t.actual_files != null && t.expected_files != null) {
-          summaryParts.push(`文件 ${count(t.actual_files)}/${count(t.expected_files)}`);
+        if (t.status === 'deleted') {
+          if (t.removed_target_files > 0) {
+            summaryParts.push(`已删除 ${count(t.removed_target_files)} 个文件（释放 ${size(t.removed_target_bytes)}）`);
+          } else {
+            summaryParts.push('目标目录已不存在');
+          }
+          if (t.verified_at) summaryParts.push(`核对于 ${fmtTime(t.verified_at)}`);
+        } else {
+          if (t.actual_files != null && t.expected_files != null) {
+            summaryParts.push(`文件 ${count(t.actual_files)}/${count(t.expected_files)}`);
+          }
+          if (t.actual_bytes != null && t.expected_bytes != null) {
+            summaryParts.push(`数据 ${size(t.actual_bytes)}/${size(t.expected_bytes)}`);
+          }
+          if (t.verified && t.verified_at) summaryParts.push(`核对于 ${fmtTime(t.verified_at)}`);
+          if (t.removed_source_files > 0) summaryParts.push(`已清中心 ${count(t.removed_source_files)} 个文件`);
+          if (t.protected_files > 0) summaryParts.push(`保留共享 ${count(t.protected_files)} 个`);
         }
-        if (t.actual_bytes != null && t.expected_bytes != null) {
-          summaryParts.push(`数据 ${size(t.actual_bytes)}/${size(t.expected_bytes)}`);
-        }
-        if (t.verified && t.verified_at) summaryParts.push(`核对于 ${fmtTime(t.verified_at)}`);
-        if (t.removed_source_files > 0) summaryParts.push(`已清中心 ${count(t.removed_source_files)} 个文件`);
-        if (t.protected_files > 0) summaryParts.push(`保留共享 ${count(t.protected_files)} 个`);
         if (t.error) summaryParts.push(t.error);
         if (!t.available && t.unavailable_reason) summaryParts.push(t.unavailable_reason);
         if (summaryParts.length) row.append(el('span', summaryParts.join(' · '), 'ds-compact-summary'));
@@ -637,7 +804,7 @@
 
         const canAct = t.available && t.status !== 'running' && info.center?.status === 'present';
         if (canAct && t.modes?.includes('sync')) {
-          const syncBtn = el('button', t.verified ? `重新同步到${t.name}` : `同步到${t.name}`, 'ds-button');
+          const syncBtn = el('button', (t.verified && t.status !== 'deleted') ? `重新同步到${t.name}` : `同步到${t.name}`, 'ds-button');
           syncBtn.type = 'button';
           const doSync = async () => {
             syncBtn.disabled = true; setMsg(`正在提交同步到${t.name}的作业…`);
@@ -645,6 +812,7 @@
               await postJson(`/results/${encodeURIComponent(rid)}/storage/sync`, {target_id: t.id});
               setMsg(`已启动同步到${t.name}的作业。`);
               await refresh();
+              refreshStaleReplicas();
             } catch (err) {
               syncBtn.disabled = false;
               if (err.steer) { setMsg('需要操作口令才能启动同步作业。', true); showUnlock(msg, doSync); }
@@ -661,7 +829,7 @@
           moveBtn.onclick = () => {
             let box = slot.querySelector(`.ds-move-confirm[data-target="${CSS.escape(t.id)}"]`);
             if (box) { box.remove(); return; }
-            for (const old of slot.querySelectorAll('.ds-move-confirm')) old.remove();
+            for (const old of slot.querySelectorAll('.ds-move-confirm, .ds-delete-confirm')) old.remove();
             box = el('div', null, 'ds-purge-confirm ds-move-confirm');
             box.dataset.target = t.id;
             box.append(el('p',
@@ -678,6 +846,7 @@
                 box.remove();
                 setMsg(`已启动挪动到${t.name}的作业。`);
                 await refresh();
+                refreshStaleReplicas();
               } catch (err) {
                 okBtn.disabled = false;
                 if (err.steer) { setMsg('挪动数据需要管理员操作口令。', true); showUnlock(msg, doMove); }
@@ -691,13 +860,84 @@
           };
           row.append(moveBtn);
         }
+
+        const canDelete = t.available && t.status !== 'running' && t.can_delete
+          && (t.status === 'synced' || t.status === 'moved' || t.status === 'failed');
+        if (canDelete) {
+          const delBtn = el('button', `从${t.name}删除`, 'ds-button ds-danger');
+          delBtn.type = 'button';
+          delBtn.onclick = () => {
+            let box = slot.querySelector(`.ds-delete-confirm[data-target="${CSS.escape(t.id)}"]`);
+            if (box) { box.remove(); return; }
+            for (const old of slot.querySelectorAll('.ds-move-confirm, .ds-delete-confirm')) old.remove();
+            box = el('div', null, 'ds-purge-confirm ds-delete-confirm');
+            box.dataset.target = t.id;
+            box.append(el('p',
+              `确认从${t.name}删除版本 ${rid}？`
+              + (t.actual_files != null ? `（上次核对 ${count(t.actual_files)} 个文件 / ${size(t.actual_bytes)}）` : '')
+              + `只删除该版本在${t.name}上的独立目录，不影响其他版本和中心数据。`));
+            const actions = el('div', null, 'ds-purge-actions');
+            const okBtn = el('button', `确认从${t.name}删除`, 'ds-button ds-danger'); okBtn.type = 'button';
+            const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
+            cancelBtn.onclick = () => box.remove();
+            const doDelete = async () => {
+              okBtn.disabled = true; setMsg(`正在提交从${t.name}删除的作业…`);
+              try {
+                await postJson(`/results/${encodeURIComponent(rid)}/storage/delete`, {target_id: t.id, confirm_result_id: rid});
+                box.remove();
+                setMsg(`已启动从${t.name}删除的作业。`);
+                await refresh();
+                refreshStaleReplicas();
+              } catch (err) {
+                okBtn.disabled = false;
+                if (err.steer) { setMsg('从存储目标删除版本需要管理员操作口令。', true); showUnlock(msg, doDelete); }
+                else setMsg(`删除失败：${err.message}`, true);
+              }
+            };
+            okBtn.onclick = doDelete;
+            actions.append(okBtn, cancelBtn);
+            box.append(actions);
+            slot.append(box);
+          };
+          row.append(delBtn);
+        }
         list.append(row);
       }
 
       if (list.children.length) slot.append(list);
       slot.append(msg);
-      if (anyRunning) poll = setTimeout(refresh, 2500);
+      if (info.history?.length) {
+        const MODE_LABEL = {sync: '同步', move: '挪动', delete: '删除'};
+        const hbox = el('div', null, 'ds-purge-history ds-storage-history');
+        hbox.append(el('p', '存储操作记录：', 'note'));
+        for (const h of info.history.slice(0, 5)) {
+          const verb = MODE_LABEL[h.mode] || h.mode;
+          let detailText = '';
+          if (h.status === 'deleted') {
+            detailText = h.removed_target_files > 0
+              ? `删除 ${count(h.removed_target_files)} 个文件（释放 ${size(h.removed_target_bytes)}）`
+              : '目标目录已不存在';
+          } else if (h.status === 'failed') {
+            detailText = `失败：${h.error || '未知错误'}`;
+          } else {
+            detailText = `核对 ${count(h.actual_files)} 个文件（${size(h.actual_bytes)}）`;
+            if (h.removed_source_files > 0) detailText += `，清中心 ${count(h.removed_source_files)} 个`;
+          }
+          hbox.append(el('p',
+            `${fmtTime(h.at)} · ${h.actor} ${verb} @ ${h.target_name} · ${detailText} · 作业 ${h.job_id}`,
+            'note mono'));
+        }
+        slot.append(hbox);
+      }
+      if (anyRunning) {
+        poll = setTimeout(async () => { await refresh(); refreshStaleReplicas(); }, 2500);
+      }
     }
+    const onExternalChange = ev => {
+      if (!slot.isConnected) { document.removeEventListener('hg-storage-changed', onExternalChange); return; }
+      if (ev.detail?.rid === rid) refresh();
+    };
+    document.addEventListener('hg-storage-changed', onExternalChange);
     refresh();
     return slot;
   }

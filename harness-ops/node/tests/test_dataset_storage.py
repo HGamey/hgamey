@@ -188,7 +188,7 @@ class DatasetStorageTests(unittest.TestCase):
         self.view_cookie = f"{dash.COOKIE}={board._cookie_val(core.VIEW)}"
         self.steer_cookie = f"{dash.STEER_COOKIE}={board._cookie_val(core.STEER, b'hgamey-steer-v1')}"
 
-    def _register_compact_dataset(self, rid="ds-compact", frame_subset=None, index_jid=INDEX):
+    def _register_compact_dataset(self, rid="ds-compact", frame_subset=None, index_jid=INDEX, *, version="20261213", supersedes=None):
         frames_to_use = FRAMES if frame_subset is None else frame_subset
         manifest_frames = []
         total_bytes = 0
@@ -225,7 +225,7 @@ class DatasetStorageTests(unittest.TestCase):
 
         manifest_bytes = json.dumps({
             "schema": "hgamey/dataset-manifest@1",
-            "dataset": "存储测试集", "version": "20261213", "game_id": "com.example.game",
+            "dataset": "存储测试集", "version": version, "game_id": "com.example.game",
             "pairing": "real", "scenes": ["meadow"], "jobs": [CAPTURE],
             "frames": manifest_frames, "size_bytes": total_bytes,
         }, ensure_ascii=False).encode("utf-8")
@@ -233,15 +233,18 @@ class DatasetStorageTests(unittest.TestCase):
         mp.parent.mkdir(parents=True, exist_ok=True)
         mp.write_bytes(manifest_bytes)
         self.jobs._write_meta(index_jid, {"id": index_jid, "bin": "custom", "argv": ["pub"], "started": 1, "exit": 0})
-        code, body = self.cli("POST", "/results", {
+        payload = {
             "schema": "phonefarm/result@1", "result_id": rid, "title": "存储测试集",
             "job_id": index_jid, "labels": {"game_id": "com.example.game", "device": "PhoneX"},
             "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
             "sources": [{"name": "dataset-manifest", "kind": "job_output", "job_id": index_jid,
                          "path": f"{rid}-manifest.json"}],
-            "dataset": {"name": "存储测试集", "version": "20261213", "pairing": "real",
+            "dataset": {"name": "存储测试集", "version": version, "pairing": "real",
                         "frames": len(manifest_frames), "scenes": 1, "size_bytes": total_bytes},
-        })
+        }
+        if supersedes:
+            payload["supersedes"] = supersedes
+        code, body = self.cli("POST", "/results", payload)
         self.assertEqual(code, 201, body)
         return total_bytes
 
@@ -465,6 +468,185 @@ class DatasetStorageTests(unittest.TestCase):
                     dataset_storage._sync_ssh_tar(ds, target)
                 self.assertIn("255", str(ctx.exception))
                 self.assertIn("Permission denied", str(ctx.exception))
+
+            # SSH delete removes ONLY the requested version dir, leaves sibling untouched, is idempotent,
+            # and refuses symlinks.
+            sibling = remote_dir / "ds-ssh-keep"
+            sibling.mkdir(parents=True, exist_ok=True)
+            (sibling / "dataset-manifest.json").write_text("{}", encoding="utf-8")
+
+            del_res = dataset_storage._delete_ssh_tar("ds-ssh-real", target)
+            self.assertTrue(del_res["verified"])
+            self.assertFalse(del_res["already_absent"])
+            self.assertEqual(del_res["removed_files"], res["expected_files"] + 1)  # +1 for pre-existing README.md
+            self.assertGreater(del_res["removed_bytes"], res["expected_bytes"])
+            self.assertFalse((remote_dir / "ds-ssh-real").exists())
+            self.assertTrue((sibling / "dataset-manifest.json").is_file(), "sibling version must stay untouched")
+
+            # Deleting an already-absent directory succeeds idempotently.
+            absent_res = dataset_storage._delete_ssh_tar("ds-ssh-real", target)
+            self.assertTrue(absent_res["verified"])
+            self.assertTrue(absent_res["already_absent"])
+            self.assertEqual(absent_res["removed_files"], 0)
+
+            # Symlink placed at target version path must be refused.
+            outside = self.tmp / "outside_dir"
+            outside.mkdir()
+            (outside / "keep.txt").write_text("important", encoding="utf-8")
+            os.symlink(outside, remote_dir / "ds-ssh-link")
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage._delete_ssh_tar("ds-ssh-link", target)
+            self.assertTrue((outside / "keep.txt").is_file())
+
+            # Failing ssh on delete reports exit code and stderr tail.
+            with mock.patch.dict(os.environ, {"FAKE_SSH_FAIL": "1"}):
+                with self.assertRaises(dataset_storage.StorageError) as ctx:
+                    dataset_storage._delete_ssh_tar("ds-ssh-keep", target)
+                self.assertIn("255", str(ctx.exception))
+                self.assertIn("Permission denied", str(ctx.exception))
+
+        # PowerShell SSH delete encodes safe script targeting only <remote_dir>\<rid> and parses DELETED/ABSENT.
+        ps_target = {
+            **target,
+            "remote_dir": "C:/Datasets/HGamey",
+            "verify_shell": "powershell",
+        }
+        captured_cmds = []
+
+        def fake_ps_run(cmd, **_kw):
+            captured_cmds.append(cmd)
+            out = "DELETED\t12\t4096\r\n" if len(captured_cmds) == 1 else "ABSENT\r\n"
+            return mock.Mock(returncode=0, stdout=out, stderr="")
+
+        with mock.patch.object(dataset_storage.subprocess, "run", side_effect=fake_ps_run):
+            ps_del = dataset_storage._delete_ssh_tar("ds-win-v1", ps_target)
+            ps_abs = dataset_storage._delete_ssh_tar("ds-win-v1", ps_target)
+        self.assertEqual((ps_del["removed_files"], ps_del["removed_bytes"], ps_del["already_absent"]), (12, 4096, False))
+        self.assertTrue(ps_abs["already_absent"])
+        import base64
+        encoded_part = captured_cmds[0][-1].split("-EncodedCommand ", 1)[1]
+        ps_text = base64.b64decode(encoded_part).decode("utf-16-le")
+        self.assertIn("C:\\Datasets\\HGamey", ps_text)
+        self.assertIn("Join-Path $base 'ds-win-v1'", ps_text)
+        self.assertIn("ReparsePoint", ps_text)
+        self.assertIn("GetDirectoryName", ps_text)
+
+    def test_directory_delete_guards_isolation_audit_and_superseded_replica_ui(self):
+        self._register_compact_dataset("ds-v1", version="20261213", index_jid="d1d1d1d1d1d1")
+        self._register_compact_dataset("ds-v2", version="20261214", index_jid="d2d2d2d2d2d2", supersedes="ds-v1")
+
+        # Sync both versions to lan-replica (dataset_tar directory target).
+        for rid in ("ds-v1", "ds-v2"):
+            code, start = self.cli("POST", f"/results/{rid}/storage/sync", {"target_id": "lan-replica"})
+            self.assertEqual(code, 202, start)
+            done = wait_for_job(self.jobs, start["job"]["id"])
+            self.assertEqual(done.get("outcome"), "succeeded", done)
+        self.assertTrue((self.replica_dir / "ds-v1" / "dataset-manifest.json").is_file())
+        self.assertTrue((self.replica_dir / "ds-v2" / "dataset-manifest.json").is_file())
+
+        # Guards: missing confirmation (400), non-admin agent (403), archive_frames target (409).
+        code, _ = self.cli("POST", "/results/ds-v1/storage/delete", {"target_id": "lan-replica"})
+        self.assertEqual(code, 400)
+        code, _ = self.cli("POST", "/results/ds-v1/storage/delete",
+                           {"target_id": "cold-share", "confirm_result_id": "ds-v1"})
+        self.assertEqual(code, 409)
+        self.jobs.agents.create({"name": "agent-del"})
+        agent_tok = self.jobs.agents.issue_token("agent-del")["token"]
+        code, _, body = self._raw_post(
+            "/results/ds-v1/storage/delete",
+            body=json.dumps({"target_id": "lan-replica", "confirm_result_id": "ds-v1"}).encode(),
+            headers={"Authorization": f"Bearer {agent_tok}", "Content-Type": "application/json"},
+        )
+        self.assertEqual(code, 403, body)
+
+        # Symlink guard on directory delete helper.
+        outside = self.tmp / "sym_outside"
+        outside.mkdir()
+        (outside / "safe.txt").write_text("keep", encoding="utf-8")
+        os.symlink(outside, self.replica_dir / "ds-sym")
+        with self.assertRaises(dataset_storage.StorageError):
+            dataset_storage._delete_directory_dataset_tar(
+                "ds-sym", {"path": str(self.replica_dir), "layout": "dataset_tar"}
+            )
+        self.assertTrue((outside / "safe.txt").is_file())
+        (self.replica_dir / "ds-sym").unlink()
+
+        # Bulk /datasets/storage reports both synced replicas with can_delete=True.
+        code, bulk = self.cli("GET", "/datasets/storage")
+        self.assertEqual(code, 200, bulk)
+        self.assertIn("ds-v1", bulk["items"])
+        self.assertIn("ds-v2", bulk["items"])
+        self.assertTrue(bulk["items"]["ds-v1"][0]["can_delete"])
+
+        # Playwright UI: stale-replica banner lists superseded ds-v1 (not active ds-v2),
+        # row tag highlights it, inline confirm deletes ONLY ds-v1, leaves ds-v2 intact, and logs history.
+        with self._browser_page() as page:
+            page.context.add_cookies([{
+                "name": self.steer_cookie.split("=", 1)[0],
+                "value": self.steer_cookie.split("=", 1)[1],
+                "url": "http://%s:%d" % self.address,
+            }])
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+
+            banner = page.locator("#ds-stale-replicas")
+            banner.wait_for(state="visible", timeout=10000)
+            banner_text = banner.inner_text()
+            self.assertIn("ds-v1", banner_text)
+            self.assertIn("局域网副本", banner_text)
+            self.assertNotIn("ds-v2\n", banner_text)
+
+            v1_row = page.locator('tr.ds-version[data-result="ds-v1"]')
+            v1_row.locator(".ds-stale-tag", has_text="仍在 局域网副本").wait_for(state="visible", timeout=10000)
+
+            # Delete superseded ds-v1 from the top banner with explicit confirmation.
+            banner.locator("button", has_text="从局域网副本删除").click()
+            confirm = banner.locator(".ds-stale-confirm button", has_text="确认从局域网副本删除")
+            confirm.wait_for(state="visible", timeout=5000)
+            confirm.click()
+            banner.wait_for(state="detached", timeout=30000)
+
+            # Only ds-v1's directory was removed; ds-v2 and center archive stay untouched!
+            self.assertFalse((self.replica_dir / "ds-v1").exists())
+            self.assertTrue((self.replica_dir / "ds-v2" / "dataset-manifest.json").is_file())
+            self.assertTrue((self.archive / "frames" / NAMES[0] / "8x4" / "tonemapped.png").is_file())
+
+            # Expanded ds-v1 storage panel shows deleted state and audit history.
+            v1_row.click()
+            v1_detail = page.locator('tr.ds-version[data-result="ds-v1"] + tr.ds-detail')
+            v1_detail.get_by_text("局域网副本 · 已从目标删除").wait_for(state="visible", timeout=10000)
+            v1_detail.locator(".ds-storage-history").wait_for(state="visible", timeout=10000)
+            self.assertIn("删除 @ 局域网副本", v1_detail.locator(".ds-storage-history").inner_text())
+
+            # Expanded ds-v2 panel also supports deleting from replica with inline confirmation.
+            v2_row = page.locator('tr.ds-version[data-result="ds-v2"]')
+            v2_row.click()
+            v2_detail = page.locator('tr.ds-version[data-result="ds-v2"] + tr.ds-detail')
+            v2_detail.locator("button", has_text="从局域网副本删除").wait_for(state="visible", timeout=10000)
+            v2_detail.locator("button", has_text="从局域网副本删除").click()
+            v2_detail.locator(".ds-delete-confirm button", has_text="确认从局域网副本删除").click()
+            v2_detail.get_by_text("局域网副本 · 已从目标删除").wait_for(state="visible", timeout=30000)
+            self.assertFalse((self.replica_dir / "ds-v2").exists())
+
+        # API audit record check: ds-v1 has both delete and sync ops recorded, and delete works even when center is absent.
+        code, st = self.cli("GET", "/results/ds-v1/storage")
+        self.assertEqual(code, 200, st)
+        rep = next(t for t in st["targets"] if t["id"] == "lan-replica")
+        self.assertEqual(rep["status"], "deleted")
+        self.assertEqual(rep["removed_target_files"], 7)
+        self.assertGreater(rep["removed_target_bytes"], 0)
+        self.assertEqual([h["mode"] for h in st["history"][:2]], ["delete", "sync"])
+
+        # Remove center archive files and confirm idempotent delete still succeeds without center files.
+        for f in NAMES:
+            p = self.archive / "frames" / f
+            if p.exists():
+                import shutil
+                shutil.rmtree(p)
+        code, again = self.cli("POST", "/results/ds-v1/storage/delete",
+                               {"target_id": "lan-replica", "confirm_result_id": "ds-v1"})
+        self.assertEqual(code, 202, again)
+        done_again = wait_for_job(self.jobs, again["job"]["id"])
+        self.assertEqual(done_again.get("outcome"), "succeeded", done_again)
 
 
 if __name__ == "__main__":
