@@ -489,6 +489,22 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
                 runner=runner,
             )
 
+        # Pre-grant ACTIVATE_VPN via shell appops so first-time enable does not stall on
+        # Android's "Connection request" VPN consent dialog.
+        rc_ops, out_ops, err_ops = runner(
+            _with_devlock(
+                [adb_bin, "-s", serial, "shell", "appops", "set", CLIENT_PACKAGE, "ACTIVATE_VPN", "allow"],
+                devlock_bin,
+                owner,
+                serial,
+            ),
+            timeout=PROBE_TIMEOUT_S,
+        )
+        vpn_appops_ok = rc_ops == 0
+        if not vpn_appops_ok:
+            msg = (err_ops or out_ops or f"exit {rc_ops}").strip()
+            print(f"[warn] appops set {CLIENT_PACKAGE} ACTIVATE_VPN allow failed (exit {rc_ops}): {msg}", flush=True)
+
         cmd = [bin_path, "start"]
         if int(port) != DEFAULT_PORT:
             cmd += ["-p", str(int(port))]

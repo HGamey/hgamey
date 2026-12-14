@@ -11,6 +11,7 @@ use crate::{
     game_deploy_session::{digest, package_identity, q, valid_boot, Remote},
     game_deploy_transport::{ShellStderr, Transport, TransportError},
 };
+use quick_xml::{events::Event, Reader};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -57,6 +58,11 @@ const INSTALLER_SCREENS: [&str; 3] = [
     "com.android.packageinstaller",
     "com.google.android.packageinstaller",
 ];
+const PACKAGE_INSTALLER_PKG: &str = "com.android.packageinstaller";
+const HONOR_RISK_CHECKBOX_ID: &str = "com.android.packageinstaller:id/checkbox";
+const ANDROID_BUTTON1_ID: &str = "android:id/button1";
+const MAX_INSTALLER_UI_TAPS: usize = 12;
+const MAX_IDENTICAL_UI_TAPS: usize = 3;
 fn millis(name: &str, default: u64) -> Duration {
     Duration::from_millis(
         std::env::var(name)
@@ -616,7 +622,7 @@ impl Session {
             &format!("nohup sh -c {} >/dev/null 2>&1 &", q(&run)),
         )?;
         let wait = millis("PHONEFARM_INSTALL_COMMIT_WAIT_MS", 120_000);
-        if let Some(answer) = self.commit_answer(&result, wait)? {
+        if let Some(answer) = self.commit_answer(&result, wait, true)? {
             return Ok(match parse_commit(&answer)? {
                 (0, body) if body == "Success" => None,
                 (code, body) => {
@@ -632,7 +638,7 @@ impl Session {
         let abandoned = self.write("install_abandon", &self.pm(&format!("pm install-abandon {id}")), 60)?;
         if abandoned.code != 0 || abandoned.stdout.trim() != "Success" {
             // The commit may have finished just now, taking its session with it.
-            if let Some(answer) = self.commit_answer(&result, Duration::from_secs(10))? {
+            if let Some(answer) = self.commit_answer(&result, Duration::from_secs(10), false)? {
                 if let (0, body) = parse_commit(&answer)? {
                     if body == "Success" {
                         return Ok(None);
@@ -645,7 +651,7 @@ impl Session {
         let outcome = format!("no answer within {} s; the waiting commit was abandoned", wait.as_secs());
         self.state.commit_outcome = Some(outcome.clone());
         self.save()?;
-        let answer = self.commit_answer(&result, Duration::from_secs(30))?;
+        let answer = self.commit_answer(&result, Duration::from_secs(30), false)?;
         let close: Vec<_> = INSTALLER_SCREENS.iter().map(|p| format!("am force-stop {} || true", q(p))).collect();
         self.checked_write("close_install_screens", &close.join("; "))?;
         Ok(Some(match answer {
@@ -653,8 +659,12 @@ impl Session {
             None => outcome,
         }))
     }
-    fn commit_answer(&mut self, result: &str, wait: Duration) -> Result<Option<String>, String> {
+    fn commit_answer(&mut self, result: &str, wait: Duration, drive_ui: bool) -> Result<Option<String>, String> {
         let deadline = Instant::now() + wait;
+        let mut ui_taps: Vec<Value> = Vec::new();
+        let mut last_action: Option<InstallerUiAction> = None;
+        let mut same_action_count: usize = 0;
+        let mut first_poll = true;
         loop {
             let answer = self.read(
                 "install_commit_result",
@@ -663,11 +673,84 @@ impl Session {
             if !answer.is_empty() {
                 return Ok(Some(answer));
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Ok(None);
             }
-            std::thread::sleep(Duration::from_secs(2).min(wait));
+            if first_poll {
+                // Give a fast commit time to write commit.result (or open PackageInstaller) before probing UI.
+                first_poll = false;
+                let initial = Duration::from_millis(400).min(wait / 4).max(Duration::from_millis(50));
+                std::thread::sleep(initial.min(remaining));
+                continue;
+            }
+            let mut tapped = false;
+            if drive_ui && ui_taps.len() < MAX_INSTALLER_UI_TAPS {
+                if let Some(action) = self.probe_installer_ui()? {
+                    if last_action.as_ref() == Some(&action) {
+                        same_action_count += 1;
+                    } else {
+                        last_action = Some(action.clone());
+                        same_action_count = 1;
+                    }
+                    if same_action_count <= MAX_IDENTICAL_UI_TAPS {
+                        let tap = self.shell(
+                            "install_ui_tap",
+                            &format!("input tap {} {}", action.x, action.y),
+                            10,
+                        )?;
+                        if tap.code == 0 {
+                            tapped = true;
+                            ui_taps.push(json!({
+                                "reason": action.reason,
+                                "x": action.x,
+                                "y": action.y,
+                                "at": now(),
+                            }));
+                            self.state.checks["installer_ui"] = json!(ui_taps);
+                            self.save()?;
+                        }
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                continue;
+            }
+            let step = if tapped {
+                Duration::from_millis(1000).min(wait / 10).max(Duration::from_millis(100))
+            } else {
+                Duration::from_secs(2).min(wait)
+            };
+            std::thread::sleep(step.min(remaining));
         }
+    }
+    /// Inspects the foreground window and, strictly when it belongs to `com.android.packageinstaller`,
+    /// dumps the UI hierarchy via `uiautomator dump` to decide the next confirmation tap (if any).
+    fn probe_installer_ui(&mut self) -> Result<Option<InstallerUiAction>, String> {
+        let focus = self.shell(
+            "install_ui_focus",
+            "dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' || true",
+            10,
+        )?;
+        if parse_foreground_package(&focus.stdout).as_deref() != Some(PACKAGE_INSTALLER_PKG) {
+            return Ok(None);
+        }
+        let ui_xml = format!("{}/ui.xml", stage(&self.state.token));
+        let fallback_xml = "/sdcard/pf-install-ui.xml";
+        let dump_cmd = format!(
+            "run_dump() {{ if command -v timeout >/dev/null 2>&1; then timeout 10 uiautomator dump --compressed \"$1\" >/dev/null 2>&1 || true; else uiautomator dump --compressed \"$1\" >/dev/null 2>&1 || true; fi; }}; \
+             rm -f {p}; run_dump {p}; \
+             if test -s {p}; then cat {p}; rm -f {p}; \
+             else rm -f {fb}; run_dump {fb}; if test -s {fb}; then cat {fb}; rm -f {fb}; fi; fi",
+            p = q(&ui_xml),
+            fb = q(fallback_xml),
+        );
+        let dump = self.shell("install_ui_dump", &dump_cmd, 25)?;
+        if dump.code != 0 || !dump.stdout.contains("<node") {
+            return Ok(None);
+        }
+        Ok(decide_packageinstaller_action(&dump.stdout))
     }
     fn verify_installed(&mut self) -> Result<(), String> {
         let module = self.state.module.clone().filter(|m| m.mounted_boot.is_some());
@@ -881,7 +964,7 @@ impl Session {
         if !entries.contains(".phonefarm-owner")
             || entries
                 .iter()
-                .any(|v| !matches!(*v, ".phonefarm-owner" | "base.apk" | "base.apk.part" | "commit.result" | "commit.result.part"))
+                .any(|v| !matches!(*v, ".phonefarm-owner" | "base.apk" | "base.apk.part" | "commit.result" | "commit.result.part" | "ui.xml"))
         {
             return Err("installation stage contains foreign entries".into());
         }
@@ -892,7 +975,7 @@ impl Session {
                 &format!("test -f {file} && test ! -L {file}"),
             )?;
         }
-        for name in ["base.apk.part", "base.apk", "commit.result.part", "commit.result"] {
+        for name in ["base.apk.part", "base.apk", "commit.result.part", "commit.result", "ui.xml"] {
             self.owner()?;
             let file = q(&format!("{root}/{name}"));
             self.checked_write("remove_install_apk",&format!("if test -e {file} || test -L {file}; then test -f {file} && test ! -L {file} && rm {file}; fi"))?;
@@ -915,63 +998,94 @@ impl Session {
     /// True when recovering a legacy session whose journal and recorded command stdout prove
     /// `install_create` completed on device with a non-zero exit code (meaning no
     /// PackageInstaller session was ever created, so nothing needs abandoning).
+    /// Walks `source_session` hops so a re-recovery after a previous failed `recover` still
+    /// locates the original session's `journal.jsonl` and stdout file.
     fn source_install_create_exited_nonzero(&self) -> bool {
-        let Some(source) = self.state.source_session.as_ref() else {
-            return false;
-        };
-        let Ok(bytes) = crate::confirmation_transport::bounded(&source.join("journal.jsonl"), 4 * 1024 * 1024) else {
-            return false;
-        };
-        let (mut starts, mut exits, mut last_exit_code, mut last_stdout) = (0u64, 0u64, None, None);
-        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-            let Ok(event) = serde_json::from_slice::<Value>(line) else {
+        let mut cursor = self.state.source_session.clone();
+        let mut visited = BTreeSet::new();
+        for _ in 0..16 {
+            let Some(source) = cursor else {
                 return false;
             };
-            if event["operation"].as_str() != Some("install_create") {
-                continue;
+            let Ok(canonical) = source.canonicalize() else {
+                return false;
+            };
+            if !visited.insert(canonical.clone()) {
+                return false;
             }
-            match event["event"].as_str() {
-                Some("start") => starts += 1,
-                Some("exit") => {
-                    exits += 1;
-                    last_exit_code = event["code"].as_i64();
-                    last_stdout = event["stdout"].as_str().map(str::to_owned);
+            if let Ok(bytes) =
+                crate::confirmation_transport::bounded(&canonical.join("journal.jsonl"), 4 * 1024 * 1024)
+            {
+                let (mut starts, mut exits, mut last_exit_code, mut last_stdout) =
+                    (0u64, 0u64, None, None);
+                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                    let Ok(event) = serde_json::from_slice::<Value>(line) else {
+                        return false;
+                    };
+                    if event["operation"].as_str() != Some("install_create") {
+                        continue;
+                    }
+                    match event["event"].as_str() {
+                        Some("start") => starts += 1,
+                        Some("exit") => {
+                            exits += 1;
+                            last_exit_code = event["code"].as_i64();
+                            last_stdout = journal_stdout_name(&event["stdout"]);
+                        }
+                        _ => {}
+                    }
                 }
-                _ => {}
+                if starts > 0 {
+                    if starts != exits || last_exit_code != Some(0) {
+                        return false;
+                    }
+                    let Some(name) = last_stdout else {
+                        return false;
+                    };
+                    if name.is_empty()
+                        || !name.ends_with(".stdout")
+                        || name.contains('/')
+                        || name.contains('\\')
+                        || name.contains("..")
+                    {
+                        return false;
+                    }
+                    let Ok(out_bytes) =
+                        crate::confirmation_transport::bounded(&canonical.join(&name), 1024 * 1024)
+                    else {
+                        return false;
+                    };
+                    let text = String::from_utf8_lossy(&out_bytes).replace("\r\n", "\n");
+                    let trimmed = text.trim_end_matches('\n');
+                    let Some((body, last)) = trimmed.rsplit_once('\n') else {
+                        return false;
+                    };
+                    let prefix = format!("PF_GAME_DEPLOY_EXIT:{}:", self.state.token);
+                    let Some(rest) = last.strip_prefix(&prefix) else {
+                        return false;
+                    };
+                    let Some((seq, rc)) = rest.split_once(':') else {
+                        return false;
+                    };
+                    return seq.parse::<u64>().is_ok()
+                        && rc.parse::<i32>().is_ok_and(|c| (1..=255).contains(&c))
+                        && parse_session_id(body).is_err();
+                }
             }
+            let Ok(state_bytes) =
+                crate::confirmation_transport::bounded(&canonical.join("session.json"), 131072)
+            else {
+                return false;
+            };
+            let Ok(prior) = serde_json::from_slice::<State>(&state_bytes) else {
+                return false;
+            };
+            if prior.token != self.state.token {
+                return false;
+            }
+            cursor = prior.source_session;
         }
-        if starts == 0 || starts != exits || last_exit_code != Some(0) {
-            return false;
-        }
-        let Some(name) = last_stdout else {
-            return false;
-        };
-        if name.is_empty()
-            || !name.ends_with(".stdout")
-            || name.contains('/')
-            || name.contains('\\')
-            || name.contains("..")
-        {
-            return false;
-        }
-        let Ok(out_bytes) = crate::confirmation_transport::bounded(&source.join(&name), 1024 * 1024) else {
-            return false;
-        };
-        let text = String::from_utf8_lossy(&out_bytes).replace("\r\n", "\n");
-        let trimmed = text.trim_end_matches('\n');
-        let Some((body, last)) = trimmed.rsplit_once('\n') else {
-            return false;
-        };
-        let prefix = format!("PF_GAME_DEPLOY_EXIT:{}:", self.state.token);
-        let Some(rest) = last.strip_prefix(&prefix) else {
-            return false;
-        };
-        let Some((seq, rc)) = rest.split_once(':') else {
-            return false;
-        };
-        seq.parse::<u64>().is_ok()
-            && rc.parse::<i32>().is_ok_and(|c| (1..=255).contains(&c))
-            && parse_session_id(body).is_err()
+        false
     }
     fn settle_uncommitted(&mut self) -> Result<(), String> {
         self.safe_to_reconcile()?;
@@ -1212,6 +1326,235 @@ fn failed_recovery(
     }
     Ok((value, 2))
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UiNode {
+    package: String,
+    resource_id: String,
+    text: String,
+    content_desc: String,
+    class: String,
+    clickable: bool,
+    checked: bool,
+    enabled: bool,
+    bounds: [i32; 4],
+}
+
+impl UiNode {
+    fn label(&self) -> &str {
+        let t = self.text.trim();
+        if !t.is_empty() {
+            t
+        } else {
+            self.content_desc.trim()
+        }
+    }
+    fn center(&self) -> (i32, i32) {
+        (
+            (self.bounds[0] + self.bounds[2]) / 2,
+            (self.bounds[1] + self.bounds[3]) / 2,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallerUiAction {
+    reason: &'static str,
+    x: i32,
+    y: i32,
+}
+
+fn parse_foreground_package(output: &str) -> Option<String> {
+    for key in ["mCurrentFocus", "mFocusedApp"] {
+        for line in output.lines().filter(|l| l.contains(key)) {
+            let Some(i) = line.find(" u0 ") else { continue };
+            let tok: String = line[i + 4..]
+                .chars()
+                .take_while(|c| *c != '/' && *c != '}' && *c != ' ')
+                .collect();
+            if tok.contains('.')
+                && tok
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+fn parse_ui_bounds(s: &str) -> Option<[i32; 4]> {
+    let s = s.trim().strip_prefix('[')?;
+    let (a, b) = s.split_once("][")?;
+    let b = b.strip_suffix(']')?;
+    let (x1, y1) = a.split_once(',')?;
+    let (x2, y2) = b.split_once(',')?;
+    let (x1, y1, x2, y2) = (
+        x1.parse().ok()?,
+        y1.parse().ok()?,
+        x2.parse().ok()?,
+        y2.parse().ok()?,
+    );
+    (x2 > x1 && y2 > y1).then_some([x1, y1, x2, y2])
+}
+
+fn parse_ui_nodes(xml: &str) -> Vec<UiNode> {
+    let mut nodes = Vec::new();
+    let mut reader = Reader::from_str(xml);
+    loop {
+        let ev = reader.read_event();
+        let e = match &ev {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => e,
+            Ok(Event::Eof) | Err(_) => break,
+            _ => continue,
+        };
+        if e.name().as_ref() != b"node" {
+            continue;
+        }
+        let mut package = String::new();
+        let mut resource_id = String::new();
+        let mut text = String::new();
+        let mut content_desc = String::new();
+        let mut class = String::new();
+        let mut bounds_str = String::new();
+        let mut clickable = false;
+        let mut checked = false;
+        let mut enabled = true;
+        for a in e.attributes().flatten() {
+            let val = a
+                .unescape_value()
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
+            match a.key.as_ref() {
+                b"package" => package = val,
+                b"resource-id" => resource_id = val,
+                b"text" => text = val,
+                b"content-desc" => content_desc = val,
+                b"class" => class = val,
+                b"bounds" => bounds_str = val,
+                b"clickable" => clickable = val == "true",
+                b"checked" => checked = val == "true",
+                b"enabled" => enabled = val != "false",
+                _ => {}
+            }
+        }
+        if let Some(bounds) = parse_ui_bounds(&bounds_str) {
+            nodes.push(UiNode {
+                package,
+                resource_id,
+                text,
+                content_desc,
+                class,
+                clickable,
+                checked,
+                enabled,
+                bounds,
+            });
+        }
+    }
+    nodes
+}
+
+/// Pure decision over a `uiautomator dump` hierarchy for `com.android.packageinstaller`
+/// sideload confirmation screens (e.g. HONOR MagicOS three-screen flow).
+/// Strictly inspects only `com.android.packageinstaller` nodes and only toggles
+/// `com.android.packageinstaller:id/checkbox`.
+fn decide_packageinstaller_action(xml: &str) -> Option<InstallerUiAction> {
+    let nodes = parse_ui_nodes(xml);
+    let pkg_nodes: Vec<&UiNode> = nodes
+        .iter()
+        .filter(|n| n.package == PACKAGE_INSTALLER_PKG)
+        .collect();
+    if pkg_nodes.is_empty() {
+        return None;
+    }
+    let has_text = |needle: &str| {
+        pkg_nodes
+            .iter()
+            .any(|n| n.text.contains(needle) || n.content_desc.contains(needle))
+    };
+    let find_button = |exact_label: &str, required_id: Option<&str>| -> Option<&UiNode> {
+        let matches = |n: &&UiNode| {
+            n.enabled
+                && n.label() == exact_label
+                && required_id.is_none_or(|id| n.resource_id == id)
+        };
+        pkg_nodes
+            .iter()
+            .copied()
+            .find(|n| matches(&n) && (n.clickable || n.class.contains("Button")))
+            .or_else(|| pkg_nodes.iter().copied().find(|n| matches(&n)))
+    };
+
+    // Screen (3): App detail page — tick ONLY `com.android.packageinstaller:id/checkbox` first,
+    // then tap `android:id/button1` labeled "继续安装".
+    if let Some(cb) = pkg_nodes
+        .iter()
+        .copied()
+        .find(|n| n.resource_id == HONOR_RISK_CHECKBOX_ID && n.enabled)
+    {
+        if !cb.checked {
+            let (x, y) = cb.center();
+            return Some(InstallerUiAction {
+                reason: "honor_detail_checkbox",
+                x,
+                y,
+            });
+        }
+    }
+    if let Some(btn) = find_button("继续安装", Some(ANDROID_BUTTON1_ID)) {
+        let (x, y) = btn.center();
+        return Some(InstallerUiAction {
+            reason: "honor_detail_continue_install",
+            x,
+            y,
+        });
+    }
+
+    // Screen (2): Missing ICP approval dialog — tap "知道了" (never "取消安装").
+    if has_text("未查询到此应用的 ICP 核准信息")
+        || (has_text("ICP") && has_text("核准信息"))
+    {
+        if let Some(btn) = find_button("知道了", None) {
+            let (x, y) = btn.center();
+            return Some(InstallerUiAction {
+                reason: "honor_icp_acknowledge",
+                x,
+                y,
+            });
+        }
+    }
+
+    // Screen (1): Unknown-source warning dialog — tap "继续".
+    if has_text("来历不明的应用") {
+        if let Some(btn) = find_button("继续", None) {
+            let (x, y) = btn.center();
+            return Some(InstallerUiAction {
+                reason: "honor_unknown_source_continue",
+                x,
+                y,
+            });
+        }
+    }
+
+    None
+}
+
+fn journal_stdout_name(value: &Value) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        return Some(s.to_owned());
+    }
+    // Older journals serialized `Option<&OsStr>` directly, which serde encodes on Unix as
+    // `{"Unix": [u8, ...]}`.
+    let arr = value.get("Unix")?.as_array()?;
+    let mut bytes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let b = item.as_u64()?;
+        bytes.push(u8::try_from(b).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn su(command: &str) -> String {
     format!("su -c {}", q(command))
 }
@@ -1320,5 +1663,71 @@ mod tests {
         assert_eq!(abi_dir("arm64-v8a"), Some("arm64"));
         assert_eq!(abi_dir("mips"), None);
         assert_eq!(su("pm install-commit 3"), "su -c 'pm install-commit 3'");
+    }
+    #[test]
+    fn packageinstaller_ui_decision_handles_honor_screens_and_enforces_scope() {
+        assert_eq!(
+            parse_foreground_package("  mCurrentFocus=Window{a1 u0 com.android.packageinstaller/com.android.packageinstaller.InstallStart}\n").as_deref(),
+            Some("com.android.packageinstaller")
+        );
+        assert_eq!(
+            parse_foreground_package(
+                "  mCurrentFocus=Window{a1 u0 com.android.systemui/NotificationShade}\n  mFocusedApp=ActivityRecord{b2 u0 com.android.packageinstaller/.PackageInstallerActivity}\n"
+            ).as_deref(),
+            Some("com.android.systemui")
+        );
+
+        // Screen (1): unknown source risk warning -> tap "继续".
+        let s1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node package="com.android.packageinstaller" text="来历不明的应用很可能会损害您的手机，是否继续？" class="android.widget.TextView" bounds="[80,900][1000,1040]" clickable="false" enabled="true"/>
+  <node package="com.android.packageinstaller" text="取消" resource-id="android:id/button2" class="android.widget.Button" bounds="[100,1100][500,1220]" clickable="true" enabled="true"/>
+  <node package="com.android.packageinstaller" text="继续" resource-id="android:id/button1" class="android.widget.Button" bounds="[560,1100][960,1220]" clickable="true" enabled="true"/>
+</hierarchy>"#;
+        assert_eq!(
+            decide_packageinstaller_action(s1),
+            Some(InstallerUiAction { reason: "honor_unknown_source_continue", x: 760, y: 1160 })
+        );
+
+        // Screen (2): missing ICP approval -> tap "知道了" (never "取消安装").
+        let s2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node package="com.android.packageinstaller" text="未查询到此应用的 ICP 核准信息" class="android.widget.TextView" bounds="[80,900][1000,1000]" clickable="false" enabled="true"/>
+  <node package="com.android.packageinstaller" text="取消安装" resource-id="android:id/button2" class="android.widget.Button" bounds="[100,1100][500,1220]" clickable="true" enabled="true"/>
+  <node package="com.android.packageinstaller" text="知道了" resource-id="android:id/button1" class="android.widget.Button" bounds="[560,1100][960,1220]" clickable="true" enabled="true"/>
+</hierarchy>"#;
+        assert_eq!(
+            decide_packageinstaller_action(s2),
+            Some(InstallerUiAction { reason: "honor_icp_acknowledge", x: 760, y: 1160 })
+        );
+
+        // Screen (3a): app detail page with unchecked checkbox -> tick checkbox first, NOT button1.
+        let s3_unchecked = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node package="com.android.packageinstaller" resource-id="com.android.packageinstaller:id/checkbox" text="已了解此应用未经荣耀应用市场检测，可能存在风险。" class="android.widget.CheckBox" bounds="[80,1700][980,1800]" clickable="true" checkable="true" checked="false" enabled="true"/>
+  <node package="com.android.packageinstaller" resource-id="android:id/button1" text="继续安装" class="android.widget.Button" bounds="[560,1900][960,2020]" clickable="true" enabled="true"/>
+</hierarchy>"#;
+        assert_eq!(
+            decide_packageinstaller_action(s3_unchecked),
+            Some(InstallerUiAction { reason: "honor_detail_checkbox", x: 530, y: 1750 })
+        );
+
+        // Screen (3b): checkbox already checked -> tap android:id/button1 "继续安装".
+        let s3_checked = s3_unchecked.replace(r#"checked="false""#, r#"checked="true""#);
+        assert_eq!(
+            decide_packageinstaller_action(&s3_checked),
+            Some(InstallerUiAction { reason: "honor_detail_continue_install", x: 760, y: 1960 })
+        );
+
+        // Guard: non-packageinstaller package is ignored even with identical text/IDs.
+        let wrong_pkg = s1.replace("com.android.packageinstaller", "com.example.other");
+        assert_eq!(decide_packageinstaller_action(&wrong_pkg), None);
+
+        // Guard: checkbox with any resource-id other than com.android.packageinstaller:id/checkbox is never tapped.
+        let wrong_cb = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node package="com.android.packageinstaller" resource-id="com.android.packageinstaller:id/other_checkbox" text="记住选择" class="android.widget.CheckBox" bounds="[80,1700][980,1800]" clickable="true" checkable="true" checked="false" enabled="true"/>
+</hierarchy>"#;
+        assert_eq!(decide_packageinstaller_action(wrong_cb), None);
     }
 }

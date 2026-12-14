@@ -74,6 +74,9 @@ def handle(st):
                 if st["apk_installed"].get(serial):
                     return 0, "package:/data/app/com.genymobile.gnirehtet/base.apk\\n", ""
                 return 1, "", ""
+            if rest == ["shell", "appops", "set", "com.genymobile.gnirehtet", "ACTIVATE_VPN", "allow"]:
+                st.setdefault("vpn_allowed", {{}})[serial] = True
+                return 0, "", ""
             if rest[:2] == ["install", "-r"]:
                 return 1, "", "bare adb install must not be called\\n"
     elif tool == "aapt2":
@@ -107,7 +110,8 @@ def handle(st):
             serial = argv[-1]
             if serial not in st["reverse"]:
                 st["reverse"].append(serial)
-            st["tun0"][serial] = "10.0.0.2/32"
+            if st.get("vpn_allowed", {{}}).get(serial):
+                st["tun0"][serial] = "10.0.0.2/32"
             return 0, "Starting client\\n", ""
         if argv and argv[0] == "stop":
             serial = argv[-1]
@@ -342,7 +346,21 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
         self.assertEqual(ireq["recipe"]["package"], "com.genymobile.gnirehtet")
         self.assertEqual(ireq["recipe"]["version_code"], 7)
         self.assertEqual(ireq["assets"][0]["size"], len(b"PK\x03\x04fake-apk"))
-        # devlock wrapped gnirehtet start (after phonefarm released its own lease).
+        # appops set ACTIVATE_VPN allow was executed under devlock before gnirehtet start.
+        cmds = st_now["commands"]
+        ops_idx = next(
+            (i for i, c in enumerate(cmds)
+             if c == ["adb", "-s", "PH1", "shell", "appops", "set", "com.genymobile.gnirehtet", "ACTIVATE_VPN", "allow"]),
+            None,
+        )
+        start_idx = next(
+            (i for i, c in enumerate(cmds) if c[:2] == ["gnirehtet", "start"] and c[-1] == "PH1"),
+            None,
+        )
+        self.assertIsNotNone(ops_idx, cmds)
+        self.assertIsNotNone(start_idx, cmds)
+        self.assertLess(ops_idx, start_idx)
+        # devlock wrapped both appops and gnirehtet start (after phonefarm released its own lease).
         self.assertTrue(any("--serial" in dc and "PH1" in dc for dc in st_now["devlock_calls"]))
 
         # Now start a blocking capture job holding PH1 (device_access=write, resources=[device:PH1])

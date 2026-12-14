@@ -14,7 +14,7 @@ Also: `aapt2 dump ...` for the fixture APK, and `make-apk OUT PACKAGE VERSION_CO
 import fcntl, fnmatch, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, uuid, zipfile
 
 HERE = pathlib.Path(__file__).resolve()
-TOOLS = ["pm", "su", "id", "getprop", "am", "magisk", "chown", "chcon", "dumpsys", "service"]
+TOOLS = ["pm", "su", "id", "getprop", "am", "magisk", "chown", "chcon", "dumpsys", "service", "uiautomator", "input"]
 
 
 def phone():
@@ -186,7 +186,21 @@ def pm(args):
         if mode == "storage":
             print("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE: not enough space]")
             return 1
-        if waits:
+        if mode == "honor_ui":
+            with State() as state:
+                state["sessions"][session]["state"] = "waiting"
+                state["honor_step"] = 0
+            for _ in range(600):
+                time.sleep(0.05)
+                with State() as state:
+                    if state["sessions"].get(session, {}).get("state") == "abandoned":
+                        print("Failure [INSTALL_FAILED_ABORTED: Session was abandoned]")
+                        return 1
+                    if state.get("honor_step", 0) >= 4:
+                        break
+            else:
+                return 1
+        elif waits:
             with State() as state:
                 state["sessions"][session]["state"] = "waiting"
             for _ in range(600):
@@ -239,6 +253,88 @@ def dumpsys(args):
         return 0
     if args[:2] == ["activity", "activities"]:
         print("  topResumedActivity=ActivityRecord{1 u0 com.android.launcher/.Launcher t1}")
+        return 0
+    if args[:1] == ["window"]:
+        honor_ui = os.environ.get("PF_FAKE_HONOR_UI", "")
+        if honor_ui == "wrong_focus":
+            print("  mCurrentFocus=Window{123 u0 com.example.other/.MainActivity}")
+            return 0
+        if honor_ui == "1":
+            with State() as state:
+                step = state.get("honor_step", -1)
+            if 0 <= step < 4:
+                print("  mCurrentFocus=Window{123 u0 com.android.packageinstaller/com.android.packageinstaller.InstallStart}")
+                return 0
+        print("  mCurrentFocus=Window{123 u0 com.android.launcher/.Launcher}")
+        return 0
+    return 1
+
+
+def honor_screen_xml(step):
+    if step == 0:
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>\n<hierarchy rotation="0">\n'
+            '  <node package="com.android.packageinstaller" text="来历不明的应用很可能会损害您的手机，是否继续？" '
+            'class="android.widget.TextView" bounds="[80,900][1000,1040]" clickable="false" enabled="true"/>\n'
+            '  <node package="com.android.packageinstaller" text="取消" resource-id="android:id/button2" '
+            'class="android.widget.Button" bounds="[100,1100][500,1220]" clickable="true" enabled="true"/>\n'
+            '  <node package="com.android.packageinstaller" text="继续" resource-id="android:id/button1" '
+            'class="android.widget.Button" bounds="[560,1100][960,1220]" clickable="true" enabled="true"/>\n'
+            '</hierarchy>\n'
+        )
+    if step == 1:
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>\n<hierarchy rotation="0">\n'
+            '  <node package="com.android.packageinstaller" text="未查询到此应用的 ICP 核准信息" '
+            'class="android.widget.TextView" bounds="[80,900][1000,1000]" clickable="false" enabled="true"/>\n'
+            '  <node package="com.android.packageinstaller" text="取消安装" resource-id="android:id/button2" '
+            'class="android.widget.Button" bounds="[100,1200][480,1320]" clickable="true" enabled="true"/>\n'
+            '  <node package="com.android.packageinstaller" text="知道了" resource-id="android:id/button1" '
+            'class="android.widget.Button" bounds="[520,1200][920,1320]" clickable="true" enabled="true"/>\n'
+            '</hierarchy>\n'
+        )
+    checked = "true" if step >= 3 else "false"
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<hierarchy rotation="0">\n'
+        '  <node package="com.android.packageinstaller" resource-id="com.android.packageinstaller:id/checkbox" '
+        'text="已了解此应用未经荣耀应用市场检测，可能存在风险。" class="android.widget.CheckBox" '
+        f'bounds="[80,1700][980,1800]" clickable="true" checkable="true" checked="{checked}" enabled="true"/>\n'
+        '  <node package="com.android.packageinstaller" resource-id="android:id/button1" text="继续安装" '
+        'class="android.widget.Button" bounds="[560,1900][960,2020]" clickable="true" enabled="true"/>\n'
+        '</hierarchy>\n'
+    )
+
+
+def uiautomator(args):
+    called("uiautomator", args)
+    if args[:1] != ["dump"] or len(args) < 2:
+        return 1
+    out_path = pathlib.Path(args[-1])
+    with State() as state:
+        step = state.get("honor_step", -1)
+    if step < 0 or step >= 4:
+        return 1
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(honor_screen_xml(step), encoding="utf-8")
+    print(f"UI hierchary dumped to: {out_path}")
+    return 0
+
+
+def input_tool(args):
+    called("input", args)
+    if len(args) == 3 and args[0] == "tap":
+        x, y = int(args[1]), int(args[2])
+        expected = {
+            0: (560, 1100, 960, 1220),
+            1: (520, 1200, 920, 1320),
+            2: (80, 1700, 980, 1800),
+            3: (560, 1900, 960, 2020),
+        }
+        with State() as state:
+            step = state.get("honor_step", -1)
+            box = expected.get(step)
+            if box and box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+                state["honor_step"] = step + 1
         return 0
     return 1
 
@@ -331,6 +427,10 @@ def main():
                 print("Service package: found")
             return 0
         return 1
+    if tool == "uiautomator":
+        return uiautomator(args)
+    if tool == "input":
+        return input_tool(args)
     if tool in ("chown", "chcon"):
         return 0
     return 1

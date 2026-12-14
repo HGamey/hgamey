@@ -105,7 +105,7 @@ impl Transport {
         crate::confirmation_transport::journal(
             &self.dir,
             json!({"at":chrono::Utc::now().to_rfc3339(),"operation":operation,"event":"exit",
-                "code":output.code,"stdout":output.stdout_path.file_name()}),
+                "code":output.code,"stdout":output.stdout_path.file_name().and_then(|s| s.to_str())}),
         )
         .map_err(|e| {
             TransportError::uncertain(format!("command result could not be recorded: {e}"))
