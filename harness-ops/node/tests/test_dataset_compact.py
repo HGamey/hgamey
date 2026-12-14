@@ -487,7 +487,7 @@ class DatasetCompactTests(unittest.TestCase):
         code, err = self.cli("POST", "/results/ds-raw/purge-raw", {"confirm_result_id": "wrong-id"})
         self.assertEqual(code, 400, err)
 
-        # Non-admin agent token -> 403.
+        # Non-admin agent token cannot purge when protected_files > 0 -> 403 admin_required.
         self.jobs.agents.create({"name": "agent-x"})
         agent_tok = self.jobs.agents.issue_token("agent-x")["token"]
         code, _, body = self._raw_post(
@@ -496,10 +496,14 @@ class DatasetCompactTests(unittest.TestCase):
             headers={"Authorization": f"Bearer {agent_tok}", "Content-Type": "application/json"},
         )
         self.assertEqual(code, 403, body)
+        err_body = json.loads(body)
+        self.assertEqual(err_body.get("code"), "admin_required", err_body)
+        self.assertIn("保护", err_body.get("error", ""))
 
         # Admin confirmed purge deletes only unshared frame 2 raw files and writes an audit record.
         code, record = self.cli("POST", "/results/ds-raw/purge-raw", {"confirm_result_id": "ds-raw"})
         self.assertEqual(code, 200, record)
+        self.assertEqual(record["actor"], "admin")
         self.assertEqual(record["deleted_files"], 8)
         self.assertEqual(record["protected_files"], 8)
         self.assertEqual(record["compact_result_id"], "ds-raw-compact")
@@ -513,6 +517,88 @@ class DatasetCompactTests(unittest.TestCase):
         self.assertFalse(after["eligible"])
         self.assertEqual(len(after["history"]), 1)
         self.assertEqual(after["history"][0]["purge_id"], record["purge_id"])
+        self.assertEqual(after["history"][0]["actor"], "admin")
+
+    def test_agent_purge_raw_allowed_when_verified_and_unprotected(self):
+        self._register_raw_dataset("ds-agent-raw")
+        self.jobs.agents.create({"name": "agent-cleaner"})
+        agent_tok = self.jobs.agents.issue_token("agent-cleaner")["token"]
+        agent_headers = {"Authorization": f"Bearer {agent_tok}", "Content-Type": "application/json"}
+
+        # Before compacting: eligible is False -> agent gets 409 with clear reason.
+        code, _, body = self._raw_post(
+            "/results/ds-agent-raw/purge-raw",
+            body=json.dumps({"confirm_result_id": "ds-agent-raw"}).encode(),
+            headers=agent_headers,
+        )
+        self.assertEqual(code, 409, body)
+        err = json.loads(body)
+        self.assertEqual(err.get("code"), "raw_purge_unavailable", err)
+        self.assertIn("精简版", err.get("error", ""))
+
+        # Compact and verify bit-exact replacement.
+        code, started = self.cli("POST", "/results/ds-agent-raw/compact", {"workers": 1})
+        self.assertEqual(code, 202, started)
+        self.assertEqual(wait_for_job(self.jobs, started["job"]["id"]).get("outcome"), "succeeded")
+
+        code, plan = self.cli("GET", "/results/ds-agent-raw/purge-raw")
+        self.assertEqual(code, 200, plan)
+        self.assertTrue(plan["eligible"], plan)
+        self.assertEqual(plan["protected_files"], 0)
+        self.assertEqual(plan["deletable_files"], 16)
+
+        # discard-output remains strictly admin-only even when agent token is valid.
+        code, _, body = self._raw_post(
+            f"/jobs/{CAPTURE}/discard-output",
+            body=json.dumps({"confirm_job_id": CAPTURE}).encode(),
+            headers=agent_headers,
+        )
+        self.assertEqual(code, 403, body)
+        self.assertEqual(json.loads(body).get("code"), "admin_required", body)
+
+        # Confirmation mismatch still returns 400 for agent.
+        code, _, body = self._raw_post(
+            "/results/ds-agent-raw/purge-raw",
+            body=json.dumps({"confirm_result_id": "wrong-id"}).encode(),
+            headers=agent_headers,
+        )
+        self.assertEqual(code, 400, body)
+
+        # Eligible and protected_files == 0 -> agent purge succeeds and audits actor = agent-cleaner.
+        code, _, body = self._raw_post(
+            "/results/ds-agent-raw/purge-raw",
+            body=json.dumps({"confirm_result_id": "ds-agent-raw", "note": "wave cleanup"}).encode(),
+            headers=agent_headers,
+        )
+        self.assertEqual(code, 200, body)
+        record = json.loads(body)
+        self.assertEqual(record["actor"], "agent-cleaner")
+        self.assertEqual(record["deleted_files"], 16)
+        self.assertEqual(record["protected_files"], 0)
+        self.assertEqual(record["compact_result_id"], "ds-agent-raw-compact")
+        self.assertEqual(record["note"], "wave cleanup")
+        self.assertFalse(Path(self.jobs.path(CAPTURE, "out", "capture", "f0001_tonemapped_8x4.raw")).exists())
+        self.assertFalse(Path(self.jobs.path(CAPTURE, "out", "capture", "f0002_tonemapped_8x4.raw")).exists())
+
+        # Compact archive remains downloadable and audit history records the agent actor.
+        code, _, _ = self._raw_get("/results/ds-agent-raw-compact/download",
+                                   headers={"Authorization": f"Bearer {core.ADMIN}"})
+        self.assertEqual(code, 200)
+        code, after = self.cli("GET", "/results/ds-agent-raw/purge-raw")
+        self.assertEqual(code, 200, after)
+        self.assertFalse(after["eligible"])
+        self.assertEqual(len(after["history"]), 1)
+        self.assertEqual(after["history"][0]["purge_id"], record["purge_id"])
+        self.assertEqual(after["history"][0]["actor"], "agent-cleaner")
+
+        # Subsequent purge attempt by agent now fails with 409 because nothing remains to purge.
+        code, _, body = self._raw_post(
+            "/results/ds-agent-raw/purge-raw",
+            body=json.dumps({"confirm_result_id": "ds-agent-raw"}).encode(),
+            headers=agent_headers,
+        )
+        self.assertEqual(code, 409, body)
+        self.assertEqual(json.loads(body).get("code"), "raw_purge_unavailable", body)
 
     def test_checkpoint_resume_skips_verified_and_rejects_mismatched_sha(self):
         self._register_raw_dataset("ds-resume")

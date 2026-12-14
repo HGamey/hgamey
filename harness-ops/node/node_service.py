@@ -2460,7 +2460,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                            and parts[3] in ("sync", "move", "delete"))
                 if parts not in (["results"], ["result-imports"]) and not (adding or compacting or purging or storing):
                     raise ResultError(404, "result_operation_not_found", "no such result operation")
-                if (purging or (storing and parts[3] in ("move", "delete"))) and not dashboard and self.agent:
+                if storing and parts[3] in ("move", "delete") and not dashboard and self.agent:
                     raise ResultError(403, "admin_required", "该操作需要管理员权限")
                 if not (compacting or purging or storing) and not (self.headers.get("X-Expected-Node-ID") or
                         parse_qs(urlparse(self.path).query).get("expected_node_id")):
@@ -2504,13 +2504,15 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     unknown = set(payload) - {"confirm_result_id", "compact_result_id", "note"}
                     if unknown:
                         raise ValueError("unsupported purge-raw field(s): " + ", ".join(sorted(unknown)))
-                    actor = "dashboard" if dashboard else "admin"
+                    is_agent = bool(not dashboard and self.agent)
+                    actor = self.agent if is_agent else ("dashboard" if dashboard else "admin")
                     value = dataset_compact_svc.purge_raw(
                         unquote(parts[1]),
                         payload.get("confirm_result_id"),
                         compact_result_id=payload.get("compact_result_id"),
                         actor=actor,
                         note=payload.get("note"),
+                        allow_protected=not is_agent,
                     )
                     return self._send(200, value)
                 if adding:
