@@ -353,6 +353,8 @@ struct Args {
     actor: String,
     origin: String,
     power_policy: String,
+    wm_size: Option<String>,
+    wm_density: Option<u32>,
     seconds: u64,
     request: Option<String>,
     request_id: Option<String>,
@@ -409,6 +411,8 @@ fn parse(args: &[String]) -> Result<Args> {
                     | "--evidence-origin"
                     | "--max-seconds"
                     | "--power-policy"
+                    | "--wm-size"
+                    | "--wm-density"
                     | "--device-binding"
             ),
             "session-status" => matches!(key, "--out" | "--request-id"),
@@ -438,6 +442,18 @@ fn parse(args: &[String]) -> Result<Args> {
             "--actor-id" => a.actor = value.clone(),
             "--evidence-origin" => a.origin = value.clone(),
             "--power-policy" => a.power_policy = value.clone(),
+            "--wm-size" => {
+                a.wm_size = Some(
+                    crate::gray_session::parse_wm_size(value)
+                        .map_err(|e| err("invalid_request", e))?,
+                );
+            }
+            "--wm-density" => {
+                a.wm_density = Some(
+                    crate::gray_session::parse_wm_density(value)
+                        .map_err(|e| err("invalid_request", e))?,
+                );
+            }
             "--request" => a.request = Some(value.clone()),
             "--request-id" => a.request_id = Some(value.clone()),
             "--max-seconds" => {
@@ -1073,8 +1089,12 @@ fn start(a: &Args) -> Result<(Value, i32)> {
         d["device_binding"] = json!(binding);
         d["lease_scope"] = json!("device");
     }
+    if a.wm_size.is_some() || a.wm_density.is_some() {
+        d["display_override"] = json!({"wm_size": a.wm_size, "wm_density": a.wm_density});
+    }
     store.write(DESCRIPTOR, &d, false)?;
     let preparation = (|| -> Result<()> {
+        base.configure_display(a.wm_size.as_deref(), a.wm_density).map_err(device)?;
         base.prepare().map_err(device)?;
         if STOP.load(Ordering::SeqCst) || Instant::now() >= deadline {
             return Err(err("stopped", "stopped before installation"));
@@ -2146,5 +2166,25 @@ mod tests {
             &now()
         )
         .is_err());
+    }
+
+    #[test]
+    fn session_admits_valid_wm_display_options_and_rejects_invalid() {
+        let base = |extra: &[&str]| {
+            let mut v: Vec<String> = vec![
+                "session", "--mode", "frameaudit", "--package", "com.example.fixture",
+                "--serial", "S", "--out", "/tmp/unused",
+            ].into_iter().map(str::to_owned).collect();
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+        let a = parse(&base(&["--wm-size", "1440x3184", "--wm-density", "616"])).unwrap();
+        assert_eq!(a.wm_size.as_deref(), Some("1440x3184"));
+        assert_eq!(a.wm_density, Some(616));
+        assert!(admission(&base(&["--wm-size", "1440x3184", "--wm-density", "616"])).is_ok());
+        assert!(parse(&base(&["--wm-size", "bad"])).is_err());
+        assert!(parse(&base(&["--wm-size", "100x100"])).is_err());
+        assert!(parse(&base(&["--wm-density", "50"])).is_err());
+        assert!(parse(&base(&["--wm-density", "616;id"])).is_err());
     }
 }

@@ -378,6 +378,28 @@ impl Session {
         self.root_read("crash_log", "logcat -b crash -d -t 200")
     }
 
+    pub fn configure_display(&self, wm_size: Option<&str>, wm_density: Option<u32>) -> Result<(), String> {
+        self.ready()?;
+        if self.state.borrow()["stage"] != "new" {
+            return Err("display override must be configured before prepare".into());
+        }
+        if wm_size.is_none() && wm_density.is_none() {
+            return Ok(());
+        }
+        let size = wm_size.map(parse_wm_size).transpose()?;
+        let density = wm_density.map(validate_wm_density).transpose()?;
+        self.state.borrow_mut()["display"] = json!({
+            "requested_size": size,
+            "requested_density": density,
+            "original_size": null,
+            "original_density": null,
+            "size_applied": false,
+            "density_applied": false,
+            "restored": false,
+        });
+        self.save()
+    }
+
     pub fn prepare(&self) -> Result<(), String> {
         self.ready()?;
         if self.state.borrow()["stage"] != "new" { return Err("gray capture already prepared".into()); }
@@ -397,6 +419,22 @@ impl Session {
         if properties["debug.vulkan.layers"] != "" {
             return self.stop("global Vulkan layer is already enabled; reconcile it before capture".into());
         }
+        let has_display = self.state.borrow().get("display").is_some();
+        let display_orig = if has_display {
+            let size_out = self.read("wm_size_readback", "wm size")?;
+            let (phys_size, over_size) = parse_wm_size_readback(&size_out)?;
+            if let Some(ov) = over_size {
+                return self.stop(format!("wm size already has an override ({ov}); reset before capture"));
+            }
+            let dens_out = self.read("wm_density_readback", "wm density")?;
+            let (phys_dens, over_dens) = parse_wm_density_readback(&dens_out)?;
+            if let Some(ov) = over_dens {
+                return self.stop(format!("wm density already has an override ({ov}); reset before capture"));
+            }
+            Some((phys_size, phys_dens))
+        } else {
+            None
+        };
         let token = self.state.borrow()["token"].as_str().unwrap().to_owned();
         let mut files = Vec::new();
         let paths = session_output_paths(&self.state.borrow())?;
@@ -410,6 +448,10 @@ impl Session {
         let mut state = self.state.borrow_mut();
         state["boot_id"] = json!(boot); state["native_dir"] = json!(native);
         state["properties"] = Value::Object(properties); state["files"] = json!(files);
+        if let Some((phys_size, phys_dens)) = display_orig {
+            state["display"]["original_size"] = json!(phys_size);
+            state["display"]["original_density"] = json!(phys_dens);
+        }
         state["stage"] = json!("prepared");
         drop(state);
         self.save()
@@ -477,6 +519,26 @@ impl Session {
         self.state.borrow_mut()["stage"] = json!("active");
         if let Err(error) = self.save() { return self.stop(format!("active intent persistence failed: {error}")); }
         self.stop_target()?;
+        let req_size = self.state.borrow().get("display").and_then(|d| d["requested_size"].as_str()).map(str::to_owned);
+        let req_dens = self.state.borrow().get("display").and_then(|d| d["requested_density"].as_u64()).map(|v| v as u32);
+        if let Some(sz) = req_size {
+            self.write_update("wm_size_override", &["shell".into(), format!("wm size {sz}")], |s| {
+                s["display"]["size_applied"] = json!(true);
+            })?;
+            let (_, ov) = parse_wm_size_readback(&self.read("wm_size_verify", "wm size")?)?;
+            if ov.as_deref() != Some(sz.as_str()) {
+                return self.stop(format!("wm size override readback differs: expected {sz}, got {ov:?}"));
+            }
+        }
+        if let Some(dpi) = req_dens {
+            self.write_update("wm_density_override", &["shell".into(), format!("wm density {dpi}")], |s| {
+                s["display"]["density_applied"] = json!(true);
+            })?;
+            let (_, ov) = parse_wm_density_readback(&self.read("wm_density_verify", "wm density")?)?;
+            if ov != Some(dpi) {
+                return self.stop(format!("wm density override readback differs: expected {dpi}, got {ov:?}"));
+            }
+        }
         let files = self.state.borrow()["files"].as_array().unwrap().clone();
         for (index, file) in files.iter().enumerate() {
             let path = file["path"].as_str().unwrap();
@@ -865,12 +927,37 @@ impl Session {
         self.expect_presence(&self.remote(), false)?;
         let originals = self.state.borrow()["properties"].clone();
         for property in LAYER_PROPERTIES { self.set_property(property, originals[property].as_str().ok_or("missing original property")?)?; }
+        let display_restored = if let Some(disp) = self.state.borrow().get("display").cloned() {
+            if disp["size_applied"] == true {
+                self.write_update("wm_size_reset", &["shell".into(), "wm size reset".into()], |_| {})?;
+                let (_, ov) = parse_wm_size_readback(&self.read("wm_size_restore_verify", "wm size")?)?;
+                if ov.is_some() {
+                    return self.stop(format!("wm size reset readback still shows override: {ov:?}"));
+                }
+            }
+            if disp["density_applied"] == true {
+                self.write_update("wm_density_reset", &["shell".into(), "wm density reset".into()], |_| {})?;
+                let (_, ov) = parse_wm_density_readback(&self.read("wm_density_restore_verify", "wm density")?)?;
+                if ov.is_some() {
+                    return self.stop(format!("wm density reset readback still shows override: {ov:?}"));
+                }
+            }
+            self.state.borrow_mut()["display"]["restored"] = json!(true);
+            self.save()?;
+            Some(true)
+        } else {
+            None
+        };
         if !local_errors.is_empty() { return Err(local_errors.join("; ")); }
         let (_, scope) = local_recovery_contract(completion_owner(&self.state.borrow())?);
-        Ok(json!({"scope":scope,"target_stopped":true,
+        let mut rec = json!({"scope":scope,"target_stopped":true,
             "app_check":"force-stop succeeded; exact package/package:child names absent from ps NAME",
             "property_values_restored":true,"owned_installation_absent":true,
-            "acquired_historical_files_restored":true,"owned_staging_absent":true,"game_state_restored":false}))
+            "acquired_historical_files_restored":true,"owned_staging_absent":true,"game_state_restored":false});
+        if let Some(ok) = display_restored {
+            rec["display_restored"] = json!(ok);
+        }
+        Ok(rec)
     }
 
     fn check_registration(&self) -> Result<(), String> {
@@ -1152,6 +1239,65 @@ fn target_in_process_list(text: &str, package: &str) -> Result<bool, String> {
     Ok(names.any(|name| name == package || name.starts_with(&format!("{package}:"))))
 }
 
+pub(crate) fn parse_wm_size(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let (w_str, h_str) = trimmed.split_once('x').or_else(|| trimmed.split_once('X'))
+        .ok_or_else(|| format!("invalid --wm-size {raw:?}: expected <W>x<H>"))?;
+    if !w_str.bytes().all(|b| b.is_ascii_digit()) || !h_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid --wm-size {raw:?}: width and height must be positive integers"));
+    }
+    let w: u32 = w_str.parse().map_err(|_| format!("invalid --wm-size width in {raw:?}"))?;
+    let h: u32 = h_str.parse().map_err(|_| format!("invalid --wm-size height in {raw:?}"))?;
+    if !(320..=8192).contains(&w) || !(320..=8192).contains(&h) {
+        return Err(format!("--wm-size {raw:?} out of supported range 320..=8192"));
+    }
+    Ok(format!("{w}x{h}"))
+}
+
+pub(crate) fn validate_wm_density(dpi: u32) -> Result<u32, String> {
+    if !(120..=1200).contains(&dpi) {
+        return Err(format!("--wm-density {dpi} out of supported range 120..=1200"));
+    }
+    Ok(dpi)
+}
+
+pub(crate) fn parse_wm_density(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid --wm-density {raw:?}: expected positive integer DPI"));
+    }
+    let dpi: u32 = trimmed.parse().map_err(|_| format!("invalid --wm-density {raw:?}"))?;
+    validate_wm_density(dpi)
+}
+
+pub(crate) fn parse_wm_size_readback(text: &str) -> Result<(String, Option<String>), String> {
+    let mut physical = None;
+    let mut over = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("Physical size:") {
+            physical = Some(parse_wm_size(rest.trim())?);
+        } else if let Some(rest) = line.strip_prefix("Override size:") {
+            over = Some(parse_wm_size(rest.trim())?);
+        }
+    }
+    let phys = physical.ok_or_else(|| format!("unrecognized wm size output: {text:?}"))?;
+    Ok((phys, over))
+}
+
+pub(crate) fn parse_wm_density_readback(text: &str) -> Result<(u32, Option<u32>), String> {
+    let mut physical = None;
+    let mut over = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("Physical density:") {
+            physical = Some(parse_wm_density(rest.trim())?);
+        } else if let Some(rest) = line.strip_prefix("Override density:") {
+            over = Some(parse_wm_density(rest.trim())?);
+        }
+    }
+    let phys = physical.ok_or_else(|| format!("unrecognized wm density output: {text:?}"))?;
+    Ok((phys, over))
+}
+
 fn storeop_rule(rule: &str) -> Result<String, String> {
     let rule = rule.trim();
     if matches!(rule, "0" | "ds") { return Ok(rule.into()); }
@@ -1210,6 +1356,21 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
     }
     if state["stage"] != "active" && ["staging_created", "installation_owned", "state_owned"].iter().any(|key| state[*key] == true) {
         return Err("nonactive gray session contains device mutations".into());
+    }
+    if let Some(disp) = state.get("display") {
+        let Some(obj) = disp.as_object() else { return Err("invalid gray session display state".into()); };
+        if !obj.get("size_applied").is_some_and(Value::is_boolean)
+            || !obj.get("density_applied").is_some_and(Value::is_boolean)
+            || !obj.get("restored").is_some_and(Value::is_boolean) {
+            return Err("invalid gray session display flags".into());
+        }
+        if let Some(sz) = disp["requested_size"].as_str() { parse_wm_size(sz)?; }
+        else if !disp["requested_size"].is_null() { return Err("invalid gray session requested_size".into()); }
+        if let Some(dpi) = disp["requested_density"].as_u64() { validate_wm_density(dpi as u32)?; }
+        else if !disp["requested_density"].is_null() { return Err("invalid gray session requested_density".into()); }
+        if state["stage"] != "active" && (disp["size_applied"] == true || disp["density_applied"] == true) {
+            return Err("nonactive gray session contains display override mutations".into());
+        }
     }
     if state["stage"] == "new" && (!state["boot_id"].is_null() || !state["native_dir"].is_null()
         || state["files"].as_array().is_none_or(|files| !files.is_empty())
@@ -1496,5 +1657,30 @@ mod tests {
         assert_eq!(paths.len(), 7);
         assert_eq!(paths[6], "/storage/emulated/0/Android/data/com.example.fixture/files/megacity_started");
         for name in ["../started", "/tmp/started", "knobs_layer_out.json", "", ".", "started;id"] { assert!(!valid_marker(name)); }
+    }
+
+    #[test]
+    fn wm_size_and_density_validation_and_readback() {
+        assert_eq!(parse_wm_size("1440x3200").unwrap(), "1440x3200");
+        assert_eq!(parse_wm_size("1620X3580").unwrap(), "1620x3580");
+        for bad in ["", "1440", "100x200", "9000x1080", "1440x3200;id", "1440x-1"] {
+            assert!(parse_wm_size(bad).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(parse_wm_density("640").unwrap(), 640);
+        for bad in ["", "80", "1600", "640;id", "-1"] {
+            assert!(parse_wm_density(bad).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(
+            parse_wm_size_readback("Physical size: 1216x2688\n").unwrap(),
+            ("1216x2688".into(), None)
+        );
+        assert_eq!(
+            parse_wm_size_readback("Physical size: 1216x2688\nOverride size: 1620x3580\n").unwrap(),
+            ("1216x2688".into(), Some("1620x3580".into()))
+        );
+        assert_eq!(
+            parse_wm_density_readback("Physical density: 520\nOverride density: 680\n").unwrap(),
+            (520, Some(680))
+        );
     }
 }

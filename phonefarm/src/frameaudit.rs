@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "用法:
   phonefarm frame-audit capture --out <目录> [--ts] [--captures N] [--gap 秒] [--so 本机层.so] [--pkg 包名] [--serial S]
-      [--tap \"x,y;x,y\"] [--settle 秒] [--extras \"intent extras\"] [--json] [--evidence-origin device|synthetic]
+      [--tap \"x,y;x,y\"] [--settle 秒] [--extras \"intent extras\"] [--wm-size WxH] [--wm-density DPI] [--json] [--evidence-origin device|synthetic]
       (非原神: 不判大世界, 确认层在出帧后依次点击再等 settle 秒; Megacity 例:
        --pkg com.unity.megacity.metro --extras \"--es scene city_static --es frames 100000\")
   phonefarm frame-audit storeop-check --rule <sig:i,...> --out <目录> [--rounds N] [--so 本机层.so] [--serial S] [--json] [--evidence-origin device|synthetic]
@@ -1015,11 +1015,12 @@ fn capture_scene(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture(serial: &str, out: &Path, so: Option<String>, ts: bool, captures: u32, gap: u64, pkg: &str, taps: &[(u32, u32)], settle: u64, extras: Option<String>, origin: &str) -> Result<Value, String> {
+fn capture(serial: &str, out: &Path, so: Option<String>, ts: bool, captures: u32, gap: u64, pkg: &str, taps: &[(u32, u32)], settle: u64, extras: Option<String>, wm_size: Option<String>, wm_density: Option<u32>, origin: &str) -> Result<Value, String> {
     let lease = crate::devlease::Lease::target(Some(serial), "frame-audit-capture")?;
     let session = crate::gray_session::Session::new(lease, out, pkg, origin)?;
     let mut frames = Vec::new();
     let collected: Result<(), String> = (|| {
+        session.configure_display(wm_size.as_deref(), wm_density)?;
         session.prepare()?;
         session.install(so.as_deref(), ts, extras.as_deref())?;
         capture_scene(&session, pkg, taps, settle)?;
@@ -1044,7 +1045,7 @@ fn capture(serial: &str, out: &Path, so: Option<String>, ts: bool, captures: u32
     let collection = json!({"schema":"phonefarm/gray-capture-collection@1","serial":serial,"package":pkg,
         "session":session.dir,"evidence_origin":origin,"frames":frames,"error":error,
         "request":{"timestamp_queries":ts,"captures":captures,"gap_s":gap,"taps":taps,
-            "settle_s":settle,"launch_extras":extras,"layer_source":so},
+            "settle_s":settle,"launch_extras":extras,"layer_source":so,"wm_size":wm_size,"wm_density":wm_density},
         "collection_ok":error.is_none(),"game_state_restored":false});
     let record = session.dir.join("collection.json");
     if let Err(e) = crate::confirmation_transport::new_file(&record, &serde_json::to_vec_pretty(&collection).unwrap()) {
@@ -1331,6 +1332,7 @@ pub fn run_frame_audit(args: &[String]) -> i32 {
             let (mut out, mut so, mut ts, mut captures, mut gap) = (None, None, false, 3u32, 20u64);
             let mut pkg = "com.miHoYo.Yuanshen".to_string();
             let (mut taps, mut settle, mut extras) = (Vec::new(), None::<u64>, None::<String>);
+            let (mut wm_size, mut wm_density) = (None::<String>, None::<u32>);
             let (mut json_output, mut origin) = (false, "device".to_string());
             let mut it = rest.iter();
             while let Some(a) = it.next() {
@@ -1345,6 +1347,20 @@ pub fn run_frame_audit(args: &[String]) -> i32 {
                     "--tap" => taps = it.next().map(|s| parse_taps(s)).unwrap_or_default(),
                     "--settle" => settle = it.next().and_then(|x| x.parse().ok()),
                     "--extras" => extras = it.next().cloned(),
+                    "--wm-size" => {
+                        let Some(v) = it.next() else { eprintln!("--wm-size requires a value"); return 2; };
+                        match crate::gray_session::parse_wm_size(v) {
+                            Ok(s) => wm_size = Some(s),
+                            Err(e) => { eprintln!("{e}"); return 2; }
+                        }
+                    }
+                    "--wm-density" => {
+                        let Some(v) = it.next() else { eprintln!("--wm-density requires a value"); return 2; };
+                        match crate::gray_session::parse_wm_density(v) {
+                            Ok(d) => wm_density = Some(d),
+                            Err(e) => { eprintln!("{e}"); return 2; }
+                        }
+                    }
                     "--json" => json_output = true,
                     "--evidence-origin" => origin = it.next().cloned().unwrap_or_default(),
                     other => {
@@ -1361,7 +1377,7 @@ pub fn run_frame_audit(args: &[String]) -> i32 {
             if !matches!(origin.as_str(), "device" | "synthetic") {
                 eprintln!("--evidence-origin must be device or synthetic"); return 2;
             }
-            match capture(&serial, Path::new(&out), so, ts, captures.max(1), gap, &pkg, &taps, settle, extras, &origin) {
+            match capture(&serial, Path::new(&out), so, ts, captures.max(1), gap, &pkg, &taps, settle, extras, wm_size, wm_density, &origin) {
                 Ok(report) => {
                     if json_output { println!("{}", serde_json::to_string_pretty(&report).unwrap()); }
                     else {
