@@ -405,7 +405,9 @@ class JobDiscard:
         _init_ops_tables(self.db_path)
         with self._db() as db:
             rows = db.execute("SELECT * FROM job_output_discards ORDER BY at ASC").fetchall()
+            offload_rows = db.execute("SELECT * FROM job_output_offloads ORDER BY at ASC").fetchall()
         self._discarded_by_id = {r["job_id"]: self._row_to_record(r) for r in rows}
+        self._offload_cache = (self._db_stat_key(), self._build_active_offloads(offload_rows))
 
     @contextmanager
     def _db(self, write=False):
@@ -536,23 +538,52 @@ class JobDiscard:
             )
         return chosen
 
-    def latest_offload(self, jid):
-        """Return active cold-storage offload record for `jid` (None if never offloaded or already restored)."""
-        if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid):
-            return None
-        rec = None
+    def _db_stat_key(self):
+        try:
+            st = os.stat(self.db_path)
+            base = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            base = None
+        wal_path = self.db_path + "-wal"
+        try:
+            wst = os.stat(wal_path)
+            wal = (wst.st_mtime_ns, wst.st_size)
+        except OSError:
+            wal = None
+        return (base, wal)
+
+    @classmethod
+    def _build_active_offloads(cls, rows):
+        active = {}
+        for r in rows:
+            if r["mode"] == "restored":
+                active.pop(r["job_id"], None)
+            else:
+                active[r["job_id"]] = cls._offload_row_to_record(r)
+        return active
+
+    def _active_offloads_map(self):
+        stat_key = self._db_stat_key()
+        with self._guard:
+            if self._offload_cache is not None and self._offload_cache[0] == stat_key:
+                return self._offload_cache[1]
         try:
             with self._db() as db:
-                row = db.execute(
-                    "SELECT * FROM job_output_offloads WHERE job_id=? ORDER BY at DESC LIMIT 1",
-                    (jid,),
-                ).fetchone()
-            if row is not None:
-                if row["mode"] == "restored":
-                    return None
-                rec = self._offload_row_to_record(row)
+                rows = db.execute("SELECT * FROM job_output_offloads ORDER BY at ASC").fetchall()
+            active = self._build_active_offloads(rows)
+            with self._guard:
+                self._offload_cache = (self._db_stat_key(), active)
+            return active
         except sqlite3.Error:
-            rec = None
+            with self._guard:
+                return self._offload_cache[1] if self._offload_cache is not None else {}
+
+    def latest_offload(self, jid):
+        """Return active cold-storage offload record for `jid` (O(1) cached by DB stat; None if restored)."""
+        if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid):
+            return None
+        cached = self._active_offloads_map().get(jid)
+        rec = dict(cached) if cached is not None else None
         if rec is None:
             marker = Path(self.jobs.dir) / jid / "output_offloaded.json"
             if marker.is_file() and not marker.is_symlink():
