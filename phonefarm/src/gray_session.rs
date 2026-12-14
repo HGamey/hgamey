@@ -927,7 +927,8 @@ impl Session {
         self.expect_presence(&self.remote(), false)?;
         let originals = self.state.borrow()["properties"].clone();
         for property in LAYER_PROPERTIES { self.set_property(property, originals[property].as_str().ok_or("missing original property")?)?; }
-        let display_restored = if let Some(disp) = self.state.borrow().get("display").cloned() {
+        let display_snapshot = self.state.borrow().get("display").cloned();
+        let display_restored = if let Some(disp) = display_snapshot {
             if disp["size_applied"] == true {
                 self.write_update("wm_size_reset", &["shell".into(), "wm size reset".into()], |_| {})?;
                 let (_, ov) = parse_wm_size_readback(&self.read("wm_size_restore_verify", "wm size")?)?;
