@@ -207,6 +207,20 @@
     if (value >= 1024 ** 3) return `${(value / (1024 ** 3)).toFixed(2)} GiB`;
     return bytes(value);
   }
+  function offloadSummary(o) {
+    if (!o) return '';
+    const scope = o.mode === 'leftover' ? '非引用采集残留已迁至冷存储' : '输出已迁至冷存储';
+    const parts = [
+      `目标 ${o.target_name || o.target_id}`,
+      `路径 ${o.rel_path}`,
+      `${discardBytes(o.offloaded_bytes)}（${o.offloaded_files ?? 0} 个文件）`,
+      time(o.at),
+      `操作者 ${o.actor || 'admin'}`,
+    ];
+    if (o.protected_files > 0) parts.push(`中心保留受引用文件 ${o.protected_files} 个`);
+    if (o.note) parts.push(`说明：${o.note}`);
+    return `${scope}（${parts.join(' · ')}）`;
+  }
   function discardSummary(d) {
     if (!d) return '';
     const parts = [time(d.at), `操作者 ${d.actor || 'admin'}`, `释放 ${discardBytes(d.deleted_bytes)}（${d.deleted_files ?? 0} 个文件）`];
@@ -1738,15 +1752,50 @@
       }
       $('detail-updated').textContent = readTime();
       const discardInfo = job.output_discard;
+      const offloadInfo = job.output_offload;
       const discardNotice = $('job-discard-notice');
       if (discardInfo) {
         discardNotice.textContent = `${discardSummary(discardInfo)}。meta.json 与执行日志仍保留。`;
+        discardNotice.hidden = false;
+      } else if (offloadInfo) {
+        discardNotice.replaceChildren();
+        discardNotice.append(
+          document.createTextNode(
+            `${offloadSummary(offloadInfo)}。meta.json 与执行日志仍保留；`
+            + `取回方式：点击右侧按钮自动拷回中心，或在冷存储 ${offloadInfo.target_name || offloadInfo.target_id} 的 ${offloadInfo.rel_path} 下直接读取。 `
+          ),
+        );
+        if (offloadInfo.can_restore) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ghost';
+          btn.textContent = '从冷存储取回';
+          btn.onclick = async () => {
+            btn.disabled = true;
+            try {
+              const res = await fetch(HGTarget.url(`${API}/jobs/${encodeURIComponent(job.id)}/restore-output`), {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {'Content-Type': 'application/json', 'X-HG': '1'},
+                body: JSON.stringify({confirm_job_id: job.id}),
+              });
+              const data = await res.json().catch(() => ({}));
+              if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+              const rjid = data.job?.id;
+              message('detail-message', rjid ? `已启动从冷存储取回作业 ${rjid}，完成后刷新本页即可查看输出。` : '已启动从冷存储取回作业。');
+            } catch (err) {
+              btn.disabled = false;
+              message('detail-message', `取回失败（需先解锁管理员操作口令）：${err.message}`, true);
+            }
+          };
+          discardNotice.append(btn);
+        }
         discardNotice.hidden = false;
       } else {
         discardNotice.textContent = '';
         discardNotice.hidden = true;
       }
-      facts('job-info', [['作业 ID', job.id], ...(job.request_id ? [['请求 ID', job.request_id]] : []), ['命令', job.bin], ...(job.gray_layer ? [['灰层版本', grayLayerSummary(job.gray_layer)]] : []), ['提交 / 旧开始字段', time(job.started)], [job.storage_error || job.phase === 'finalizing' && job.queue?.state !== 'done' ? '候选结束时间（未保存）' : '结束', time(job.ended)], ['记录说明', job.note || '无'], ...(discardInfo ? [['输出状态', discardSummary(discardInfo)]] : [])]);
+      facts('job-info', [['作业 ID', job.id], ...(job.request_id ? [['请求 ID', job.request_id]] : []), ['命令', job.bin], ...(job.gray_layer ? [['灰层版本', grayLayerSummary(job.gray_layer)]] : []), ['提交 / 旧开始字段', time(job.started)], [job.storage_error || job.phase === 'finalizing' && job.queue?.state !== 'done' ? '候选结束时间（未保存）' : '结束', time(job.ended)], ['记录说明', job.note || '无'], ...(discardInfo ? [['输出状态', discardSummary(discardInfo)]] : []), ...(offloadInfo ? [['输出位置', offloadSummary(offloadInfo)], ['取回方式', `冷存储 ${offloadInfo.target_name || offloadInfo.target_id}：${offloadInfo.rel_path}（管理员可点页面「从冷存储取回」或 POST /jobs/${job.id}/restore-output）`]] : [])]);
       renderCommitted(job);
       renderInputPreparation(job);
       $('job-command').textContent = JSON.stringify({bin: job.bin, argv: job.argv || []}, null, 2);
@@ -2897,6 +2946,8 @@
         message('artifact-message', `已显示 ${count} 项。`);
       } else if (currentJob?.output_discard) {
         message('artifact-message', `${discardSummary(currentJob.output_discard)}。`);
+      } else if (currentJob?.output_offload) {
+        message('artifact-message', `${offloadSummary(currentJob.output_offload)}。`);
       } else {
         message('artifact-message', '这个目录还没有输出文件。');
       }

@@ -14,8 +14,10 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import test_core_flow_web_cli as core   # puts harness-ops/node on sys.path
+from artifact_io import SafeRoot
 import dash
 import job_discard
+import job_runtime
 from http_server_fixture import start_http_server
 from node_service import Jobs, make_handler
 
@@ -684,6 +686,381 @@ class JobDiscardTests(unittest.TestCase):
         att_payload.write_bytes(saved_bytes)
         code, rec = self.cli("POST", f"/jobs/{j_cand}/discard-output", {"confirm_job_id": j_cand})
         self.assertEqual(code, 200, rec)
+
+
+def _wait_for_job(jobs, jid, timeout=30.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        row = jobs.dispatch.queue.get(jid)
+        if row and row["state"] == "done":
+            return jobs.status(jid)
+        time.sleep(0.05)
+    raise AssertionError(f"job {jid} did not finish within {timeout}s")
+
+
+class JobColdOffloadAndBatchTests(unittest.TestCase):
+    cli = core.CoreFlowTests.cli
+    _browser_page = core.CoreFlowTests._browser_page
+    request = JobDiscardTests.request
+    _raw_post = JobDiscardTests._raw_post
+    _make_job = JobDiscardTests._make_job
+    _register_result = JobDiscardTests._register_result
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+        root = str(self.tmp / "node")
+        self.archive = self.tmp / "dataset-archive"
+        (self.archive / "frames").mkdir(parents=True)
+        self.cold_dir = self.tmp / "cold-storage"
+        self.cold_dir.mkdir(parents=True)
+        self.storage_config = self.tmp / "storage.json"
+        self.storage_config.write_text(json.dumps({
+            "schema": "hgamey/dataset-storage@1",
+            "targets": [{
+                "id": "cold-share", "name": "冷存储", "role": "cold", "kind": "directory",
+                "modes": ["sync", "move"], "layout": "archive_frames", "path": str(self.cold_dir),
+            }],
+        }), encoding="utf-8")
+
+        self.archive_root = SafeRoot(str(self.archive))
+        self.addCleanup(self.archive_root.close)
+        self.jobs = Jobs(
+            root, {"fixture": (sys.executable, root)}, data_dir=root,
+            dataset_archive=self.archive_root, dataset_storage_config=str(self.storage_config),
+        )
+        self.addCleanup(self.jobs._read_root.close)
+
+        def stop_workers():
+            self.jobs.dispatch.close()
+            for row in self.jobs.dispatch.queue.rows():
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and job_runtime.runner_alive(self.jobs._read_root, row["job_id"]):
+                    time.sleep(0.05)
+
+        self.addCleanup(stop_workers)
+        self.lease_snapshot = {"status": "clear", "entries": [], "error": None}
+        self.jobs.leases.snapshot = lambda **kw: dict(self.lease_snapshot)
+        board = dash.Dash.__new__(dash.Dash)
+        board._pass = lambda: core.VIEW
+        board._steer_pass = lambda: core.STEER
+        board.job_service = self.jobs
+        board.last_view, board.wake, board.monitor = 0, threading.Event(), core.NoDevices()
+        board.showcase_dir = str(self.tmp / "showcase")
+        self.board = board
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(core.NoDevices(), self.jobs, core.ADMIN, board))
+        thread = start_http_server(server)
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+        self.addCleanup(stop)
+        self.address = server.server_address
+        self.node_id = self.jobs.games.node_id
+        self.view_cookie = f"{dash.COOKIE}={board._cookie_val(core.VIEW)}"
+        self.steer_cookie = f"{dash.STEER_COOKIE}={board._cookie_val(core.STEER, b'hgamey-steer-v1')}"
+
+    def test_offload_to_cold_verify_restore_and_jobs_page_ui(self):
+        j_off = "111111111111"
+        j_ref = "222222222222"
+        payload_a = b"A" * 24000
+        payload_b = b"B" * 6000
+        self._make_job(j_off, {"run/frame.bin": payload_a, "run/note.txt": payload_b}, label="研究产物待迁冷存储")
+        self._make_job(j_ref, {"summary.json": b'{"ok":true}'}, label="已登记结果作业")
+        self._register_result("res-ref", job_id=j_ref)
+
+        # Agent token must receive 403 on all offload / restore / batch / archive-discard endpoints.
+        self.jobs.agents.create({"name": "agent-off"})
+        agent_tok = self.jobs.agents.issue_token("agent-off")["token"]
+        agent_hdr = {"Authorization": f"Bearer {agent_tok}", "Content-Type": "application/json"}
+        for path, body in (
+            (f"/jobs/{j_off}/offload-output", {"confirm_job_id": j_off}),
+            (f"/jobs/{j_off}/restore-output", {"confirm_job_id": j_off}),
+            ("/jobs/cleanup/batch", {"action": "offload", "job_ids": [j_off], "confirm_count": 1}),
+            ("/archive-trees/datasets/discard", {"confirm_tree_name": "datasets"}),
+        ):
+            code, _, raw = self._raw_post(path, json.dumps(body).encode(), headers=agent_hdr)
+            self.assertEqual(code, 403, (path, raw))
+            self.assertEqual(json.loads(raw).get("code"), "admin_required")
+
+        # Referenced job cannot be offloaded (409 job_referenced).
+        code, err = self.cli("POST", f"/jobs/{j_ref}/offload-output", {"confirm_job_id": j_ref})
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "job_referenced")
+
+        # Missing confirmation -> 400.
+        code, err = self.cli("POST", f"/jobs/{j_off}/offload-output", {"confirm_job_id": "wrong"})
+        self.assertEqual(code, 400, err)
+
+        # Offload j_off to cold-share -> worker copies, verifies, removes center out/, writes audit.
+        code, started = self.cli("POST", f"/jobs/{j_off}/offload-output", {
+            "confirm_job_id": j_off, "note": "保留研究产物到冷存储",
+        })
+        self.assertEqual(code, 202, started)
+        done = _wait_for_job(self.jobs, started["job"]["id"])
+        self.assertEqual(done.get("outcome"), "succeeded", done)
+
+        # Cold copy verified byte-for-byte; center out/ emptied; marker & meta preserved.
+        cold_out = self.cold_dir / "job-outputs" / j_off / "out"
+        self.assertEqual((cold_out / "run" / "frame.bin").read_bytes(), payload_a)
+        self.assertEqual((cold_out / "run" / "note.txt").read_bytes(), payload_b)
+        self.assertTrue((self.cold_dir / "job-outputs" / j_off / "offload-meta.json").is_file())
+        jdir = Path(self.jobs.dir) / j_off
+        self.assertEqual(list((jdir / "out").iterdir()), [])
+        self.assertTrue((jdir / "meta.json").is_file())
+        self.assertTrue((jdir / "output_offloaded.json").is_file())
+
+        # GET /jobs/<id> exposes output_offload location & retrieval metadata.
+        code, st = self.cli("GET", f"/jobs/{j_off}")
+        self.assertEqual(code, 200, st)
+        off = st["output_offload"]
+        self.assertEqual(off["target_id"], "cold-share")
+        self.assertEqual(off["target_name"], "冷存储")
+        self.assertEqual(off["rel_path"], f"job-outputs/{j_off}/out")
+        self.assertEqual(off["offloaded_files"], 2)
+        self.assertEqual(off["offloaded_bytes"], len(payload_a) + len(payload_b))
+        self.assertEqual(off["note"], "保留研究产物到冷存储")
+        self.assertTrue(off["can_restore"])
+
+        # /dash/jobs shows where output now lives, how to retrieve it, and the restore button.
+        with self._browser_page() as page:
+            page.context.add_cookies([{
+                "name": self.steer_cookie.split("=", 1)[0],
+                "value": self.steer_cookie.split("=", 1)[1],
+                "url": "http://%s:%d" % self.address,
+            }])
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/jobs#job={j_off}")
+            notice = page.locator("#job-discard-notice")
+            notice.wait_for(state="visible", timeout=10000)
+            ntext = notice.inner_text()
+            self.assertIn("输出已迁至冷存储", ntext)
+            self.assertIn("冷存储", ntext)
+            self.assertIn(f"job-outputs/{j_off}/out", ntext)
+            notice.locator("button", has_text="从冷存储取回").wait_for(state="visible", timeout=5000)
+            info_text = page.locator("#job-info").inner_text()
+            self.assertIn("输出位置", info_text)
+            self.assertIn("取回方式", info_text)
+
+        # Restore back to center -> files restored, marker removed, restored audit row recorded.
+        code, r_start = self.cli("POST", f"/jobs/{j_off}/restore-output", {"confirm_job_id": j_off})
+        self.assertEqual(code, 202, r_start)
+        r_done = _wait_for_job(self.jobs, r_start["job"]["id"])
+        self.assertEqual(r_done.get("outcome"), "succeeded", r_done)
+        self.assertEqual((jdir / "out" / "run" / "frame.bin").read_bytes(), payload_a)
+        self.assertEqual((jdir / "out" / "run" / "note.txt").read_bytes(), payload_b)
+        self.assertFalse((jdir / "output_offloaded.json").exists())
+        code, st2 = self.cli("GET", f"/jobs/{j_off}")
+        self.assertNotIn("output_offload", st2)
+        with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+            modes = [r[0] for r in db.execute(
+                "SELECT mode FROM job_output_offloads WHERE job_id=? ORDER BY at ASC", (j_off,)
+            ).fetchall()]
+        self.assertEqual(modes, ["full", "restored"])
+
+    def test_purged_capture_leftover_offload_preserves_result_sources_and_blocks_discard(self):
+        j_cap = "333333333333"
+        j_man_raw = "444444444444"
+        j_man_cmp = "555555555555"
+        j_active_cap = "666666666666"
+        j_man_act = "777777777777"
+
+        # Purged capture job: manifest raw file `capture/f0001.raw` is ALREADY deleted (purged),
+        # `gi_replay/report.json` is referenced by ds-compact's result.sources (must be preserved!),
+        # and `gi_replay/burst/extra.raw` + `f1.replay.json` are unreferenced leftovers (~35 KB).
+        report_bytes = b'{"frames":1,"ok":true}'
+        extra_raw = b"X" * 30000
+        replay_json = b'{"step":1}' * 500
+        self._make_job(j_cap, {
+            "gi_replay/report.json": report_bytes,
+            "gi_replay/burst/extra.raw": extra_raw,
+            "gi_replay/burst/f1.replay.json": replay_json,
+        }, label="波1正式采集（已purge）")
+        raw_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_cap],
+            "frames": [{
+                "frame": "f0001", "job": j_cap,
+                "tiers": {"8x4": {"tonemapped": {"path": f"job:{j_cap}:capture/f0001.raw", "bytes": 128}}},
+            }],
+        }
+        self._make_job(j_man_raw, {"dataset-manifest.json": json.dumps(raw_manifest)})
+        self._register_result("ds-raw-purged", job_id=j_cap, dataset={"name": "波1", "version": "1", "pairing": "real"},
+                              sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_raw,
+                                        "path": "dataset-manifest.json"}])
+        cmp_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "frames": [{
+                "frame": "f0001", "job": j_cap,
+                "tiers": {"8x4": {"tonemapped": {"path": "archive:frames/f1/8x4/tonemapped.png", "bytes": 64}}},
+            }],
+        }
+        self._make_job(j_man_cmp, {"dataset-manifest.json": json.dumps(cmp_manifest)})
+        self._register_result(
+            "ds-compact", job_id=j_man_cmp,
+            dataset={"name": "波1", "version": "1-compact", "pairing": "real"},
+            supersedes=["ds-raw-purged"],
+            sources=[
+                {"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_cmp, "path": "dataset-manifest.json"},
+                {"kind": "job_output", "name": "job-report", "job_id": j_cap, "path": "gi_replay/report.json"},
+            ],
+        )
+
+        # Active (unpurged) capture job: raw file still exists on disk -> must NOT appear as leftover!
+        self._make_job(j_active_cap, {"capture/f0001.raw": b"R" * 128, "extra.bin": b"E" * 9000}, label="未purge采集")
+        act_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_active_cap],
+            "frames": [{
+                "frame": "f0001", "job": j_active_cap,
+                "tiers": {"8x4": {"tonemapped": {"path": f"job:{j_active_cap}:capture/f0001.raw", "bytes": 128}}},
+            }],
+        }
+        self._make_job(j_man_act, {"dataset-manifest.json": json.dumps(act_manifest)})
+        self._register_result("ds-raw-active", job_id=j_active_cap,
+                              dataset={"name": "活跃集", "version": "1", "pairing": "real"},
+                              sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_act,
+                                        "path": "dataset-manifest.json"}])
+
+        # Listing shows j_cap in purged_leftover_items (not j_active_cap), with protected_files=1 and can_discard=False.
+        code, listing = self.cli("GET", "/jobs/unreferenced-outputs?category=purged_capture_leftover")
+        self.assertEqual(code, 200, listing)
+        leftovers = listing["purged_leftover_items"]
+        self.assertEqual([x["job_id"] for x in leftovers], [j_cap])
+        item = leftovers[0]
+        self.assertEqual(item["category"], "purged_capture_leftover")
+        self.assertEqual(item["reclaimable_bytes"], len(extra_raw) + len(replay_json))
+        self.assertEqual(item["protected_files"], 1)
+        self.assertTrue(item["can_offload"])
+        self.assertFalse(item["can_discard"])
+
+        # Discard MUST still be refused for j_cap (409 job_referenced).
+        code, err = self.cli("POST", f"/jobs/{j_cap}/discard-output", {"confirm_job_id": j_cap})
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "job_referenced")
+
+        # Offload j_cap -> moves ONLY non-protected leftovers and preserves gi_replay/report.json on center!
+        code, started = self.cli("POST", f"/jobs/{j_cap}/offload-output", {"confirm_job_id": j_cap})
+        self.assertEqual(code, 202, started)
+        self.assertEqual(started["mode"], "leftover")
+        done = _wait_for_job(self.jobs, started["job"]["id"])
+        self.assertEqual(done.get("outcome"), "succeeded", done)
+
+        jdir = Path(self.jobs.dir) / j_cap / "out"
+        self.assertEqual((jdir / "gi_replay" / "report.json").read_bytes(), report_bytes)
+        self.assertFalse((jdir / "gi_replay" / "burst" / "extra.raw").exists())
+        cold_out = self.cold_dir / "job-outputs" / j_cap / "out"
+        self.assertEqual((cold_out / "gi_replay" / "burst" / "extra.raw").read_bytes(), extra_raw)
+        self.assertEqual((cold_out / "gi_replay" / "burst" / "f1.replay.json").read_bytes(), replay_json)
+        self.assertFalse((cold_out / "gi_replay" / "report.json").exists())
+
+        code, st = self.cli("GET", f"/jobs/{j_cap}")
+        self.assertEqual(st["output_offload"]["mode"], "leftover")
+        self.assertEqual(st["output_offload"]["protected_files"], 1)
+        self.assertEqual(st["output_offload"]["offloaded_files"], 2)
+
+    def test_legacy_archive_hardlink_tree_and_batch_filters_offload_discard_ui(self):
+        # Populate frames/ + legacy datasets/ hardlink tree (10 KB hardlinked to frames/ + 2 KB unique orphan).
+        frame_file = self.archive / "frames" / "f0001" / "8x4" / "tonemapped.png"
+        frame_file.parent.mkdir(parents=True, exist_ok=True)
+        frame_bytes = b"F" * 10000
+        frame_file.write_bytes(frame_bytes)
+        legacy_dir = self.archive / "datasets" / "old-manual-ds" / "f0001" / "8x4"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        os.link(frame_file, legacy_dir / "tonemapped.png")
+        (self.archive / "datasets" / "old-manual-ds" / "orphan.bin").write_bytes(b"O" * 2000)
+
+        # Create 3 unreferenced jobs with distinct sizes & completion dates.
+        j_old_big = "aaaa11110001"
+        j_old_small = "aaaa11110002"
+        j_new_big = "aaaa11110003"
+        ts_old = 1796083200.0  # 2026-12-01 UTC
+        ts_new = 1797206400.0  # 2026-12-14 UTC
+        self._make_job(j_old_big, {"big.bin": b"1" * 40000}, ended=ts_old, label="旧大作业")
+        self._make_job(j_old_small, {"small.bin": b"2" * 5000}, ended=ts_old, label="旧小作业")
+        self._make_job(j_new_big, {"newbig.bin": b"3" * 50000}, ended=ts_new, label="新大作业")
+
+        # 1. Verify legacy archive tree accounting (apparent 12 KB, shared 10 KB, reclaimable 2 KB).
+        code, listing = self.cli("GET", "/jobs/unreferenced-outputs")
+        self.assertEqual(code, 200, listing)
+        legacy = listing["legacy_archive_items"]
+        self.assertEqual(len(legacy), 1, legacy)
+        self.assertEqual(legacy[0]["tree_name"], "datasets")
+        self.assertEqual(legacy[0]["apparent_bytes"], 12000)
+        self.assertEqual(legacy[0]["shared_with_frames_bytes"], 10000)
+        self.assertEqual(legacy[0]["reclaimable_bytes"], 2000)
+        self.assertFalse(legacy[0]["can_offload"])
+        self.assertTrue(legacy[0]["can_discard"])
+
+        # 2. Filter by min_bytes + ended_before -> selects ONLY j_old_big.
+        code, filtered = self.cli(
+            "GET", "/jobs/unreferenced-outputs?category=unreferenced_job&min_bytes=10000&ended_before=2026-12-10"
+        )
+        self.assertEqual(code, 200, filtered)
+        self.assertEqual([x["job_id"] for x in filtered["cleanup_items"]], [j_old_big])
+
+        # 3. Batch offload guards & execution (per-job audit rows).
+        code, err = self.cli("POST", "/jobs/cleanup/batch", {
+            "action": "offload", "job_ids": [j_old_big, j_old_small], "confirm_count": 1,
+        })
+        self.assertEqual(code, 400, err)
+        code, err = self.cli("POST", "/jobs/cleanup/batch", {
+            "action": "offload", "job_ids": [j_old_big], "archive_trees": ["datasets"], "confirm_count": 2,
+        })
+        self.assertEqual(code, 409, err)
+
+        code, boff = self.cli("POST", "/jobs/cleanup/batch", {
+            "action": "offload", "job_ids": [j_old_big, j_old_small], "confirm_count": 2, "note": "12月1日前批量归档",
+        })
+        self.assertEqual(code, 202, boff)
+        self.assertEqual(boff["count"], 2)
+        self.assertEqual(boff["reclaimable_bytes"], 45000)
+        done = _wait_for_job(self.jobs, boff["job"]["id"])
+        self.assertEqual(done.get("outcome"), "succeeded", done)
+        with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+            rows = db.execute(
+                "SELECT job_id, offloaded_bytes, note FROM job_output_offloads ORDER BY job_id ASC"
+            ).fetchall()
+        self.assertEqual(rows, [(j_old_big, 40000, "12月1日前批量归档"), (j_old_small, 5000, "12月1日前批量归档")])
+
+        # 4. Playwright UI: batch discard j_new_big + legacy archive `datasets/` in one confirmation,
+        #    showing count, apparent bytes, and real reclaimable bytes; frames/ stays untouched!
+        with self._browser_page() as page:
+            page.context.add_cookies([{
+                "name": self.steer_cookie.split("=", 1)[0],
+                "value": self.steer_cookie.split("=", 1)[1],
+                "url": "http://%s:%d" % self.address,
+            }])
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            unref = page.locator("#unreferenced-jobs")
+            unref.wait_for(state="visible", timeout=10000)
+            unref.locator(f'tr[data-job="{j_new_big}"] input.ds-cleanup-check').check()
+            unref.locator('tr[data-archive-tree="datasets"] input.ds-cleanup-check').check()
+            unref.locator("button.ds-batch-discard-btn").click()
+            cbox = unref.locator(".ds-batch-confirm")
+            cbox.wait_for(state="visible", timeout=5000)
+            ctext = cbox.inner_text()
+            self.assertIn("共 2 项", ctext)
+            self.assertIn("表观", ctext)
+            self.assertIn("真实可释放", ctext)
+            cbox.locator("input.ds-discard-note").fill("批量清垃圾与旧硬链接树")
+            cbox.locator("button", has_text="确认批量丢弃（2 项）").click()
+            unref.locator(".ds-discard-history").wait_for(state="visible", timeout=10000)
+            htext = unref.locator(".ds-discard-history").inner_text()
+            self.assertIn(j_new_big, htext)
+            self.assertIn("archive/datasets/", htext)
+
+        # Verify datasets/ deleted, frames/ intact, and individual audit rows exist in both tables!
+        self.assertFalse((self.archive / "datasets").exists())
+        self.assertEqual(frame_file.read_bytes(), frame_bytes)
+        with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+            j_disc = db.execute("SELECT job_id, deleted_bytes FROM job_output_discards").fetchall()
+            a_disc = db.execute(
+                "SELECT tree_name, apparent_bytes, reclaimable_bytes, note FROM archive_tree_discards"
+            ).fetchall()
+        self.assertEqual(j_disc, [(j_new_big, 50000)])
+        self.assertEqual(a_disc, [("datasets", 12000, 2000, "批量清垃圾与旧硬链接树")])
 
 
 if __name__ == "__main__":
