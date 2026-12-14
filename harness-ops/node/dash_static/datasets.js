@@ -404,7 +404,7 @@
     const fmtTime = ts => ts ? new Date(ts * 1000).toLocaleString('zh-CN', {hour12: false}) : DASH;
     box.replaceChildren();
     const head = el('div', null, 'ds-unreferenced-head');
-    const title = el('h2', '未登记作业输出（未被任何已登记结果引用）'); title.id = 'unreferenced-heading';
+    const title = el('h2', '未登记作业输出（未被已登记结果、研究、要求对照或灰层版本引用）'); title.id = 'unreferenced-heading';
     const summary = el('span',
       `共 ${count(data.unreferenced_count)} 个未引用作业，合计 ${size(data.unreferenced_total_bytes)}`
       + (data.unreferenced_count > items.length ? `（显示最大的 ${count(items.length)} 个）` : ''),
@@ -451,7 +451,7 @@
     if (unknownRefs.length) {
       const warn = el('div', null, 'ds-purge-confirm ds-unknown-refs');
       warn.append(el('p',
-        `存在 ${count(unknownRefs.length)} 项引用未知的已登记结果（清单缺失、超限或解析失败），无法排除它们引用了下列作业，已禁止丢弃操作：`));
+        `存在 ${count(unknownRefs.length)} 项引用未知的平台记录（缺失、超限或解析失败），无法排除它们引用了下列作业，已禁止丢弃操作：`));
       const ulist = el('div', null, 'ds-stale-list');
       for (const u of unknownRefs) {
         const line = el('p', `${u.result_id} · ${u.source || 'manifest'} · ${u.reason}`, 'note mono');

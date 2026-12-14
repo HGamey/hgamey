@@ -19,8 +19,20 @@ import node_lease
 
 JOB_ID_RE = re.compile(r"[0-9a-f]{12}\Z")
 JOB_REF_RE = re.compile(r"job:([0-9a-f]{12}):")
+FREE_JOB_ID_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-f]{12})(?![0-9a-fA-F])")
+ATTACHMENT_META_RE = re.compile(r"([0-9a-f]{32})\.json\Z")
+_NON_JOB_ID_PREFIXES = frozenset({"n", "jd", "op", "req", "d", "f", "r"})
+_TEXT_ATTACHMENT_TYPES = frozenset({"application/json", "text/plain", "image/svg+xml"})
+_RESEARCH_KIND_LABELS = {
+    "research": "研究",
+    "direction": "方向",
+    "request": "请求",
+    "feedback": "反馈",
+    "note": "留言",
+}
 DISCARD_SCHEMA = "hgamey/job-output-discard@1"
 MANIFEST_READ_LIMIT = 128 << 20
+ATTACHMENT_READ_LIMIT = 16 << 20
 ACTIVE_QUEUE_STATES = {"preparing", "queued", "claimed", "blocked"}
 
 
@@ -77,6 +89,25 @@ def _dir_size_and_files(path):
     return total_bytes, file_count
 
 
+def _extract_text_job_ids(text):
+    """Extract 12-hex job IDs from structured strings or prose (including `job:<id>:` and bare IDs),
+    skipping prefixed non-job platform IDs such as `n-<12hex>`, `jd-<12hex>`, `op-<12hex>`."""
+    if not isinstance(text, str) or not text:
+        return set()
+    found = set(JOB_REF_RE.findall(text))
+    for match in FREE_JOB_ID_RE.finditer(text):
+        start = match.start()
+        if start >= 2 and text[start - 1] == "-":
+            p = start - 2
+            while p > 0 and text[p - 1].isalpha():
+                p -= 1
+            prefix = text[p:start - 1].lower()
+            if prefix in _NON_JOB_ID_PREFIXES and (p == 0 or text[p - 1] not in ("_", "-") and not text[p - 1].isalnum()):
+                continue
+        found.add(match.group(1))
+    return found
+
+
 def _extract_manifest_job_refs(raw_bytes, source_name):
     """Strictly parse a dataset-manifest or previews JSON document and extract all referenced 12-hex job IDs.
     Raises ValueError/UnicodeDecodeError if the file cannot be decoded or parsed as a JSON object."""
@@ -109,6 +140,7 @@ class JobDiscard:
         self.results = results
         self._guard = threading.Lock()
         self._ref_cache = {}   # (rid, source_name, src_jid, path, mtime_ns, size) -> frozenset(job_ids)
+        self._attachment_ref_cache = {}  # (att_id, mtime_ns, size) -> frozenset(job_ids)
         self._size_cache = {}  # (jid, ended, out_mtime_ns) -> (out_bytes, out_files)
         root = SafeRoot(jobs.data_root)
         try:
@@ -223,49 +255,65 @@ class JobDiscard:
             self._ref_cache[cache_key] = refs
         return refs, None
 
-    def _referenced_jobs(self):
-        """Return `(refs_by_job, unknown_references)` across ALL registered results (including superseded versions).
-        Any registered result whose manifest or dataset-manifest/previews source cannot be read/parsed or
-        exceeds MANIFEST_READ_LIMIT is recorded in `unknown_references` so discard fails closed."""
-        refs = {}
-        unknown = []
+    def _read_text_attachment_refs(self, att_id, payload_path, filename):
+        """Return `(frozenset_of_job_ids, error_reason_or_None)` for a text-based research attachment."""
+        try:
+            st = os.stat(payload_path)
+            if not stat.S_ISREG(st.st_mode):
+                return frozenset(), f"附件 {filename} 不是普通文件"
+            if st.st_size > ATTACHMENT_READ_LIMIT:
+                return frozenset(), f"附件 {filename} 超过读取上限（{st.st_size} > {ATTACHMENT_READ_LIMIT} 字节）"
+            cache_key = (att_id, st.st_mtime_ns, st.st_size)
+            with self._guard:
+                cached = self._attachment_ref_cache.get(cache_key)
+            if cached is not None:
+                return cached, None
+            with open(payload_path, "rb") as fh:
+                raw = fh.read(ATTACHMENT_READ_LIMIT + 1)
+            if len(raw) > ATTACHMENT_READ_LIMIT:
+                return frozenset(), f"附件 {filename} 实际读取超过上限（>{ATTACHMENT_READ_LIMIT} 字节）"
+            text = raw.decode("utf-8")
+        except FileNotFoundError:
+            return frozenset(), f"附件内容文件缺失（{filename}）"
+        except (OSError, UnicodeDecodeError) as exc:
+            return frozenset(), f"附件 {filename} 无法读取或解码：{exc}"
+        refs = frozenset(_extract_text_job_ids(text))
+        with self._guard:
+            if len(self._attachment_ref_cache) >= 2048:
+                self._attachment_ref_cache.clear()
+            self._attachment_ref_cache[cache_key] = refs
+        return refs, None
+
+    def _collect_result_refs(self, add_ref, add_unknown):
         if self.results is None:
-            return refs, unknown
-
-        def add_ref(jid, rid, reason):
-            if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid):
-                return
-            items = refs.setdefault(jid, [])
-            entry = {"result_id": rid, "reason": reason}
-            if entry not in items:
-                items.append(entry)
-
-        with self.results._db() as db:
-            rows = db.execute("SELECT result_id, job_id, manifest FROM results").fetchall()
+            return
+        try:
+            with self.results._db() as db:
+                rows = db.execute("SELECT result_id, job_id, manifest FROM results").fetchall()
+        except (sqlite3.Error, OSError) as exc:
+            add_unknown(kind="result", ref_id="results", source="results-db", reason=f"结果数据库无法读取：{exc}")
+            return
 
         for row in rows:
             rid = row["result_id"]
             if row["job_id"]:
-                add_ref(row["job_id"], rid, "结果产出作业")
+                add_ref(row["job_id"], kind="result", ref_id=rid, reason="结果产出作业")
             manifest_raw = row["manifest"] or ""
             if isinstance(manifest_raw, str):
                 for match_jid in JOB_REF_RE.findall(manifest_raw):
-                    add_ref(match_jid, rid, "结果记录引用")
+                    add_ref(match_jid, kind="result", ref_id=rid, reason="结果记录引用")
             try:
                 doc = json.loads(manifest_raw)
                 if not isinstance(doc, dict):
                     raise ValueError("结果记录根节点不是对象")
             except (ValueError, TypeError) as exc:
-                unknown.append({
-                    "result_id": rid,
-                    "source": "result-manifest",
-                    "job_id": row["job_id"],
-                    "path": None,
-                    "reason": f"结果记录 JSON 解析失败：{exc}",
-                })
+                add_unknown(
+                    kind="result", ref_id=rid, source="result-manifest",
+                    job_id=row["job_id"], path=None, reason=f"结果记录 JSON 解析失败：{exc}",
+                )
                 continue
             if doc.get("job_id"):
-                add_ref(doc["job_id"], rid, "结果产出作业")
+                add_ref(doc["job_id"], kind="result", ref_id=rid, reason="结果产出作业")
             for src in doc.get("sources") or []:
                 if not isinstance(src, dict) or src.get("kind") != "job_output":
                     continue
@@ -273,23 +321,306 @@ class JobDiscard:
                 src_name = str(src.get("name") or "job_output")
                 src_path = str(src.get("path") or "")
                 if src_jid:
-                    add_ref(src_jid, rid, f"结果来源 {src_name}")
+                    add_ref(src_jid, kind="result", ref_id=rid, reason=f"结果来源 {src_name}")
                 if src_jid and src_path and (
                     src_name in ("dataset-manifest", "previews")
                     or src_path.endswith(("dataset-manifest.json", "previews.json"))
                 ):
                     found_refs, err = self._read_manifest_source_refs(rid, src_name, src_jid, src_path)
                     if err is not None:
-                        unknown.append({
-                            "result_id": rid,
-                            "source": src_name,
-                            "job_id": src_jid,
-                            "path": src_path,
-                            "reason": err,
-                        })
+                        add_unknown(
+                            kind="result", ref_id=rid, source=src_name,
+                            job_id=src_jid, path=src_path, reason=err,
+                        )
                     else:
                         for ref_jid in found_refs:
-                            add_ref(ref_jid, rid, f"清单 {src_name} 引用")
+                            add_ref(ref_jid, kind="result", ref_id=rid, reason=f"清单 {src_name} 引用")
+
+    def _collect_gray_layer_refs(self, add_ref, add_unknown):
+        try:
+            with self._db() as db:
+                has_table = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gray_layer_versions'"
+                ).fetchone()
+                if not has_table:
+                    return
+                rows = db.execute(
+                    "SELECT layer_id, evidence_jobs_json, note FROM gray_layer_versions"
+                ).fetchall()
+        except (sqlite3.Error, OSError) as exc:
+            add_unknown(
+                kind="gray_layer", ref_id="gray_layer_versions", source="dataset_ops.sqlite3",
+                reason=f"灰层版本表无法读取：{exc}",
+            )
+            return
+
+        for row in rows:
+            lid = row["layer_id"]
+            raw_ev = row["evidence_jobs_json"]
+            try:
+                ev_list = json.loads(raw_ev if raw_ev is not None else "[]")
+                if not isinstance(ev_list, list):
+                    raise ValueError("evidence_jobs_json 不是数组")
+                for item in ev_list:
+                    if not isinstance(item, str) or not JOB_ID_RE.fullmatch(item.strip()):
+                        raise ValueError(f"非法的灰层证据作业 ID：{item!r}")
+                    add_ref(item.strip(), kind="gray_layer", ref_id=lid, reason="灰层回归证据")
+            except (ValueError, TypeError) as exc:
+                add_unknown(
+                    kind="gray_layer", ref_id=lid, source="gray_layer_versions",
+                    reason=f"灰层版本 {lid} 证据字段解析失败：{exc}",
+                )
+            for jid in _extract_text_job_ids(row["note"] or ""):
+                add_ref(jid, kind="gray_layer", ref_id=lid, reason="灰层说明引用")
+
+    def _collect_requirement_refs(self, add_ref, add_unknown):
+        try:
+            with self._db() as db:
+                tables = {
+                    r[0] for r in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('requirements', 'requirement_runs')"
+                    ).fetchall()
+                }
+                req_rows = (
+                    db.execute("SELECT id, title, fact, evidence_json, rerun_json FROM requirements").fetchall()
+                    if "requirements" in tables else []
+                )
+                run_rows = (
+                    db.execute("SELECT run_id, requirement_id, job_id, kind FROM requirement_runs").fetchall()
+                    if "requirement_runs" in tables else []
+                )
+        except (sqlite3.Error, OSError) as exc:
+            add_unknown(
+                kind="requirement", ref_id="requirements", source="dataset_ops.sqlite3",
+                reason=f"要求对照表无法读取：{exc}",
+            )
+            return
+
+        for row in req_rows:
+            req_id = row["id"]
+            title = (row["title"] or "").strip()
+            try:
+                ev_list = json.loads(row["evidence_json"] or "[]")
+                if not isinstance(ev_list, list):
+                    raise ValueError("evidence_json 不是数组")
+                for item in ev_list:
+                    if not isinstance(item, dict):
+                        raise ValueError("evidence 项不是对象")
+                    if item.get("kind") == "job":
+                        jid = item.get("id")
+                        if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid):
+                            raise ValueError(f"非法的作业证据 ID：{jid!r}")
+                        lbl = (item.get("label") or title or req_id).strip()
+                        add_ref(jid, kind="requirement", ref_id=req_id, reason=f"要求对照证据（{lbl}）")
+            except (ValueError, TypeError) as exc:
+                add_unknown(
+                    kind="requirement", ref_id=req_id, source="requirements",
+                    reason=f"要求对照 {req_id} 证据字段解析失败：{exc}",
+                )
+
+            rerun_raw = row["rerun_json"]
+            if rerun_raw:
+                try:
+                    rerun = json.loads(rerun_raw)
+                    if not isinstance(rerun, dict):
+                        raise ValueError("rerun_json 不是对象")
+                    if rerun.get("job_id"):
+                        add_ref(rerun["job_id"], kind="requirement", ref_id=req_id, reason="要求对照重跑模板作业")
+                except (ValueError, TypeError) as exc:
+                    add_unknown(
+                        kind="requirement", ref_id=req_id, source="requirements-rerun",
+                        reason=f"要求对照 {req_id} 重跑配置解析失败：{exc}",
+                    )
+                for jid in _extract_text_job_ids(rerun_raw):
+                    add_ref(jid, kind="requirement", ref_id=req_id, reason="要求对照重跑配置引用")
+
+            for jid in _extract_text_job_ids(row["fact"] or ""):
+                add_ref(jid, kind="requirement", ref_id=req_id, reason="要求对照事实引用")
+
+        for row in run_rows:
+            add_ref(
+                row["job_id"], kind="requirement", ref_id=row["requirement_id"],
+                reason=f"要求对照触发作业（{row['kind']}）",
+            )
+
+    def _collect_research_refs(self, add_ref, add_unknown):
+        research_dir = os.path.join(self.jobs.data_root, "_research")
+        rdb_path = os.path.join(research_dir, "state.sqlite3")
+        att_dir = os.path.join(research_dir, "attachments")
+        referenced_attachments = {}  # att_id -> owner_label
+
+        if os.path.exists(rdb_path) or getattr(self.jobs, "research", None) is not None:
+            try:
+                db = sqlite3.connect(rdb_path, timeout=10)
+                db.row_factory = sqlite3.Row
+                try:
+                    rev_rows = db.execute(
+                        "SELECT kind, id, revision, research_id, data, bindings, observations FROM revisions"
+                    ).fetchall()
+                    op_rows = db.execute("SELECT id, request, receipt FROM operations").fetchall()
+                finally:
+                    db.close()
+            except (sqlite3.Error, OSError) as exc:
+                add_unknown(
+                    kind="research", ref_id="state.sqlite3", source="research-db",
+                    reason=f"研究数据库无法读取：{exc}",
+                )
+                rev_rows = []
+                op_rows = []
+
+            for row in rev_rows:
+                rkind = row["kind"] or "unknown"
+                oid = row["id"] or ""
+                rev = row["revision"]
+                ref_id = f"{rkind}:{oid}"
+                klabel = _RESEARCH_KIND_LABELS.get(rkind, rkind)
+                data_raw = row["data"] or ""
+                try:
+                    doc = json.loads(data_raw)
+                    if not isinstance(doc, dict):
+                        raise ValueError("研究记录 data 根节点不是对象")
+                except (ValueError, TypeError) as exc:
+                    add_unknown(
+                        kind="research", ref_id=f"{ref_id}@r{rev}", source="research-revision",
+                        reason=f"研究{klabel} {oid} r{rev} JSON 解析失败：{exc}",
+                    )
+                    doc = None
+
+                if doc is not None:
+                    for ref in doc.get("evidence_refs") or []:
+                        if not isinstance(ref, dict):
+                            continue
+                        if ref.get("kind") == "job" and ref.get("job_id"):
+                            add_ref(ref["job_id"], kind="research", ref_id=ref_id, reason=f"研究{klabel}证据引用")
+                        elif ref.get("kind") == "attachment" and isinstance(ref.get("attachment_id"), str):
+                            referenced_attachments.setdefault(ref["attachment_id"], f"{ref_id}@r{rev}")
+                    based_on = doc.get("based_on")
+                    if isinstance(based_on, dict) and based_on.get("job_id"):
+                        add_ref(based_on["job_id"], kind="research", ref_id=ref_id, reason=f"研究{klabel} based_on 引用")
+
+                for jid in _extract_text_job_ids(data_raw):
+                    add_ref(jid, kind="research", ref_id=ref_id, reason=f"研究{klabel}内容引用")
+
+                for col_name in ("bindings", "observations"):
+                    col_raw = row[col_name]
+                    if not col_raw:
+                        continue
+                    try:
+                        json.loads(col_raw)
+                    except (ValueError, TypeError) as exc:
+                        add_unknown(
+                            kind="research", ref_id=f"{ref_id}@r{rev}", source=f"research-{col_name}",
+                            reason=f"研究{klabel} {oid} r{rev} {col_name} 解析失败：{exc}",
+                        )
+                    for jid in _extract_text_job_ids(col_raw):
+                        add_ref(jid, kind="research", ref_id=ref_id, reason=f"研究{klabel} {col_name} 引用")
+
+            for row in op_rows:
+                op_id = row["id"] or ""
+                op_ref_id = f"operation:{op_id}"
+                for col_name in ("request", "receipt"):
+                    raw = row[col_name]
+                    if not raw:
+                        continue
+                    try:
+                        json.loads(raw)
+                    except (ValueError, TypeError) as exc:
+                        add_unknown(
+                            kind="research", ref_id=op_ref_id, source=f"research-operation-{col_name}",
+                            reason=f"研究操作 {op_id} {col_name} 解析失败：{exc}",
+                        )
+                    for jid in _extract_text_job_ids(raw):
+                        add_ref(jid, kind="research", ref_id=op_ref_id, reason="研究操作记录引用")
+
+        if os.path.exists(att_dir) or referenced_attachments:
+            if not os.path.isdir(att_dir):
+                add_unknown(
+                    kind="research", ref_id="attachments", source="research-attachments",
+                    reason="研究附件目录缺失或不可访问",
+                )
+                return
+            seen_att_ids = set()
+            try:
+                entries = list(os.scandir(att_dir))
+            except OSError as exc:
+                add_unknown(
+                    kind="research", ref_id="attachments", source="research-attachments",
+                    reason=f"研究附件目录无法扫描：{exc}",
+                )
+                return
+            for entry in entries:
+                match = ATTACHMENT_META_RE.fullmatch(entry.name)
+                if not match:
+                    continue
+                att_id = match.group(1)
+                seen_att_ids.add(att_id)
+                att_ref_id = f"attachment:{att_id}"
+                try:
+                    with open(entry.path, encoding="utf-8") as fh:
+                        meta = json.load(fh)
+                    if not isinstance(meta, dict):
+                        raise ValueError("附件元数据不是对象")
+                except (OSError, ValueError) as exc:
+                    add_unknown(
+                        kind="research", ref_id=att_ref_id, source="research-attachment",
+                        reason=f"研究附件元数据 {att_id}.json 无法读取或解析：{exc}",
+                    )
+                    continue
+                filename = str(meta.get("filename") or att_id)
+                ctype = str(meta.get("content_type") or "")
+                for jid in _extract_text_job_ids(filename):
+                    add_ref(jid, kind="research", ref_id=att_ref_id, reason=f"研究附件文件名（{filename}）")
+                if ctype in _TEXT_ATTACHMENT_TYPES:
+                    payload_path = os.path.join(att_dir, att_id)
+                    att_refs, err = self._read_text_attachment_refs(att_id, payload_path, filename)
+                    if err is not None:
+                        add_unknown(
+                            kind="research", ref_id=att_ref_id, source="research-attachment",
+                            reason=err,
+                        )
+                    else:
+                        for jid in att_refs:
+                            add_ref(jid, kind="research", ref_id=att_ref_id, reason=f"研究附件内容（{filename}）")
+            for missing_id, owner in sorted(referenced_attachments.items()):
+                if missing_id not in seen_att_ids:
+                    add_unknown(
+                        kind="research", ref_id=f"attachment:{missing_id}", source="research-attachment",
+                        reason=f"被 {owner} 引用的研究附件元数据缺失",
+                    )
+
+    def _referenced_jobs(self):
+        """Return `(refs_by_job, unknown_references)` across ALL platform reference sources:
+        registered results (including superseded versions), gray-layer versions, research
+        revisions/notes/attachments/operations, and meeting requirements.
+        Any unreadable/corrupted/over-limit source is recorded in `unknown_references` so discard fails closed."""
+        refs = {}
+        unknown = []
+
+        def add_ref(jid, *, kind, ref_id, reason):
+            if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid):
+                return
+            items = refs.setdefault(jid, [])
+            entry = {"kind": kind, "id": ref_id, "reason": reason}
+            if kind == "result":
+                entry["result_id"] = ref_id
+            if entry not in items:
+                items.append(entry)
+
+        def add_unknown(*, kind, ref_id, source, reason, job_id=None, path=None):
+            unknown.append({
+                "kind": kind,
+                "id": ref_id,
+                "result_id": ref_id if kind == "result" else f"{kind}:{ref_id}",
+                "source": source,
+                "job_id": job_id,
+                "path": path,
+                "reason": reason,
+            })
+
+        self._collect_result_refs(add_ref, add_unknown)
+        self._collect_gray_layer_refs(add_ref, add_unknown)
+        self._collect_requirement_refs(add_ref, add_unknown)
+        self._collect_research_refs(add_ref, add_unknown)
         return refs, unknown
 
     def _lease_holder_jobs(self, *, refresh=False):
@@ -370,17 +701,27 @@ class JobDiscard:
         # 1. Refuse if running, queued, blocked, syncing, or holding any lease.
         self._check_active_or_leased(jid)
 
-        # 2. Refuse if referenced by ANY registered result (including superseded versions),
-        #    OR if ANY registered result has unknown references (fail-closed!).
+        # 2. Refuse if referenced by ANY registered result, gray-layer version, research record,
+        #    or requirement evidence, OR if ANY reference source is unknown (fail-closed!).
         refs_map, unknown_refs = self._referenced_jobs()
         refs = refs_map.get(jid)
         if refs:
-            sample = "、".join(f"{r['result_id']}（{r['reason']}）" for r in refs[:5])
+            def _fmt_ref(r):
+                kind = r.get("kind")
+                rid = r.get("id") or r.get("result_id") or ""
+                prefix = {
+                    "result": f"结果 {rid}",
+                    "gray_layer": f"灰层版本 {rid}",
+                    "research": f"研究 {rid}",
+                    "requirement": f"要求对照 {rid}",
+                }.get(kind, rid)
+                return f"{prefix}（{r['reason']}）"
+            sample = "、".join(_fmt_ref(r) for r in refs[:5])
             if len(refs) > 5:
                 sample += f" 等共 {len(refs)} 项"
             raise DiscardError(
                 409, "job_referenced",
-                f"该作业被已登记结果引用，不能丢弃输出：{sample}",
+                f"该作业仍被平台记录引用，不能丢弃输出：{sample}",
                 extra={"references": refs[:20]},
             )
         if unknown_refs:
@@ -389,7 +730,7 @@ class JobDiscard:
                 sample += f" 等共 {len(unknown_refs)} 项"
             raise DiscardError(
                 409, "references_unknown",
-                f"存在引用未知的已登记结果，无法排除其引用了作业 {jid}，拒绝丢弃：{sample}",
+                f"存在引用未知的平台记录，无法排除其引用了作业 {jid}，拒绝丢弃：{sample}",
                 extra={"unknown_references": unknown_refs[:50]},
             )
 
