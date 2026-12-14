@@ -363,3 +363,48 @@ fn failed_install_create_settles_cleanly_and_recovers_legacy_session() {
     assert_eq!((ambig_code, ambig_rec["phase"].as_str()), (2, Some("recovery_required")), "{ambig_rec}");
     assert_eq!(ambig_rec["recovery"]["status"], "required");
 }
+
+#[test]
+fn honor_three_screen_packageinstaller_prompts_are_confirmed_via_uiautomator_only_when_focused() {
+    // End-to-end HONOR sideload flow: root without binder services falls back to shell `pm`,
+    // `pm install-commit` waits while com.android.packageinstaller shows three screens, and
+    // phonefarm confirms each screen via uiautomator dump + bounds center until commit succeeds.
+    let phone = Phone::new(&[
+        ("PF_FAKE_ROOT", "1"),
+        ("PF_FAKE_ROOT_NO_BINDER", "1"),
+        ("PF_FAKE_COMMIT", "honor_ui"),
+        ("PF_FAKE_HONOR_UI", "1"),
+        ("PHONEFARM_INSTALL_COMMIT_WAIT_MS", "15000"),
+    ]);
+    let (report, code) = phone.install("honor-install");
+    assert_eq!((code, report["phase"].as_str()), (0, Some("committed")), "{report}");
+    assert_eq!(report["installer"]["pm_root"], false);
+    assert_eq!(report["installed"]["status"], "verified");
+    assert_eq!(report["installed"]["method"], "package_installer");
+    let reasons: Vec<&str> = report["checks"]["installer_ui"]
+        .as_array()
+        .expect("installer_ui audit trail")
+        .iter()
+        .filter_map(|v| v["reason"].as_str())
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![
+            "honor_unknown_source_continue",
+            "honor_icp_acknowledge",
+            "honor_detail_checkbox",
+            "honor_detail_continue_install",
+        ]
+    );
+    assert!(!phone.stage_left());
+
+    // Foreground window guard: if another app is focused, uiautomator dump & input tap must not fire.
+    let guarded = Phone::new(&[
+        ("PF_FAKE_COMMIT", "honor_ui"),
+        ("PF_FAKE_HONOR_UI", "wrong_focus"),
+    ]);
+    let (g_report, g_code) = guarded.install("guarded-install");
+    assert_eq!((g_code, g_report["phase"].as_str()), (2, Some("restored")), "{g_report}");
+    assert!(guarded.log("input").is_empty(), "must never tap when foreground is not com.android.packageinstaller");
+    assert!(guarded.log("uiautomator").is_empty(), "must not dump UI when foreground is not com.android.packageinstaller");
+}
