@@ -436,6 +436,255 @@ class JobDiscardTests(unittest.TestCase):
         self.assertEqual(code, 200, rec)
         self.assertEqual(rec["deleted_bytes"], 4096)
 
+    def test_gray_layer_evidence_and_fail_closed(self):
+        j_ev = "1111aaaa0001"
+        j_note = "1111aaaa0002"
+        j_cand = "1111aaaa0003"
+        for jid in (j_ev, j_note, j_cand):
+            self._make_job(jid, {"data.bin": b"x" * 2048})
+
+        db_path = Path(self.jobs.data_root) / "_results" / "dataset_ops.sqlite3"
+        with sqlite3.connect(db_path) as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS gray_layer_versions (
+                    layer_id TEXT PRIMARY KEY,
+                    source_commit TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    filename TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    evidence_jobs_json TEXT NOT NULL DEFAULT '[]',
+                    registered_by TEXT NOT NULL,
+                    registered_at REAL NOT NULL
+                )
+            """)
+            db.execute(
+                "INSERT INTO gray_layer_versions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("layer-v1", "0123abcd", "a" * 64, 4096, "libVkLayer_refknobs.so",
+                 f"回归备注提及 {j_note}", json.dumps([j_ev]), "admin", 1700000000.0),
+            )
+            db.commit()
+
+        code, listing = self.cli("GET", "/jobs/unreferenced-outputs")
+        self.assertEqual(code, 200, listing)
+        self.assertEqual([it["job_id"] for it in listing["items"]], [j_cand])
+        self.assertFalse(listing["discard_blocked"])
+
+        code, body = self.cli("POST", f"/jobs/{j_ev}/discard-output", {"confirm_job_id": j_ev})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "job_referenced")
+        self.assertIn("灰层版本 layer-v1", body["error"])
+        self.assertEqual(body["references"][0]["kind"], "gray_layer")
+
+        code, body = self.cli("POST", f"/jobs/{j_note}/discard-output", {"confirm_job_id": j_note})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "job_referenced")
+        self.assertIn("灰层版本 layer-v1", body["error"])
+
+        # Corrupt evidence_jobs_json -> fail-closed blocks discarding unrelated j_cand!
+        with sqlite3.connect(db_path) as db:
+            db.execute("UPDATE gray_layer_versions SET evidence_jobs_json = '{bad' WHERE layer_id = 'layer-v1'")
+            db.commit()
+        code, body = self.cli("POST", f"/jobs/{j_cand}/discard-output", {"confirm_job_id": j_cand})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "references_unknown")
+        self.assertEqual(body["unknown_references"][0]["kind"], "gray_layer")
+
+        # Fix JSON -> j_cand can be discarded.
+        with sqlite3.connect(db_path) as db:
+            db.execute("UPDATE gray_layer_versions SET evidence_jobs_json = ? WHERE layer_id = 'layer-v1'",
+                       (json.dumps([j_ev]),))
+            db.commit()
+        code, rec = self.cli("POST", f"/jobs/{j_cand}/discard-output", {"confirm_job_id": j_cand})
+        self.assertEqual(code, 200, rec)
+
+    def test_requirement_evidence_rerun_runs_and_fail_closed(self):
+        j_ev = "2222bbbb0001"
+        j_rerun = "2222bbbb0002"
+        j_fact = "2222bbbb0003"
+        j_run = "2222bbbb0004"
+        j_cand = "2222bbbb0005"
+        for jid in (j_ev, j_rerun, j_fact, j_run, j_cand):
+            self._make_job(jid, {"out.bin": b"r" * 2048})
+
+        code, up = self.cli("POST", "/requirements", {
+            "id": "req-check-1",
+            "group": "测试分组",
+            "title": "验证项",
+            "status": "met",
+            "fact": f"附带核查 {j_fact}",
+            "evidence": [{"kind": "job", "id": j_ev, "label": "主验证作业"}],
+            "rerun": {"kind": "job_clone", "job_id": j_rerun, "label": "重跑"},
+        })
+        self.assertEqual(code, 200, up)
+
+        db_path = Path(self.jobs.data_root) / "_results" / "dataset_ops.sqlite3"
+        with sqlite3.connect(db_path) as db:
+            db.execute(
+                "INSERT INTO requirement_runs (run_id, requirement_id, job_id, kind, triggered_at, actor) VALUES (?, ?, ?, ?, ?, ?)",
+                ("rr-001", "req-check-1", j_run, "job_clone", 1700000000.0, "admin"),
+            )
+            db.commit()
+
+        code, listing = self.cli("GET", "/jobs/unreferenced-outputs")
+        self.assertEqual(code, 200, listing)
+        self.assertEqual([it["job_id"] for it in listing["items"]], [j_cand])
+        self.assertFalse(listing["discard_blocked"])
+
+        for protected in (j_ev, j_rerun, j_fact, j_run):
+            code, body = self.cli("POST", f"/jobs/{protected}/discard-output", {"confirm_job_id": protected})
+            self.assertEqual(code, 409, (protected, body))
+            self.assertEqual(body["code"], "job_referenced")
+            self.assertIn("要求对照 req-check-1", body["error"])
+
+        # Corrupt evidence_json -> fail-closed blocks discarding unrelated j_cand!
+        with sqlite3.connect(db_path) as db:
+            db.execute("UPDATE requirements SET evidence_json = '[broken' WHERE id = 'req-check-1'")
+            db.commit()
+        code, body = self.cli("POST", f"/jobs/{j_cand}/discard-output", {"confirm_job_id": j_cand})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "references_unknown")
+        self.assertEqual(body["unknown_references"][0]["kind"], "requirement")
+
+    def test_research_notes_based_on_attachments_operations_and_fail_closed(self):
+        import hashlib
+        j_ev = "3333cccc0001"
+        j_note_txt = "3333cccc0002"
+        j_based = "3333cccc0003"
+        j_att_txt = "3333cccc0004"
+        j_att_name = "3333cccc0005"
+        j_op = "3333cccc0006"
+        j_note_id_collision = "3333cccc0007"
+        j_cand = "3333cccc0008"
+        for jid in (j_ev, j_note_txt, j_att_txt, j_att_name, j_op, j_note_id_collision, j_cand):
+            self._make_job(jid, {"out.bin": b"k" * 2048})
+        self._make_job(j_based, {"out.bin": b"k" * 2048}, queue_state="done")
+        q = self.jobs.dispatch.queue
+        with q._transaction(write=True) as db:
+            db.execute(
+                "UPDATE jobs SET spec = ? WHERE job_id = ?",
+                (json.dumps({"bin": "fixture", "argv": ["--test"], "label": "based",
+                             "research_id": "res-ref-test", "direction_id": "dir-base-0"}), j_based),
+            )
+
+        # Create research, direction with based_on, note with evidence_refs + prose + text/image attachments, and operation.
+        code, res_r = self.cli("POST", "/research-state/research/res-ref-test", {
+            "schema": "phonefarm/research-write@1",
+            "operation_id": "op-r-1",
+            "base_revision": None,
+            "data": {"title": "引用测试研究", "objective": "测试研究引用保护"},
+        })
+        self.assertEqual(code, 201, res_r)
+
+        code, res_d0 = self.cli("POST", "/research-state/direction/dir-base-0", {
+            "schema": "phonefarm/research-write@1",
+            "operation_id": "op-d-0",
+            "base_revision": None,
+            "data": {"research_id": "res-ref-test", "title": "基础方向", "hypothesis": "基线"},
+        })
+        self.assertEqual(code, 201, res_d0)
+
+        code, res_d = self.cli("POST", "/research-state/direction/dir-ref-1", {
+            "schema": "phonefarm/research-write@1",
+            "operation_id": "op-d-1",
+            "base_revision": None,
+            "data": {
+                "research_id": "res-ref-test",
+                "title": "衍生方向",
+                "hypothesis": "假设",
+                "based_on": {"direction_id": "dir-base-0", "job_id": j_based},
+            },
+        })
+        self.assertEqual(code, 201, res_d)
+
+        # Upload a text attachment mentioning j_att_txt and a PNG attachment whose filename contains j_att_name
+        att_txt_id = "a" * 32
+        att_txt_raw = f"regression report cites {j_att_txt} ok\n".encode("utf-8")
+        att_txt_sha = hashlib.sha256(att_txt_raw).hexdigest()
+        att_img_id = "b" * 32
+        att_img_raw = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        att_img_sha = hashlib.sha256(att_img_raw).hexdigest()
+
+        st, _, raw = self._raw_post(
+            "/research-attachments",
+            att_txt_raw,
+            headers={
+                "Authorization": f"Bearer {core.ADMIN}",
+                "X-Expected-Node-ID": self.node_id,
+                "Content-Type": "text/plain",
+                "X-Attachment-ID": att_txt_id,
+                "X-Filename": "report.txt",
+            },
+        )
+        self.assertEqual(st, 201, raw)
+        st, _, raw = self._raw_post(
+            "/research-attachments",
+            att_img_raw,
+            headers={
+                "Authorization": f"Bearer {core.ADMIN}",
+                "X-Expected-Node-ID": self.node_id,
+                "Content-Type": "image/png",
+                "X-Attachment-ID": att_img_id,
+                "X-Filename": f"preview-{j_att_name}.png",
+            },
+        )
+        self.assertEqual(st, 201, raw)
+
+        # Post a note whose ID is n-<j_note_id_collision> (must NOT falsely block j_note_id_collision!),
+        # while referencing j_ev structurally, j_note_txt in prose, and both attachments.
+        code, res_n = self.cli("POST", f"/research-state/note/n-{j_note_id_collision}", {
+            "schema": "phonefarm/research-write@1",
+            "operation_id": "op-n-1",
+            "base_revision": None,
+            "data": {
+                "research_id": "res-ref-test",
+                "text": f"回归完成，详见作业 {j_note_txt}（本留言 ID n-{j_note_id_collision}）",
+                "evidence_refs": [
+                    {"kind": "job", "node_id": self.node_id, "job_id": j_ev, "path": "out.bin"},
+                    {"kind": "attachment", "node_id": self.node_id, "attachment_id": att_txt_id,
+                     "filename": "report.txt", "content_type": "text/plain", "sha256": att_txt_sha},
+                    {"kind": "attachment", "node_id": self.node_id, "attachment_id": att_img_id,
+                     "filename": f"preview-{j_att_name}.png", "content_type": "image/png", "sha256": att_img_sha},
+                ],
+            },
+        })
+        self.assertEqual(code, 201, res_n)
+
+        # Also insert an operation row referencing j_op in receipt
+        rdb_path = Path(self.jobs.data_root) / "_research" / "state.sqlite3"
+        with sqlite3.connect(rdb_path) as db:
+            db.execute(
+                "INSERT INTO operations (id, request, receipt) VALUES (?, ?, ?)",
+                ("op-extra-1", json.dumps({"note": "extra"}), json.dumps({"job_id": j_op})),
+            )
+            db.commit()
+
+        code, listing = self.cli("GET", "/jobs/unreferenced-outputs")
+        self.assertEqual(code, 200, listing)
+        # j_note_id_collision (only appeared as n-<id>) and j_cand remain discardable candidates!
+        self.assertEqual(sorted(it["job_id"] for it in listing["items"]), sorted([j_note_id_collision, j_cand]))
+        self.assertFalse(listing["discard_blocked"])
+
+        for protected in (j_ev, j_note_txt, j_based, j_att_txt, j_att_name, j_op):
+            code, body = self.cli("POST", f"/jobs/{protected}/discard-output", {"confirm_job_id": protected})
+            self.assertEqual(code, 409, (protected, body))
+            self.assertEqual(body["code"], "job_referenced")
+            self.assertIn("研究 ", body["error"])
+
+        # Missing text attachment payload -> fail-closed blocks discarding unrelated j_cand!
+        att_payload = Path(self.jobs.data_root) / "_research" / "attachments" / att_txt_id
+        saved_bytes = att_payload.read_bytes()
+        att_payload.unlink()
+        code, body = self.cli("POST", f"/jobs/{j_cand}/discard-output", {"confirm_job_id": j_cand})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "references_unknown")
+        self.assertEqual(body["unknown_references"][0]["kind"], "research")
+
+        # Restore attachment payload -> j_cand becomes discardable again
+        att_payload.write_bytes(saved_bytes)
+        code, rec = self.cli("POST", f"/jobs/{j_cand}/discard-output", {"confirm_job_id": j_cand})
+        self.assertEqual(code, 200, rec)
+
 
 if __name__ == "__main__":
     unittest.main()
