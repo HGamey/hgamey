@@ -538,7 +538,7 @@ class JobDispatch:
                 env["HG_HISTORY_ROOTS"] = json.dumps(
                     [s["jobs_root"] for s in self.jobs.history_sources if s.get("jobs_root")]
                 )
-        if spec["bin"] == "dataset_storage":
+        if spec["bin"] in ("dataset_storage", "job_offload"):
             env["HG_DATA_ROOT"] = self.jobs.data_root
             env["HG_JOBS_DIR"] = self.jobs.dir
             if self.jobs.dataset_archive is not None:

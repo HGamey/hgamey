@@ -425,7 +425,7 @@ class Jobs:
         spec, research_devices = request["spec"], request["research_devices"]
         policy = require_policy(spec)
         binname, argv = spec.get("bin"), spec.get("argv") or []
-        if binname not in self.bins and binname not in {"dataset_compact", "dataset_storage", "phone_tethering"}:
+        if binname not in self.bins and binname not in {"dataset_compact", "dataset_storage", "job_offload", "phone_tethering"}:
             raise ValueError(f"bin 只能是 {sorted(self.bins)}")
         if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
             raise ValueError("argv 必须是字符串数组")
@@ -456,6 +456,10 @@ class Jobs:
             if spec.get("exe"):
                 raise ValueError("dataset_storage does not support exe replacement")
             dataset_storage.validate_storage_argv(argv)
+        if binname == "job_offload":
+            if spec.get("exe"):
+                raise ValueError("job_offload does not support exe replacement")
+            job_discard.validate_offload_argv(argv)
         if binname == "phone_tethering":
             if spec.get("exe"):
                 raise ValueError("phone_tethering does not support exe replacement")
@@ -602,6 +606,8 @@ class Jobs:
             command = [exe, os.path.join(os.path.dirname(os.path.realpath(__file__)), "dataset_compact.py")] + command[1:]
         if binname == "dataset_storage":
             command = [exe, os.path.join(os.path.dirname(os.path.realpath(__file__)), "dataset_storage.py")] + command[1:]
+        if binname == "job_offload":
+            command = [exe, os.path.join(os.path.dirname(os.path.realpath(__file__)), "job_discard.py")] + command[1:]
         if binname == "phone_tethering":
             tether_svc = getattr(self, "tethering", None)
             adb_path = (tether_svc.adb_bin() if tether_svc is not None
@@ -684,6 +690,9 @@ class Jobs:
             rec = discard_svc.latest_discard(jid)
             if rec is not None:
                 meta["output_discard"] = rec
+            offload = discard_svc.latest_offload(jid)
+            if offload is not None:
+                meta["output_offload"] = offload
         return meta
 
     def status(self, jid):
@@ -1789,8 +1798,11 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     min_bytes = int(q.get("min_bytes", ["0"])[0])
                     limit = int(q.get("limit", ["100"])[0])
                     include_empty = q.get("include_empty") == ["1"]
+                    category = q.get("category", ["all"])[0]
+                    ended_before = (q.get("ended_before") or [None])[0]
                     return self._send(200, job_discard_svc.list_unreferenced(
-                        min_bytes=min_bytes, limit=limit, include_empty=include_empty
+                        min_bytes=min_bytes, limit=limit, include_empty=include_empty,
+                        category=category, ended_before=ended_before,
                     ))
                 if len(parts) == 2 and parts[0] == "jobs":
                     remote_job = jobs.center.remote(parts[1])
@@ -2310,6 +2322,136 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(200, rec)
             except job_discard.DiscardError as error:
                 return self._send(error.status, error.payload)
+            except AssetUploadError as error:
+                return self._send(error.status, error.payload)
+            except ValueError as error:
+                return self._send(400, {"code": "invalid_request", "error": str(error)})
+            except (OSError, sqlite3.Error) as error:
+                return self._send(503, {"code": "discard_storage_error", "error": str(error)})
+
+        def _job_offload_post(self, jid, dashboard, *, restore=False):
+            self.close_connection = True
+            if not self._upload_write_auth(dashboard):
+                return
+            if not dashboard and self.agent:
+                return self._send(403, {"code": "admin_required", "error": "该操作需要管理员权限"})
+            if job_discard_svc is None:
+                return self._send(404, {"code": "not_found", "error": "job output offload lives on the center"})
+            op_name = "restore-output" if restore else "offload-output"
+            try:
+                length = self._upload_length(MAX_REQUEST, 1)
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError(f"{op_name} requires application/json")
+                self.connection.settimeout(30)
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise ValueError(f"{op_name} request body was interrupted")
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    raise ValueError(f"{op_name} request must be a JSON object")
+                allowed = {"confirm_job_id"} if restore else {"confirm_job_id", "target_id", "note"}
+                unknown = set(payload) - allowed
+                if unknown:
+                    raise ValueError(f"unsupported {op_name} field(s): " + ", ".join(sorted(unknown)))
+                actor = "dashboard" if dashboard else "admin"
+                req_id = self.headers.get("X-Request-ID")
+                if restore:
+                    rec = job_discard_svc.start_restore(
+                        jid, payload.get("confirm_job_id"), actor=actor, request_id=req_id,
+                    )
+                else:
+                    rec = job_discard_svc.start_offload(
+                        jid, payload.get("confirm_job_id"),
+                        target_id=payload.get("target_id"), note=payload.get("note"),
+                        actor=actor, request_id=req_id,
+                    )
+                return self._send(202, rec)
+            except job_discard.DiscardError as error:
+                return self._send(error.status, error.payload)
+            except RequestConflict as error:
+                return self._send(409, {"code": "request_conflict", "error": str(error)})
+            except AssetUploadError as error:
+                return self._send(error.status, error.payload)
+            except ValueError as error:
+                return self._send(400, {"code": "invalid_request", "error": str(error)})
+            except (OSError, sqlite3.Error) as error:
+                return self._send(503, {"code": "discard_storage_error", "error": str(error)})
+
+        def _archive_tree_discard_post(self, tree_name, dashboard):
+            self.close_connection = True
+            if not self._upload_write_auth(dashboard):
+                return
+            if not dashboard and self.agent:
+                return self._send(403, {"code": "admin_required", "error": "该操作需要管理员权限"})
+            if job_discard_svc is None:
+                return self._send(404, {"code": "not_found", "error": "archive cleanup lives on the center"})
+            try:
+                length = self._upload_length(MAX_REQUEST, 1)
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError("archive discard requires application/json")
+                self.connection.settimeout(30)
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise ValueError("archive discard request body was interrupted")
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    raise ValueError("archive discard request must be a JSON object")
+                unknown = set(payload) - {"confirm_tree_name", "note"}
+                if unknown:
+                    raise ValueError("unsupported archive discard field(s): " + ", ".join(sorted(unknown)))
+                actor = "dashboard" if dashboard else "admin"
+                rec = job_discard_svc.discard_archive_tree(
+                    tree_name, payload.get("confirm_tree_name"), note=payload.get("note"), actor=actor,
+                )
+                return self._send(200, rec)
+            except job_discard.DiscardError as error:
+                return self._send(error.status, error.payload)
+            except AssetUploadError as error:
+                return self._send(error.status, error.payload)
+            except ValueError as error:
+                return self._send(400, {"code": "invalid_request", "error": str(error)})
+            except (OSError, sqlite3.Error) as error:
+                return self._send(503, {"code": "discard_storage_error", "error": str(error)})
+
+        def _job_cleanup_batch_post(self, dashboard):
+            self.close_connection = True
+            if not self._upload_write_auth(dashboard):
+                return
+            if not dashboard and self.agent:
+                return self._send(403, {"code": "admin_required", "error": "该操作需要管理员权限"})
+            if job_discard_svc is None:
+                return self._send(404, {"code": "not_found", "error": "job cleanup lives on the center"})
+            try:
+                length = self._upload_length(MAX_REQUEST, 1)
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError("cleanup batch requires application/json")
+                self.connection.settimeout(30)
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise ValueError("cleanup batch request body was interrupted")
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    raise ValueError("cleanup batch request must be a JSON object")
+                allowed = {"action", "target_id", "job_ids", "archive_trees", "confirm_count", "note"}
+                unknown = set(payload) - allowed
+                if unknown:
+                    raise ValueError("unsupported cleanup batch field(s): " + ", ".join(sorted(unknown)))
+                actor = "dashboard" if dashboard else "admin"
+                rec = job_discard_svc.batch_cleanup(
+                    payload.get("action"),
+                    job_ids=payload.get("job_ids"),
+                    archive_trees=payload.get("archive_trees"),
+                    target_id=payload.get("target_id"),
+                    confirm_count=payload.get("confirm_count"),
+                    note=payload.get("note"),
+                    actor=actor,
+                    request_id=self.headers.get("X-Request-ID"),
+                )
+                return self._send(202 if rec.get("action") == "offload" else 200, rec)
+            except job_discard.DiscardError as error:
+                return self._send(error.status, error.payload)
+            except RequestConflict as error:
+                return self._send(409, {"code": "request_conflict", "error": str(error)})
             except AssetUploadError as error:
                 return self._send(error.status, error.payload)
             except ValueError as error:
@@ -3003,12 +3145,28 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._export_cache_post(parts[1], False)
             if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "discard-output":
                 return self._job_discard_post(unquote(parts[1]), False)
+            if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "offload-output":
+                return self._job_offload_post(unquote(parts[1]), False, restore=False)
+            if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "restore-output":
+                return self._job_offload_post(unquote(parts[1]), False, restore=True)
+            if parts == ["jobs", "cleanup", "batch"]:
+                return self._job_cleanup_batch_post(False)
+            if len(parts) == 3 and parts[0] == "archive-trees" and parts[2] == "discard":
+                return self._archive_tree_discard_post(unquote(parts[1]), False)
             if parts == ["export-caches", "clear"]:
                 return self._export_cache_clear_all(False)
             if board and len(parts) == 5 and parts[:3] == ["dash", "api", "jobs"] and parts[4] == "export-cache":
                 return self._export_cache_post(parts[3], True)
             if board and len(parts) == 5 and parts[:3] == ["dash", "api", "jobs"] and parts[4] == "discard-output":
                 return self._job_discard_post(unquote(parts[3]), True)
+            if board and len(parts) == 5 and parts[:3] == ["dash", "api", "jobs"] and parts[4] == "offload-output":
+                return self._job_offload_post(unquote(parts[3]), True, restore=False)
+            if board and len(parts) == 5 and parts[:3] == ["dash", "api", "jobs"] and parts[4] == "restore-output":
+                return self._job_offload_post(unquote(parts[3]), True, restore=True)
+            if board and parts == ["dash", "api", "jobs", "cleanup", "batch"]:
+                return self._job_cleanup_batch_post(True)
+            if board and len(parts) == 5 and parts[:3] == ["dash", "api", "archive-trees"] and parts[4] == "discard":
+                return self._archive_tree_discard_post(unquote(parts[3]), True)
             if parts[:1] == ["research-attachments"]:
                 return self._attachment_post(parts, False)
             if board and parts[:3] == ["dash", "api", "research-attachments"]:
@@ -3398,6 +3556,7 @@ def main():
             "dataset_compact": (sys.executable, os.path.dirname(os.path.abspath(__file__))),
             # 中心数据集存储同步与挪动作业（局域网副本、冷存储）
             "dataset_storage": (sys.executable, os.path.dirname(os.path.abspath(__file__))),
+            "job_offload": (sys.executable, os.path.dirname(os.path.abspath(__file__))),
             # 中心本机手机反向网络共享开关作业（带设备写租约）
             "phone_tethering": (sys.executable, os.path.dirname(os.path.abspath(__file__)))}
     if a.contained_phonefarm and not a.worker_prefix:

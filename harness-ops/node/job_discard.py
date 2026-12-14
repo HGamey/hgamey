@@ -1,6 +1,10 @@
-"""Discard unreferenced finished job outputs (`_jobs/<id>/out`) with strict reference/lease guards,
-durable audit logging, and a size-sorted listing of unreferenced job outputs."""
+"""Manage center disk space for finished job outputs (`_jobs/<id>/out`) and legacy unreferenced
+archive trees: cold-storage offload with per-file verification and restore, purged-capture leftover
+offload with source-file protection, batch actions, strict fail-closed reference/lease guards,
+and durable per-item audit logging."""
+import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -9,18 +13,24 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
 import threading
 import time
 
-from artifact_io import SafeRoot
+from artifact_io import SafeRoot, relative_path
+import dataset_storage
 import job_runtime
 import node_lease
 
 JOB_ID_RE = re.compile(r"[0-9a-f]{12}\Z")
 JOB_REF_RE = re.compile(r"job:([0-9a-f]{12}):")
+JOB_PATH_REF_RE = re.compile(r"job:([0-9a-f]{12}):([^\s\"']+)")
+ARCHIVE_PATH_REF_RE = re.compile(r"archive:([^\s\"']+)")
 FREE_JOB_ID_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-f]{12})(?![0-9a-fA-F])")
 ATTACHMENT_META_RE = re.compile(r"([0-9a-f]{32})\.json\Z")
+ARCHIVE_TREE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+PLAN_ID_RE = re.compile(r"[0-9a-f]{12,24}\Z")
 _NON_JOB_ID_PREFIXES = frozenset({"n", "jd", "op", "req", "d", "f", "r"})
 _TEXT_ATTACHMENT_TYPES = frozenset({"application/json", "text/plain", "image/svg+xml"})
 _RESEARCH_KIND_LABELS = {
@@ -31,9 +41,14 @@ _RESEARCH_KIND_LABELS = {
     "note": "留言",
 }
 DISCARD_SCHEMA = "hgamey/job-output-discard@1"
+OFFLOAD_SCHEMA = "hgamey/job-output-offload@1"
+ARCHIVE_DISCARD_SCHEMA = "hgamey/archive-tree-discard@1"
 MANIFEST_READ_LIMIT = 128 << 20
 ATTACHMENT_READ_LIMIT = 16 << 20
 ACTIVE_QUEUE_STATES = {"preparing", "queued", "claimed", "blocked"}
+VALID_CLEANUP_CATEGORIES = {"all", "unreferenced_job", "purged_capture_leftover", "legacy_archive"}
+VALID_OFFLOAD_MODES = {"offload-batch", "restore"}
+MAX_BATCH_ITEMS = 500
 
 
 class DiscardError(Exception):
@@ -108,28 +123,266 @@ def _extract_text_job_ids(text):
     return found
 
 
-def _extract_manifest_job_refs(raw_bytes, source_name):
-    """Strictly parse a dataset-manifest or previews JSON document and extract all referenced 12-hex job IDs.
-    Raises ValueError/UnicodeDecodeError if the file cannot be decoded or parsed as a JSON object."""
+def _validate_archive_tree_name(name):
+    if not isinstance(name, str) or not ARCHIVE_TREE_RE.fullmatch(name) or name in (".", "..", "frames"):
+        raise ValueError("invalid archive tree name")
+    return name
+
+
+def _parse_ended_before(value):
+    """Parse optional `ended_before` filter: epoch float/int or `YYYY-MM-DD` (UTC midnight end of previous day / start of that day)."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            pass
+        try:
+            if len(text) == 10:
+                dt = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError as exc:
+            raise ValueError(f"invalid ended_before timestamp or date: {value!r}") from exc
+    raise ValueError("ended_before must be a date (YYYY-MM-DD) or unix timestamp")
+
+
+def _normalize_rel_path(rel):
+    if not isinstance(rel, str):
+        return None
+    cleaned = rel.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.strip("/")
+    if not cleaned or cleaned in (".", ".."):
+        return None
+    try:
+        return relative_path(cleaned)
+    except ValueError:
+        return None
+
+
+def _is_protected_rel(rel, protected_set):
+    """True if `rel` matches an exact protected file path or sits inside a protected directory prefix."""
+    if not protected_set:
+        return False
+    if rel in protected_set:
+        return True
+    for pref in protected_set:
+        if rel.startswith(pref + "/"):
+            return True
+    return False
+
+
+def _walk_regular_files(root_path):
+    """Yield `(rel_posix, full_path, stat_result)` for regular non-symlink files under `root_path`."""
+    root_str = str(root_path)
+    prefix_len = len(root_str.rstrip("/")) + 1
+    stack = [root_str]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    mode = st.st_mode
+                    if stat.S_ISDIR(mode):
+                        stack.append(entry.path)
+                    elif stat.S_ISREG(mode):
+                        rel = entry.path[prefix_len:].replace(os.sep, "/")
+                        yield rel, entry.path, st
+        except OSError:
+            continue
+
+
+def _prune_empty_dirs(root_path):
+    """Remove empty subdirectories strictly below `root_path`, never removing `root_path` itself."""
+    root = Path(root_path)
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        p = Path(dirpath)
+        if p == root:
+            continue
+        try:
+            if not any(os.scandir(p)):
+                p.rmdir()
+        except OSError:
+            pass
+
+
+def _copy_file_atomic(src_path, dst_path, expected_bytes):
+    dst = Path(dst_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_file() and not dst.is_symlink() and dst.stat().st_size == expected_bytes:
+        return
+    tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    copied = 0
+    try:
+        with open(src_path, "rb") as src_fh, open(tmp, "wb") as dst_fh:
+            while True:
+                chunk = src_fh.read(1 << 20)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+                copied += len(chunk)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
+        if copied != expected_bytes:
+            raise OSError(f"copied byte count mismatch ({copied} != {expected_bytes})")
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _extract_manifest_details(raw_bytes, source_name):
+    """Strictly parse a dataset-manifest or previews JSON document.
+    Returns `(job_ids, dataset_raw_file_refs, preview_file_refs, archive_top_dirs)`."""
     text = raw_bytes.decode("utf-8")
     doc = json.loads(text)
     if not isinstance(doc, dict):
         raise ValueError(f"{source_name} JSON 根节点不是对象")
     found = set(JOB_REF_RE.findall(text))
+    raw_file_refs = set()
+    preview_file_refs = set()
+    archive_tops = set()
+
     jobs_list = doc.get("jobs")
     if isinstance(jobs_list, list):
         for jid in jobs_list:
             if isinstance(jid, str) and JOB_ID_RE.fullmatch(jid):
                 found.add(jid)
-    for key in ("frames", "excluded_frames"):
-        items = doc.get(key)
-        if isinstance(items, list):
+
+    is_previews = source_name == "previews" or (
+        isinstance(doc.get("files"), list) and "frames" not in doc
+    )
+    if is_previews:
+        for item in doc.get("files") or []:
+            if isinstance(item, str):
+                m = JOB_PATH_REF_RE.match(item)
+                if m:
+                    rel = _normalize_rel_path(m.group(2))
+                    if rel:
+                        preview_file_refs.add((m.group(1), rel))
+                        found.add(m.group(1))
+    else:
+        for key in ("frames", "excluded_frames"):
+            items = doc.get(key)
+            if not isinstance(items, list):
+                continue
             for item in items:
-                if isinstance(item, dict):
-                    jid = item.get("job")
-                    if isinstance(jid, str) and JOB_ID_RE.fullmatch(jid):
-                        found.add(jid)
-    return frozenset(found)
+                if not isinstance(item, dict):
+                    continue
+                jid = item.get("job")
+                if isinstance(jid, str) and JOB_ID_RE.fullmatch(jid):
+                    found.add(jid)
+                tiers = item.get("tiers")
+                if not isinstance(tiers, dict):
+                    continue
+                for channels in tiers.values():
+                    if not isinstance(channels, dict):
+                        continue
+                    for ch_meta in channels.values():
+                        if not isinstance(ch_meta, dict):
+                            continue
+                        p = ch_meta.get("path")
+                        if not isinstance(p, str):
+                            continue
+                        if p.startswith("job:"):
+                            m = JOB_PATH_REF_RE.match(p)
+                            if m:
+                                rel = _normalize_rel_path(m.group(2))
+                                if rel:
+                                    raw_file_refs.add((m.group(1), rel))
+                                    found.add(m.group(1))
+                        elif p.startswith("archive:"):
+                            arch_rel = p[len("archive:"):].lstrip("/")
+                            top = arch_rel.split("/", 1)[0]
+                            if top:
+                                archive_tops.add(top)
+
+    for m in ARCHIVE_PATH_REF_RE.finditer(text):
+        top = m.group(1).lstrip("/").split("/", 1)[0]
+        if top:
+            archive_tops.add(top)
+
+    return (
+        frozenset(found),
+        frozenset(raw_file_refs),
+        frozenset(preview_file_refs),
+        frozenset(archive_tops),
+    )
+
+
+def _extract_manifest_job_refs(raw_bytes, source_name):
+    """Strictly parse a dataset-manifest or previews JSON document and extract all referenced 12-hex job IDs.
+    Raises ValueError/UnicodeDecodeError if the file cannot be decoded or parsed as a JSON object."""
+    return _extract_manifest_details(raw_bytes, source_name)[0]
+
+
+def _init_ops_tables(db_path):
+    db = sqlite3.connect(db_path, timeout=10, isolation_level=None)
+    try:
+        db.execute("PRAGMA busy_timeout=10000")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS job_output_discards (
+            discard_id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            at REAL NOT NULL,
+            actor TEXT NOT NULL,
+            deleted_files INTEGER NOT NULL,
+            deleted_bytes INTEGER NOT NULL,
+            note TEXT
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS job_output_discards_by_job ON job_output_discards(job_id, at DESC)")
+        db.execute("""CREATE TABLE IF NOT EXISTS job_output_offloads (
+            offload_id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            at REAL NOT NULL,
+            actor TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            target_name TEXT NOT NULL,
+            rel_path TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            offloaded_files INTEGER NOT NULL,
+            offloaded_bytes INTEGER NOT NULL,
+            protected_files INTEGER NOT NULL DEFAULT 0,
+            worker_job_id TEXT,
+            note TEXT
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS job_output_offloads_by_job ON job_output_offloads(job_id, at DESC)")
+        db.execute("""CREATE TABLE IF NOT EXISTS archive_tree_discards (
+            discard_id TEXT PRIMARY KEY,
+            tree_name TEXT NOT NULL,
+            at REAL NOT NULL,
+            actor TEXT NOT NULL,
+            deleted_files INTEGER NOT NULL,
+            apparent_bytes INTEGER NOT NULL,
+            reclaimable_bytes INTEGER NOT NULL,
+            note TEXT
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS archive_tree_discards_by_at ON archive_tree_discards(at DESC)")
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 class JobDiscard:
@@ -139,28 +392,22 @@ class JobDiscard:
         self.jobs = jobs
         self.results = results
         self._guard = threading.Lock()
-        self._ref_cache = {}   # (rid, source_name, src_jid, path, mtime_ns, size) -> frozenset(job_ids)
+        self._ref_cache = {}   # (rid, source_name, src_jid, path, mtime_ns, size) -> details tuple
         self._attachment_ref_cache = {}  # (att_id, mtime_ns, size) -> frozenset(job_ids)
         self._size_cache = {}  # (jid, ended, out_mtime_ns) -> (out_bytes, out_files)
+        self._legacy_archive_cache = None  # (cache_key, items)
         root = SafeRoot(jobs.data_root)
         try:
             root.mkdir("_results")
         finally:
             root.close()
         self.db_path = os.path.join(jobs.data_root, "_results", "dataset_ops.sqlite3")
-        with self._db(True) as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS job_output_discards (
-                discard_id TEXT PRIMARY KEY,
-                job_id TEXT NOT NULL,
-                at REAL NOT NULL,
-                actor TEXT NOT NULL,
-                deleted_files INTEGER NOT NULL,
-                deleted_bytes INTEGER NOT NULL,
-                note TEXT
-            )""")
-            db.execute("CREATE INDEX IF NOT EXISTS job_output_discards_by_job ON job_output_discards(job_id, at DESC)")
+        _init_ops_tables(self.db_path)
+        with self._db() as db:
             rows = db.execute("SELECT * FROM job_output_discards ORDER BY at ASC").fetchall()
+            offload_rows = db.execute("SELECT * FROM job_output_offloads ORDER BY at ASC").fetchall()
         self._discarded_by_id = {r["job_id"]: self._row_to_record(r) for r in rows}
+        self._offload_cache = (self._db_stat_key(), self._build_active_offloads(offload_rows))
 
     @contextmanager
     def _db(self, write=False):
@@ -219,6 +466,158 @@ class JobDiscard:
                 pass
         return None
 
+    @staticmethod
+    def _offload_row_to_record(row):
+        return {
+            "offload_id": row["offload_id"],
+            "job_id": row["job_id"],
+            "at": row["at"],
+            "actor": row["actor"],
+            "target_id": row["target_id"],
+            "target_name": row["target_name"],
+            "rel_path": row["rel_path"],
+            "mode": row["mode"],
+            "offloaded_files": row["offloaded_files"],
+            "offloaded_bytes": row["offloaded_bytes"],
+            "protected_files": row["protected_files"],
+            "worker_job_id": row["worker_job_id"],
+            "note": row["note"],
+        }
+
+    @staticmethod
+    def _archive_discard_row_to_record(row):
+        return {
+            "discard_id": row["discard_id"],
+            "tree_name": row["tree_name"],
+            "at": row["at"],
+            "actor": row["actor"],
+            "deleted_files": row["deleted_files"],
+            "apparent_bytes": row["apparent_bytes"],
+            "reclaimable_bytes": row["reclaimable_bytes"],
+            "note": row["note"],
+        }
+
+    def _cold_targets(self):
+        storage = getattr(self.jobs, "dataset_storage", None)
+        if storage is None:
+            return []
+        out = []
+        for t in getattr(storage, "_targets", ()):
+            if t.get("role") == "cold" and t.get("kind") == "directory":
+                avail, reason = dataset_storage._target_availability(t)
+                out.append({
+                    "id": t["id"],
+                    "name": t["name"],
+                    "role": t["role"],
+                    "kind": t["kind"],
+                    "available": avail,
+                    "unavailable_reason": reason,
+                    "_path": t["path"],
+                })
+        return out
+
+    def _resolve_cold_target(self, target_id=None):
+        colds = self._cold_targets()
+        if not colds:
+            raise DiscardError(409, "cold_target_unconfigured", "中心未配置目录型冷存储目标，无法迁移作业输出")
+        if target_id is None or target_id == "":
+            if len(colds) == 1:
+                chosen = colds[0]
+            else:
+                raise DiscardError(400, "target_id_required", "中心配置了多个冷存储目标，请显式指定 target_id")
+        else:
+            if not isinstance(target_id, str) or not dataset_storage.TARGET_ID.fullmatch(target_id):
+                raise ValueError("invalid target_id")
+            chosen = next((c for c in colds if c["id"] == target_id), None)
+            if chosen is None:
+                raise DiscardError(404, "cold_target_not_found", f"未找到目录型冷存储目标：{target_id}")
+        if not chosen["available"]:
+            raise DiscardError(
+                409, "cold_target_unavailable",
+                chosen["unavailable_reason"] or f"冷存储目标 {chosen['name']} 当前不可用",
+            )
+        return chosen
+
+    def _db_stat_key(self):
+        try:
+            st = os.stat(self.db_path)
+            base = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            base = None
+        wal_path = self.db_path + "-wal"
+        try:
+            wst = os.stat(wal_path)
+            wal = (wst.st_mtime_ns, wst.st_size)
+        except OSError:
+            wal = None
+        return (base, wal)
+
+    @classmethod
+    def _build_active_offloads(cls, rows):
+        active = {}
+        for r in rows:
+            if r["mode"] == "restored":
+                active.pop(r["job_id"], None)
+            else:
+                active[r["job_id"]] = cls._offload_row_to_record(r)
+        return active
+
+    def _active_offloads_map(self):
+        stat_key = self._db_stat_key()
+        with self._guard:
+            if self._offload_cache is not None and self._offload_cache[0] == stat_key:
+                return self._offload_cache[1]
+        try:
+            with self._db() as db:
+                rows = db.execute("SELECT * FROM job_output_offloads ORDER BY at ASC").fetchall()
+            active = self._build_active_offloads(rows)
+            with self._guard:
+                self._offload_cache = (self._db_stat_key(), active)
+            return active
+        except sqlite3.Error:
+            with self._guard:
+                return self._offload_cache[1] if self._offload_cache is not None else {}
+
+    def latest_offload(self, jid):
+        """Return active cold-storage offload record for `jid` (O(1) cached by DB stat; None if restored)."""
+        if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid):
+            return None
+        cached = self._active_offloads_map().get(jid)
+        rec = dict(cached) if cached is not None else None
+        if rec is None:
+            marker = Path(self.jobs.dir) / jid / "output_offloaded.json"
+            if marker.is_file() and not marker.is_symlink():
+                try:
+                    doc = json.loads(marker.read_text(encoding="utf-8"))
+                    if isinstance(doc, dict) and doc.get("job_id") == jid and doc.get("mode") != "restored":
+                        rec = {
+                            "offload_id": doc.get("offload_id"),
+                            "job_id": jid,
+                            "at": doc.get("at"),
+                            "actor": doc.get("actor"),
+                            "target_id": doc.get("target_id"),
+                            "target_name": doc.get("target_name") or doc.get("target_id"),
+                            "rel_path": doc.get("rel_path") or f"job-outputs/{jid}/out",
+                            "mode": doc.get("mode") or "full",
+                            "offloaded_files": int(doc.get("offloaded_files") or 0),
+                            "offloaded_bytes": int(doc.get("offloaded_bytes") or 0),
+                            "protected_files": int(doc.get("protected_files") or 0),
+                            "worker_job_id": doc.get("worker_job_id"),
+                            "note": doc.get("note"),
+                        }
+                except (OSError, ValueError, TypeError):
+                    return None
+        if rec is None:
+            return None
+        can_restore = False
+        cold = next((c for c in self._cold_targets() if c["id"] == rec["target_id"]), None)
+        if cold is not None and cold["available"]:
+            dst = Path(cold["_path"]) / rec["rel_path"]
+            if dst.is_dir() and not dst.is_symlink():
+                can_restore = True
+        rec["can_restore"] = can_restore
+        return rec
+
     def _recent_discards(self, limit=20):
         with self._db() as db:
             rows = db.execute(
@@ -226,13 +625,15 @@ class JobDiscard:
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
 
-    def _read_manifest_source_refs(self, rid, src_name, src_jid, src_path):
-        """Return `(frozenset_of_job_ids, error_reason_or_None)`. Never silently return empty on error."""
+    def _read_manifest_source_details(self, rid, src_name, src_jid, src_path):
+        """Return `((job_ids, raw_file_refs, preview_file_refs, archive_tops), error_reason_or_None)`.
+        Never silently returns empty on error."""
+        empty = (frozenset(), frozenset(), frozenset(), frozenset())
         try:
             with self.jobs.center.artifacts.open_output(src_jid, src_path) as stream:
                 st = os.fstat(stream.fileno())
                 if st.st_size > MANIFEST_READ_LIMIT:
-                    return frozenset(), f"来源 {src_name} 超过读取上限（{st.st_size} > {MANIFEST_READ_LIMIT} 字节）"
+                    return empty, f"来源 {src_name} 超过读取上限（{st.st_size} > {MANIFEST_READ_LIMIT} 字节）"
                 cache_key = (rid, src_name, src_jid, src_path, st.st_mtime_ns, st.st_size)
                 with self._guard:
                     cached = self._ref_cache.get(cache_key)
@@ -240,20 +641,25 @@ class JobDiscard:
                     return cached, None
                 raw = stream.read(MANIFEST_READ_LIMIT + 1)
                 if len(raw) > MANIFEST_READ_LIMIT:
-                    return frozenset(), f"来源 {src_name} 实际读取超过上限（>{MANIFEST_READ_LIMIT} 字节）"
+                    return empty, f"来源 {src_name} 实际读取超过上限（>{MANIFEST_READ_LIMIT} 字节）"
         except FileNotFoundError:
-            return frozenset(), f"来源 {src_name} 文件缺失（{src_jid}:{src_path}）"
+            return empty, f"来源 {src_name} 文件缺失（{src_jid}:{src_path}）"
         except (OSError, ValueError) as exc:
-            return frozenset(), f"来源 {src_name} 无法读取：{exc}"
+            return empty, f"来源 {src_name} 无法读取：{exc}"
         try:
-            refs = _extract_manifest_job_refs(raw, src_name)
+            details = _extract_manifest_details(raw, src_name)
         except (UnicodeDecodeError, ValueError) as exc:
-            return frozenset(), f"来源 {src_name} 解析失败：{exc}"
+            return empty, f"来源 {src_name} 解析失败：{exc}"
         with self._guard:
             if len(self._ref_cache) >= 2048:
                 self._ref_cache.clear()
-            self._ref_cache[cache_key] = refs
-        return refs, None
+            self._ref_cache[cache_key] = details
+        return details, None
+
+    def _read_manifest_source_refs(self, rid, src_name, src_jid, src_path):
+        """Return `(frozenset_of_job_ids, error_reason_or_None)`. Never silently return empty on error."""
+        details, err = self._read_manifest_source_details(rid, src_name, src_jid, src_path)
+        return details[0], err
 
     def _read_text_attachment_refs(self, att_id, payload_path, filename):
         """Return `(frozenset_of_job_ids, error_reason_or_None)` for a text-based research attachment."""
@@ -284,15 +690,19 @@ class JobDiscard:
             self._attachment_ref_cache[cache_key] = refs
         return refs, None
 
-    def _collect_result_refs(self, add_ref, add_unknown):
+    def _collect_result_refs(self, add_ref, add_unknown, *, detail_out=None):
         if self.results is None:
             return
         try:
             with self.results._db() as db:
                 rows = db.execute("SELECT result_id, job_id, manifest FROM results").fetchall()
+                sup_rows = db.execute("SELECT DISTINCT superseded_id FROM supersessions").fetchall()
         except (sqlite3.Error, OSError) as exc:
             add_unknown(kind="result", ref_id="results", source="results-db", reason=f"结果数据库无法读取：{exc}")
             return
+
+        if detail_out is not None:
+            detail_out["superseded_ids"].update(r["superseded_id"] for r in sup_rows)
 
         for row in rows:
             rid = row["result_id"]
@@ -302,6 +712,11 @@ class JobDiscard:
             if isinstance(manifest_raw, str):
                 for match_jid in JOB_REF_RE.findall(manifest_raw):
                     add_ref(match_jid, kind="result", ref_id=rid, reason="结果记录引用")
+                if detail_out is not None:
+                    for m in ARCHIVE_PATH_REF_RE.finditer(manifest_raw):
+                        top = m.group(1).lstrip("/").split("/", 1)[0]
+                        if top:
+                            detail_out["archive_top_refs"].add(top)
             try:
                 doc = json.loads(manifest_raw)
                 if not isinstance(doc, dict):
@@ -322,19 +737,30 @@ class JobDiscard:
                 src_path = str(src.get("path") or "")
                 if src_jid:
                     add_ref(src_jid, kind="result", ref_id=rid, reason=f"结果来源 {src_name}")
+                    if detail_out is not None and JOB_ID_RE.fullmatch(str(src_jid)) and src_path:
+                        norm = _normalize_rel_path(src_path)
+                        if norm:
+                            detail_out["protected_out_files"].setdefault(src_jid, set()).add(norm)
                 if src_jid and src_path and (
                     src_name in ("dataset-manifest", "previews")
                     or src_path.endswith(("dataset-manifest.json", "previews.json"))
                 ):
-                    found_refs, err = self._read_manifest_source_refs(rid, src_name, src_jid, src_path)
+                    details, err = self._read_manifest_source_details(rid, src_name, src_jid, src_path)
                     if err is not None:
                         add_unknown(
                             kind="result", ref_id=rid, source=src_name,
                             job_id=src_jid, path=src_path, reason=err,
                         )
                     else:
+                        found_refs, raw_file_refs, preview_file_refs, archive_tops = details
                         for ref_jid in found_refs:
                             add_ref(ref_jid, kind="result", ref_id=rid, reason=f"清单 {src_name} 引用")
+                        if detail_out is not None:
+                            detail_out["archive_top_refs"].update(archive_tops)
+                            for ref_jid, rel in raw_file_refs:
+                                detail_out["dataset_raw_files"].setdefault(ref_jid, {}).setdefault(rid, set()).add(rel)
+                            for ref_jid, rel in preview_file_refs:
+                                detail_out["protected_out_files"].setdefault(ref_jid, set()).add(rel)
 
     def _collect_gray_layer_refs(self, add_ref, add_unknown):
         try:
@@ -588,13 +1014,16 @@ class JobDiscard:
                         reason=f"被 {owner} 引用的研究附件元数据缺失",
                     )
 
-    def _referenced_jobs(self):
-        """Return `(refs_by_job, unknown_references)` across ALL platform reference sources:
-        registered results (including superseded versions), gray-layer versions, research
-        revisions/notes/attachments/operations, and meeting requirements.
-        Any unreadable/corrupted/over-limit source is recorded in `unknown_references` so discard fails closed."""
+    def _analyze_references(self):
+        """Return `(refs_by_job, unknown_references, detail)` across ALL platform reference sources."""
         refs = {}
         unknown = []
+        detail = {
+            "superseded_ids": set(),
+            "dataset_raw_files": {},     # jid -> {rid -> set[rel_path]}
+            "protected_out_files": {},   # jid -> set[rel_path]
+            "archive_top_refs": set(),   # top-level archive dir names referenced by any manifest
+        }
 
         def add_ref(jid, *, kind, ref_id, reason):
             if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid):
@@ -617,10 +1046,18 @@ class JobDiscard:
                 "reason": reason,
             })
 
-        self._collect_result_refs(add_ref, add_unknown)
+        self._collect_result_refs(add_ref, add_unknown, detail_out=detail)
         self._collect_gray_layer_refs(add_ref, add_unknown)
         self._collect_requirement_refs(add_ref, add_unknown)
         self._collect_research_refs(add_ref, add_unknown)
+        return refs, unknown, detail
+
+    def _referenced_jobs(self):
+        """Return `(refs_by_job, unknown_references)` across ALL platform reference sources:
+        registered results (including superseded versions), gray-layer versions, research
+        revisions/notes/attachments/operations, and meeting requirements.
+        Any unreadable/corrupted/over-limit source is recorded in `unknown_references` so discard fails closed."""
+        refs, unknown, _ = self._analyze_references()
         return refs, unknown
 
     def _lease_holder_jobs(self, *, refresh=False):
@@ -806,22 +1243,593 @@ class JobDiscard:
             **{k: v for k, v in record.items() if k != "schema"},
         }
 
-    def list_unreferenced(self, *, min_bytes=0, limit=100, include_empty=False):
+    def _classify_purged_leftover(self, jid, out_path, refs, detail):
+        """Return leftover metadata dict if `jid` is a purged capture job with non-referenced leftover files
+        in `out/`, else None. Never classifies jobs referenced by gray layers or requirements, or jobs
+        whose raw dataset files still exist on center or belong to any non-superseded dataset."""
+        raw_by_rid = detail["dataset_raw_files"].get(jid)
+        if not raw_by_rid:
+            return None
+        superseded_ids = detail["superseded_ids"]
+        for rid in raw_by_rid:
+            if rid not in superseded_ids:
+                return None
+        for r in refs.get(jid) or ():
+            if r.get("kind") in ("gray_layer", "requirement"):
+                return None
+        # Confirm ZERO manifest-referenced raw files remain on center disk.
+        for rels in raw_by_rid.values():
+            for rel in rels:
+                p = os.path.join(out_path, *rel.split("/"))
+                if os.path.lexists(p):
+                    return None
+
+        protected_set = set(detail["protected_out_files"].get(jid) or ())
+        leftover_files = 0
+        leftover_bytes = 0
+        protected_files = 0
+        protected_bytes = 0
+        for rel, _, st in _walk_regular_files(out_path):
+            if _is_protected_rel(rel, protected_set):
+                protected_files += 1
+                protected_bytes += st.st_size
+            else:
+                leftover_files += 1
+                leftover_bytes += st.st_size
+        if leftover_files == 0 or leftover_bytes == 0:
+            return None
+        return {
+            "datasets": sorted(raw_by_rid),
+            "protected_paths": sorted(protected_set),
+            "protected_files": protected_files,
+            "protected_bytes": protected_bytes,
+            "leftover_files": leftover_files,
+            "leftover_bytes": leftover_bytes,
+        }
+
+    def _scan_legacy_archive_trees(self, archive_top_refs, *, force=False):
+        """Scan top-level directories under `--dataset-archive` other than `frames/` that are NOT
+        referenced by any registered dataset manifest. Computes apparent bytes vs true reclaimable bytes
+        after accounting for hardlinks shared with `frames/`."""
+        if self.jobs.dataset_archive is None:
+            return []
+        arch_root = Path(self.jobs.dataset_archive.path)
+        if not arch_root.is_dir():
+            return []
+        try:
+            top_entries = []
+            with os.scandir(arch_root) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".") or name == "frames":
+                        continue
+                    if not ARCHIVE_TREE_RE.fullmatch(name):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISDIR(st.st_mode):
+                        continue
+                    if name in archive_top_refs:
+                        continue
+                    top_entries.append((name, entry.path, st.st_mtime_ns))
+        except OSError:
+            return []
+        if not top_entries:
+            return []
+
+        top_entries.sort()
+        cache_key = (tuple((n, m) for n, _, m in top_entries), tuple(sorted(archive_top_refs)), int(time.monotonic() // 60))
+        with self._guard:
+            if not force and self._legacy_archive_cache is not None and self._legacy_archive_cache[0] == cache_key:
+                return [dict(x) for x in self._legacy_archive_cache[1]]
+
+        frames_inodes = set()
+        frames_dir = arch_root / "frames"
+        if frames_dir.is_dir() and not frames_dir.is_symlink():
+            for _, _, st in _walk_regular_files(frames_dir):
+                frames_inodes.add((st.st_dev, st.st_ino))
+
+        items = []
+        for name, full_path, mtime_ns in top_entries:
+            inode_size = {}
+            inode_nlink = {}
+            inode_local_links = {}
+            file_count = 0
+            for _, _, st in _walk_regular_files(full_path):
+                file_count += 1
+                key = (st.st_dev, st.st_ino)
+                inode_size[key] = st.st_size
+                inode_nlink[key] = st.st_nlink
+                inode_local_links[key] = inode_local_links.get(key, 0) + 1
+            apparent_bytes = sum(inode_size.values())
+            reclaimable_bytes = 0
+            reclaimable_files = 0
+            shared_with_frames_bytes = 0
+            for key, sz in inode_size.items():
+                if key in frames_inodes:
+                    shared_with_frames_bytes += sz
+                elif inode_nlink[key] <= inode_local_links[key]:
+                    reclaimable_bytes += sz
+                    reclaimable_files += 1
+            items.append({
+                "item_id": f"archive:{name}",
+                "tree_name": name,
+                "category": "legacy_archive",
+                "files": file_count,
+                "out_files": file_count,
+                "apparent_bytes": apparent_bytes,
+                "reclaimable_bytes": reclaimable_bytes,
+                "reclaimable_files": reclaimable_files,
+                "shared_with_frames_bytes": shared_with_frames_bytes,
+                "out_bytes": reclaimable_bytes,
+                "mtime": mtime_ns / 1e9,
+                "can_offload": False,
+                "can_discard": True,
+            })
+
+        with self._guard:
+            self._legacy_archive_cache = (cache_key, items)
+        return [dict(x) for x in items]
+
+    def _active_offload_jobs(self):
+        """Return currently active `job_offload` jobs and the set of target job_ids they are processing."""
+        queue = self.jobs.dispatch.queue
+        active_list = []
+        busy_jids = set()
+        with queue._transaction() as db:
+            rows = db.execute("SELECT * FROM jobs ORDER BY sequence DESC").fetchall()
+        for raw_row in rows:
+            row = queue._row(raw_row)
+            if row["state"] not in ACTIVE_QUEUE_STATES:
+                continue
+            spec = row.get("spec") or {}
+            if spec.get("bin") != "job_offload":
+                continue
+            argv = spec.get("argv") or []
+            mode = _argv_value(argv, "--mode")
+            target_id = _argv_value(argv, "--target-id")
+            plan_id = _argv_value(argv, "--plan")
+            plan_jids = []
+            if plan_id and PLAN_ID_RE.fullmatch(plan_id):
+                plan_path = Path(self.jobs.data_root) / "_results" / "offload_plans" / f"{plan_id}.json"
+                try:
+                    doc = json.loads(plan_path.read_text(encoding="utf-8"))
+                    plan_jids = [j["job_id"] for j in doc.get("jobs") or [] if isinstance(j, dict) and j.get("job_id")]
+                except (OSError, ValueError):
+                    pass
+            busy_jids.update(plan_jids)
+            active_list.append({
+                "job_id": row["job_id"],
+                "queue_state": row["state"],
+                "mode": mode,
+                "target_id": target_id,
+                "label": spec.get("label"),
+                "count": len(plan_jids),
+                "target_job_ids": plan_jids,
+                "started": row.get("submitted_at"),
+            })
+        return active_list, busy_jids
+
+    def _format_ref_error(self, refs):
+        def _fmt(r):
+            kind = r.get("kind")
+            rid = r.get("id") or r.get("result_id") or ""
+            prefix = {
+                "result": f"结果 {rid}",
+                "gray_layer": f"灰层版本 {rid}",
+                "research": f"研究 {rid}",
+                "requirement": f"要求对照 {rid}",
+            }.get(kind, rid)
+            return f"{prefix}（{r['reason']}）"
+        sample = "、".join(_fmt(r) for r in refs[:5])
+        if len(refs) > 5:
+            sample += f" 等共 {len(refs)} 项"
+        return sample
+
+    def _raise_if_unknown_refs(self, unknown_refs, action_label):
+        if not unknown_refs:
+            return
+        sample = "、".join(f"{u['result_id']}（{u['reason']}）" for u in unknown_refs[:5])
+        if len(unknown_refs) > 5:
+            sample += f" 等共 {len(unknown_refs)} 项"
+        raise DiscardError(
+            409, "references_unknown",
+            f"存在引用未知的平台记录，无法排除引用关系，拒绝{action_label}：{sample}",
+            extra={"unknown_references": unknown_refs[:50]},
+        )
+
+    def _write_offload_plan(self, payload):
+        plans_dir = Path(self.jobs.data_root) / "_results" / "offload_plans"
+        plans_dir.mkdir(parents=True, exist_ok=True)
+        plan_id = secrets.token_hex(8)
+        plan_path = plans_dir / f"{plan_id}.json"
+        fd, tmp_name = tempfile.mkstemp(prefix=".plan.", dir=str(plans_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
+            os.replace(tmp_name, plan_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return plan_id
+
+    def _prepare_job_for_offload(self, jid, refs_map, detail, busy_jids):
+        jid = _validate_job_id(jid)
+        if jid in busy_jids:
+            raise DiscardError(409, "offload_in_progress", f"作业 {jid} 已有迁移或恢复作业正在执行中")
+        jobs_root = Path(self.jobs.dir).resolve()
+        job_dir = Path(self.jobs.dir) / jid
+        if not job_dir.is_dir() or job_dir.is_symlink():
+            raise DiscardError(404, "job_not_found", f"未找到作业目录 {jid}")
+        if job_dir.resolve().parent != jobs_root:
+            raise DiscardError(400, "invalid_job_dir", "非法作业目录")
+        self._check_active_or_leased(jid)
+        out_dir = job_dir / "out"
+        if not out_dir.exists() or os.path.islink(out_dir) or not out_dir.is_dir():
+            raise DiscardError(409, "nothing_to_offload", f"作业 {jid} 没有可迁移的输出目录")
+        if out_dir.resolve().parent != job_dir.resolve():
+            raise DiscardError(409, "invalid_out_dir", "作业输出目录越界，拒绝迁移")
+
+        refs = refs_map.get(jid)
+        if not refs:
+            out_bytes, out_files = _dir_size_and_files(str(out_dir))
+            if out_files == 0:
+                raise DiscardError(409, "nothing_to_offload", f"作业 {jid} 输出目录为空，无可迁移文件")
+            return {
+                "job_id": jid,
+                "mode": "full",
+                "protected_paths": [],
+                "apparent_bytes": out_bytes,
+                "reclaimable_bytes": out_bytes,
+                "files": out_files,
+            }
+
+        leftover = self._classify_purged_leftover(jid, str(out_dir), refs_map, detail)
+        if leftover is not None:
+            return {
+                "job_id": jid,
+                "mode": "leftover",
+                "protected_paths": leftover["protected_paths"],
+                "apparent_bytes": leftover["leftover_bytes"],
+                "reclaimable_bytes": leftover["leftover_bytes"],
+                "files": leftover["leftover_files"],
+            }
+
+        sample = self._format_ref_error(refs)
+        raise DiscardError(
+            409, "job_referenced",
+            f"作业 {jid} 仍被平台记录引用，不能迁走输出：{sample}",
+            extra={"references": refs[:20]},
+        )
+
+    def start_offload(self, jid, confirm_job_id, *, target_id=None, note=None, actor="admin", request_id=None):
+        jid = _validate_job_id(jid)
+        cleaned_note = _validate_note(note)
+        if confirm_job_id != jid:
+            raise DiscardError(
+                400, "confirmation_required",
+                "迁移作业输出到冷存储必须显式确认 confirm_job_id 且与路径作业 ID 一致",
+            )
+        target = self._resolve_cold_target(target_id)
+        refs_map, unknown_refs, detail = self._analyze_references()
+        self._raise_if_unknown_refs(unknown_refs, "迁到冷存储")
+        _, busy_jids = self._active_offload_jobs()
+        entry = self._prepare_job_for_offload(jid, refs_map, detail, busy_jids)
+
+        plan_id = self._write_offload_plan({
+            "schema": OFFLOAD_SCHEMA,
+            "mode": "offload-batch",
+            "target_id": target["id"],
+            "target_name": target["name"],
+            "actor": actor or "admin",
+            "note": cleaned_note,
+            "jobs": [entry],
+        })
+        verb = "迁走采集残留" if entry["mode"] == "leftover" else "迁移作业输出"
+        spec = {
+            "bin": "job_offload",
+            "argv": ["--mode", "offload-batch", "--target-id", target["id"], "--plan", plan_id, "--out", "@out"],
+            "label": f"{verb}：{jid} → {target['name']}",
+            "device_access": "none",
+            "resources": [f"job-offload:{jid}"],
+            **({"actor_id": actor} if actor else {}),
+        }
+        job = self.jobs.start(spec, b"", request_id=request_id)
+        return {
+            "schema_version": 1,
+            "job_id": jid,
+            "mode": entry["mode"],
+            "target_id": target["id"],
+            "target_name": target["name"],
+            "apparent_bytes": entry["apparent_bytes"],
+            "reclaimable_bytes": entry["reclaimable_bytes"],
+            "files": entry["files"],
+            "job": job,
+        }
+
+    def start_restore(self, jid, confirm_job_id, *, actor="admin", request_id=None):
+        jid = _validate_job_id(jid)
+        if confirm_job_id != jid:
+            raise DiscardError(
+                400, "confirmation_required",
+                "从冷存储取回作业输出必须显式确认 confirm_job_id 且与路径作业 ID 一致",
+            )
+        _, busy_jids = self._active_offload_jobs()
+        if jid in busy_jids:
+            raise DiscardError(409, "offload_in_progress", f"作业 {jid} 已有迁移或恢复作业正在执行中")
+        offload = self.latest_offload(jid)
+        if offload is None:
+            raise DiscardError(409, "not_offloaded", f"作业 {jid} 当前没有迁到冷存储的输出记录")
+        target = self._resolve_cold_target(offload["target_id"])
+        cold_out = Path(target["_path"]) / offload["rel_path"]
+        if not cold_out.is_dir() or cold_out.is_symlink():
+            raise DiscardError(
+                409, "cold_copy_missing",
+                f"冷存储 {target['name']} 上未找到路径 {offload['rel_path']}，无法取回",
+            )
+        plan_id = self._write_offload_plan({
+            "schema": OFFLOAD_SCHEMA,
+            "mode": "restore",
+            "target_id": target["id"],
+            "target_name": target["name"],
+            "actor": actor or "admin",
+            "jobs": [{
+                "job_id": jid,
+                "rel_path": offload["rel_path"],
+                "mode": offload["mode"],
+            }],
+        })
+        spec = {
+            "bin": "job_offload",
+            "argv": ["--mode", "restore", "--target-id", target["id"], "--plan", plan_id, "--out", "@out"],
+            "label": f"从{target['name']}取回作业输出：{jid}",
+            "device_access": "none",
+            "resources": [f"job-offload:{jid}"],
+            **({"actor_id": actor} if actor else {}),
+        }
+        job = self.jobs.start(spec, b"", request_id=request_id)
+        return {
+            "schema_version": 1,
+            "job_id": jid,
+            "target_id": target["id"],
+            "target_name": target["name"],
+            "rel_path": offload["rel_path"],
+            "job": job,
+        }
+
+    def discard_archive_tree(self, tree_name, confirm_tree_name, *, note=None, actor="admin"):
+        tree_name = _validate_archive_tree_name(tree_name)
+        cleaned_note = _validate_note(note)
+        if confirm_tree_name != tree_name:
+            raise DiscardError(
+                400, "confirmation_required",
+                "丢弃未引用归档目录必须显式确认 confirm_tree_name 且与目录名一致",
+            )
+        if self.jobs.dataset_archive is None:
+            raise DiscardError(409, "archive_unconfigured", "中心未配置 --dataset-archive")
+        _, unknown_refs, detail = self._analyze_references()
+        self._raise_if_unknown_refs(unknown_refs, "丢弃遗留归档目录")
+        if tree_name in detail["archive_top_refs"]:
+            raise DiscardError(
+                409, "archive_tree_referenced",
+                f"归档目录 {tree_name} 仍被已登记数据集清单引用，拒绝丢弃",
+            )
+
+        arch_root = Path(self.jobs.dataset_archive.path).resolve()
+        target = Path(self.jobs.dataset_archive.path) / tree_name
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError as exc:
+            raise DiscardError(404, "archive_tree_not_found", f"未找到归档目录：{tree_name}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise DiscardError(409, "invalid_archive_tree", "目标路径是符号链接或非目录，拒绝删除")
+        if target.resolve().parent != arch_root:
+            raise DiscardError(409, "invalid_archive_tree", "目标归档目录越界，拒绝删除")
+
+        scanned = self._scan_legacy_archive_trees(detail["archive_top_refs"], force=True)
+        entry = next((x for x in scanned if x["tree_name"] == tree_name), None)
+        if entry is None:
+            raise DiscardError(409, "archive_tree_unavailable", f"归档目录 {tree_name} 当前不可丢弃")
+
+        shutil.rmtree(target)
+        if os.path.lexists(target):
+            raise DiscardError(500, "archive_tree_delete_failed", f"删除后归档目录 {tree_name} 仍然存在")
+
+        now = time.time()
+        discard_id = "ad-" + secrets.token_hex(6)
+        record = {
+            "discard_id": discard_id,
+            "tree_name": tree_name,
+            "at": now,
+            "actor": actor or "admin",
+            "deleted_files": entry["files"],
+            "apparent_bytes": entry["apparent_bytes"],
+            "reclaimable_bytes": entry["reclaimable_bytes"],
+            "note": cleaned_note,
+        }
+        with self._db(True) as db:
+            db.execute(
+                """INSERT INTO archive_tree_discards
+                   (discard_id, tree_name, at, actor, deleted_files, apparent_bytes, reclaimable_bytes, note)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    discard_id, tree_name, now, record["actor"],
+                    record["deleted_files"], record["apparent_bytes"], record["reclaimable_bytes"], cleaned_note,
+                ),
+            )
+        with self._guard:
+            self._legacy_archive_cache = None
+        return {"schema_version": 1, **record}
+
+    def batch_cleanup(
+        self,
+        action,
+        *,
+        job_ids=None,
+        archive_trees=None,
+        target_id=None,
+        confirm_count=None,
+        note=None,
+        actor="admin",
+        request_id=None,
+    ):
+        if action not in ("offload", "discard"):
+            raise ValueError("action must be 'offload' or 'discard'")
+        cleaned_note = _validate_note(note)
+        jids = []
+        for j in (job_ids or []):
+            clean = _validate_job_id(j)
+            if clean not in jids:
+                jids.append(clean)
+        trees = []
+        for t in (archive_trees or []):
+            clean = _validate_archive_tree_name(t)
+            if clean not in trees:
+                trees.append(clean)
+        total_items = len(jids) + len(trees)
+        if total_items == 0:
+            raise ValueError("must select at least one job_id or archive_tree")
+        if total_items > MAX_BATCH_ITEMS:
+            raise ValueError(f"batch exceeds maximum of {MAX_BATCH_ITEMS} items")
+        if confirm_count != total_items:
+            raise DiscardError(
+                400, "confirmation_required",
+                f"批量操作必须显式确认 confirm_count={total_items}",
+            )
+
+        refs_map, unknown_refs, detail = self._analyze_references()
+        self._raise_if_unknown_refs(unknown_refs, "批量迁到冷存储" if action == "offload" else "批量丢弃")
+
+        if action == "offload":
+            if trees:
+                raise DiscardError(
+                    409, "archive_tree_cannot_offload",
+                    "遗留归档硬链接树不支持迁到冷存储，请单独或批量丢弃",
+                )
+            target = self._resolve_cold_target(target_id)
+            _, busy_jids = self._active_offload_jobs()
+            entries = [self._prepare_job_for_offload(jid, refs_map, detail, busy_jids) for jid in jids]
+            total_apparent = sum(e["apparent_bytes"] for e in entries)
+            total_reclaimable = sum(e["reclaimable_bytes"] for e in entries)
+            total_files = sum(e["files"] for e in entries)
+            plan_id = self._write_offload_plan({
+                "schema": OFFLOAD_SCHEMA,
+                "mode": "offload-batch",
+                "target_id": target["id"],
+                "target_name": target["name"],
+                "actor": actor or "admin",
+                "note": cleaned_note,
+                "jobs": entries,
+            })
+            spec = {
+                "bin": "job_offload",
+                "argv": ["--mode", "offload-batch", "--target-id", target["id"], "--plan", plan_id, "--out", "@out"],
+                "label": f"批量迁冷存储（{len(entries)} 个作业）→ {target['name']}",
+                "device_access": "none",
+                "resources": [f"job-offload:{e['job_id']}" for e in entries[:32]],
+                **({"actor_id": actor} if actor else {}),
+            }
+            job = self.jobs.start(spec, b"", request_id=request_id)
+            return {
+                "schema_version": 1,
+                "action": "offload",
+                "count": len(entries),
+                "target_id": target["id"],
+                "target_name": target["name"],
+                "files": total_files,
+                "apparent_bytes": total_apparent,
+                "reclaimable_bytes": total_reclaimable,
+                "job_ids": [e["job_id"] for e in entries],
+                "job": job,
+            }
+
+        # Batch discard: pre-validate ALL selected items before deleting anything!
+        _, busy_jids = self._active_offload_jobs()
+        for jid in jids:
+            if jid in busy_jids:
+                raise DiscardError(409, "offload_in_progress", f"作业 {jid} 正在迁往冷存储，不能丢弃")
+            self._check_active_or_leased(jid)
+            refs = refs_map.get(jid)
+            if refs:
+                sample = self._format_ref_error(refs)
+                raise DiscardError(
+                    409, "job_referenced",
+                    f"作业 {jid} 仍被平台记录引用，不能丢弃（若为已精简采集残留，请改用「迁到冷存储」）：{sample}",
+                    extra={"job_id": jid, "references": refs[:20]},
+                )
+        for tree in trees:
+            if tree in detail["archive_top_refs"]:
+                raise DiscardError(
+                    409, "archive_tree_referenced",
+                    f"归档目录 {tree} 仍被已登记数据集清单引用，不能丢弃",
+                )
+
+        job_records = []
+        tree_records = []
+        for jid in jids:
+            job_records.append(self.discard(jid, jid, note=cleaned_note, actor=actor))
+        for tree in trees:
+            tree_records.append(self.discard_archive_tree(tree, tree, note=cleaned_note, actor=actor))
+
+        total_deleted_files = (
+            sum(r["deleted_files"] for r in job_records) + sum(r["deleted_files"] for r in tree_records)
+        )
+        total_apparent = (
+            sum(r["deleted_bytes"] for r in job_records) + sum(r["apparent_bytes"] for r in tree_records)
+        )
+        total_reclaimable = (
+            sum(r["deleted_bytes"] for r in job_records) + sum(r["reclaimable_bytes"] for r in tree_records)
+        )
+        return {
+            "schema_version": 1,
+            "action": "discard",
+            "count": len(job_records) + len(tree_records),
+            "deleted_files": total_deleted_files,
+            "apparent_bytes": total_apparent,
+            "reclaimable_bytes": total_reclaimable,
+            "job_records": job_records,
+            "archive_records": tree_records,
+        }
+
+    def list_unreferenced(self, *, min_bytes=0, limit=100, include_empty=False, category="all", ended_before=None):
         if type(min_bytes) is not int or min_bytes < 0:
             raise ValueError("min_bytes must be a non-negative integer")
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
+        if category not in VALID_CLEANUP_CATEGORIES:
+            raise ValueError(f"category must be one of {sorted(VALID_CLEANUP_CATEGORIES)}")
+        ended_before_ts = _parse_ended_before(ended_before)
 
-        refs, unknown_refs = self._referenced_jobs()
+        refs, unknown_refs, detail = self._analyze_references()
         lease_holders = self._lease_holder_jobs(refresh=False)
+        active_offload_jobs, busy_offload_jids = self._active_offload_jobs()
+        cold_targets = [
+            {k: v for k, v in c.items() if not k.startswith("_")}
+            for c in self._cold_targets()
+        ]
+        has_cold = any(c["available"] for c in cold_targets)
 
         with self._db() as db:
             disc_rows = db.execute("SELECT job_id FROM job_output_discards").fetchall()
             recent_rows = db.execute(
                 "SELECT * FROM job_output_discards ORDER BY at DESC LIMIT 20"
             ).fetchall()
+            offload_rows = db.execute(
+                "SELECT * FROM job_output_offloads ORDER BY at DESC LIMIT 30"
+            ).fetchall()
+            arch_disc_rows = db.execute(
+                "SELECT * FROM archive_tree_discards ORDER BY at DESC LIMIT 20"
+            ).fetchall()
         discarded_ids = {r["job_id"] for r in disc_rows}
         recent_discards = [self._row_to_record(r) for r in recent_rows]
+        recent_offloads = [self._offload_row_to_record(r) for r in offload_rows]
+        recent_archive_discards = [self._archive_discard_row_to_record(r) for r in arch_disc_rows]
 
         queue = self.jobs.dispatch.queue
         queue_by_id = {}
@@ -836,6 +1844,7 @@ class JobDiscard:
         active_count = 0
         discarded_count = 0
         candidates = []
+        purged_leftovers = []
 
         try:
             entries = list(os.scandir(self.jobs.dir))
@@ -857,7 +1866,7 @@ class JobDiscard:
             if qrow is not None and qrow["state"] != "done":
                 active_count += 1
                 continue
-            if jid in lease_holders:
+            if jid in lease_holders or jid in busy_offload_jids:
                 active_count += 1
                 continue
 
@@ -896,24 +1905,52 @@ class JobDiscard:
                 active_count += 1
                 continue
 
-            if jid in refs:
-                referenced_count += 1
-                continue
-
             out_path = os.path.join(entry.path, "out")
             try:
                 ost = os.lstat(out_path)
             except OSError:
-                if jid in discarded_ids:
+                if jid in refs:
+                    referenced_count += 1
+                elif jid in discarded_ids:
                     discarded_count += 1
                 continue
             if not stat.S_ISDIR(ost.st_mode) or stat.S_ISLNK(ost.st_mode):
+                if jid in refs:
+                    referenced_count += 1
                 continue
 
-            # Check if job holds an active/retained lease receipt without opening non-existent dirs.
+            # Check active/retained lease receipts.
             receipts = node_lease.job_lease_receipts(self.jobs._read_root, jid)
             if any(e.get("state") in ("active", "retained") for e in (receipts.get("entries") or [])):
                 active_count += 1
+                continue
+
+            job_ts = meta_ended or meta_started
+            if jid in refs:
+                referenced_count += 1
+                leftover = self._classify_purged_leftover(jid, out_path, refs, detail)
+                if leftover is not None:
+                    lbytes = leftover["leftover_bytes"]
+                    if lbytes >= min_bytes and (ended_before_ts is None or (job_ts is not None and job_ts < ended_before_ts)):
+                        purged_leftovers.append({
+                            "item_id": f"job:{jid}",
+                            "job_id": jid,
+                            "category": "purged_capture_leftover",
+                            "bin": meta_bin,
+                            "label": meta_label,
+                            "outcome": meta_outcome,
+                            "started": meta_started,
+                            "ended": meta_ended,
+                            "out_bytes": lbytes,
+                            "out_files": leftover["leftover_files"],
+                            "apparent_bytes": lbytes,
+                            "reclaimable_bytes": lbytes,
+                            "protected_files": leftover["protected_files"],
+                            "protected_bytes": leftover["protected_bytes"],
+                            "datasets": leftover["datasets"],
+                            "can_offload": has_cold,
+                            "can_discard": False,
+                        })
                 continue
 
             # If already discarded and empty, count as discarded and skip.
@@ -943,9 +1980,13 @@ class JobDiscard:
                 continue
             if out_bytes < min_bytes:
                 continue
+            if ended_before_ts is not None and (job_ts is None or job_ts >= ended_before_ts):
+                continue
 
             candidates.append({
+                "item_id": f"job:{jid}",
                 "job_id": jid,
+                "category": "unreferenced_job",
                 "bin": meta_bin,
                 "label": meta_label,
                 "outcome": meta_outcome,
@@ -953,12 +1994,68 @@ class JobDiscard:
                 "ended": meta_ended,
                 "out_bytes": out_bytes,
                 "out_files": out_files,
+                "apparent_bytes": out_bytes,
+                "reclaimable_bytes": out_bytes,
+                "can_offload": has_cold,
+                "can_discard": True,
             })
 
+        legacy_archives = []
+        for item in self._scan_legacy_archive_trees(detail["archive_top_refs"]):
+            if item["reclaimable_bytes"] < min_bytes and item["apparent_bytes"] < min_bytes:
+                continue
+            if ended_before_ts is not None and (item.get("mtime") is None or item["mtime"] >= ended_before_ts):
+                continue
+            legacy_archives.append(item)
+
         candidates.sort(key=lambda item: (-item["out_bytes"], -(item["ended"] or item["started"] or 0), item["job_id"]))
+        purged_leftovers.sort(key=lambda item: (-item["reclaimable_bytes"], -(item["ended"] or item["started"] or 0), item["job_id"]))
+        legacy_archives.sort(key=lambda item: (-item["reclaimable_bytes"], -item["apparent_bytes"], item["tree_name"]))
+
+        if category == "unreferenced_job":
+            combined = list(candidates)
+        elif category == "purged_capture_leftover":
+            combined = list(purged_leftovers)
+        elif category == "legacy_archive":
+            combined = list(legacy_archives)
+        else:
+            combined = list(candidates) + list(purged_leftovers) + list(legacy_archives)
+            combined.sort(key=lambda it: (-it["reclaimable_bytes"], -it["apparent_bytes"], it["item_id"]))
+
         total_bytes = sum(c["out_bytes"] for c in candidates)
+        summary = {
+            "unreferenced_job": {
+                "count": len(candidates),
+                "apparent_bytes": total_bytes,
+                "reclaimable_bytes": total_bytes,
+            },
+            "purged_capture_leftover": {
+                "count": len(purged_leftovers),
+                "apparent_bytes": sum(x["apparent_bytes"] for x in purged_leftovers),
+                "reclaimable_bytes": sum(x["reclaimable_bytes"] for x in purged_leftovers),
+            },
+            "legacy_archive": {
+                "count": len(legacy_archives),
+                "apparent_bytes": sum(x["apparent_bytes"] for x in legacy_archives),
+                "reclaimable_bytes": sum(x["reclaimable_bytes"] for x in legacy_archives),
+            },
+            "total": {
+                "count": len(candidates) + len(purged_leftovers) + len(legacy_archives),
+                "apparent_bytes": (
+                    total_bytes
+                    + sum(x["apparent_bytes"] for x in purged_leftovers)
+                    + sum(x["apparent_bytes"] for x in legacy_archives)
+                ),
+                "reclaimable_bytes": (
+                    total_bytes
+                    + sum(x["reclaimable_bytes"] for x in purged_leftovers)
+                    + sum(x["reclaimable_bytes"] for x in legacy_archives)
+                ),
+            },
+        }
         return {
             "schema_version": 1,
+            "category": category,
             "scanned_jobs": scanned_jobs,
             "referenced_jobs": referenced_count,
             "active_jobs": active_count,
@@ -969,5 +2066,320 @@ class JobDiscard:
             "unreferenced_count": len(candidates),
             "unreferenced_total_bytes": total_bytes,
             "items": candidates[:limit],
+            "purged_leftover_items": purged_leftovers[:limit],
+            "legacy_archive_items": legacy_archives,
+            "cleanup_items": combined[:limit],
+            "cleanup_count": len(combined),
+            "cold_targets": cold_targets,
+            "summary": summary,
+            "active_offload_jobs": active_offload_jobs,
             "recent_discards": recent_discards,
+            "recent_offloads": recent_offloads,
+            "recent_archive_discards": recent_archive_discards,
         }
+
+
+# ── Worker helpers for background `job_offload` platform jobs ──
+
+def _argv_value(argv, flag):
+    for i, v in enumerate(argv):
+        if v == flag and i + 1 < len(argv):
+            return argv[i + 1]
+    return None
+
+
+def validate_offload_argv(argv):
+    if not isinstance(argv, list) or len(argv) != 8:
+        raise ValueError("job_offload requires exact internal arguments")
+    if (
+        argv[0] != "--mode"
+        or argv[2] != "--target-id"
+        or argv[4] != "--plan"
+        or argv[6] != "--out"
+        or argv[7] != "@out"
+    ):
+        raise ValueError("invalid job_offload arguments")
+    if argv[1] not in VALID_OFFLOAD_MODES:
+        raise ValueError("job_offload mode must be offload-batch or restore")
+    if not dataset_storage.TARGET_ID.fullmatch(argv[3]):
+        raise ValueError("invalid job_offload target_id")
+    if not PLAN_ID_RE.fullmatch(argv[5]):
+        raise ValueError("invalid job_offload plan_id")
+
+
+def _write_json_atomic(path, obj):
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_id):
+    jid = _validate_job_id(entry["job_id"])
+    mode = entry.get("mode") or "full"
+    protected_set = set(entry.get("protected_paths") or ())
+    job_dir = Path(jobs_dir) / jid
+    out_dir = job_dir / "out"
+    if not out_dir.is_dir() or out_dir.is_symlink():
+        raise DiscardError(409, "invalid_out_dir", f"作业 {jid} 输出目录不存在或非法")
+
+    rel_path = f"job-outputs/{jid}/out"
+    dst_root = Path(target["path"]) / "job-outputs" / jid
+    dst_out = dst_root / "out"
+    dst_out.mkdir(parents=True, exist_ok=True)
+
+    # 1. Inventory non-protected files to copy.
+    to_copy = []
+    protected_files = 0
+    for rel, full_path, st in _walk_regular_files(out_dir):
+        if mode == "leftover" and _is_protected_rel(rel, protected_set):
+            protected_files += 1
+            continue
+        to_copy.append((rel, full_path, st.st_size))
+
+    if not to_copy:
+        raise DiscardError(409, "nothing_to_offload", f"作业 {jid} 没有可迁移的文件")
+
+    # 2. Copy all files atomically to cold storage.
+    for rel, full_path, expected_bytes in to_copy:
+        _copy_file_atomic(full_path, dst_out / rel, expected_bytes)
+
+    # 3. Independent verification pass: every copied file must exist on cold storage at exact size.
+    verified_bytes = 0
+    for rel, _, expected_bytes in to_copy:
+        dst_file = dst_out / rel
+        try:
+            dst_st = os.lstat(dst_file)
+        except FileNotFoundError as exc:
+            raise DiscardError(500, "offload_verify_failed", f"冷存储核对失败：作业 {jid} 缺失文件 {rel}") from exc
+        if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode) or dst_st.st_size != expected_bytes:
+            raise DiscardError(
+                500, "offload_verify_failed",
+                f"冷存储核对失败：作业 {jid} 文件 {rel} 大小不符（{dst_st.st_size} != {expected_bytes}）",
+            )
+        verified_bytes += expected_bytes
+
+    now = time.time()
+    offload_id = "jo-" + secrets.token_hex(6)
+    record = {
+        "schema": OFFLOAD_SCHEMA,
+        "offload_id": offload_id,
+        "job_id": jid,
+        "at": now,
+        "actor": actor or "admin",
+        "target_id": target["id"],
+        "target_name": target["name"],
+        "rel_path": rel_path,
+        "mode": mode,
+        "offloaded_files": len(to_copy),
+        "offloaded_bytes": verified_bytes,
+        "protected_files": protected_files,
+        "worker_job_id": worker_job_id,
+        "note": note,
+    }
+    meta_src = job_dir / "meta.json"
+    cold_meta = dict(record)
+    if meta_src.is_file() and not meta_src.is_symlink():
+        try:
+            cold_meta["job_meta"] = json.loads(meta_src.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+    _write_json_atomic(dst_root / "offload-meta.json", cold_meta)
+
+    # 4. Verification passed -> now remove ONLY the verified files from center `_jobs/<jid>/out/`.
+    for rel, full_path, expected_bytes in to_copy:
+        try:
+            cur_st = os.lstat(full_path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(cur_st.st_mode) and not stat.S_ISLNK(cur_st.st_mode) and cur_st.st_size == expected_bytes:
+            os.unlink(full_path)
+    _prune_empty_dirs(out_dir)
+
+    # 5. Write center marker + per-job SQLite audit row.
+    _write_json_atomic(job_dir / "output_offloaded.json", record)
+    db = sqlite3.connect(db_path, timeout=10, isolation_level=None)
+    try:
+        db.execute("PRAGMA busy_timeout=10000")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            """INSERT INTO job_output_offloads
+               (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
+                offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                offload_id, jid, now, record["actor"], target["id"], target["name"],
+                rel_path, mode, record["offloaded_files"], record["offloaded_bytes"],
+                protected_files, worker_job_id, note,
+            ),
+        )
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    return {k: v for k, v in record.items() if k != "schema"}
+
+
+def _restore_one_job(entry, target, jobs_dir, db_path, actor, worker_job_id):
+    jid = _validate_job_id(entry["job_id"])
+    rel_path = entry.get("rel_path") or f"job-outputs/{jid}/out"
+    cold_out = Path(target["path"]) / rel_path
+    if not cold_out.is_dir() or cold_out.is_symlink():
+        raise DiscardError(409, "cold_copy_missing", f"冷存储未找到 {rel_path}")
+    job_dir = Path(jobs_dir) / jid
+    out_dir = job_dir / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    to_restore = [(rel, full_path, st.st_size) for rel, full_path, st in _walk_regular_files(cold_out)]
+    if not to_restore:
+        raise DiscardError(409, "cold_copy_empty", f"冷存储路径 {rel_path} 下没有文件")
+
+    for rel, full_path, expected_bytes in to_restore:
+        _copy_file_atomic(full_path, out_dir / rel, expected_bytes)
+
+    restored_bytes = 0
+    for rel, _, expected_bytes in to_restore:
+        dst_file = out_dir / rel
+        dst_st = os.lstat(dst_file)
+        if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode) or dst_st.st_size != expected_bytes:
+            raise DiscardError(500, "restore_verify_failed", f"取回核对失败：{rel} 大小不符")
+        restored_bytes += expected_bytes
+
+    marker = job_dir / "output_offloaded.json"
+    if marker.exists():
+        os.unlink(marker)
+
+    now = time.time()
+    offload_id = "jr-" + secrets.token_hex(6)
+    db = sqlite3.connect(db_path, timeout=10, isolation_level=None)
+    try:
+        db.execute("PRAGMA busy_timeout=10000")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            """INSERT INTO job_output_offloads
+               (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
+                offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'restored', ?, ?, 0, ?, NULL)""",
+            (
+                offload_id, jid, now, actor or "admin", target["id"], target["name"],
+                rel_path, len(to_restore), restored_bytes, worker_job_id,
+            ),
+        )
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    return {
+        "offload_id": offload_id,
+        "job_id": jid,
+        "target_id": target["id"],
+        "target_name": target["name"],
+        "rel_path": rel_path,
+        "mode": "restored",
+        "restored_files": len(to_restore),
+        "restored_bytes": restored_bytes,
+    }
+
+
+def run_offload_worker(mode, target_id, plan_id, out_dir, data_root, jobs_dir, storage_config_path, worker_job_id):
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    db_path = os.path.join(data_root, "_results", "dataset_ops.sqlite3")
+    _init_ops_tables(db_path)
+    targets = {t["id"]: t for t in dataset_storage.load_storage_config(storage_config_path)}
+    target = targets.get(target_id)
+    if target is None or target.get("role") != "cold" or target.get("kind") != "directory":
+        raise DiscardError(404, "cold_target_not_found", f"未找到目录型冷存储目标：{target_id}")
+    avail, reason = dataset_storage._target_availability(target)
+    if not avail:
+        raise DiscardError(409, "cold_target_unavailable", reason or f"冷存储目标 {target['name']} 当前不可用")
+
+    plan_path = Path(data_root) / "_results" / "offload_plans" / f"{plan_id}.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    actor = plan.get("actor") or "admin"
+    note = plan.get("note")
+    entries = plan.get("jobs") or []
+
+    results_list = []
+    if mode == "offload-batch":
+        print(f"开始批量迁移 {len(entries)} 个作业输出到冷存储 {target['name']} ({target_id})", flush=True)
+        for idx, entry in enumerate(entries, 1):
+            rec = _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_id)
+            results_list.append(rec)
+            print(
+                f"[{idx}/{len(entries)}] 已迁移并核对 {rec['job_id']} ({rec['mode']}): "
+                f"{rec['offloaded_files']} 文件 / {rec['offloaded_bytes']} B"
+                + (f"（保留受引用文件 {rec['protected_files']} 个）" if rec["protected_files"] else ""),
+                flush=True,
+            )
+    elif mode == "restore":
+        for idx, entry in enumerate(entries, 1):
+            rec = _restore_one_job(entry, target, jobs_dir, db_path, actor, worker_job_id)
+            results_list.append(rec)
+            print(
+                f"[{idx}/{len(entries)}] 已从 {target['name']} 取回 {rec['job_id']}: "
+                f"{rec['restored_files']} 文件 / {rec['restored_bytes']} B",
+                flush=True,
+            )
+    else:
+        raise ValueError(f"unsupported mode: {mode}")
+
+    report = {
+        "schema": OFFLOAD_SCHEMA,
+        "mode": mode,
+        "target_id": target_id,
+        "target_name": target["name"],
+        "worker_job_id": worker_job_id,
+        "count": len(results_list),
+        "records": results_list,
+    }
+    _write_json_atomic(Path(out_dir) / "offload-report.json", report)
+    return report
+
+
+def _main(argv=None):
+    ap = argparse.ArgumentParser(description="Center worker: offload or restore job outputs with cold storage")
+    ap.add_argument("--mode", choices=sorted(VALID_OFFLOAD_MODES), required=True)
+    ap.add_argument("--target-id", required=True)
+    ap.add_argument("--plan", required=True)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args(argv)
+
+    data_root = os.environ["HG_DATA_ROOT"]
+    jobs_dir = os.environ["HG_JOBS_DIR"]
+    storage_config_path = os.environ.get("HG_DATASET_STORAGE_CONFIG")
+    if not storage_config_path:
+        sys.exit("HG_DATASET_STORAGE_CONFIG is not set")
+    worker_job_id = Path(args.out).resolve().parent.name
+    try:
+        run_offload_worker(
+            args.mode, args.target_id, args.plan, args.out,
+            data_root, jobs_dir, storage_config_path, worker_job_id,
+        )
+    except DiscardError as exc:
+        print(f"迁移失败（{exc.code}）：{exc.message}", file=sys.stderr, flush=True)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    _main()

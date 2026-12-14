@@ -484,34 +484,111 @@
     finally { $('refresh').disabled = false; }
   }
 
-  // ── Unreferenced finished job outputs (discardable to reclaim center disk space) ──
+  // ── Center space cleanup: unreferenced jobs, purged capture leftovers, legacy archive trees (offload to cold / discard / batch) ──
+  const cleanupFilter = {category: 'all', minMb: '', endedBefore: ''};
+  let cleanupPoll = null;
   async function loadUnreferencedJobs(notice = '') {
     const box = $('unreferenced-jobs');
     if (!box) return;
+    if (cleanupPoll) { clearTimeout(cleanupPoll); cleanupPoll = null; }
+    const params = new URLSearchParams({limit: '100', category: cleanupFilter.category || 'all'});
+    const minMbNum = Number(cleanupFilter.minMb);
+    if (cleanupFilter.minMb !== '' && Number.isFinite(minMbNum) && minMbNum > 0) {
+      params.set('min_bytes', String(Math.round(minMbNum * 1024 * 1024)));
+    }
+    if (cleanupFilter.endedBefore) params.set('ended_before', cleanupFilter.endedBefore);
     let data;
-    try { data = await json('/jobs/unreferenced-outputs?limit=100'); }
+    try { data = await json(`/jobs/unreferenced-outputs?${params}`); }
     catch (_) { box.hidden = true; return; }
-    const items = data.items || [], recent = data.recent_discards || [], unknownRefs = data.unknown_references || [];
+
+    const items = data.cleanup_items || data.items || [];
+    const recentDiscards = data.recent_discards || [];
+    const recentOffloads = data.recent_offloads || [];
+    const recentArchiveDiscards = data.recent_archive_discards || [];
+    const unknownRefs = data.unknown_references || [];
+    const activeOffloads = data.active_offload_jobs || [];
+    const coldTargets = (data.cold_targets || []).filter(t => t.available);
+    const defaultCold = coldTargets[0] || null;
     const discardBlocked = !!(data.discard_blocked || unknownRefs.length);
-    if (!items.length && !recent.length && !unknownRefs.length && !notice) {
+    const hasFilter = cleanupFilter.category !== 'all' || !!cleanupFilter.minMb || !!cleanupFilter.endedBefore;
+    if (
+      !items.length && !recentDiscards.length && !recentOffloads.length
+      && !recentArchiveDiscards.length && !unknownRefs.length && !activeOffloads.length
+      && !notice && !hasFilter
+    ) {
       box.hidden = true;
       box.replaceChildren();
       return;
     }
+
     const fmtTime = ts => ts ? new Date(ts * 1000).toLocaleString('zh-CN', {hour12: false}) : DASH;
+    const CAT_META = {
+      unreferenced_job: ['未引用作业', 'off'],
+      purged_capture_leftover: ['采集残留', 'warn'],
+      legacy_archive: ['遗留归档', 'warn'],
+    };
+
     box.replaceChildren();
     const head = el('div', null, 'ds-unreferenced-head');
-    const title = el('h2', '未登记作业输出（未被已登记结果、研究、要求对照或灰层版本引用）'); title.id = 'unreferenced-heading';
-    const summary = el('span',
-      `共 ${count(data.unreferenced_count)} 个未引用作业，合计 ${size(data.unreferenced_total_bytes)}`
-      + (data.unreferenced_count > items.length ? `（显示最大的 ${count(items.length)} 个）` : ''),
-      'note');
+    const title = el('h2', '中心空间清理与冷存储迁移（未引用作业 / 已精简采集残留 / 遗留归档目录）');
+    title.id = 'unreferenced-heading';
+    const sum = data.summary || {};
+    const totSum = sum.total || {count: data.unreferenced_count || 0, apparent_bytes: data.unreferenced_total_bytes || 0, reclaimable_bytes: data.unreferenced_total_bytes || 0};
+    const sumParts = [
+      `筛选命中 ${count(data.cleanup_count ?? items.length)} 项`,
+      `可释放 ${size(totSum.reclaimable_bytes)}`,
+    ];
+    if (totSum.apparent_bytes !== totSum.reclaimable_bytes) {
+      sumParts.push(`表观 ${size(totSum.apparent_bytes)}`);
+    }
+    const summaryEl = el('span', sumParts.join(' · '), 'note');
     const reloadBtn = el('button', '刷新列表', 'ghost'); reloadBtn.type = 'button';
     reloadBtn.onclick = () => loadUnreferencedJobs();
     const right = el('div', null, 'ds-storage-row');
-    right.append(summary, reloadBtn);
+    right.append(summaryEl, reloadBtn);
     head.append(title, right);
     box.append(head);
+
+    // Filter bar
+    const filterBar = el('form', null, 'ds-cleanup-filters');
+    const catSel = document.createElement('select');
+    catSel.id = 'cleanup-category';
+    for (const [val, lbl] of [
+      ['all', `全部可清理项（${count(totSum.count)}）`],
+      ['unreferenced_job', `未引用作业（${count(sum.unreferenced_job?.count ?? data.unreferenced_count ?? 0)}）`],
+      ['purged_capture_leftover', `已精简采集残留（${count(sum.purged_capture_leftover?.count ?? 0)}）`],
+      ['legacy_archive', `遗留归档目录（${count(sum.legacy_archive?.count ?? 0)}）`],
+    ]) {
+      const opt = document.createElement('option'); opt.value = val; opt.textContent = lbl;
+      if (val === cleanupFilter.category) opt.selected = true;
+      catSel.append(opt);
+    }
+    const minInput = document.createElement('input');
+    minInput.id = 'cleanup-min-mb'; minInput.type = 'number'; minInput.min = '0'; minInput.step = 'any';
+    minInput.placeholder = '大小下限 (MB)'; minInput.value = cleanupFilter.minMb;
+    const dateInput = document.createElement('input');
+    dateInput.id = 'cleanup-ended-before'; dateInput.type = 'date';
+    dateInput.value = cleanupFilter.endedBefore; dateInput.title = '完成时间早于此日期';
+    const applyBtn = el('button', '筛选', 'ds-button'); applyBtn.type = 'submit';
+    const resetBtn = el('button', '重置', 'ghost'); resetBtn.type = 'button';
+    resetBtn.onclick = () => {
+      cleanupFilter.category = 'all'; cleanupFilter.minMb = ''; cleanupFilter.endedBefore = '';
+      loadUnreferencedJobs();
+    };
+    filterBar.onsubmit = ev => {
+      ev.preventDefault();
+      cleanupFilter.category = catSel.value;
+      cleanupFilter.minMb = minInput.value.trim();
+      cleanupFilter.endedBefore = dateInput.value.trim();
+      loadUnreferencedJobs();
+    };
+    filterBar.append(
+      el('label', '类别：', 'note'), catSel,
+      el('label', '最小(MB)：', 'note'), minInput,
+      el('label', '早于日期：', 'note'), dateInput,
+      applyBtn, resetBtn,
+    );
+    box.append(filterBar);
 
     const msg = el('p', null, 'ds-compact-msg note'); msg.hidden = true;
     const setMsg = (text, isErr = false) => { msg.textContent = text || ''; msg.hidden = !text; msg.classList.toggle('task-error', isErr); };
@@ -545,10 +622,24 @@
       form.querySelector('input')?.focus();
     }
 
+    if (activeOffloads.length) {
+      const ab = el('div', null, 'ds-stale-banner ds-active-offloads');
+      ab.append(el('h3', `进行中的冷存储迁移 / 取回作业（${count(activeOffloads.length)}）`));
+      for (const aj of activeOffloads) {
+        const line = el('p', null, 'note mono');
+        const link = el('a', aj.job_id, 'ds-compact-link');
+        link.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(aj.job_id)}`);
+        line.append(link, ` · ${aj.label || aj.mode} · 状态 ${aj.queue_state}`);
+        ab.append(line);
+      }
+      box.append(ab);
+      cleanupPoll = setTimeout(() => loadUnreferencedJobs(), 2500);
+    }
+
     if (unknownRefs.length) {
       const warn = el('div', null, 'ds-purge-confirm ds-unknown-refs');
       warn.append(el('p',
-        `存在 ${count(unknownRefs.length)} 项引用未知的平台记录（缺失、超限或解析失败），无法排除它们引用了下列作业，已禁止丢弃操作：`));
+        `存在 ${count(unknownRefs.length)} 项引用未知的平台记录（缺失、超限或解析失败），无法排除引用关系，已禁止迁移和丢弃操作：`));
       const ulist = el('div', null, 'ds-stale-list');
       for (const u of unknownRefs) {
         const line = el('p', `${u.result_id} · ${u.source || 'manifest'} · ${u.reason}`, 'note mono');
@@ -560,82 +651,369 @@
 
     const confirmHost = el('div');
     if (items.length) {
+      const selected = new Map(); // item_id -> item
+      const batchBar = el('div', null, 'ds-cleanup-batch');
+      const selAllLabel = el('label', null, 'note ds-check-label');
+      const selAll = document.createElement('input'); selAll.type = 'checkbox'; selAll.id = 'cleanup-select-all';
+      selAllLabel.append(selAll, ' 全选当前列表');
+      const selSummary = el('span', '已选 0 项', 'note');
+      let coldSel = null;
+      if (coldTargets.length > 1) {
+        coldSel = document.createElement('select');
+        coldSel.id = 'cleanup-cold-target';
+        for (const ct of coldTargets) {
+          const opt = document.createElement('option'); opt.value = ct.id; opt.textContent = ct.name;
+          coldSel.append(opt);
+        }
+      }
+      const chosenCold = () => {
+        if (!coldTargets.length) return null;
+        if (coldSel) return coldTargets.find(c => c.id === coldSel.value) || coldTargets[0];
+        return defaultCold;
+      };
+      const batchOffloadBtn = el('button', defaultCold ? `批量迁到${defaultCold.name}` : '批量迁到冷存储', 'ds-button primary ds-batch-offload-btn');
+      batchOffloadBtn.type = 'button'; batchOffloadBtn.disabled = true;
+      const batchDiscardBtn = el('button', '批量丢弃', 'ds-button ds-danger ds-batch-discard-btn');
+      batchDiscardBtn.type = 'button'; batchDiscardBtn.disabled = true;
+      if (coldSel) {
+        coldSel.onchange = () => {
+          const c = chosenCold();
+          if (c) batchOffloadBtn.textContent = `批量迁到${c.name}`;
+        };
+      }
+
+      const updateSelectionUI = () => {
+        const list = [...selected.values()];
+        const appBytes = list.reduce((s, it) => s + (it.apparent_bytes ?? it.out_bytes ?? 0), 0);
+        const recBytes = list.reduce((s, it) => s + (it.reclaimable_bytes ?? it.out_bytes ?? 0), 0);
+        selSummary.textContent = list.length
+          ? `已选 ${count(list.length)} 项 · 表观 ${size(appBytes)} · 真实可释放 ${size(recBytes)}`
+          : '已选 0 项';
+        const allOffloadable = list.length > 0 && list.every(it => it.can_offload) && !!chosenCold();
+        const allDiscardable = list.length > 0 && list.every(it => it.can_discard);
+        batchOffloadBtn.disabled = discardBlocked || !allOffloadable;
+        batchDiscardBtn.disabled = discardBlocked || !allDiscardable;
+        selAll.checked = items.length > 0 && list.length === items.length;
+      };
+
+      const openBatchConfirm = action => {
+        const list = [...selected.values()];
+        if (!list.length || discardBlocked) return;
+        const cold = chosenCold();
+        if (action === 'offload' && !cold) return;
+        confirmHost.replaceChildren();
+        const cbox = el('div', null, 'ds-purge-confirm ds-batch-confirm');
+        cbox.dataset.action = action;
+        const appBytes = list.reduce((s, it) => s + (it.apparent_bytes ?? it.out_bytes ?? 0), 0);
+        const recBytes = list.reduce((s, it) => s + (it.reclaimable_bytes ?? it.out_bytes ?? 0), 0);
+        const jobIds = list.filter(it => it.job_id).map(it => it.job_id);
+        const archiveTrees = list.filter(it => it.tree_name).map(it => it.tree_name);
+        if (action === 'offload') {
+          cbox.append(el('p',
+            `确认批量迁到冷存储「${cold.name}」：共 ${count(list.length)} 项，`
+            + `表观 ${size(appBytes)}，真实可释放 ${size(recBytes)}？`
+            + '系统将逐作业拷贝并逐文件核对字节数，通过后才删中心副本，并按作业逐条写入审计记录（采集残留会自动保留受引用来源文件）。'));
+        } else {
+          cbox.append(el('p',
+            `确认批量丢弃：共 ${count(list.length)} 项（${count(jobIds.length)} 个未引用作业`
+            + (archiveTrees.length ? `，${count(archiveTrees.length)} 个遗留归档目录` : '')
+            + `），表观 ${size(appBytes)}，真实可释放 ${size(recBytes)}？`
+            + '操作不可恢复，审计按作业/目录逐条记录。'));
+        }
+        const noteInput = el('input', null, 'ds-discard-note');
+        noteInput.type = 'text'; noteInput.maxLength = 500;
+        noteInput.placeholder = action === 'offload' ? '说明（可选，例如：常规腾空间迁冷存储）' : '说明（可选，例如：确认无用试跑清理）';
+        const actions = el('div', null, 'ds-purge-actions');
+        const okBtn = el('button',
+          action === 'offload' ? `确认批量迁到${cold.name}（${count(list.length)} 项）` : `确认批量丢弃（${count(list.length)} 项）`,
+          action === 'offload' ? 'ds-button primary' : 'ds-button ds-danger');
+        okBtn.type = 'button';
+        const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
+        cancelBtn.onclick = () => cbox.remove();
+        const doBatch = async () => {
+          okBtn.disabled = true;
+          setMsg(action === 'offload' ? `正在提交批量迁冷存储作业（${count(list.length)} 项）…` : `正在批量丢弃（${count(list.length)} 项）…`);
+          try {
+            const body = {
+              action,
+              job_ids: jobIds,
+              archive_trees: archiveTrees,
+              confirm_count: list.length,
+            };
+            if (action === 'offload' && cold) body.target_id = cold.id;
+            if (noteInput.value.trim()) body.note = noteInput.value.trim();
+            const rec = await postJson('/jobs/cleanup/batch', body);
+            cbox.remove();
+            if (action === 'offload') {
+              await loadUnreferencedJobs(`已启动批量迁冷存储作业 ${rec.job?.id || ''}（共 ${count(rec.count)} 项，预计释放 ${size(rec.reclaimable_bytes)}）。`);
+            } else {
+              await loadUnreferencedJobs(`已完成批量丢弃（共 ${count(rec.count)} 项，删除 ${count(rec.deleted_files)} 个文件，表观 ${size(rec.apparent_bytes)}，真实释放 ${size(rec.reclaimable_bytes)}），已逐条记入审计。`);
+            }
+          } catch (err) {
+            okBtn.disabled = false;
+            if (err.steer) { setMsg('批量清理需要管理员操作口令。', true); showDiscardUnlock(doBatch); }
+            else setMsg(`批量操作失败：${err.message}`, true);
+          }
+        };
+        okBtn.onclick = doBatch;
+        actions.append(okBtn, cancelBtn);
+        cbox.append(noteInput, actions);
+        confirmHost.append(cbox);
+      };
+      batchOffloadBtn.onclick = () => openBatchConfirm('offload');
+      batchDiscardBtn.onclick = () => openBatchConfirm('discard');
+
+      batchBar.append(selAllLabel, selSummary);
+      if (coldSel) batchBar.append(coldSel);
+      batchBar.append(batchOffloadBtn, batchDiscardBtn);
+
       const wrap = el('div', null, 'ds-scroll'), table = el('table', null, 'ds-unref-table');
       const thead = el('thead'), htr = el('tr');
-      for (const [label, cls] of [['作业 ID'], ['命令'], ['标签'], ['状态'], ['完成时间'], ['输出大小', 'num'], ['文件数', 'num'], ['操作']]) {
+      for (const [label, cls] of [[''], ['类别'], ['ID / 目录'], ['命令 / 说明'], ['完成时间'], ['可释放 / 表观', 'num'], ['文件数', 'num'], ['操作']]) {
         htr.append(el('th', label, cls));
       }
       thead.append(htr); table.append(thead);
       const tbody = el('tbody');
+      const rowChecks = [];
       for (const item of items) {
-        const tr = el('tr'); tr.dataset.job = item.job_id;
-        const link = el('a', item.job_id, 'ds-compact-link mono');
-        link.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(item.job_id)}`);
-        const idTd = el('td'); idTd.append(link);
-        const delBtn = el('button', '丢弃', 'ds-button ds-danger'); delBtn.type = 'button';
-        if (discardBlocked) {
-          delBtn.disabled = true;
-          delBtn.title = '存在引用未知的已登记结果，暂时不可丢弃';
-        }
-        delBtn.onclick = () => {
-          if (discardBlocked) return;
-          let cbox = confirmHost.querySelector(`.ds-discard-confirm[data-job="${CSS.escape(item.job_id)}"]`);
-          if (cbox) { cbox.remove(); return; }
-          confirmHost.replaceChildren();
-          cbox = el('div', null, 'ds-purge-confirm ds-discard-confirm');
-          cbox.dataset.job = item.job_id;
-          cbox.append(el('p',
-            `确认丢弃未登记作业 ${item.job_id} 的输出目录（${size(item.out_bytes)}，${count(item.out_files)} 个文件）？`
-            + '将删除 _jobs/<id>/out 下的全部文件以释放空间，保留 meta.json 与执行日志，操作不可恢复。'));
-          const noteInput = el('input', null, 'ds-discard-note');
-          noteInput.type = 'text'; noteInput.maxLength = 500;
-          noteInput.placeholder = '说明（可选，例如：采集异常重采）';
-          const actions = el('div', null, 'ds-purge-actions');
-          const okBtn = el('button', `确认丢弃 ${item.job_id}`, 'ds-button ds-danger'); okBtn.type = 'button';
-          const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
-          cancelBtn.onclick = () => cbox.remove();
-          const doDiscard = async () => {
-            okBtn.disabled = true; setMsg(`正在丢弃作业 ${item.job_id} 的输出…`);
-            try {
-              const body = {confirm_job_id: item.job_id};
-              if (noteInput.value.trim()) body.note = noteInput.value.trim();
-              const rec = await postJson(`/jobs/${encodeURIComponent(item.job_id)}/discard-output`, body);
-              cbox.remove();
-              await loadUnreferencedJobs(`已丢弃作业 ${rec.job_id} 的输出（释放 ${size(rec.deleted_bytes)}，${count(rec.deleted_files)} 个文件），已写入审计记录。`);
-            } catch (err) {
-              okBtn.disabled = false;
-              if (err.steer) { setMsg('丢弃作业输出需要管理员操作口令。', true); showDiscardUnlock(doDiscard); }
-              else setMsg(`丢弃失败：${err.message}`, true);
-            }
-          };
-          okBtn.onclick = doDiscard;
-          actions.append(okBtn, cancelBtn);
-          cbox.append(noteInput, actions);
-          confirmHost.append(cbox);
+        const tr = el('tr');
+        const itemId = item.item_id || (item.job_id ? `job:${item.job_id}` : `archive:${item.tree_name}`);
+        if (item.job_id) tr.dataset.job = item.job_id;
+        if (item.tree_name) tr.dataset.archiveTree = item.tree_name;
+        tr.dataset.category = item.category || 'unreferenced_job';
+
+        const cbTd = el('td');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox'; cb.className = 'ds-cleanup-check';
+        cb.onchange = () => {
+          if (cb.checked) selected.set(itemId, item); else selected.delete(itemId);
+          updateSelectionUI();
         };
-        const actTd = el('td'); actTd.append(delBtn);
+        rowChecks.push([cb, itemId, item]);
+        cbTd.append(cb);
+
+        const [catWord, catTone] = CAT_META[item.category] || ['未引用作业', 'off'];
+        const catTd = el('td');
+        catTd.append(el('span', catWord, `tag ${catTone}`));
+
+        const idTd = el('td');
+        if (item.job_id) {
+          const link = el('a', item.job_id, 'ds-compact-link mono');
+          link.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(item.job_id)}`);
+          idTd.append(link);
+        } else {
+          idTd.append(el('span', `archive/${item.tree_name}/`, 'mono'));
+        }
+
+        const descTd = el('td', null, 'ds-unref-label');
+        if (item.category === 'legacy_archive') {
+          descTd.textContent = `遗留硬链接树（与 frames/ 共享 ${size(item.shared_with_frames_bytes)}，删后不影响现行归档）`;
+        } else {
+          const mainDesc = [item.bin, item.label].filter(Boolean).join(' · ') || DASH;
+          descTd.append(el('div', mainDesc));
+          if (item.category === 'purged_capture_leftover') {
+            const note = el('div',
+              `已精简原始采集残留（关联旧版 ${(item.datasets || []).slice(0, 2).join('、')}`
+              + (item.protected_files ? `；中心自动保留受引用文件 ${count(item.protected_files)} 个` : '') + '）',
+              'note');
+            descTd.append(note);
+          } else if (item.outcome) {
+            descTd.append(el('div', `结果：${item.outcome}`, 'note'));
+          }
+        }
+
+        const sizeTd = el('td', null, 'num');
+        const recB = item.reclaimable_bytes ?? item.out_bytes ?? 0;
+        const appB = item.apparent_bytes ?? item.out_bytes ?? 0;
+        const sbox = el('div', null, 'ds-size-cell');
+        sbox.append(el('span', size(recB), 'ds-size-primary'));
+        if (appB !== recB) {
+          sbox.append(el('span', `表观 ${size(appB)}`, 'ds-size-apparent'));
+        }
+        sizeTd.append(sbox);
+
+        const actTd = el('td');
+        const actWrap = el('div', null, 'ds-storage-row');
+        if (item.can_offload && item.job_id) {
+          const offBtn = el('button', '迁冷存储', 'ds-button'); offBtn.type = 'button';
+          if (discardBlocked) offBtn.disabled = true;
+          offBtn.onclick = () => {
+            if (discardBlocked) return;
+            const cold = chosenCold();
+            if (!cold) return;
+            let cbox = confirmHost.querySelector(`.ds-offload-confirm[data-job="${CSS.escape(item.job_id)}"]`);
+            if (cbox) { cbox.remove(); return; }
+            confirmHost.replaceChildren();
+            cbox = el('div', null, 'ds-purge-confirm ds-offload-confirm');
+            cbox.dataset.job = item.job_id;
+            cbox.append(el('p',
+              `确认将作业 ${item.job_id} 的${item.category === 'purged_capture_leftover' ? '非引用采集残留' : '输出'}（${size(recB)}，${count(item.out_files)} 个文件）迁到冷存储「${cold.name}」？`
+              + '系统会先拷到冷存储并逐文件核对，通过后再删除中心副本，作业页会记录冷存储位置和取回入口。'));
+            const noteInput = el('input', null, 'ds-discard-note');
+            noteInput.type = 'text'; noteInput.maxLength = 500;
+            noteInput.placeholder = '说明（可选）';
+            const actions = el('div', null, 'ds-purge-actions');
+            const okBtn = el('button', `确认迁到${cold.name}`, 'ds-button primary'); okBtn.type = 'button';
+            const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
+            cancelBtn.onclick = () => cbox.remove();
+            const doOffload = async () => {
+              okBtn.disabled = true; setMsg(`正在提交作业 ${item.job_id} 迁到${cold.name}的任务…`);
+              try {
+                const body = {confirm_job_id: item.job_id, target_id: cold.id};
+                if (noteInput.value.trim()) body.note = noteInput.value.trim();
+                const rec = await postJson(`/jobs/${encodeURIComponent(item.job_id)}/offload-output`, body);
+                cbox.remove();
+                await loadUnreferencedJobs(`已启动迁移作业 ${rec.job?.id || ''}，将 ${item.job_id} 迁到${cold.name}。`);
+              } catch (err) {
+                okBtn.disabled = false;
+                if (err.steer) { setMsg('迁到冷存储需要管理员操作口令。', true); showDiscardUnlock(doOffload); }
+                else setMsg(`迁移失败：${err.message}`, true);
+              }
+            };
+            okBtn.onclick = doOffload;
+            actions.append(okBtn, cancelBtn);
+            cbox.append(noteInput, actions);
+            confirmHost.append(cbox);
+          };
+          actWrap.append(offBtn);
+        }
+
+        if (item.can_discard && item.job_id) {
+          const delBtn = el('button', '丢弃', 'ds-button ds-danger'); delBtn.type = 'button';
+          if (discardBlocked) {
+            delBtn.disabled = true;
+            delBtn.title = '存在引用未知的已登记结果，暂时不可丢弃';
+          }
+          delBtn.onclick = () => {
+            if (discardBlocked) return;
+            let cbox = confirmHost.querySelector(`.ds-discard-confirm[data-job="${CSS.escape(item.job_id)}"]`);
+            if (cbox) { cbox.remove(); return; }
+            confirmHost.replaceChildren();
+            cbox = el('div', null, 'ds-purge-confirm ds-discard-confirm');
+            cbox.dataset.job = item.job_id;
+            cbox.append(el('p',
+              `确认丢弃未登记作业 ${item.job_id} 的输出目录（${size(item.out_bytes)}，${count(item.out_files)} 个文件）？`
+              + '将删除 _jobs/<id>/out 下的全部文件以释放空间，保留 meta.json 与执行日志，操作不可恢复。'));
+            const noteInput = el('input', null, 'ds-discard-note');
+            noteInput.type = 'text'; noteInput.maxLength = 500;
+            noteInput.placeholder = '说明（可选，例如：采集异常重采）';
+            const actions = el('div', null, 'ds-purge-actions');
+            const okBtn = el('button', `确认丢弃 ${item.job_id}`, 'ds-button ds-danger'); okBtn.type = 'button';
+            const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
+            cancelBtn.onclick = () => cbox.remove();
+            const doDiscard = async () => {
+              okBtn.disabled = true; setMsg(`正在丢弃作业 ${item.job_id} 的输出…`);
+              try {
+                const body = {confirm_job_id: item.job_id};
+                if (noteInput.value.trim()) body.note = noteInput.value.trim();
+                const rec = await postJson(`/jobs/${encodeURIComponent(item.job_id)}/discard-output`, body);
+                cbox.remove();
+                await loadUnreferencedJobs(`已丢弃作业 ${rec.job_id} 的输出（释放 ${size(rec.deleted_bytes)}，${count(rec.deleted_files)} 个文件），已写入审计记录。`);
+              } catch (err) {
+                okBtn.disabled = false;
+                if (err.steer) { setMsg('丢弃作业输出需要管理员操作口令。', true); showDiscardUnlock(doDiscard); }
+                else setMsg(`丢弃失败：${err.message}`, true);
+              }
+            };
+            okBtn.onclick = doDiscard;
+            actions.append(okBtn, cancelBtn);
+            cbox.append(noteInput, actions);
+            confirmHost.append(cbox);
+          };
+          actWrap.append(delBtn);
+        }
+
+        if (item.can_discard && item.tree_name) {
+          const delBtn = el('button', '丢弃', 'ds-button ds-danger'); delBtn.type = 'button';
+          if (discardBlocked) delBtn.disabled = true;
+          delBtn.onclick = () => {
+            if (discardBlocked) return;
+            let cbox = confirmHost.querySelector(`.ds-archive-discard-confirm[data-tree="${CSS.escape(item.tree_name)}"]`);
+            if (cbox) { cbox.remove(); return; }
+            confirmHost.replaceChildren();
+            cbox = el('div', null, 'ds-purge-confirm ds-archive-discard-confirm');
+            cbox.dataset.tree = item.tree_name;
+            cbox.append(el('p',
+              `确认丢弃遗留归档目录 archive/${item.tree_name}/（${count(item.files)} 个文件，表观 ${size(item.apparent_bytes)}，扣除与 frames/ 硬链接后真实可释放 ${size(item.reclaimable_bytes)}）？`
+              + '该目录不被任何已登记数据集引用，删除不会影响 frames/ 下的现行数据。'));
+            const noteInput = el('input', null, 'ds-discard-note');
+            noteInput.type = 'text'; noteInput.maxLength = 500;
+            noteInput.placeholder = '说明（可选，例如：清理旧手工硬链接树）';
+            const actions = el('div', null, 'ds-purge-actions');
+            const okBtn = el('button', `确认丢弃 ${item.tree_name}`, 'ds-button ds-danger'); okBtn.type = 'button';
+            const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
+            cancelBtn.onclick = () => cbox.remove();
+            const doTreeDiscard = async () => {
+              okBtn.disabled = true; setMsg(`正在丢弃遗留归档目录 ${item.tree_name}…`);
+              try {
+                const body = {confirm_tree_name: item.tree_name};
+                if (noteInput.value.trim()) body.note = noteInput.value.trim();
+                const rec = await postJson(`/archive-trees/${encodeURIComponent(item.tree_name)}/discard`, body);
+                cbox.remove();
+                await loadUnreferencedJobs(`已丢弃遗留归档目录 ${rec.tree_name}（表观 ${size(rec.apparent_bytes)}，真实释放 ${size(rec.reclaimable_bytes)}），已记入审计。`);
+              } catch (err) {
+                okBtn.disabled = false;
+                if (err.steer) { setMsg('丢弃遗留归档目录需要管理员操作口令。', true); showDiscardUnlock(doTreeDiscard); }
+                else setMsg(`丢弃失败：${err.message}`, true);
+              }
+            };
+            okBtn.onclick = doTreeDiscard;
+            actions.append(okBtn, cancelBtn);
+            cbox.append(noteInput, actions);
+            confirmHost.append(cbox);
+          };
+          actWrap.append(delBtn);
+        }
+        actTd.append(actWrap);
+
         tr.append(
+          cbTd,
+          catTd,
           idTd,
-          el('td', item.bin || DASH, 'mono'),
-          el('td', item.label || DASH, 'ds-unref-label'),
-          el('td', item.outcome || DASH),
-          el('td', fmtTime(item.ended || item.started)),
-          el('td', size(item.out_bytes), 'num'),
-          el('td', count(item.out_files), 'num'),
+          descTd,
+          el('td', fmtTime(item.ended || item.started || item.mtime)),
+          sizeTd,
+          el('td', count(item.out_files ?? item.files), 'num'),
           actTd,
         );
         tbody.append(tr);
       }
+      selAll.onchange = () => {
+        selected.clear();
+        for (const [cb, itemId, item] of rowChecks) {
+          cb.checked = selAll.checked;
+          if (selAll.checked) selected.set(itemId, item);
+        }
+        updateSelectionUI();
+      };
       table.append(tbody); wrap.append(table);
-      box.append(confirmHost, msg, wrap);
+      box.append(batchBar, confirmHost, msg, wrap);
     } else {
-      box.append(confirmHost, msg, el('p', '当前没有未被引用的作业输出。', 'note'));
+      box.append(confirmHost, msg, el('p', '当前筛选条件下没有可清理项。', 'note'));
     }
 
-    if (recent.length) {
+    if (recentOffloads.length) {
+      const obox = el('div', null, 'ds-purge-history ds-offload-history');
+      obox.append(el('p', '最近冷存储迁移 / 取回记录：', 'note'));
+      for (const h of recentOffloads.slice(0, 10)) {
+        const line = el('p', null, 'note mono');
+        const link = el('a', h.job_id, 'ds-compact-link');
+        link.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(h.job_id)}`);
+        const verb = h.mode === 'restored' ? '取回' : h.mode === 'leftover' ? '迁残留' : '迁冷存储';
+        line.append(
+          `${fmtTime(h.at)} · ${h.actor} ${verb} `, link,
+          ` → ${h.target_name}（${size(h.offloaded_bytes)}，${count(h.offloaded_files)} 文件）`
+          + (h.note ? ` · ${h.note}` : ''),
+        );
+        obox.append(line);
+      }
+      box.append(obox);
+    }
+
+    if (recentDiscards.length || recentArchiveDiscards.length) {
       const hbox = el('div', null, 'ds-purge-history ds-discard-history');
       hbox.append(el('p', '最近丢弃记录：', 'note'));
-      for (const h of recent.slice(0, 10)) {
+      for (const h of recentDiscards.slice(0, 10)) {
         const line = el('p', null, 'note mono');
         const link = el('a', h.job_id, 'ds-compact-link');
         link.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(h.job_id)}`);
@@ -645,6 +1023,12 @@
           + (h.note ? ` · ${h.note}` : ''),
         );
         hbox.append(line);
+      }
+      for (const a of recentArchiveDiscards.slice(0, 10)) {
+        hbox.append(el('p',
+          `${fmtTime(a.at)} · ${a.actor} 丢弃归档目录 archive/${a.tree_name}/ · 表观 ${size(a.apparent_bytes)}，真实释放 ${size(a.reclaimable_bytes)}（${count(a.deleted_files)} 个文件）`
+          + (a.note ? ` · ${a.note}` : ''),
+          'note mono'));
       }
       box.append(hbox);
     }
