@@ -349,6 +349,93 @@ class JobDiscardTests(unittest.TestCase):
         self.assertEqual((rec["actor"], rec["deleted_files"], rec["deleted_bytes"], rec["note"]),
                          ("admin", 1, 1024, "cli cleanup"))
 
+    def test_fail_closed_on_unknown_references_and_raw_manifest_job_refs(self):
+        from unittest import mock
+
+        # 1. Job referenced only inside a result's raw manifest text (e.g. external_reference locator)
+        #    must ALSO be treated as referenced via JOB_REF_RE scan of results.manifest!
+        j_in_text = "c0c0c0c0c0c0"
+        self._make_job(j_in_text, {"artifact.bin": b"T" * 2048}, label="in-manifest-text")
+        self._register_result(
+            "res-text-ref",
+            sources=[{"name": "ext", "kind": "external_reference", "locator": f"job:{j_in_text}:artifact.bin"}],
+        )
+
+        # 2. Clean unreferenced candidate job
+        j_cand = "d0d0d0d0d0d0"
+        self._make_job(j_cand, {"blob.raw": b"B" * 4096}, label="candidate-unreg")
+
+        # 3. Registered dataset whose dataset-manifest.json will be made missing / corrupt / oversized
+        j_idx = "e0e0e0e0e0e0"
+        manifest_file = Path(self.jobs.dir) / j_idx / "out" / "dataset-manifest.json"
+        self._make_job(j_idx, {"dataset-manifest.json": json.dumps({"frames": []})}, label="idx-ok")
+        self._register_result(
+            "ds-broken",
+            job_id=j_idx,
+            sources=[{"name": "dataset-manifest", "kind": "job_output", "job_id": j_idx, "path": "dataset-manifest.json"}],
+            dataset={"name": "ds-broken", "version": "v1", "pairing": "real", "frames": 0, "scenes": 0, "size_bytes": 0},
+        )
+
+        # Baseline: j_in_text is protected, j_cand is listed with discard_blocked=False.
+        code, listing = self.cli("GET", "/jobs/unreferenced-outputs")
+        self.assertEqual(code, 200, listing)
+        self.assertEqual([it["job_id"] for it in listing["items"]], [j_cand])
+        self.assertFalse(listing["discard_blocked"])
+        self.assertEqual(listing["unknown_references"], [])
+
+        code, body = self.cli("POST", f"/jobs/{j_in_text}/discard-output", {"confirm_job_id": j_in_text})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "job_referenced")
+
+        # Case A: Oversized manifest (> MANIFEST_READ_LIMIT) -> unknown reference -> 409 references_unknown!
+        manifest_file.write_text(json.dumps({"frames": [], "pad": "x" * 200}), encoding="utf-8")
+        with mock.patch.object(job_discard, "MANIFEST_READ_LIMIT", 64):
+            code, body = self.cli("POST", f"/jobs/{j_cand}/discard-output", {"confirm_job_id": j_cand})
+            self.assertEqual(code, 409, body)
+            self.assertEqual(body["code"], "references_unknown")
+            self.assertEqual(body["unknown_references"][0]["result_id"], "ds-broken")
+            self.assertIn("超过读取上限", body["unknown_references"][0]["reason"])
+
+        # Case B: Corrupt JSON manifest -> unknown reference -> 409 references_unknown!
+        manifest_file.write_text("{not valid json", encoding="utf-8")
+        code, body = self.cli("POST", f"/jobs/{j_cand}/discard-output", {"confirm_job_id": j_cand})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "references_unknown")
+        self.assertIn("解析失败", body["unknown_references"][0]["reason"])
+
+        # Case C: Missing manifest file -> unknown reference -> 409 references_unknown,
+        #         listing shows unknown_references + candidates, and UI disables discard button!
+        manifest_file.unlink()
+        code, body = self.cli("POST", f"/jobs/{j_cand}/discard-output", {"confirm_job_id": j_cand})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "references_unknown")
+        self.assertEqual(body["unknown_references"][0]["result_id"], "ds-broken")
+        self.assertIn("缺失", body["unknown_references"][0]["reason"])
+
+        code, listing = self.cli("GET", "/jobs/unreferenced-outputs")
+        self.assertEqual(code, 200, listing)
+        self.assertTrue(listing["discard_blocked"])
+        self.assertEqual(listing["unknown_reference_count"], 1)
+        self.assertEqual(listing["unknown_references"][0]["result_id"], "ds-broken")
+        self.assertEqual([it["job_id"] for it in listing["items"]], [j_cand])
+
+        with self._browser_page() as page:
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            unref = page.locator("#unreferenced-jobs")
+            unref.wait_for(state="visible", timeout=10000)
+            warn = unref.locator(".ds-unknown-refs")
+            warn.wait_for(state="visible", timeout=10000)
+            self.assertIn("ds-broken", warn.inner_text())
+            row = unref.locator(f'tr[data-job="{j_cand}"]')
+            row.wait_for(state="visible", timeout=10000)
+            self.assertTrue(row.locator("button", has_text="丢弃").is_disabled())
+
+        # Restoring valid manifest immediately unblocks discard (errors are not cached).
+        manifest_file.write_text(json.dumps({"frames": []}), encoding="utf-8")
+        code, rec = self.cli("POST", f"/jobs/{j_cand}/discard-output", {"confirm_job_id": j_cand})
+        self.assertEqual(code, 200, rec)
+        self.assertEqual(rec["deleted_bytes"], 4096)
+
 
 if __name__ == "__main__":
     unittest.main()

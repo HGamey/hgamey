@@ -78,20 +78,13 @@ def _dir_size_and_files(path):
 
 
 def _extract_manifest_job_refs(raw_bytes, source_name):
-    """Extract all 12-hex job IDs referenced in a dataset-manifest or previews JSON document."""
-    found = set()
-    try:
-        text = raw_bytes.decode("utf-8", errors="replace")
-    except Exception:
-        return found
-    for match in JOB_REF_RE.findall(text):
-        found.add(match)
-    try:
-        doc = json.loads(text)
-    except ValueError:
-        return found
+    """Strictly parse a dataset-manifest or previews JSON document and extract all referenced 12-hex job IDs.
+    Raises ValueError/UnicodeDecodeError if the file cannot be decoded or parsed as a JSON object."""
+    text = raw_bytes.decode("utf-8")
+    doc = json.loads(text)
     if not isinstance(doc, dict):
-        return found
+        raise ValueError(f"{source_name} JSON 根节点不是对象")
+    found = set(JOB_REF_RE.findall(text))
     jobs_list = doc.get("jobs")
     if isinstance(jobs_list, list):
         for jid in jobs_list:
@@ -105,7 +98,7 @@ def _extract_manifest_job_refs(raw_bytes, source_name):
                     jid = item.get("job")
                     if isinstance(jid, str) and JOB_ID_RE.fullmatch(jid):
                         found.add(jid)
-    return found
+    return frozenset(found)
 
 
 class JobDiscard:
@@ -202,32 +195,42 @@ class JobDiscard:
         return [self._row_to_record(r) for r in rows]
 
     def _read_manifest_source_refs(self, rid, src_name, src_jid, src_path):
+        """Return `(frozenset_of_job_ids, error_reason_or_None)`. Never silently return empty on error."""
         try:
             with self.jobs.center.artifacts.open_output(src_jid, src_path) as stream:
                 st = os.fstat(stream.fileno())
                 if st.st_size > MANIFEST_READ_LIMIT:
-                    return frozenset()
+                    return frozenset(), f"来源 {src_name} 超过读取上限（{st.st_size} > {MANIFEST_READ_LIMIT} 字节）"
                 cache_key = (rid, src_name, src_jid, src_path, st.st_mtime_ns, st.st_size)
                 with self._guard:
                     cached = self._ref_cache.get(cache_key)
                 if cached is not None:
-                    return cached
-                raw = stream.read()
-        except (OSError, ValueError):
-            return frozenset()
-        refs = frozenset(_extract_manifest_job_refs(raw, src_name))
+                    return cached, None
+                raw = stream.read(MANIFEST_READ_LIMIT + 1)
+                if len(raw) > MANIFEST_READ_LIMIT:
+                    return frozenset(), f"来源 {src_name} 实际读取超过上限（>{MANIFEST_READ_LIMIT} 字节）"
+        except FileNotFoundError:
+            return frozenset(), f"来源 {src_name} 文件缺失（{src_jid}:{src_path}）"
+        except (OSError, ValueError) as exc:
+            return frozenset(), f"来源 {src_name} 无法读取：{exc}"
+        try:
+            refs = _extract_manifest_job_refs(raw, src_name)
+        except (UnicodeDecodeError, ValueError) as exc:
+            return frozenset(), f"来源 {src_name} 解析失败：{exc}"
         with self._guard:
             if len(self._ref_cache) >= 2048:
                 self._ref_cache.clear()
             self._ref_cache[cache_key] = refs
-        return refs
+        return refs, None
 
     def _referenced_jobs(self):
-        """Return `{job_id: [{"result_id": rid, "reason": ...}, ...]}` across ALL registered results
-        (including superseded versions)."""
+        """Return `(refs_by_job, unknown_references)` across ALL registered results (including superseded versions).
+        Any registered result whose manifest or dataset-manifest/previews source cannot be read/parsed or
+        exceeds MANIFEST_READ_LIMIT is recorded in `unknown_references` so discard fails closed."""
         refs = {}
+        unknown = []
         if self.results is None:
-            return refs
+            return refs, unknown
 
         def add_ref(jid, rid, reason):
             if not isinstance(jid, str) or not JOB_ID_RE.fullmatch(jid):
@@ -244,11 +247,22 @@ class JobDiscard:
             rid = row["result_id"]
             if row["job_id"]:
                 add_ref(row["job_id"], rid, "结果产出作业")
+            manifest_raw = row["manifest"] or ""
+            if isinstance(manifest_raw, str):
+                for match_jid in JOB_REF_RE.findall(manifest_raw):
+                    add_ref(match_jid, rid, "结果记录引用")
             try:
-                doc = json.loads(row["manifest"])
-            except ValueError:
-                continue
-            if not isinstance(doc, dict):
+                doc = json.loads(manifest_raw)
+                if not isinstance(doc, dict):
+                    raise ValueError("结果记录根节点不是对象")
+            except (ValueError, TypeError) as exc:
+                unknown.append({
+                    "result_id": rid,
+                    "source": "result-manifest",
+                    "job_id": row["job_id"],
+                    "path": None,
+                    "reason": f"结果记录 JSON 解析失败：{exc}",
+                })
                 continue
             if doc.get("job_id"):
                 add_ref(doc["job_id"], rid, "结果产出作业")
@@ -264,9 +278,19 @@ class JobDiscard:
                     src_name in ("dataset-manifest", "previews")
                     or src_path.endswith(("dataset-manifest.json", "previews.json"))
                 ):
-                    for ref_jid in self._read_manifest_source_refs(rid, src_name, src_jid, src_path):
-                        add_ref(ref_jid, rid, f"清单 {src_name} 引用")
-        return refs
+                    found_refs, err = self._read_manifest_source_refs(rid, src_name, src_jid, src_path)
+                    if err is not None:
+                        unknown.append({
+                            "result_id": rid,
+                            "source": src_name,
+                            "job_id": src_jid,
+                            "path": src_path,
+                            "reason": err,
+                        })
+                    else:
+                        for ref_jid in found_refs:
+                            add_ref(ref_jid, rid, f"清单 {src_name} 引用")
+        return refs, unknown
 
     def _lease_holder_jobs(self, *, refresh=False):
         holders = set()
@@ -346,8 +370,10 @@ class JobDiscard:
         # 1. Refuse if running, queued, blocked, syncing, or holding any lease.
         self._check_active_or_leased(jid)
 
-        # 2. Refuse if referenced by ANY registered result (including superseded versions).
-        refs = self._referenced_jobs().get(jid)
+        # 2. Refuse if referenced by ANY registered result (including superseded versions),
+        #    OR if ANY registered result has unknown references (fail-closed!).
+        refs_map, unknown_refs = self._referenced_jobs()
+        refs = refs_map.get(jid)
         if refs:
             sample = "、".join(f"{r['result_id']}（{r['reason']}）" for r in refs[:5])
             if len(refs) > 5:
@@ -356,6 +382,15 @@ class JobDiscard:
                 409, "job_referenced",
                 f"该作业被已登记结果引用，不能丢弃输出：{sample}",
                 extra={"references": refs[:20]},
+            )
+        if unknown_refs:
+            sample = "、".join(f"{u['result_id']}（{u['reason']}）" for u in unknown_refs[:5])
+            if len(unknown_refs) > 5:
+                sample += f" 等共 {len(unknown_refs)} 项"
+            raise DiscardError(
+                409, "references_unknown",
+                f"存在引用未知的已登记结果，无法排除其引用了作业 {jid}，拒绝丢弃：{sample}",
+                extra={"unknown_references": unknown_refs[:50]},
             )
 
         # 3. Validate and wipe contents of `_jobs/<jid>/out/` (keep `out/` as an empty dir,
@@ -436,7 +471,7 @@ class JobDiscard:
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
 
-        refs = self._referenced_jobs()
+        refs, unknown_refs = self._referenced_jobs()
         lease_holders = self._lease_holder_jobs(refresh=False)
 
         with self._db() as db:
@@ -587,6 +622,9 @@ class JobDiscard:
             "referenced_jobs": referenced_count,
             "active_jobs": active_count,
             "discarded_jobs": discarded_count,
+            "unknown_reference_count": len(unknown_refs),
+            "unknown_references": unknown_refs,
+            "discard_blocked": len(unknown_refs) > 0,
             "unreferenced_count": len(candidates),
             "unreferenced_total_bytes": total_bytes,
             "items": candidates[:limit],

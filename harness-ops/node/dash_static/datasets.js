@@ -394,8 +394,9 @@
     let data;
     try { data = await json('/jobs/unreferenced-outputs?limit=100'); }
     catch (_) { box.hidden = true; return; }
-    const items = data.items || [], recent = data.recent_discards || [];
-    if (!items.length && !recent.length && !notice) {
+    const items = data.items || [], recent = data.recent_discards || [], unknownRefs = data.unknown_references || [];
+    const discardBlocked = !!(data.discard_blocked || unknownRefs.length);
+    if (!items.length && !recent.length && !unknownRefs.length && !notice) {
       box.hidden = true;
       box.replaceChildren();
       return;
@@ -447,6 +448,19 @@
       form.querySelector('input')?.focus();
     }
 
+    if (unknownRefs.length) {
+      const warn = el('div', null, 'ds-purge-confirm ds-unknown-refs');
+      warn.append(el('p',
+        `存在 ${count(unknownRefs.length)} 项引用未知的已登记结果（清单缺失、超限或解析失败），无法排除它们引用了下列作业，已禁止丢弃操作：`));
+      const ulist = el('div', null, 'ds-stale-list');
+      for (const u of unknownRefs) {
+        const line = el('p', `${u.result_id} · ${u.source || 'manifest'} · ${u.reason}`, 'note mono');
+        ulist.append(line);
+      }
+      warn.append(ulist);
+      box.append(warn);
+    }
+
     const confirmHost = el('div');
     if (items.length) {
       const wrap = el('div', null, 'ds-scroll'), table = el('table', null, 'ds-unref-table');
@@ -462,7 +476,12 @@
         link.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(item.job_id)}`);
         const idTd = el('td'); idTd.append(link);
         const delBtn = el('button', '丢弃', 'ds-button ds-danger'); delBtn.type = 'button';
+        if (discardBlocked) {
+          delBtn.disabled = true;
+          delBtn.title = '存在引用未知的已登记结果，暂时不可丢弃';
+        }
         delBtn.onclick = () => {
+          if (discardBlocked) return;
           let cbox = confirmHost.querySelector(`.ds-discard-confirm[data-job="${CSS.escape(item.job_id)}"]`);
           if (cbox) { cbox.remove(); return; }
           confirmHost.replaceChildren();
