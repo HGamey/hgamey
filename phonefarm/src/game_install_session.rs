@@ -915,63 +915,94 @@ impl Session {
     /// True when recovering a legacy session whose journal and recorded command stdout prove
     /// `install_create` completed on device with a non-zero exit code (meaning no
     /// PackageInstaller session was ever created, so nothing needs abandoning).
+    /// Walks `source_session` hops so a re-recovery after a previous failed `recover` still
+    /// locates the original session's `journal.jsonl` and stdout file.
     fn source_install_create_exited_nonzero(&self) -> bool {
-        let Some(source) = self.state.source_session.as_ref() else {
-            return false;
-        };
-        let Ok(bytes) = crate::confirmation_transport::bounded(&source.join("journal.jsonl"), 4 * 1024 * 1024) else {
-            return false;
-        };
-        let (mut starts, mut exits, mut last_exit_code, mut last_stdout) = (0u64, 0u64, None, None);
-        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-            let Ok(event) = serde_json::from_slice::<Value>(line) else {
+        let mut cursor = self.state.source_session.clone();
+        let mut visited = BTreeSet::new();
+        for _ in 0..16 {
+            let Some(source) = cursor else {
                 return false;
             };
-            if event["operation"].as_str() != Some("install_create") {
-                continue;
+            let Ok(canonical) = source.canonicalize() else {
+                return false;
+            };
+            if !visited.insert(canonical.clone()) {
+                return false;
             }
-            match event["event"].as_str() {
-                Some("start") => starts += 1,
-                Some("exit") => {
-                    exits += 1;
-                    last_exit_code = event["code"].as_i64();
-                    last_stdout = event["stdout"].as_str().map(str::to_owned);
+            if let Ok(bytes) =
+                crate::confirmation_transport::bounded(&canonical.join("journal.jsonl"), 4 * 1024 * 1024)
+            {
+                let (mut starts, mut exits, mut last_exit_code, mut last_stdout) =
+                    (0u64, 0u64, None, None);
+                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                    let Ok(event) = serde_json::from_slice::<Value>(line) else {
+                        return false;
+                    };
+                    if event["operation"].as_str() != Some("install_create") {
+                        continue;
+                    }
+                    match event["event"].as_str() {
+                        Some("start") => starts += 1,
+                        Some("exit") => {
+                            exits += 1;
+                            last_exit_code = event["code"].as_i64();
+                            last_stdout = journal_stdout_name(&event["stdout"]);
+                        }
+                        _ => {}
+                    }
                 }
-                _ => {}
+                if starts > 0 {
+                    if starts != exits || last_exit_code != Some(0) {
+                        return false;
+                    }
+                    let Some(name) = last_stdout else {
+                        return false;
+                    };
+                    if name.is_empty()
+                        || !name.ends_with(".stdout")
+                        || name.contains('/')
+                        || name.contains('\\')
+                        || name.contains("..")
+                    {
+                        return false;
+                    }
+                    let Ok(out_bytes) =
+                        crate::confirmation_transport::bounded(&canonical.join(&name), 1024 * 1024)
+                    else {
+                        return false;
+                    };
+                    let text = String::from_utf8_lossy(&out_bytes).replace("\r\n", "\n");
+                    let trimmed = text.trim_end_matches('\n');
+                    let Some((body, last)) = trimmed.rsplit_once('\n') else {
+                        return false;
+                    };
+                    let prefix = format!("PF_GAME_DEPLOY_EXIT:{}:", self.state.token);
+                    let Some(rest) = last.strip_prefix(&prefix) else {
+                        return false;
+                    };
+                    let Some((seq, rc)) = rest.split_once(':') else {
+                        return false;
+                    };
+                    return seq.parse::<u64>().is_ok()
+                        && rc.parse::<i32>().is_ok_and(|c| (1..=255).contains(&c))
+                        && parse_session_id(body).is_err();
+                }
             }
+            let Ok(state_bytes) =
+                crate::confirmation_transport::bounded(&canonical.join("session.json"), 131072)
+            else {
+                return false;
+            };
+            let Ok(prior) = serde_json::from_slice::<State>(&state_bytes) else {
+                return false;
+            };
+            if prior.token != self.state.token {
+                return false;
+            }
+            cursor = prior.source_session;
         }
-        if starts == 0 || starts != exits || last_exit_code != Some(0) {
-            return false;
-        }
-        let Some(name) = last_stdout else {
-            return false;
-        };
-        if name.is_empty()
-            || !name.ends_with(".stdout")
-            || name.contains('/')
-            || name.contains('\\')
-            || name.contains("..")
-        {
-            return false;
-        }
-        let Ok(out_bytes) = crate::confirmation_transport::bounded(&source.join(&name), 1024 * 1024) else {
-            return false;
-        };
-        let text = String::from_utf8_lossy(&out_bytes).replace("\r\n", "\n");
-        let trimmed = text.trim_end_matches('\n');
-        let Some((body, last)) = trimmed.rsplit_once('\n') else {
-            return false;
-        };
-        let prefix = format!("PF_GAME_DEPLOY_EXIT:{}:", self.state.token);
-        let Some(rest) = last.strip_prefix(&prefix) else {
-            return false;
-        };
-        let Some((seq, rc)) = rest.split_once(':') else {
-            return false;
-        };
-        seq.parse::<u64>().is_ok()
-            && rc.parse::<i32>().is_ok_and(|c| (1..=255).contains(&c))
-            && parse_session_id(body).is_err()
+        false
     }
     fn settle_uncommitted(&mut self) -> Result<(), String> {
         self.safe_to_reconcile()?;
@@ -1212,6 +1243,21 @@ fn failed_recovery(
     }
     Ok((value, 2))
 }
+fn journal_stdout_name(value: &Value) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        return Some(s.to_owned());
+    }
+    // Older journals serialized `Option<&OsStr>` directly, which serde encodes on Unix as
+    // `{"Unix": [u8, ...]}`.
+    let arr = value.get("Unix")?.as_array()?;
+    let mut bytes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let b = item.as_u64()?;
+        bytes.push(u8::try_from(b).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn su(command: &str) -> String {
     format!("su -c {}", q(command))
 }

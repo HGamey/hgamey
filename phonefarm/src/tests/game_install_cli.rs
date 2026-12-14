@@ -289,6 +289,53 @@ fn failed_install_create_settles_cleanly_and_recovers_legacy_session() {
     assert_eq!(rec["recovery"]["status"], "verified");
     assert!(!phone.stage_left());
 
+    // Match the exact production legacy journal shape:
+    // - `journal.jsonl` recorded `Option<&OsStr>` as `{"Unix": [bytes...]}` with local adb `code: 0`
+    // - stdout filename sequence (`000018`) differs from marker sequence (`16`) because earlier raw
+    //   `adb push` calls did not emit a shell marker
+    // - remote `pm install-create` exit code (`20`) is in the token-tagged marker line
+    // Also verify chained recovery (a prior failed recover dir without `journal.jsonl`, pointing
+    // via `source_session` back to the original session dir) settles cleanly.
+    let osstr_dir = phone.root.join("osstr-run/game-deploy");
+    std::fs::create_dir_all(&osstr_dir).unwrap();
+    let osstr_token = "987654-1700000000000000000";
+    let osstr_stage = phone.file(&format!("data/local/tmp/pf-install-{osstr_token}"));
+    std::fs::create_dir_all(&osstr_stage).unwrap();
+    std::fs::write(osstr_stage.join(".phonefarm-owner"), format!("{osstr_token}\n")).unwrap();
+    std::fs::write(osstr_stage.join("base.apk"), b"dummy").unwrap();
+    let mut osstr_state = legacy_state.clone();
+    osstr_state["token"] = json!(osstr_token);
+    std::fs::write(osstr_dir.join("session.json"), osstr_state.to_string()).unwrap();
+    let stdout_name = "987654-000018.stdout";
+    std::fs::write(
+        osstr_dir.join(stdout_name),
+        format!("cmd: Can't find service: package\n\nPF_GAME_DEPLOY_EXIT:{osstr_token}:16:20\n"),
+    )
+    .unwrap();
+    let unix_bytes: Vec<u8> = stdout_name.as_bytes().to_vec();
+    let osstr_journal = format!(
+        "{}\n{}\n",
+        json!({"at":"2026-12-14T00:00:00Z","operation":"install_create","event":"start"}),
+        json!({"at":"2026-12-14T00:00:01Z","operation":"install_create","event":"exit","code":0,"stdout":{"Unix":unix_bytes}}),
+    );
+    std::fs::write(osstr_dir.join("journal.jsonl"), osstr_journal).unwrap();
+
+    // First verify chained recover from a prior failed recover directory (no journal.jsonl here).
+    let chained_dir = phone.root.join("osstr-prev-recover/game-deploy");
+    std::fs::create_dir_all(&chained_dir).unwrap();
+    let mut chained_state = osstr_state.clone();
+    chained_state["source_session"] = json!(osstr_dir.to_string_lossy());
+    std::fs::write(chained_dir.join("session.json"), chained_state.to_string()).unwrap();
+    let (chained_rec, chained_code) = phone.recover("osstr-prev-recover", "osstr-chained-recovery");
+    assert_eq!((chained_code, chained_rec["phase"].as_str()), (0, Some("restored")), "{chained_rec}");
+    assert_eq!(chained_rec["recovery"]["status"], "verified");
+    assert!(!phone.stage_left());
+
+    // Direct recover on the OsStr-journaled original session also succeeds.
+    let (osstr_rec, osstr_code) = phone.recover("osstr-run", "osstr-direct-recovery");
+    assert_eq!((osstr_code, osstr_rec["phase"].as_str()), (0, Some("restored")), "{osstr_rec}");
+    assert_eq!(osstr_rec["recovery"]["status"], "verified");
+
     // Conversely, if recorded stdout shows rc=0 without a parseable session ID, recovery stays required.
     let ambig_dir = phone.root.join("ambig-run/game-deploy");
     std::fs::create_dir_all(&ambig_dir).unwrap();
