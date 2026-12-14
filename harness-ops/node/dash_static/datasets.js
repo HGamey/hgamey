@@ -172,19 +172,39 @@
     if (!table.isConnected) return;
     const byRid = found.items || {};
 
-    for (const old of table.querySelectorAll('.ds-stale-tag')) old.remove();
+    for (const old of table.querySelectorAll('.ds-stale-tag, .ds-autosync-tag')) old.remove();
     const oldBanner = $('ds-stale-replicas');
     if (oldBanner) oldBanner.remove();
 
     const stale = [];
+    let anyAutoRunning = false;
     const byId = new Map(items.map(it => [it.result_id, it]));
     for (const item of items) {
-      if (!item.superseded_by) continue;
       const locs = byRid[item.result_id] || [];
-      const activeLocs = locs.filter(t => isReplicaPresent(t) || isReplicaDeleting(t));
-      if (!activeLocs.length) continue;
       const tr = table.querySelector(`tr.ds-version[data-result="${CSS.escape(item.result_id)}"]`);
       const firstCell = tr?.children[0];
+      if (!item.superseded_by) {
+        for (const t of locs) {
+          if (t.role !== 'replica' || t.actor !== 'auto') continue;
+          let label = null, tone = null;
+          if (t.status === 'running' && t.mode === 'sync') {
+            anyAutoRunning = true;
+            label = `自动同步中 · ${t.name}`;
+            tone = 'warn';
+          } else if (t.status === 'failed' && t.mode === 'sync') {
+            label = `自动同步失败 · ${t.name}${t.error ? `：${t.error}` : ''}`;
+            tone = 'bad';
+          }
+          if (label && firstCell) {
+            const tag = el('span', label, `tag ${tone} ds-autosync-tag`);
+            const specsEl = firstCell.querySelector('.ds-row-specs');
+            if (specsEl) firstCell.insertBefore(tag, specsEl); else firstCell.append(tag);
+          }
+        }
+        continue;
+      }
+      const activeLocs = locs.filter(t => isReplicaPresent(t) || isReplicaDeleting(t));
+      if (!activeLocs.length) continue;
       for (const t of activeLocs) {
         stale.push({item, t});
         if (firstCell) {
@@ -200,7 +220,10 @@
       }
     }
 
-    if (!stale.length) return;
+    if (!stale.length) {
+      if (anyAutoRunning) stalePoll = setTimeout(() => showStorage(table, items), 2500);
+      return;
+    }
     const banner = el('section', null, 'ds-stale-banner');
     banner.id = 'ds-stale-replicas';
     banner.append(el('h3', `待清理副本：${count(stale.length)} 个已被取代的旧版本仍在存储副本上`));
@@ -306,7 +329,7 @@
     banner.append(list, msg);
     const dsBox = $('datasets');
     dsBox.parentNode.insertBefore(banner, dsBox);
-    if (anyDeleting) {
+    if (anyDeleting || anyAutoRunning) {
       stalePoll = setTimeout(() => showStorage(table, items), 2500);
     }
   }
@@ -930,14 +953,15 @@
       for (const t of targets) {
         const row = el('div', null, 'ds-storage-row');
         let tone = 'off', stateWord = '未同步';
+        const isAuto = t.actor === 'auto';
         if (t.status === 'running') {
           anyRunning = true; tone = 'warn';
-          stateWord = t.mode === 'move' ? '挪动中' : t.mode === 'delete' ? '删除中' : '同步中';
+          stateWord = t.mode === 'move' ? '挪动中' : t.mode === 'delete' ? '删除中' : (isAuto ? '自动同步中' : '同步中');
         } else if ((t.status === 'synced' || t.status === 'moved') && t.verified) {
-          tone = 'ok'; stateWord = t.status === 'moved' ? '已挪动并核对' : '已同步并核对';
+          tone = 'ok'; stateWord = t.status === 'moved' ? '已挪动并核对' : (isAuto ? '已自动同步并核对' : '已同步并核对');
         } else if (t.status === 'deleted') {
           tone = 'off'; stateWord = '已从目标删除';
-        } else if (t.status === 'failed') { tone = 'bad'; stateWord = '上次失败'; }
+        } else if (t.status === 'failed') { tone = 'bad'; stateWord = isAuto ? '自动同步失败' : '上次失败'; }
         row.append(el('span', `${t.name} · ${stateWord}`, `tag ${tone}`));
 
         const summaryParts = [];
@@ -961,7 +985,10 @@
         }
         if (t.error) summaryParts.push(t.error);
         if (!t.available && t.unavailable_reason) summaryParts.push(t.unavailable_reason);
-        if (summaryParts.length) row.append(el('span', summaryParts.join(' · '), 'ds-compact-summary'));
+        if (summaryParts.length) {
+          row.append(el('span', summaryParts.join(' · '),
+            t.status === 'failed' ? 'ds-compact-summary task-error' : 'ds-compact-summary'));
+        }
 
         if (t.job_id) {
           const jbtn = el('button', t.status === 'running' ? '查看进行中作业' : '查看存储作业', 'ds-button');
@@ -1092,7 +1119,7 @@
             if (h.removed_source_files > 0) detailText += `，清中心 ${count(h.removed_source_files)} 个`;
           }
           hbox.append(el('p',
-            `${fmtTime(h.at)} · ${h.actor} ${verb} @ ${h.target_name} · ${detailText} · 作业 ${h.job_id}`,
+            `${fmtTime(h.at)} · ${h.actor} ${verb} @ ${h.target_name} · ${detailText}${h.job_id ? ` · 作业 ${h.job_id}` : ''}`,
             'note mono'));
         }
         slot.append(hbox);

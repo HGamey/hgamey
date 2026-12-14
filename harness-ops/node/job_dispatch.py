@@ -228,8 +228,41 @@ class JobDispatch:
                      "not_started" if execution.get("child_pid") is None else "original_process_group_completed")
             release = {"at": time.time(), "basis": basis}
         reason = error or ({"kind": "execution_unknown", "message": problem} if state == "blocked" else None)
-        return self.queue.set_state(row["job_id"], state, reason,
-                                    host_capacity_release=release, observation=observation)
+        committed = self.queue.set_state(row["job_id"], state, reason,
+                                         host_capacity_release=release, observation=observation)
+        if (row["state"] != "done" and state == "done"
+                and row["spec"].get("bin") == "dataset_compact"
+                and observation.get("outcome") == "succeeded"
+                and getattr(self.jobs, "dataset_storage", None) is not None):
+            self._schedule_compact_auto_sync(row)
+        return committed
+
+    def _schedule_compact_auto_sync(self, row):
+        jid = row["job_id"]
+        target_rid = None
+        try:
+            report = self.jobs._read_root.read_json(jid + "/out/compact-report.json")
+            if isinstance(report, dict) and isinstance(report.get("target_result_id"), str):
+                target_rid = report["target_result_id"]
+        except (OSError, ValueError):
+            pass
+        if not target_rid:
+            argv = row["spec"].get("argv") or []
+            for i, val in enumerate(argv):
+                if val == "--target-result-id" and i + 1 < len(argv):
+                    target_rid = argv[i + 1]
+                    break
+        if not target_rid:
+            return
+
+        def run():
+            try:
+                self.jobs.dataset_storage.maybe_auto_sync(target_rid)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Spawn off intake.lock so JobDispatch.submit() inside maybe_auto_sync never deadlocks.
+        threading.Thread(target=run, daemon=True, name="dataset-auto-sync").start()
 
     def block_storage(self, row, stage, error, observation=None):
         row = self.queue.get(row["job_id"])

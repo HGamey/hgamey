@@ -91,6 +91,30 @@ class DatasetStorageConfigUnitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dataset_storage.load_storage_config(str(bad_cfg))
 
+            # auto_sync allowed on role=replica with sync, rejected on role=cold or non-bool.
+            auto_cfg = tmp / "auto.json"
+            auto_cfg.write_text(json.dumps({
+                "schema": "hgamey/dataset-storage@1",
+                "targets": [{
+                    "id": "auto-rep", "name": "自动副本", "role": "replica", "kind": "directory",
+                    "modes": ["sync"], "layout": "dataset_tar", "path": str(local_dir), "auto_sync": True,
+                }],
+            }), encoding="utf-8")
+            loaded = dataset_storage.load_storage_config(str(auto_cfg))
+            self.assertTrue(loaded[0]["auto_sync"])
+            self.assertTrue(dataset_storage.public_target(loaded[0])["auto_sync"])
+
+            bad_cold = tmp / "bad-cold.json"
+            bad_cold.write_text(json.dumps({
+                "schema": "hgamey/dataset-storage@1",
+                "targets": [{
+                    "id": "cold-bad", "name": "冷存储", "role": "cold", "kind": "directory",
+                    "modes": ["sync", "move"], "layout": "archive_frames", "path": str(local_dir), "auto_sync": True,
+                }],
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                dataset_storage.load_storage_config(str(bad_cold))
+
 
 class DatasetStorageTests(unittest.TestCase):
     cli = core.CoreFlowTests.cli
@@ -647,6 +671,260 @@ class DatasetStorageTests(unittest.TestCase):
         self.assertEqual(code, 202, again)
         done_again = wait_for_job(self.jobs, again["job"]["id"])
         self.assertEqual(done_again.get("outcome"), "succeeded", done_again)
+
+
+class DatasetAutoSyncTests(unittest.TestCase):
+    cli = core.CoreFlowTests.cli
+    _browser_page = core.CoreFlowTests._browser_page
+    request = DatasetStorageTests.request
+    _register_compact_dataset = DatasetStorageTests._register_compact_dataset
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+        root = str(self.tmp / "node")
+        self.archive = self.tmp / "dataset-archive"
+        self.archive.mkdir(parents=True)
+        self.auto_replica_dir = self.tmp / "auto-replica"
+        self.auto_replica_dir.mkdir(parents=True)
+        self.manual_replica_dir = self.tmp / "manual-replica"
+        self.manual_replica_dir.mkdir(parents=True)
+        self.cold_dir = self.tmp / "cold-storage"
+        self.cold_dir.mkdir(parents=True)
+        self.config_path = self.tmp / "storage.json"
+        self.config_path.write_text(json.dumps({
+            "schema": "hgamey/dataset-storage@1",
+            "targets": [
+                {
+                    "id": "auto-replica", "name": "自动副本", "role": "replica", "kind": "directory",
+                    "modes": ["sync"], "layout": "dataset_tar", "path": str(self.auto_replica_dir),
+                    "auto_sync": True,
+                },
+                {
+                    "id": "manual-replica", "name": "手动副本", "role": "replica", "kind": "directory",
+                    "modes": ["sync"], "layout": "dataset_tar", "path": str(self.manual_replica_dir),
+                    "auto_sync": False,
+                },
+                {
+                    "id": "cold-share", "name": "冷存储", "role": "cold", "kind": "directory",
+                    "modes": ["sync", "move"], "layout": "archive_frames", "path": str(self.cold_dir),
+                },
+            ],
+        }), encoding="utf-8")
+
+        self.archive_root = SafeRoot(str(self.archive))
+        self.addCleanup(self.archive_root.close)
+        self.jobs = Jobs(
+            root, {"fixture": (sys.executable, root)}, data_dir=root,
+            dataset_archive=self.archive_root, dataset_storage_config=str(self.config_path),
+        )
+        self.addCleanup(self.jobs._read_root.close)
+
+        def stop_workers():
+            import job_runtime
+            self.jobs.dispatch.close()
+            for row in self.jobs.dispatch.queue.rows():
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and job_runtime.runner_alive(self.jobs._read_root, row["job_id"]):
+                    time.sleep(0.05)
+
+        self.addCleanup(stop_workers)
+        self.jobs.leases.snapshot = lambda **kw: {"status": "clear", "error": None}
+        board = dash.Dash.__new__(dash.Dash)
+        board._pass = lambda: core.VIEW
+        board._steer_pass = lambda: core.STEER
+        board.job_service = self.jobs
+        board.last_view, board.wake, board.monitor = 0, threading.Event(), core.NoDevices()
+        board.showcase_dir = str(self.tmp / "showcase")
+        self.board = board
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(core.NoDevices(), self.jobs, core.ADMIN, board))
+        thread = start_http_server(server)
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+        self.addCleanup(stop)
+        self.address = server.server_address
+        self.node_id = self.jobs.games.node_id
+        self.view_cookie = f"{dash.COOKIE}={board._cookie_val(core.VIEW)}"
+        self.steer_cookie = f"{dash.STEER_COOKIE}={board._cookie_val(core.STEER, b'hgamey-steer-v1')}"
+
+    def test_auto_sync_triggers_on_verified_archive_and_never_duplicates(self):
+        self._register_compact_dataset("ds-auto-1", version="20261214")
+        # Wait for the auto-started job on auto-replica
+        code, st = self.cli("GET", "/results/ds-auto-1/storage")
+        self.assertEqual(code, 200, st)
+        by_tid = {t["id"]: t for t in st["targets"]}
+        self.assertIsNotNone(by_tid["auto-replica"]["job_id"], by_tid["auto-replica"])
+        self.assertEqual(by_tid["auto-replica"]["actor"], "auto")
+        self.assertIsNone(by_tid["manual-replica"]["job_id"])
+        self.assertEqual(by_tid["manual-replica"]["status"], "none")
+        self.assertIsNone(by_tid["cold-share"]["job_id"])
+        self.assertEqual(by_tid["cold-share"]["status"], "none")
+
+        jid = by_tid["auto-replica"]["job_id"]
+        done = wait_for_job(self.jobs, jid)
+        self.assertEqual(done.get("outcome"), "succeeded", done)
+        self.assertEqual(done.get("actor_id"), "auto")
+
+        code, st2 = self.cli("GET", "/results/ds-auto-1/storage")
+        self.assertEqual(code, 200, st2)
+        auto_t = next(t for t in st2["targets"] if t["id"] == "auto-replica")
+        self.assertEqual(auto_t["status"], "synced")
+        self.assertTrue(auto_t["verified"])
+        self.assertEqual(auto_t["actor"], "auto")
+        self.assertEqual(st2["history"][0]["actor"], "auto")
+        self.assertEqual(st2["history"][0]["job_id"], jid)
+        self.assertTrue((self.auto_replica_dir / "ds-auto-1" / "dataset-manifest.json").is_file())
+        self.assertFalse((self.manual_replica_dir / "ds-auto-1").exists())
+
+        # Re-invoking maybe_auto_sync for the same version must NOT start another job.
+        again = self.jobs.dataset_storage.maybe_auto_sync("ds-auto-1")
+        self.assertEqual(again, [])
+        jobs_for = self.jobs.dataset_storage._storage_jobs_for("ds-auto-1")
+        self.assertEqual(len(jobs_for), 1)
+
+        # Playwright UI shows auto-synced state and actor=auto in history.
+        with self._browser_page() as page:
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            row = page.locator('tr.ds-version[data-result="ds-auto-1"]')
+            row.wait_for(state="visible", timeout=10000)
+            row.click()
+            detail = page.locator('tr.ds-version[data-result="ds-auto-1"] + tr.ds-detail')
+            detail.get_by_text("自动副本 · 已自动同步并核对").wait_for(state="visible", timeout=10000)
+            hist_text = detail.locator(".ds-storage-history").inner_text()
+            self.assertIn("auto 同步 @ 自动副本", hist_text)
+
+    def test_auto_sync_skips_unverified_raw_and_superseded(self):
+        # 1. Unverified center archive (missing one archive file) -> must NOT auto-sync.
+        name = NAMES[0]
+        arch_rel = f"frames/{name}/8x4/tonemapped.png"
+        png = make_png_bytes(8, 4, (10, 20, 30))
+        sha = hashlib.sha256(png).hexdigest()
+        manifest_bytes = json.dumps({
+            "schema": "hgamey/dataset-manifest@1",
+            "dataset": "未校验集", "version": "20261214", "game_id": "com.example.game",
+            "pairing": "real", "scenes": ["meadow"], "jobs": [CAPTURE],
+            "frames": [{
+                "frame": FRAMES[0], "job": CAPTURE, "scene": "meadow",
+                "tiers": {"8x4": {"tonemapped": {
+                    "path": f"archive:{arch_rel}", "size": [8, 4], "format": "PNG",
+                    "bytes": len(png), "sha256": sha,
+                }}},
+            }],
+            "size_bytes": len(png),
+        }).encode("utf-8")
+        j_unv = "c3c3c3c3c3c3"
+        jdir = Path(self.jobs.dir) / j_unv
+        (jdir / "out").mkdir(parents=True, exist_ok=True)
+        (jdir / "out" / "dataset-manifest.json").write_bytes(manifest_bytes)
+        self.jobs._write_meta(j_unv, {"id": j_unv, "bin": "fixture", "argv": [], "started": 1.0,
+                                      "ended": 2.0, "state": "finished", "phase": "finished", "outcome": "succeeded", "exit": 0})
+        code, res = self.cli("POST", "/results", {
+            "schema": "phonefarm/result@1", "result_id": "ds-unverified", "title": "未校验版本",
+            "job_id": j_unv, "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+            "dataset": {"name": "未校验集", "version": "20261214", "pairing": "real"},
+            "sources": [{"kind": "job_output", "name": "dataset-manifest", "job_id": j_unv,
+                         "path": "dataset-manifest.json"}],
+        })
+        self.assertEqual(code, 201, res)
+        self.assertEqual(self.jobs.dataset_storage._storage_jobs_for("ds-unverified"), [])
+
+        # 2. Raw job_output dataset (verified on center, NOT archive) -> must NOT auto-sync.
+        j_raw = "d4d4d4d4d4d4"
+        raw_out = Path(self.jobs.dir) / j_raw / "out"
+        (raw_out / "frames").mkdir(parents=True, exist_ok=True)
+        (raw_out / "frames" / "f0001.png").write_bytes(png)
+        raw_manifest = json.dumps({
+            "schema": "hgamey/dataset-manifest@1",
+            "dataset": "原始集", "version": "20261214", "game_id": "com.example.game",
+            "pairing": "real", "scenes": ["meadow"], "jobs": [j_raw],
+            "frames": [{
+                "frame": "f0001", "job": j_raw, "scene": "meadow",
+                "tiers": {"8x4": {"tonemapped": {
+                    "path": f"job:{j_raw}:frames/f0001.png", "size": [8, 4], "format": "PNG",
+                    "bytes": len(png), "sha256": sha,
+                }}},
+            }],
+            "size_bytes": len(png),
+        }).encode("utf-8")
+        (raw_out / "dataset-manifest.json").write_bytes(raw_manifest)
+        self.jobs._write_meta(j_raw, {"id": j_raw, "bin": "fixture", "argv": [], "started": 1.0,
+                                      "ended": 2.0, "state": "finished", "phase": "finished", "outcome": "succeeded", "exit": 0})
+        code, res = self.cli("POST", "/results", {
+            "schema": "phonefarm/result@1", "result_id": "ds-raw-only", "title": "原始版本",
+            "job_id": j_raw, "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+            "dataset": {"name": "原始集", "version": "20261214", "pairing": "real"},
+            "sources": [{"kind": "job_output", "name": "dataset-manifest", "job_id": j_raw,
+                         "path": "dataset-manifest.json"}],
+        })
+        self.assertEqual(code, 201, res)
+        self.assertEqual(self.jobs.dataset_storage._storage_jobs_for("ds-raw-only"), [])
+
+        # 3. Superseded version -> must NOT auto-sync when maybe_auto_sync runs on it.
+        #    Disable auto_sync temporarily while registering old+new, then re-enable and invoke maybe_auto_sync(old).
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = False
+        self._register_compact_dataset("ds-sup-old", version="20261210", index_jid="e5e5e5e5e5e5")
+        self._register_compact_dataset("ds-sup-new", version="20261214", index_jid="f6f6f6f6f6f6", supersedes=["ds-sup-old"])
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = True
+        self.assertEqual(self.jobs.dataset_storage.maybe_auto_sync("ds-sup-old"), [])
+        self.assertEqual(self.jobs.dataset_storage._storage_jobs_for("ds-sup-old"), [])
+
+    def test_auto_sync_failure_visible_on_page_and_no_silent_retry_plus_compact_hook(self):
+        # Remove target directory so auto-sync fails immediately when triggered.
+        self.auto_replica_dir.rmdir()
+        self._register_compact_dataset("ds-auto-fail", version="20261214", index_jid="a7a7a7a7a7a7")
+
+        code, st = self.cli("GET", "/results/ds-auto-fail/storage")
+        self.assertEqual(code, 200, st)
+        auto_t = next(t for t in st["targets"] if t["id"] == "auto-replica")
+        self.assertEqual(auto_t["status"], "failed")
+        self.assertEqual(auto_t["actor"], "auto")
+        self.assertIn("未挂载或不可写", auto_t["error"] or "")
+
+        # Recreate directory and call maybe_auto_sync again: MUST NOT silently retry!
+        self.auto_replica_dir.mkdir(parents=True)
+        self.assertEqual(self.jobs.dataset_storage.maybe_auto_sync("ds-auto-fail"), [])
+        self.assertEqual(self.jobs.dataset_storage._storage_jobs_for("ds-auto-fail"), [])
+
+        # Verify failure reason is shown directly on /dash/datasets row and expanded panel.
+        with self._browser_page() as page:
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            row = page.locator('tr.ds-version[data-result="ds-auto-fail"]')
+            row.wait_for(state="visible", timeout=10000)
+            row.locator(".ds-autosync-tag", has_text="自动同步失败 · 自动副本").wait_for(state="visible", timeout=10000)
+            row.click()
+            detail = page.locator('tr.ds-version[data-result="ds-auto-fail"] + tr.ds-detail')
+            detail.get_by_text("自动副本 · 自动同步失败").wait_for(state="visible", timeout=10000)
+            self.assertIn("未挂载或不可写", detail.inner_text())
+
+        # Verify dataset_compact completion hook triggers auto-sync asynchronously without deadlocking.
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = False
+        self._register_compact_dataset("ds-from-compact", version="20261215", index_jid="b8b8b8b8b8b8")
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = True
+        cmp_jid = "c9c9c9c9c9c9"
+        cmp_out = Path(self.jobs.dir) / cmp_jid / "out"
+        cmp_out.mkdir(parents=True, exist_ok=True)
+        (cmp_out / "compact-report.json").write_text(
+            json.dumps({"target_result_id": "ds-from-compact"}), encoding="utf-8"
+        )
+        self.jobs.dispatch._schedule_compact_auto_sync({
+            "job_id": cmp_jid,
+            "spec": {"bin": "dataset_compact", "argv": []},
+        })
+        deadline = time.monotonic() + 15.0
+        auto_jid = None
+        while time.monotonic() < deadline:
+            jobs_for = self.jobs.dataset_storage._storage_jobs_for("ds-from-compact")
+            if jobs_for:
+                auto_jid = jobs_for[0]["job_id"]
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(auto_jid, "compact completion hook did not trigger auto-sync")
+        done = wait_for_job(self.jobs, auto_jid)
+        self.assertEqual(done.get("outcome"), "succeeded", done)
+        self.assertEqual(done.get("actor_id"), "auto")
 
 
 if __name__ == "__main__":

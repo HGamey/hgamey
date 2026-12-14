@@ -766,7 +766,16 @@ class DatasetCompact:
         base["eligible"] = True
         return base, deletable
 
-    def purge_raw(self, rid, confirm_result_id, *, compact_result_id=None, actor="admin", note=None):
+    def purge_raw(
+        self,
+        rid,
+        confirm_result_id,
+        *,
+        compact_result_id=None,
+        actor="admin",
+        note=None,
+        allow_protected=True,
+    ):
         rid = identifier(rid)
         if confirm_result_id != rid:
             raise ResultError(400, "confirmation_required", "删除原始帧必须显式确认 confirm_result_id 与版本 ID 一致")
@@ -778,6 +787,12 @@ class DatasetCompact:
             plan, deletable = self.purge_plan(rid, compact_result_id=compact_result_id)
             if not plan["eligible"]:
                 raise ResultError(409, "raw_purge_unavailable", plan["reason"] or "当前不能删除该版本的原始帧")
+            if not allow_protected and plan["protected_files"] > 0:
+                raise ResultError(
+                    403,
+                    "admin_required",
+                    f"该版本有 {plan['protected_files']} 个原始帧文件仍被其他未替代数据集引用保护，需要管理员权限执行删除",
+                )
             deleted_files = 0
             deleted_bytes = 0
             skipped_files = 0
