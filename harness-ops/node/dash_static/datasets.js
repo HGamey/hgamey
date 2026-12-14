@@ -301,9 +301,16 @@
       const sceneList = Object.entries(s.scenes?.counts || {}).map(([k, v]) => `${k} ${count(v)}`).join('、');
       add('场景数', sceneList ? `${count(s.scenes?.count)}（${sceneList}）` : count(s.scenes?.count));
       if (s.segments) {
-        add('连续段数', s.segments.is_sequence
-          ? `${count(s.segments.contiguous_runs)} 段（最长连续 ${count(s.segments.longest_run)} 帧）`
-          : `单帧离散（${count(s.frames)} 帧，无连续段）`);
+        if (s.segments.is_sequence) {
+          const gapLabel = s.timing?.present && s.segments.max_gap_s ? `，间隔 ≤ ${s.segments.max_gap_s} s` : '';
+          let text = `${count(s.segments.contiguous_runs)} 段（最长连续 ${count(s.segments.longest_run)} 帧${gapLabel}）`;
+          if (typeof s.segments.frame_contiguous_runs === 'number' && s.timing?.present) {
+            text += `；仅按帧号连续：${count(s.segments.frame_contiguous_runs)} 段（最长 ${count(s.segments.frame_longest_run)} 帧）`;
+          }
+          add('连续段数', text);
+        } else {
+          add('连续段数', `单帧离散（${count(s.frames)} 帧，无连续段）`);
+        }
       }
       if (s.timing?.present) {
         const parts = [`${count(s.timing.frames_with_timestamp)}/${count(s.frames)} 帧`];

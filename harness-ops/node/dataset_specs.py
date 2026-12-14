@@ -22,7 +22,8 @@ MANIFEST_SOURCE = "dataset-manifest"
 QC_SOURCE = "release-qc"
 MANIFEST_LIMIT = 64 << 20
 QC_LIMIT = 32 << 20
-CACHE_VERSION = 1
+CACHE_VERSION = 2
+DEFAULT_SEGMENT_MAX_GAP_S = 0.5
 
 CHANNEL_ORDER = ("tonemapped", "lit_hdr", "albedo", "depth", "motion_vectors", "ui")
 CHANNEL_LABELS = {
@@ -73,10 +74,40 @@ def _normalize_reason(reason):
     return text[:80]
 
 
-def _compute_segments(frames):
-    """Compute contiguous frame runs and distinct segments from manifest frames."""
+def _entry_timestamp_ns(entry):
+    for key in ("present_ns", "timestamp_ns", "t_ns"):
+        val = entry.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def _entry_interval_ns(entry):
+    for key in ("interval_ns", "dt_ns"):
+        val = entry.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+    return None
+
+
+def _compute_segments(frames, max_gap_s=DEFAULT_SEGMENT_MAX_GAP_S):
+    """Compute contiguous frame runs from manifest frames under both definitions:
+    - `contiguous_runs` / `longest_run`: frame-number contiguous AND adjacent time delta <= max_gap_s
+      (default 0.5 s; external/report definition, falls back to frame continuity when no timestamps exist).
+    - `frame_contiguous_runs` / `frame_longest_run`: frame-number continuity only.
+    """
+    max_gap_ns = int(round(float(max_gap_s) * 1_000_000_000)) if max_gap_s is not None and float(max_gap_s) > 0 else None
     if not frames:
-        return {"contiguous_runs": 0, "longest_run": 0, "distinct_segments": 0, "is_sequence": False}
+        return {
+            "contiguous_runs": 0,
+            "longest_run": 0,
+            "max_gap_s": float(max_gap_s) if max_gap_s is not None else None,
+            "time_gap_breaks": 0,
+            "frame_contiguous_runs": 0,
+            "frame_longest_run": 0,
+            "distinct_segments": 0,
+            "is_sequence": False,
+        }
 
     distinct_segs = set()
     by_job_num = {}
@@ -88,34 +119,64 @@ def _compute_segments(frames):
             distinct_segs.add((job, str(seg)))
         num = _frame_number(entry.get("frame"))
         if num is not None:
-            by_job_num.setdefault(job, []).append(num)
+            job_map = by_job_num.setdefault(job, {})
+            if num not in job_map:
+                job_map[num] = entry
         else:
             non_numeric.append((job, str(seg) if seg is not None else f"#{idx}"))
 
-    run_lengths = []
-    for nums in by_job_num.values():
-        ordered = sorted(set(nums))
+    frame_run_lengths = []
+    time_run_lengths = []
+    time_gap_breaks = 0
+    for job_map in by_job_num.values():
+        ordered = sorted(job_map.items(), key=lambda kv: kv[0])
         if not ordered:
             continue
-        cur = 1
-        for prev, nxt in zip(ordered, ordered[1:]):
-            if nxt == prev + 1:
-                cur += 1
+        cur_frame = 1
+        cur_time = 1
+        for (prev_num, prev_entry), (nxt_num, nxt_entry) in zip(ordered, ordered[1:]):
+            if nxt_num == prev_num + 1:
+                cur_frame += 1
+                time_ok = True
+                if max_gap_ns is not None:
+                    prev_ts = _entry_timestamp_ns(prev_entry)
+                    nxt_ts = _entry_timestamp_ns(nxt_entry)
+                    if prev_ts is not None and nxt_ts is not None:
+                        gap_ns = nxt_ts - prev_ts
+                    else:
+                        gap_ns = _entry_interval_ns(nxt_entry)
+                    if gap_ns is not None and (gap_ns < 0 or gap_ns > max_gap_ns):
+                        time_ok = False
+                        time_gap_breaks += 1
+                if time_ok:
+                    cur_time += 1
+                else:
+                    time_run_lengths.append(cur_time)
+                    cur_time = 1
             else:
-                run_lengths.append(cur)
-                cur = 1
-        run_lengths.append(cur)
+                frame_run_lengths.append(cur_frame)
+                cur_frame = 1
+                time_run_lengths.append(cur_time)
+                cur_time = 1
+        frame_run_lengths.append(cur_frame)
+        time_run_lengths.append(cur_time)
 
     if non_numeric:
         counts = Counter(non_numeric)
-        run_lengths.extend(counts.values())
+        frame_run_lengths.extend(counts.values())
+        time_run_lengths.extend(counts.values())
 
-    longest = max(run_lengths) if run_lengths else 0
+    frame_longest = max(frame_run_lengths) if frame_run_lengths else 0
+    time_longest = max(time_run_lengths) if time_run_lengths else 0
     return {
-        "contiguous_runs": len(run_lengths),
-        "longest_run": longest,
+        "contiguous_runs": len(time_run_lengths),
+        "longest_run": time_longest,
+        "max_gap_s": float(max_gap_s) if max_gap_s is not None else None,
+        "time_gap_breaks": time_gap_breaks,
+        "frame_contiguous_runs": len(frame_run_lengths),
+        "frame_longest_run": frame_longest,
         "distinct_segments": len(distinct_segs),
-        "is_sequence": longest > 1,
+        "is_sequence": frame_longest > 1 or time_longest > 1,
     }
 
 

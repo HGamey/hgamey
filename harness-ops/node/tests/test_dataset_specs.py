@@ -92,6 +92,10 @@ class DatasetSpecsUnitTests(unittest.TestCase):
         self.assertEqual(specs["scenes"]["counts"], {"草地": 3, "海滩": 2})
         self.assertEqual(specs["segments"]["contiguous_runs"], 2)
         self.assertEqual(specs["segments"]["longest_run"], 3)
+        self.assertEqual(specs["segments"]["frame_contiguous_runs"], 2)
+        self.assertEqual(specs["segments"]["frame_longest_run"], 3)
+        self.assertEqual(specs["segments"]["max_gap_s"], 0.5)
+        self.assertEqual(specs["segments"]["time_gap_breaks"], 0)
         self.assertTrue(specs["segments"]["is_sequence"])
         self.assertTrue(specs["timing"]["present"])
         self.assertEqual(specs["timing"]["frames_with_timestamp"], 5)
@@ -122,6 +126,29 @@ class DatasetSpecsUnitTests(unittest.TestCase):
         self.assertEqual(specs["qc"]["verdict"], "warn")
         self.assertEqual(specs["qc"]["fence_failed"], 1)
         self.assertEqual(specs["qc"]["unreplayed_kept"], 1)
+
+    def test_time_gap_over_half_second_splits_contiguous_run_while_keeping_frame_run(self):
+        ch = [("tonemapped", ".png", "PNG 8 位 RGB", 100)]
+        tiers_spec = [("1194x540", (1194, 540), ch)]
+        ms = 1_000_000
+        # 5 consecutive frames: 100->101 (+500ms, stays connected), 101->102 (+600ms, splits!),
+        # 102->103 (+16ms), 103->104 (+16ms).
+        frames = [
+            _frame_entry(100, "夜晚", tiers_spec, present_ns=1_000 * ms, interval_ns=16 * ms),
+            _frame_entry(101, "夜晚", tiers_spec, present_ns=1_500 * ms, interval_ns=500 * ms),
+            _frame_entry(102, "夜晚", tiers_spec, present_ns=2_100 * ms, interval_ns=600 * ms),
+            _frame_entry(103, "夜晚", tiers_spec, present_ns=2_116 * ms, interval_ns=16 * ms),
+            _frame_entry(104, "夜晚", tiers_spec, present_ns=2_132 * ms, interval_ns=16 * ms),
+        ]
+        specs = dataset_specs.compute_specs({"frames": frames, "timing": {"unit": "ns"}})
+        seg = specs["segments"]
+        self.assertTrue(seg["is_sequence"])
+        self.assertEqual(seg["max_gap_s"], 0.5)
+        self.assertEqual(seg["contiguous_runs"], 2)
+        self.assertEqual(seg["longest_run"], 3)
+        self.assertEqual(seg["time_gap_breaks"], 1)
+        self.assertEqual(seg["frame_contiguous_runs"], 1)
+        self.assertEqual(seg["frame_longest_run"], 5)
 
 
 class DatasetSpecsApiAndUiTests(unittest.TestCase):
@@ -218,6 +245,14 @@ class DatasetSpecsApiAndUiTests(unittest.TestCase):
         # Deliberately pass null hand-filled frames/scenes to prove values come from the manifest!
         self._register_dataset("ds-seq", "连拍规格集", {"frames": seq_frames, "timing": {"unit": "ns"}},
                                qc_doc=qc_doc, declared_frames=None, declared_scenes=None)
+        paused_frames = [
+            _frame_entry(10, "夜晚", tiers, present_ns=1_000_000_000, interval_ns=16_000_000),
+            _frame_entry(11, "夜晚", tiers, present_ns=1_016_000_000, interval_ns=16_000_000),
+            _frame_entry(12, "夜晚", tiers, present_ns=1_716_000_000, interval_ns=700_000_000),
+            _frame_entry(13, "夜晚", tiers, present_ns=1_732_000_000, interval_ns=16_000_000),
+        ]
+        self._register_dataset("ds-paused", "含停顿连拍", {"frames": paused_frames, "timing": {"unit": "ns"}},
+                               declared_frames=None, declared_scenes=None, index_jid="d4d4d4d4d4d4")
         self._register_dataset("ds-nomani", "无清单集", None, declared_frames=99, declared_scenes=5, index_jid="c3c3c3c3c3c3")
 
         # Single-result specs API + bulk specs API.
@@ -228,8 +263,18 @@ class DatasetSpecsApiAndUiTests(unittest.TestCase):
         self.assertEqual(single["specs"]["scenes"]["count"], 2)
         self.assertEqual(single["specs"]["segments"]["contiguous_runs"], 1)
         self.assertEqual(single["specs"]["segments"]["longest_run"], 3)
+        self.assertEqual(single["specs"]["segments"]["frame_contiguous_runs"], 1)
+        self.assertEqual(single["specs"]["segments"]["frame_longest_run"], 3)
         self.assertTrue(single["specs"]["timing"]["present"])
         self.assertEqual(single["specs"]["qc"]["verdict"], "passed")
+
+        code, paused_single = self.cli("GET", "/results/ds-paused/specs")
+        self.assertEqual(code, 200, paused_single)
+        self.assertEqual(paused_single["specs"]["segments"]["contiguous_runs"], 2)
+        self.assertEqual(paused_single["specs"]["segments"]["longest_run"], 2)
+        self.assertEqual(paused_single["specs"]["segments"]["frame_contiguous_runs"], 1)
+        self.assertEqual(paused_single["specs"]["segments"]["frame_longest_run"], 4)
+        self.assertEqual(paused_single["specs"]["segments"]["time_gap_breaks"], 1)
 
         code, nomani = self.cli("GET", "/results/ds-nomani/specs")
         self.assertEqual(code, 200, nomani)
@@ -262,9 +307,21 @@ class DatasetSpecsApiAndUiTests(unittest.TestCase):
             detail.wait_for(state="visible", timeout=10000)
             spec_text = detail.inner_text()
             for expected in ("540p (1194x540)", "1440p (3184x1440)", "彩色 [PNG]", "HDR [EXR]", "运动矢量 [EXR]",
-                             "界面 [PNG]", "3 帧", "新手区 2", "海滩 1", "1 段（最长连续 3 帧）",
+                             "界面 [PNG]", "3 帧", "新手区 2", "海滩 1", "1 段（最长连续 3 帧，间隔 ≤ 0.5 s）",
+                             "仅按帧号连续：1 段（最长 3 帧）",
                              "间隔中位 120 ms", "QC 通过", "保留 3 / 4 帧", "剔除 1 帧", "原生清晰度比"):
                 self.assertIn(expected, spec_text)
+
+            # Paused sequence displays <=0.5 s segments by default on the row and both definitions in detail.
+            paused_row = page.locator('tr.ds-version[data-result="ds-paused"]')
+            paused_row.locator(".ds-row-specs").wait_for(state="visible", timeout=10000)
+            self.assertIn("2 连续段", paused_row.locator(".ds-row-specs").inner_text())
+            paused_row.click()
+            paused_detail = page.locator('tr.ds-version[data-result="ds-paused"] + tr.ds-detail .ds-specs-grid')
+            paused_detail.wait_for(state="visible", timeout=10000)
+            paused_text = paused_detail.inner_text()
+            self.assertIn("2 段（最长连续 2 帧，间隔 ≤ 0.5 s）", paused_text)
+            self.assertIn("仅按帧号连续：1 段（最长 4 帧）", paused_text)
 
 
 if __name__ == "__main__":
