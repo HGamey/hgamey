@@ -449,7 +449,7 @@
 
     const confirmHost = el('div');
     if (items.length) {
-      const wrap = el('div', null, 'ds-scroll'), table = el('table', null, 'ds-table');
+      const wrap = el('div', null, 'ds-scroll'), table = el('table', null, 'ds-unref-table');
       const thead = el('thead'), htr = el('tr');
       for (const [label, cls] of [['作业 ID'], ['命令'], ['标签'], ['状态'], ['完成时间'], ['输出大小', 'num'], ['文件数', 'num'], ['操作']]) {
         htr.append(el('th', label, cls));

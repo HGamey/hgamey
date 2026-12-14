@@ -102,7 +102,12 @@
 .ds-unreferenced { margin-top: var(--sp-6); }
 .ds-unreferenced-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--sp-2); margin-bottom: var(--sp-2); }
 .ds-unreferenced-head h2 { margin: 0; font-size: var(--fs-md); font-weight: 650; color: var(--ink); }
-.ds-unreferenced .ds-table td.ds-unref-label { white-space: normal; max-width: 28em; }
+.ds-unref-table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.ds-unref-table th, .ds-unref-table td { padding: 8px 12px; text-align: left; white-space: nowrap; }
+.ds-unref-table thead th { font-size: var(--fs-xs); font-weight: 500; color: var(--muted); border-bottom: 1px solid var(--line); }
+.ds-unref-table tbody tr { border-top: 1px solid var(--grid); }
+.ds-unref-table .num { text-align: right; }
+.ds-unref-table td.ds-unref-label { white-space: normal; max-width: 28em; }
 .ds-discard-note { display: block; width: 100%; max-width: 480px; margin: 0 0 var(--sp-2); padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); font-size: var(--fs-sm); }
 .ds-compact-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .ds-compact-summary { font-size: var(--fs-xs); color: var(--ink2); }
