@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import os
+import shutil
 import stat
 import sys
 import tarfile
@@ -671,6 +672,182 @@ class DatasetStorageTests(unittest.TestCase):
         self.assertEqual(code, 202, again)
         done_again = wait_for_job(self.jobs, again["job"]["id"])
         self.assertEqual(done_again.get("outcome"), "succeeded", done_again)
+
+    def test_move_protects_other_superseded_versions_and_completes_partial_move_with_dedup_accounting(self):
+        # Reproduce multi-version superseded chain:
+        #   ds-old-a (superseded by ds-old-b): [F0, F1]
+        #   ds-old-b (superseded by ds-active): [F0, F1]
+        #   ds-active (active): [F0] only -> F1 is referenced ONLY by superseded ds-old-a + ds-old-b.
+        b_both = self._register_compact_dataset(
+            "ds-old-a", version="20261211", frame_subset=FRAMES, index_jid="a1a1a1a1a1a1",
+        )
+        self._register_compact_dataset(
+            "ds-old-b", version="20261212", frame_subset=FRAMES, index_jid="b2b2b2b2b2b2",
+            supersedes=["ds-old-a"],
+        )
+        b_f0 = self._register_compact_dataset(
+            "ds-active", version="20261214", frame_subset=[FRAMES[0]], index_jid="c3c3c3c3c3c3",
+            supersedes=["ds-old-b"],
+        )
+        b_f1 = b_both - b_f0
+        self.assertGreater(b_f0, 0)
+        self.assertGreater(b_f1, 0)
+
+        # 1. Deduplicated accounting before any move:
+        #    apparent_sum = F0*3 + F1*2, but real unique archive total is ONLY F0 + F1!
+        code, bulk = self.cli("GET", "/datasets/storage")
+        self.assertEqual(code, 200, bulk)
+        arch = bulk["center_summary"]["archive"]
+        self.assertEqual(arch["unique_present_bytes"], b_both)
+        self.assertEqual(arch["unique_present_files"], 4)
+        self.assertEqual(arch["active_unique_present_bytes"], b_f0)
+        self.assertEqual(arch["superseded_only_present_bytes"], b_f1)
+        self.assertEqual(arch["apparent_sum_present_bytes"], b_both * 2 + b_f0)
+        self.assertEqual(arch["active_versions"], 1)
+        self.assertEqual(arch["superseded_versions"], 2)
+
+        c_act = bulk["center_by_result"]["ds-active"]
+        self.assertEqual(c_act["present_bytes"], b_f0)
+        self.assertEqual(c_act["apparent_present_bytes"], b_f0)
+        self.assertEqual(c_act["exclusive_active_bytes"], b_f0)
+        self.assertEqual(c_act["exclusive_bytes"], 0)  # shared with ds-old-a & ds-old-b
+        self.assertEqual(c_act["superseded_only_bytes"], 0)
+
+        for old_rid in ("ds-old-a", "ds-old-b"):
+            c_old = bulk["center_by_result"][old_rid]
+            self.assertEqual(c_old["present_bytes"], b_both)
+            self.assertEqual(c_old["exclusive_bytes"], 0)
+            self.assertEqual(c_old["exclusive_active_bytes"], 0)
+            self.assertEqual(c_old["superseded_only_bytes"], b_f1)
+            self.assertEqual(c_old["shared_present_bytes"], b_both)
+
+        # 2. Move ds-old-a to cold-share: MUST protect F1 because ds-old-b is NOT yet moved on cold-share!
+        code, m1 = self.cli("POST", "/results/ds-old-a/storage/move",
+                            {"target_id": "cold-share", "confirm_result_id": "ds-old-a"})
+        self.assertEqual(code, 202, m1)
+        self.assertEqual(wait_for_job(self.jobs, m1["job"]["id"]).get("outcome"), "succeeded")
+
+        # F1 MUST remain on center, so ds-old-b stays 100% present (no partial regression)!
+        self.assertTrue((self.archive / "frames" / NAMES[1] / "8x4" / "tonemapped.png").is_file())
+        code, st_a = self.cli("GET", "/results/ds-old-a/storage")
+        cold_a = next(t for t in st_a["targets"] if t["id"] == "cold-share")
+        self.assertEqual(cold_a["status"], "moved")
+        self.assertTrue(cold_a["verified"])
+        self.assertEqual(cold_a["removed_source_files"], 0)
+        self.assertEqual(cold_a["protected_files"], 4)
+
+        code, st_b = self.cli("GET", "/results/ds-old-b/storage")
+        self.assertEqual(st_b["center"]["status"], "present")
+        self.assertEqual(st_b["center"]["present_files"], 4)
+
+        # 3. Now move ds-old-b to cold-share: ds-old-a is already verified as moved on cold-share,
+        #    so F0 stays protected (for ds-active) and F1 is NOW cleanly removed from center!
+        code, m2 = self.cli("POST", "/results/ds-old-b/storage/move",
+                            {"target_id": "cold-share", "confirm_result_id": "ds-old-b"})
+        self.assertEqual(code, 202, m2)
+        self.assertEqual(wait_for_job(self.jobs, m2["job"]["id"]).get("outcome"), "succeeded")
+
+        self.assertTrue((self.archive / "frames" / NAMES[0] / "8x4" / "tonemapped.png").is_file())
+        self.assertFalse((self.archive / "frames" / NAMES[1]).exists())
+        code, st_b2 = self.cli("GET", "/results/ds-old-b/storage")
+        cold_b = next(t for t in st_b2["targets"] if t["id"] == "cold-share")
+        self.assertEqual(cold_b["status"], "moved")
+        self.assertTrue(cold_b["verified"])
+        self.assertEqual(cold_b["removed_source_files"], 2)
+        self.assertEqual(cold_b["protected_files"], 2)
+
+        # Deduplicated summary reflects F1 removed from center: unique_present_bytes == F0, superseded_only == 0.
+        code, bulk2 = self.cli("GET", "/datasets/storage")
+        arch2 = bulk2["center_summary"]["archive"]
+        self.assertEqual(arch2["unique_present_bytes"], b_f0)
+        self.assertEqual(arch2["superseded_only_present_bytes"], 0)
+
+        # 4. Partial-move completion recovery: register a superseded version whose F1 is missing on center
+        #    but already verified in cold-share (with custom metadata in cold-share's frame.json).
+        cold_fj = self.cold_dir / "frames" / NAMES[1] / "frame.json"
+        fj_data = json.loads(cold_fj.read_text(encoding="utf-8"))
+        fj_data["preserved_marker"] = "keep-original-raw-sha"
+        cold_fj.write_text(json.dumps(fj_data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+        self._register_compact_dataset(
+            "ds-partial-legacy", version="20261210", frame_subset=FRAMES, index_jid="d4d4d4d4d4d4",
+            supersedes=["ds-old-a"],
+        )
+        # Simulate F1 having been removed from center archive (already present in cold-share).
+        shutil.rmtree(self.archive / "frames" / NAMES[1])
+        # Re-supersede ds-partial-legacy so it's a superseded version with partial center presence.
+        code, sup_resp = self.cli("POST", "/results/ds-active/supersedes", {"supersedes": ["ds-partial-legacy"]})
+        self.assertEqual(code, 200, sup_resp)
+
+        code, st_p = self.cli("GET", "/results/ds-partial-legacy/storage")
+        self.assertEqual(code, 200, st_p)
+        self.assertEqual(st_p["center"]["status"], "partial")
+        self.assertEqual(st_p["center"]["present_files"], 2)
+        self.assertEqual(st_p["center"]["expected_files"], 4)
+        cold_p = next(t for t in st_p["targets"] if t["id"] == "cold-share")
+        self.assertTrue(cold_p["can_move"])
+        self.assertEqual(cold_p["move_already_on_target_files"], 2)
+
+        # Completing move succeeds and preserves the original frame.json on cold-share!
+        code, mp = self.cli("POST", "/results/ds-partial-legacy/storage/move",
+                            {"target_id": "cold-share", "confirm_result_id": "ds-partial-legacy"})
+        self.assertEqual(code, 202, mp)
+        self.assertEqual(wait_for_job(self.jobs, mp["job"]["id"]).get("outcome"), "succeeded")
+        self.assertEqual(json.loads(cold_fj.read_text(encoding="utf-8")).get("preserved_marker"), "keep-original-raw-sha")
+        code, st_p2 = self.cli("GET", "/results/ds-partial-legacy/storage")
+        cold_p2 = next(t for t in st_p2["targets"] if t["id"] == "cold-share")
+        self.assertEqual(cold_p2["status"], "moved")
+        self.assertTrue(cold_p2["verified"])
+        self.assertEqual(cold_p2["actual_files"], 6)
+
+        # 5. If a file is missing from BOTH center and cold-share, move MUST still be refused (409).
+        (self.cold_dir / "frames" / NAMES[1] / "8x4" / "tonemapped.png").unlink()
+        code, st_missing = self.cli("GET", "/results/ds-partial-legacy/storage")
+        cold_missing = next(t for t in st_missing["targets"] if t["id"] == "cold-share")
+        self.assertFalse(cold_missing["can_move"])
+        code, err = self.cli("POST", "/results/ds-partial-legacy/storage/move",
+                             {"target_id": "cold-share", "confirm_result_id": "ds-partial-legacy"})
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err.get("code"), "dataset_source_incomplete")
+
+    def test_datasets_page_shows_dedup_summary_exclusive_sizes_and_partial_move_ui(self):
+        self._register_compact_dataset("ds-ui-old", version="20261211", frame_subset=FRAMES, index_jid="e5e5e5e5e5e5")
+        self._register_compact_dataset("ds-ui-new", version="20261214", frame_subset=[FRAMES[0]],
+                                       index_jid="f6f6f6f6f6f6", supersedes=["ds-ui-old"])
+        # Simulate ds-ui-old already having F1 in cold-share and missing from center (partial).
+        f1_src = self.archive / "frames" / NAMES[1]
+        f1_cold = self.cold_dir / "frames" / NAMES[1]
+        shutil.copytree(f1_src, f1_cold)
+        shutil.rmtree(f1_src)
+
+        with self._browser_page() as page:
+            page.context.add_cookies([{
+                "name": self.steer_cookie.split("=", 1)[0],
+                "value": self.steer_cookie.split("=", 1)[1],
+                "url": "http://%s:%d" % self.address,
+            }])
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+
+            summary = page.locator("#ds-center-summary")
+            summary.wait_for(state="visible", timeout=10000)
+            stext = summary.inner_text()
+            self.assertIn("中心归档真实占用（去重）", stext)
+            self.assertIn("表观累加", stext)
+
+            new_row = page.locator('tr.ds-version[data-result="ds-ui-new"]')
+            new_row.wait_for(state="visible", timeout=10000)
+            new_row.locator(".ds-size-primary", has_text="独占").wait_for(state="visible", timeout=10000)
+            new_row.locator(".ds-size-apparent", has_text="表观").wait_for(state="visible", timeout=10000)
+
+            old_row = page.locator('tr.ds-version[data-result="ds-ui-old"]')
+            old_row.click()
+            old_detail = page.locator('tr.ds-version[data-result="ds-ui-old"] + tr.ds-detail')
+            old_detail.get_by_text("表观").wait_for(state="visible", timeout=10000)
+            move_btn = old_detail.locator("button", has_text="补完挪动到冷存储")
+            move_btn.wait_for(state="visible", timeout=10000)
+            move_btn.click()
+            old_detail.locator(".ds-move-confirm button", has_text="确认挪动到冷存储").click()
+            old_detail.get_by_text("冷存储 · 已挪动并核对").wait_for(state="visible", timeout=30000)
 
 
 class DatasetAutoSyncTests(unittest.TestCase):
