@@ -1,6 +1,7 @@
 """Tests for discarding unreferenced finished job outputs: reference guards (including superseded
 results and previews.json part jobs), running/lease guards, admin auth & confirmation, audit
 records, unreferenced output listing, and /dash/datasets + /dash/jobs UI."""
+import hashlib
 import http.client
 import json
 import os
@@ -802,15 +803,23 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         done = _wait_for_job(self.jobs, started["job"]["id"])
         self.assertEqual(done.get("outcome"), "succeeded", done)
 
-        # Cold copy verified byte-for-byte; center out/ emptied; marker & meta preserved.
+        # Cold copy verified byte-for-byte; center out/ emptied; marker & meta record per-file sha256.
         cold_out = self.cold_dir / "job-outputs" / j_off / "out"
         self.assertEqual((cold_out / "run" / "frame.bin").read_bytes(), payload_a)
         self.assertEqual((cold_out / "run" / "note.txt").read_bytes(), payload_b)
-        self.assertTrue((self.cold_dir / "job-outputs" / j_off / "offload-meta.json").is_file())
+        cold_meta_path = self.cold_dir / "job-outputs" / j_off / "offload-meta.json"
+        self.assertTrue(cold_meta_path.is_file())
         jdir = Path(self.jobs.dir) / j_off
         self.assertEqual(list((jdir / "out").iterdir()), [])
         self.assertTrue((jdir / "meta.json").is_file())
-        self.assertTrue((jdir / "output_offloaded.json").is_file())
+        marker_path = jdir / "output_offloaded.json"
+        self.assertTrue(marker_path.is_file())
+        expected_files = {
+            "run/frame.bin": {"bytes": len(payload_a), "sha256": hashlib.sha256(payload_a).hexdigest()},
+            "run/note.txt": {"bytes": len(payload_b), "sha256": hashlib.sha256(payload_b).hexdigest()},
+        }
+        self.assertEqual(json.loads(marker_path.read_text(encoding="utf-8")).get("files"), expected_files)
+        self.assertEqual(json.loads(cold_meta_path.read_text(encoding="utf-8")).get("files"), expected_files)
 
         # GET /jobs/<id> exposes output_offload location & retrieval metadata.
         code, st = self.cli("GET", f"/jobs/{j_off}")
@@ -1061,6 +1070,61 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
             ).fetchall()
         self.assertEqual(j_disc, [(j_new_big, 50000)])
         self.assertEqual(a_disc, [("datasets", 12000, 2000, "批量清垃圾与旧硬链接树")])
+
+    def test_restore_detects_corrupted_or_missing_cold_copy_via_sha256(self):
+        j_chk = "bbbb22220001"
+        data_a = b"A" * 8192
+        data_b = b"B" * 4096
+        self._make_job(j_chk, {"sub/a.bin": data_a, "sub/b.bin": data_b}, label="冷存储校验测试")
+
+        code, started = self.cli("POST", f"/jobs/{j_chk}/offload-output", {"confirm_job_id": j_chk})
+        self.assertEqual(code, 202, started)
+        self.assertEqual(_wait_for_job(self.jobs, started["job"]["id"]).get("outcome"), "succeeded")
+
+        cold_out = self.cold_dir / "job-outputs" / j_chk / "out"
+        cold_a = cold_out / "sub" / "a.bin"
+        cold_b = cold_out / "sub" / "b.bin"
+        jdir = Path(self.jobs.dir) / j_chk
+
+        # 1. Silent 1-byte bitflip on cold storage (exact same byte size!) -> restore MUST fail on SHA-256!
+        corrupted = bytearray(data_a)
+        corrupted[100] ^= 0xFF
+        cold_a.write_bytes(bytes(corrupted))
+        code, r1 = self.cli("POST", f"/jobs/{j_chk}/restore-output", {"confirm_job_id": j_chk})
+        self.assertEqual(code, 202, r1)
+        done1 = _wait_for_job(self.jobs, r1["job"]["id"])
+        self.assertEqual(done1.get("outcome"), "failed", done1)
+        log1 = (Path(self.jobs.dir) / r1["job"]["id"] / "log").read_text(encoding="utf-8", errors="ignore")
+        self.assertIn("SHA-256 不一致", log1)
+        self.assertIn("sub/a.bin", log1)
+        self.assertTrue((jdir / "output_offloaded.json").is_file())
+        self.assertFalse((jdir / "out" / "sub" / "a.bin").exists())
+        code, st1 = self.cli("GET", f"/jobs/{j_chk}")
+        self.assertIn("output_offload", st1)
+
+        # 2. Repair a.bin but remove b.bin on cold storage -> restore MUST fail reporting missing file!
+        cold_a.write_bytes(data_a)
+        cold_b.unlink()
+        code, r2 = self.cli("POST", f"/jobs/{j_chk}/restore-output", {"confirm_job_id": j_chk})
+        self.assertEqual(code, 202, r2)
+        done2 = _wait_for_job(self.jobs, r2["job"]["id"])
+        self.assertEqual(done2.get("outcome"), "failed", done2)
+        log2 = (Path(self.jobs.dir) / r2["job"]["id"] / "log").read_text(encoding="utf-8", errors="ignore")
+        self.assertIn("缺失文件", log2)
+        self.assertIn("sub/b.bin", log2)
+        self.assertTrue((jdir / "output_offloaded.json").is_file())
+
+        # 3. Repair b.bin -> restore succeeds with sha256_verified=True!
+        cold_b.write_bytes(data_b)
+        code, r3 = self.cli("POST", f"/jobs/{j_chk}/restore-output", {"confirm_job_id": j_chk})
+        self.assertEqual(code, 202, r3)
+        done3 = _wait_for_job(self.jobs, r3["job"]["id"])
+        self.assertEqual(done3.get("outcome"), "succeeded", done3)
+        rep3 = json.loads((Path(self.jobs.dir) / r3["job"]["id"] / "out" / "offload-report.json").read_text(encoding="utf-8"))
+        self.assertTrue(rep3["records"][0]["sha256_verified"])
+        self.assertEqual((jdir / "out" / "sub" / "a.bin").read_bytes(), data_a)
+        self.assertEqual((jdir / "out" / "sub" / "b.bin").read_bytes(), data_b)
+        self.assertFalse((jdir / "output_offloaded.json").exists())
 
 
 if __name__ == "__main__":
