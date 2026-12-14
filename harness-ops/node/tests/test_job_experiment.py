@@ -24,7 +24,8 @@ from node_service import Jobs, make_handler  # noqa: E402
 
 ADMIN = "experiment-fixture-admin-token-0123456789"
 PROBE = """import json, os, sys
-keys = ("PF_EXPERIMENT_COMMIT", "PHONEFARM_BIN", "PF_ROOT", "GAME_OPT_LOOP_BIN", "DEVLOCK_LABEL", "PF_JOB_RESEARCH")
+keys = ("PF_EXPERIMENT_COMMIT", "PHONEFARM_BIN", "PF_ROOT", "GAME_OPT_LOOP_BIN", "DEVLOCK_LABEL", "PF_JOB_RESEARCH",
+        "HG_DATA_ROOT", "HG_JOBS_DIR", "HG_DATASET_ARCHIVE")
 value = {"cwd": os.getcwd(), "argv": sys.argv[1:], **{key: os.environ.get(key) for key in keys}}
 open(os.path.join(os.environ["PF_JOB_OUT"], "probe.json"), "w").write(json.dumps(value))
 print("probe ok")
@@ -55,7 +56,12 @@ class ExperimentJobTests(unittest.TestCase):
         bins = {"experiment": (sys.executable, root),
                 "phonefarm": ("/opt/fixture/phonefarm/phonefarm", "/opt/fixture/phonefarm"),
                 "game_opt_loop": ("/opt/fixture/gol/game_opt_loop", "/opt/fixture/gol")}
-        self.jobs = Jobs(root, bins, experiment_url=str(self.remote))
+        self.archive_dir = self.tmp / "dataset-archive"
+        self.archive_dir.mkdir()
+        from artifact_io import SafeRoot
+        self.archive_root = SafeRoot(str(self.archive_dir))
+        self.addCleanup(self.archive_root.close)
+        self.jobs = Jobs(root, bins, experiment_url=str(self.remote), dataset_archive=self.archive_root)
         lease = patch.object(self.jobs.leases, "snapshot", return_value={
             "schema_version": 1, "status": "clear", "entries": [], "error": None})
         lease.start()
@@ -124,7 +130,9 @@ class ExperimentJobTests(unittest.TestCase):
             "cwd": os.path.realpath(self.jobs.path(jid, "in", "experiment")), "argv": ["--rounds", "2"],
             "PF_EXPERIMENT_COMMIT": self.commit, "PHONEFARM_BIN": "/opt/fixture/phonefarm/phonefarm",
             "PF_ROOT": "/opt/fixture/phonefarm", "GAME_OPT_LOOP_BIN": "/opt/fixture/gol/game_opt_loop",
-            "DEVLOCK_LABEL": f"job-{jid}", "PF_JOB_RESEARCH": "sr-ab"})
+            "DEVLOCK_LABEL": f"job-{jid}", "PF_JOB_RESEARCH": "sr-ab",
+            "HG_DATA_ROOT": self.jobs.data_root, "HG_JOBS_DIR": self.jobs.dir,
+            "HG_DATASET_ARCHIVE": self.archive_root.path})
 
         # A second job reuses the mirror; a shell entry runs under bash.
         code, jid, err = self.pf("--experiment", self.commit, "--device-access", "none", "--detach",
