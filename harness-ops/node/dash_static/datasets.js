@@ -165,12 +165,83 @@
   function refreshStaleReplicas() {
     if (currentTable && currentTable.isConnected) showStorage(currentTable, currentItems);
   }
+  function renderCenterSummary(summary) {
+    const old = $('ds-center-summary');
+    if (old) old.remove();
+    if (!summary) return;
+    const arch = summary.archive || {};
+    const jo = summary.job_output || {};
+    if (!arch.unique_present_bytes && !jo.unique_present_bytes && !arch.apparent_sum_present_bytes) return;
+    const bar = el('section', null, 'ds-center-summary');
+    bar.id = 'ds-center-summary';
+    const parts = [];
+    if (arch.unique_present_bytes || arch.apparent_sum_present_bytes) {
+      const main = el('div', null, 'ds-center-summary-main');
+      main.append(
+        el('strong', `中心归档真实占用（去重）：${size(arch.unique_present_bytes)}`),
+        el('span', `（${count(arch.unique_present_files)} 个唯一文件）`, 'note'),
+      );
+      bar.append(main);
+      const sub = el('div', null, 'ds-center-summary-sub note');
+      const subParts = [
+        `现行版本 ${size(arch.active_unique_present_bytes)}（${count(arch.active_versions)} 版）`,
+        `仅已取代旧版 ${size(arch.superseded_only_present_bytes)}（${count(arch.superseded_versions)} 版）`,
+        `各版本表观累加 ${size(arch.apparent_sum_present_bytes)}（含跨版本共享帧重复计数，非真实磁盘占用）`,
+      ];
+      if (jo.unique_present_bytes > 0) {
+        subParts.push(`未精简原始帧（去重）${size(jo.unique_present_bytes)}`);
+      }
+      sub.textContent = subParts.join(' · ');
+      bar.append(sub);
+    } else if (jo.unique_present_bytes > 0) {
+      const main = el('div', null, 'ds-center-summary-main');
+      main.append(
+        el('strong', `中心未精简原始帧真实占用（去重）：${size(jo.unique_present_bytes)}`),
+        el('span', `（${count(jo.unique_present_files)} 个唯一文件；各版本表观累加 ${size(jo.apparent_sum_present_bytes)}）`, 'note'),
+      );
+      bar.append(main);
+    }
+    const dsBox = $('datasets');
+    if (dsBox?.parentNode) dsBox.parentNode.insertBefore(bar, dsBox);
+  }
+
+  function renderRowSize(cell, c, isSuperseded) {
+    if (!cell || !c) return;
+    cell.replaceChildren();
+    const box = el('div', null, 'ds-size-cell');
+    if (!c.present_bytes) {
+      box.append(el('span', '中心 0 B', 'ds-size-primary note'));
+      if (c.expected_bytes > 0) {
+        box.append(el('span', `原表观 ${size(c.expected_bytes)}`, 'ds-size-apparent'));
+      }
+    } else if (!isSuperseded) {
+      const useActive = c.exclusive_active_bytes != null && c.exclusive_active_bytes !== c.exclusive_bytes;
+      box.append(el('span',
+        useActive ? `现行独占 ${size(c.exclusive_active_bytes)}` : `独占 ${size(c.exclusive_bytes)}`,
+        'ds-size-primary'));
+      const sub = [`表观 ${size(c.present_bytes)}`];
+      if (useActive) sub.push(`全版独占 ${size(c.exclusive_bytes)}`);
+      box.append(el('span', sub.join(' · '), 'ds-size-apparent'));
+    } else {
+      box.append(el('span', `独占 ${size(c.exclusive_bytes)}`, 'ds-size-primary'));
+      const sub = [`表观 ${size(c.present_bytes)}`];
+      if (c.superseded_only_bytes > c.exclusive_bytes) {
+        sub.push(`仅旧版 ${size(c.superseded_only_bytes)}`);
+      }
+      box.append(el('span', sub.join(' · '), 'ds-size-apparent'));
+    }
+    cell.append(box);
+  }
+
   async function showStorage(table, items) {
     if (stalePoll) { clearTimeout(stalePoll); stalePoll = null; }
     let found;
     try { found = await json('/datasets/storage'); } catch (_) { return; }
     if (!table.isConnected) return;
     const byRid = found.items || {};
+    const centerByRid = found.center_by_result || {};
+
+    renderCenterSummary(found.center_summary);
 
     for (const old of table.querySelectorAll('.ds-stale-tag, .ds-autosync-tag')) old.remove();
     const oldBanner = $('ds-stale-replicas');
@@ -183,6 +254,9 @@
       const locs = byRid[item.result_id] || [];
       const tr = table.querySelector(`tr.ds-version[data-result="${CSS.escape(item.result_id)}"]`);
       const firstCell = tr?.children[0];
+      if (tr && centerByRid[item.result_id]) {
+        renderRowSize(tr.children[8], centerByRid[item.result_id], !!item.superseded_by);
+      }
       if (!item.superseded_by) {
         for (const t of locs) {
           if (t.role !== 'replica' || t.actor !== 'auto') continue;
@@ -942,9 +1016,27 @@
         const label = CENTER_KIND[c.kind] || '中心存储';
         const tone = c.status === 'present' ? 'ok' : c.status === 'partial' ? 'warn' : 'off';
         const stateText = c.status === 'present' ? '已核对' : c.status === 'partial' ? '部分在盘' : '已挪走 / 不在盘';
+        const cParts = [];
+        if (c.exclusive_bytes != null) {
+          if (c.exclusive_active_bytes != null && c.exclusive_active_bytes !== c.exclusive_bytes) {
+            cParts.push(`现行独占 ${size(c.exclusive_active_bytes)}`);
+            cParts.push(`全版本独占 ${size(c.exclusive_bytes)}`);
+          } else {
+            cParts.push(`独占 ${size(c.exclusive_bytes)}`);
+          }
+          if (c.superseded_only_bytes > c.exclusive_bytes) {
+            cParts.push(`仅旧版占用 ${size(c.superseded_only_bytes)}`);
+          }
+          cParts.push(`表观 ${size(c.present_bytes)}（${count(c.present_files)}/${count(c.expected_files)} 个数据文件）`);
+          if (c.shared_present_bytes > 0) {
+            cParts.push(`与其他版本共享 ${size(c.shared_present_bytes)}`);
+          }
+        } else {
+          cParts.push(`${count(c.present_files)}/${count(c.expected_files)} 个数据文件，表观 ${size(c.present_bytes)}`);
+        }
         row.append(
           el('span', `${label} · ${stateText}`, `tag ${tone}`),
-          el('span', `${count(c.present_files)}/${count(c.expected_files)} 个数据文件，${size(c.present_bytes)}`, 'ds-compact-summary'),
+          el('span', cParts.join(' · '), 'ds-compact-summary'),
         );
         list.append(row);
       }
@@ -997,8 +1089,10 @@
           row.append(jbtn);
         }
 
-        const canAct = t.available && t.status !== 'running' && info.center?.status === 'present';
-        if (canAct && t.modes?.includes('sync')) {
+        const canSync = t.available && t.status !== 'running' && info.center?.status === 'present';
+        const canMove = t.available && t.status !== 'running' && t.modes?.includes('move')
+          && (t.can_move ?? (info.center?.status === 'present'));
+        if (canSync && t.modes?.includes('sync')) {
           const syncBtn = el('button', (t.verified && t.status !== 'deleted') ? `重新同步到${t.name}` : `同步到${t.name}`, 'ds-button');
           syncBtn.type = 'button';
           const doSync = async () => {
@@ -1018,8 +1112,9 @@
           row.append(syncBtn);
         }
 
-        if (canAct && t.modes?.includes('move')) {
-          const moveBtn = el('button', `挪动到${t.name}`, 'ds-button ds-danger');
+        if (canMove) {
+          const alreadyOnTarget = t.move_already_on_target_files || 0;
+          const moveBtn = el('button', alreadyOnTarget > 0 ? `补完挪动到${t.name}` : `挪动到${t.name}`, 'ds-button ds-danger');
           moveBtn.type = 'button';
           moveBtn.onclick = () => {
             let box = slot.querySelector(`.ds-move-confirm[data-target="${CSS.escape(t.id)}"]`);
@@ -1027,9 +1122,12 @@
             for (const old of slot.querySelectorAll('.ds-move-confirm, .ds-delete-confirm')) old.remove();
             box = el('div', null, 'ds-purge-confirm ds-move-confirm');
             box.dataset.target = t.id;
+            const moveLead = alreadyOnTarget > 0
+              ? `确认补完 ${rid} 到${t.name}的挪动？中心当前在盘 ${count(info.center.present_files)} 个数据文件（表观 ${size(info.center.present_bytes)}），其余 ${count(alreadyOnTarget)} 个中心缺失文件已在${t.name}核对一致。`
+              : `确认将 ${rid} 的 ${count(info.center.present_files)} 个数据文件（独占 ${size(info.center.exclusive_bytes ?? info.center.present_bytes)}，表观 ${size(info.center.present_bytes)}）挪动到${t.name}？`;
             box.append(el('p',
-              `确认将 ${rid} 的 ${count(info.center.present_files)} 个数据文件（${size(info.center.present_bytes)}）挪动到${t.name}？`
-              + '系统会先完整复制并核对文件数和字节数，校验通过后才清理中心源文件；被其他未替代数据集引用的共享文件会自动保留。'));
+              moveLead
+              + '系统会先完整复制并核对全部文件数和字节数，校验通过后才清理中心源文件；被其他尚未挪动到该目标的已登记版本（含已取代旧版）引用的共享文件会自动保留。'));
             const actions = el('div', null, 'ds-purge-actions');
             const okBtn = el('button', `确认挪动到${t.name}`, 'ds-button ds-danger'); okBtn.type = 'button';
             const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';

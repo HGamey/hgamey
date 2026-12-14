@@ -563,12 +563,12 @@ def _sync_directory_archive_frames(ds, target, archive_root):
                 continue
             with ds.open(f) as stream:
                 _copy_stream(stream, dst_file, f["bytes"])
-        # Preserve original archive frame.json if present; otherwise write manifest-derived frame.json.
+        # Preserve original archive frame.json if present; if already moved off center, keep valid destination frame.json.
         src_fj = Path(archive_root) / "frames" / name / "frame.json" if archive_root else None
         dst_fj = folder / "frame.json"
         if src_fj is not None and src_fj.is_file():
             shutil.copyfile(src_fj, dst_fj)
-        else:
+        elif not (dst_fj.is_file() and not dst_fj.is_symlink() and dst_fj.stat().st_size > 0):
             dst_fj.write_text(
                 json.dumps({"dataset": ds.rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n",
                 encoding="utf-8",
@@ -912,8 +912,37 @@ def _delete_ssh_tar(rid, target):
     }
 
 
-def _protected_source_items(results, exclude_rid):
-    """All (job_or_none, rel_path) files referenced by any OTHER active (not superseded) dataset."""
+def _verified_moved_results(db_path, target_id):
+    """Result IDs already verified as `moved` on `target_id`."""
+    if not db_path or not target_id:
+        return set()
+    with _db_tx(db_path, write=False) as db:
+        rows = db.execute(
+            "SELECT result_id FROM dataset_storage_locations "
+            "WHERE target_id=? AND status='moved' AND verified=1",
+            (target_id,),
+        ).fetchall()
+    return {r["result_id"] for r in rows}
+
+
+def _is_compact_result_manifest(rid, res_manifest):
+    """True when a registered result's own metadata identifies it as a compact/archive dataset."""
+    if isinstance(rid, str) and rid.endswith("-compact"):
+        return True
+    if not isinstance(res_manifest, dict):
+        return False
+    for src in res_manifest.get("sources") or []:
+        if isinstance(src, dict) and src.get("name") == "compact-report":
+            return True
+    return "archive:" in json.dumps(res_manifest, ensure_ascii=False)
+
+
+def _protected_source_items(results, exclude_rid, *, db_path=None, target_id=None):
+    """All (job_or_none, rel_path) files referenced by any OTHER registered dataset (including
+    superseded versions) that has NOT yet been verified as moved onto `target_id`.
+    Fails closed (raises StorageError) whenever another dataset's local dataset-manifest is missing
+    or unreadable, or a compact/archive dataset lacks a local dataset-manifest."""
+    moved_on_target = _verified_moved_results(db_path, target_id)
     protected = set()
     cursor = None
     while True:
@@ -923,12 +952,39 @@ def _protected_source_items(results, exclude_rid):
         page = results.list(query)
         for item in page["items"]:
             other = item["result_id"]
-            if other == exclude_rid or item.get("superseded_by"):
+            if other == exclude_rid or other in moved_on_target:
+                continue
+            try:
+                res_manifest = results.manifest(other)
+            except ResultError as exc:
+                if exc.code == "result_not_found":
+                    continue
+                raise StorageError(
+                    f"无法读取已登记数据集 {other} 的结果记录（{exc}），为防误删共享文件拒绝清理中心源文件"
+                ) from exc
+            sources = res_manifest.get("sources") or []
+            dm_src = next(
+                (s for s in sources if isinstance(s, dict) and s.get("name") == dataset_download.SOURCE),
+                None,
+            )
+            if dm_src is None or dm_src.get("kind") == "external_reference":
+                if _is_compact_result_manifest(other, res_manifest):
+                    raise StorageError(
+                        f"精简版数据集 {other} 缺少可读的本地 dataset-manifest，为防误删归档文件拒绝清理中心源文件"
+                    )
+                for src in sources:
+                    if isinstance(src, dict) and src.get("kind") == "job_output" and src.get("job_id") and src.get("path"):
+                        try:
+                            protected.add((src["job_id"], relative_path(src["path"])))
+                        except ValueError:
+                            pass
                 continue
             try:
                 other_ds = dataset_download.Dataset(results, other)
-            except ResultError:
-                continue
+            except (ResultError, OSError) as exc:
+                raise StorageError(
+                    f"无法读取已登记数据集 {other} 的清单（{exc}），为防误删共享文件拒绝清理中心源文件"
+                ) from exc
             for _, files in other_ds.frames.values():
                 for f in files:
                     protected.add((f["job"], f["path"]))
@@ -937,9 +993,47 @@ def _protected_source_items(results, exclude_rid):
             return protected
 
 
-def _remove_moved_sources(ds, results, jobs_dir, archive_root):
-    """After verified move, remove unshared center source files belonging to `ds`."""
-    protected = _protected_source_items(results, ds.rid)
+def _move_coverage(ds, target, jobs_dir, archive_root):
+    """For a `directory + archive_frames` target, check whether every file of `ds` is present either
+    on center disk or already size-verified at the destination target."""
+    expected_files = 0
+    center_present_files = 0
+    covered_from_target_files = 0
+    missing_both_files = 0
+    jobs_root = Path(jobs_dir)
+    arch_root = Path(archive_root) if archive_root else None
+    dst_frames = Path(target["path"]) / "frames"
+
+    for name, (_, files) in ds.frames.items():
+        for f in files:
+            expected_files += 1
+            if f["job"] is None:
+                cpath = (arch_root / f["path"]) if arch_root else None
+            else:
+                cpath = jobs_root / f["job"] / "out" / f["path"]
+            if cpath is not None and cpath.is_file() and not cpath.is_symlink() and cpath.stat().st_size == f["bytes"]:
+                center_present_files += 1
+                continue
+            tpath = dst_frames / name / f["file"]
+            if tpath.is_file() and not tpath.is_symlink() and tpath.stat().st_size == f["bytes"]:
+                covered_from_target_files += 1
+            else:
+                missing_both_files += 1
+
+    covered_files = center_present_files + covered_from_target_files
+    return {
+        "expected_files": expected_files,
+        "center_present_files": center_present_files,
+        "covered_from_target_files": covered_from_target_files,
+        "covered_files": covered_files,
+        "missing_both_files": missing_both_files,
+        "complete": expected_files > 0 and missing_both_files == 0,
+    }
+
+
+def _remove_moved_sources(ds, results, jobs_dir, archive_root, *, db_path=None, target_id=None):
+    """After verified move, remove center source files of `ds` not referenced by any other un-moved dataset."""
+    protected = _protected_source_items(results, ds.rid, db_path=db_path, target_id=target_id)
     removed_files = 0
     removed_bytes = 0
     protected_files = 0
@@ -1113,7 +1207,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
 
         if mode == "move":
             removed_files, removed_bytes, protected_files = _remove_moved_sources(
-                ds, results, jobs_dir, archive_root
+                ds, results, jobs_dir, archive_root, db_path=db_path, target_id=target_id
             )
             print(
                 f"挪动校验通过，已清理中心源文件 {removed_files} 个（释放 {_human_bytes(removed_bytes)}），"
@@ -1178,6 +1272,8 @@ class DatasetStorage:
         self._targets = load_storage_config(config_path) if config_path else []
         self._by_id = {t["id"]: t for t in self._targets}
         self.db_path = _open_ops_db(jobs.data_root)
+        self._dedup_lock = threading.Lock()
+        self._dedup_cache = None
 
     def targets(self):
         return [public_target(t) for t in self._targets]
@@ -1280,9 +1376,209 @@ class DatasetStorage:
             "present_files": present_files,
             "expected_files": expected_files,
             "present_bytes": present_bytes,
+            "apparent_present_bytes": present_bytes,
             "expected_bytes": expected_bytes,
             "verified": status == "present",
         }
+
+    def _dedup_cache_key(self):
+        with self.results._db() as rdb:
+            r_cnt, r_seq = rdb.execute("SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM results").fetchone()
+            s_cnt = rdb.execute("SELECT COUNT(*) FROM supersessions").fetchone()[0]
+        with self._db() as db:
+            op_cnt, op_at = db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(at), 0) FROM dataset_storage_ops"
+            ).fetchone()
+            try:
+                rp_cnt, rp_at = db.execute(
+                    "SELECT COUNT(*), COALESCE(MAX(at), 0) FROM raw_purges"
+                ).fetchone()
+            except sqlite3.OperationalError:
+                rp_cnt, rp_at = 0, 0
+        return (r_cnt, r_seq, s_cnt, op_cnt, op_at, rp_cnt, rp_at, int(time.monotonic() // 30))
+
+    def _dedup_accounting(self, *, force=False):
+        """Compute deduplicated center disk accounting across all registered datasets (cached)."""
+        key = self._dedup_cache_key()
+        with self._dedup_lock:
+            if not force and self._dedup_cache is not None and self._dedup_cache[0] == key:
+                return self._dedup_cache[1]
+
+        jobs_root = Path(self.jobs.dir)
+        arch_root = Path(self.jobs.dataset_archive.path) if self.jobs.dataset_archive else None
+
+        refs_all = {}      # (job_or_none, path) -> set[rid]
+        refs_active = {}   # (job_or_none, path) -> set[rid]
+        file_present = {}  # (job_or_none, path) -> bytes if present on center disk else None
+        ds_entries = {}    # rid -> {"superseded": bool, "kind": str, "expected_files": int, "expected_bytes": int, "present_keys": list[(key, bytes)]}
+
+        cursor = None
+        while True:
+            query = {"datasets": ["1"], "limit": ["100"]}
+            if cursor:
+                query["cursor"] = [cursor]
+            page = self.results.list(query)
+            for item in page["items"]:
+                rid = item["result_id"]
+                is_sup = bool(item.get("superseded_by"))
+                try:
+                    ds = dataset_download.Dataset(self.results, rid)
+                except ResultError:
+                    continue
+                exp_files = 0
+                exp_bytes = 0
+                has_job = False
+                has_arch = False
+                present_keys = []
+                for _, files in ds.frames.values():
+                    for f in files:
+                        exp_files += 1
+                        exp_bytes += f["bytes"]
+                        fkey = (f["job"], f["path"])
+                        if f["job"] is None:
+                            has_arch = True
+                        else:
+                            has_job = True
+                        refs_all.setdefault(fkey, set()).add(rid)
+                        if not is_sup:
+                            refs_active.setdefault(fkey, set()).add(rid)
+                        if fkey not in file_present:
+                            if f["job"] is None:
+                                p = (arch_root / f["path"]) if arch_root else None
+                            else:
+                                p = jobs_root / f["job"] / "out" / f["path"]
+                            if p is not None and p.is_file() and not p.is_symlink() and p.stat().st_size == f["bytes"]:
+                                file_present[fkey] = f["bytes"]
+                            else:
+                                file_present[fkey] = None
+                        if file_present[fkey] is not None:
+                            present_keys.append((fkey, f["bytes"]))
+                kind = "archive" if (has_arch and not has_job) else "mixed" if (has_arch and has_job) else "job_output"
+                ds_entries[rid] = {
+                    "superseded": is_sup,
+                    "kind": kind,
+                    "expected_files": exp_files,
+                    "expected_bytes": exp_bytes,
+                    "present_keys": present_keys,
+                }
+            cursor = page.get("next_cursor")
+            if not cursor:
+                break
+
+        def _bucket():
+            return {
+                "unique_present_files": 0,
+                "unique_present_bytes": 0,
+                "active_unique_present_files": 0,
+                "active_unique_present_bytes": 0,
+                "superseded_only_present_files": 0,
+                "superseded_only_present_bytes": 0,
+                "apparent_sum_present_bytes": 0,
+                "active_versions": 0,
+                "superseded_versions": 0,
+            }
+
+        sum_arch = _bucket()
+        sum_job = _bucket()
+        sum_total = _bucket()
+
+        for fkey, sz in file_present.items():
+            if sz is None:
+                continue
+            target_b = sum_arch if fkey[0] is None else sum_job
+            is_act = bool(refs_active.get(fkey))
+            for b in (target_b, sum_total):
+                b["unique_present_files"] += 1
+                b["unique_present_bytes"] += sz
+                if is_act:
+                    b["active_unique_present_files"] += 1
+                    b["active_unique_present_bytes"] += sz
+                else:
+                    b["superseded_only_present_files"] += 1
+                    b["superseded_only_present_bytes"] += sz
+
+        per_dataset = {}
+        for rid, info in ds_entries.items():
+            is_sup = info["superseded"]
+            pkeys = info["present_keys"]
+            pres_files = len(pkeys)
+            pres_bytes = sum(sz for _, sz in pkeys)
+            exp_files = info["expected_files"]
+            exp_bytes = info["expected_bytes"]
+            if exp_files == 0:
+                status = "absent"
+            elif pres_files == exp_files and pres_bytes == exp_bytes:
+                status = "present"
+            elif pres_files > 0:
+                status = "partial"
+            else:
+                status = "absent"
+
+            excl_files = 0
+            excl_bytes = 0
+            excl_act_files = 0
+            excl_act_bytes = 0
+            sup_only_files = 0
+            sup_only_bytes = 0
+            for fkey, sz in pkeys:
+                if len(refs_all.get(fkey, ())) == 1:
+                    excl_files += 1
+                    excl_bytes += sz
+                act_set = refs_active.get(fkey)
+                if not act_set:
+                    sup_only_files += 1
+                    sup_only_bytes += sz
+                elif (not is_sup) and len(act_set) == 1:
+                    excl_act_files += 1
+                    excl_act_bytes += sz
+
+            per_dataset[rid] = {
+                "kind": info["kind"],
+                "status": status,
+                "superseded": is_sup,
+                "present_files": pres_files,
+                "expected_files": exp_files,
+                "present_bytes": pres_bytes,
+                "apparent_present_bytes": pres_bytes,
+                "expected_bytes": exp_bytes,
+                "exclusive_files": excl_files,
+                "exclusive_bytes": excl_bytes,
+                "exclusive_active_files": excl_act_files,
+                "exclusive_active_bytes": excl_act_bytes,
+                "superseded_only_files": sup_only_files,
+                "superseded_only_bytes": sup_only_bytes,
+                "shared_present_bytes": pres_bytes - excl_bytes,
+            }
+
+            if info["kind"] == "archive":
+                b = sum_arch
+            elif info["kind"] == "job_output":
+                b = sum_job
+            else:
+                b = None
+            if b is not None:
+                b["apparent_sum_present_bytes"] += pres_bytes
+                if is_sup:
+                    b["superseded_versions"] += 1
+                else:
+                    b["active_versions"] += 1
+            sum_total["apparent_sum_present_bytes"] += pres_bytes
+            if is_sup:
+                sum_total["superseded_versions"] += 1
+            else:
+                sum_total["active_versions"] += 1
+
+        result = {
+            "per_dataset": per_dataset,
+            "summary": {
+                "archive": sum_arch,
+                "job_output": sum_job,
+                "total": sum_total,
+            },
+        }
+        with self._dedup_lock:
+            self._dedup_cache = (key, result)
+        return result
 
     def status(self, rid):
         rid = identifier(rid)
@@ -1293,9 +1589,27 @@ class DatasetStorage:
             expected = _expected_counts(ds)
             center = self._center_presence(ds)
         except ResultError:
+            ds = None
             has_manifest = False
             expected = None
             center = None
+
+        if center is not None:
+            dedup = self._dedup_accounting()
+            entry = dedup["per_dataset"].get(rid)
+            if entry is None or entry["present_bytes"] != center["present_bytes"] or entry["present_files"] != center["present_files"]:
+                dedup = self._dedup_accounting(force=True)
+                entry = dedup["per_dataset"].get(rid)
+            if entry is not None:
+                center.update({
+                    "exclusive_files": entry["exclusive_files"],
+                    "exclusive_bytes": entry["exclusive_bytes"],
+                    "exclusive_active_files": entry["exclusive_active_files"],
+                    "exclusive_active_bytes": entry["exclusive_active_bytes"],
+                    "superseded_only_files": entry["superseded_only_files"],
+                    "superseded_only_bytes": entry["superseded_only_bytes"],
+                    "shared_present_bytes": entry["shared_present_bytes"],
+                })
 
         with self._db() as db:
             loc_rows = db.execute(
@@ -1317,17 +1631,35 @@ class DatasetStorage:
 
         merged = []
         seen_ids = set()
+        arch_root = self.jobs.dataset_archive.path if self.jobs.dataset_archive else None
         for t in self._targets:
             pub = public_target(t)
             tid = t["id"]
             seen_ids.add(tid)
             saved = saved_by_target.get(tid)
             active = active_by_target.get(tid)
+            can_move = False
+            move_already_on_target = 0
+            if (
+                ds is not None
+                and center is not None
+                and pub["available"]
+                and "move" in pub["modes"]
+            ):
+                if center["status"] == "present":
+                    can_move = True
+                elif t["kind"] == "directory" and t["layout"] == "archive_frames":
+                    cov = _move_coverage(ds, t, self.jobs.dir, arch_root)
+                    if cov["complete"]:
+                        can_move = True
+                        move_already_on_target = cov["covered_from_target_files"]
             merged.append({
                 **pub,
                 "status": "running" if active else (saved["status"] if saved else "none"),
                 "mode": active["mode"] if active else (saved["mode"] if saved else None),
                 "actor": active["actor"] if active else latest_actor_by_target.get(tid),
+                "can_move": can_move,
+                "move_already_on_target_files": move_already_on_target,
                 "verified": bool(saved["verified"]) if saved else False,
                 "verified_at": saved["verified_at"] if saved else None,
                 "actual_files": saved["actual_files"] if saved else None,
@@ -1514,10 +1846,13 @@ class DatasetStorage:
                 "updated_at": None,
             })
 
+        dedup = self._dedup_accounting()
         return {
             "schema_version": 1,
             "targets": list(pub_by_id.values()),
             "items": items,
+            "center_summary": dedup["summary"],
+            "center_by_result": dedup["per_dataset"],
         }
 
     @contextmanager
@@ -1648,10 +1983,24 @@ class DatasetStorage:
             ds = dataset_download.Dataset(self.results, rid)
             center = self._center_presence(ds)
             if center["status"] != "present":
-                raise ResultError(
-                    409, "dataset_source_incomplete",
-                    f"中心磁盘缺少该版本的全部文件（当前 {center['present_files']}/{center['expected_files']}），无法{('挪动' if mode == 'move' else '同步')}"
-                )
+                can_complete_move = False
+                if mode == "move" and target["kind"] == "directory" and target["layout"] == "archive_frames":
+                    arch_root = self.jobs.dataset_archive.path if self.jobs.dataset_archive else None
+                    cov = _move_coverage(ds, target, self.jobs.dir, arch_root)
+                    if cov["complete"]:
+                        can_complete_move = True
+                    else:
+                        raise ResultError(
+                            409, "dataset_source_incomplete",
+                            f"中心磁盘与目标 {target['name']} 合计仍缺少 {cov['missing_both_files']} 个文件"
+                            f"（中心在盘 {cov['center_present_files']}/{cov['expected_files']}，"
+                            f"目标已有 {cov['covered_from_target_files']} 个），无法挪动",
+                        )
+                if not can_complete_move:
+                    raise ResultError(
+                        409, "dataset_source_incomplete",
+                        f"中心磁盘缺少该版本的全部文件（当前 {center['present_files']}/{center['expected_files']}），无法{('挪动' if mode == 'move' else '同步')}"
+                    )
 
         active = [
             j for j in self._storage_jobs_for(rid)
