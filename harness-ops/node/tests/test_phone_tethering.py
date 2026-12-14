@@ -75,8 +75,33 @@ def handle(st):
                     return 0, "package:/data/app/com.genymobile.gnirehtet/base.apk\\n", ""
                 return 1, "", ""
             if rest[:2] == ["install", "-r"]:
-                st["apk_installed"][serial] = True
-                return 0, "Success\\n", ""
+                return 1, "", "bare adb install must not be called\\n"
+    elif tool == "aapt2":
+        if argv[:2] == ["dump", "badging"]:
+            return 0, "package: name='com.genymobile.gnirehtet' versionCode='7' versionName='2.5'\\n", ""
+    elif tool == "phonefarm":
+        if argv[:1] == ["game-deploy"] and "--request" in argv:
+            req_path = argv[argv.index("--request") + 1]
+            out_dir = argv[argv.index("--out") + 1]
+            serial = argv[argv.index("--serial") + 1]
+            with open(req_path, encoding="utf-8") as rf:
+                req = json.load(rf)
+            st["install_requests"].append(req)
+            os.makedirs(out_dir, exist_ok=True)
+            if st.get("phonefarm_install_fail"):
+                rep = {{"schema": "phonefarm/game-installation@1", "error": st["phonefarm_install_fail"]}}
+                with open(os.path.join(out_dir, "report.json"), "w", encoding="utf-8") as of:
+                    json.dump(rep, of)
+                return 2, json.dumps(rep), ""
+            st["apk_installed"][serial] = True
+            rep = {{"schema": "phonefarm/game-installation@1", "installed": {{"status": "verified", "method": "package_installer"}}}}
+            with open(os.path.join(out_dir, "report.json"), "w", encoding="utf-8") as of:
+                json.dump(rep, of)
+            return 0, json.dumps(rep), ""
+    elif tool == "devlock":
+        if argv[:1] == ["run"] and "--" in argv:
+            st["devlock_calls"].append(list(argv))
+            return 0, "", ""
     elif tool == "gnirehtet":
         if argv and argv[0] == "start":
             serial = argv[-1]
@@ -89,6 +114,13 @@ def handle(st):
             st["tun0"].pop(serial, None)
             return 0, "Stopping client\\n", ""
     return 1, "", f"unexpected {{tool}} {{argv}}\\n"
+
+if tool == "devlock" and argv[:1] == ["run"] and "--" in argv:
+    update(handle)
+    import subprocess
+    inner = argv[argv.index("--") + 1:]
+    proc = subprocess.run(inner)
+    sys.exit(proc.returncode)
 
 rc, out, err = update(handle)
 if out:
@@ -188,6 +220,9 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
             "reverse": [],
             "tun0": {},
             "commands": [],
+            "install_requests": [],
+            "devlock_calls": [],
+            "phonefarm_install_fail": None,
         })
 
         fakebin = self.tmp / "fakebin"
@@ -204,9 +239,15 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
 
         self.fake_adb = fakebin / "adb"
         self.fake_systemctl = fakebin / "systemctl"
+        self.fake_aapt2 = fakebin / "aapt2"
+        self.fake_phonefarm = fakebin / "phonefarm"
+        self.fake_devlock = fakebin / "devlock"
         self.fake_gnir = gdir / "gnirehtet"
         make_tool(self.fake_adb, "adb")
         make_tool(self.fake_systemctl, "systemctl")
+        make_tool(self.fake_aapt2, "aapt2")
+        make_tool(self.fake_phonefarm, "phonefarm")
+        make_tool(self.fake_devlock, "devlock")
         make_tool(self.fake_gnir, "gnirehtet")
         (gdir / "gnirehtet.apk").write_bytes(b"PK\x03\x04fake-apk")
 
@@ -220,7 +261,12 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
         ])
         self.jobs = Jobs(
             root,
-            {"fixture": (sys.executable, root), "adb": (str(self.fake_adb), root)},
+            {
+                "fixture": (sys.executable, root),
+                "adb": (str(self.fake_adb), root),
+                "phonefarm": (str(self.fake_phonefarm), root),
+                "devlock": (str(self.fake_devlock), root),
+            },
             data_dir=root,
             max_running=2,
             gnirehtet_bin=str(self.fake_gnir),
@@ -287,7 +333,17 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
         self.assertTrue(ph1["active"])
         self.assertTrue(ph1["reverse"])
         self.assertEqual(ph1["tun0_ip"], "10.0.0.2/32")
-        self.assertTrue(any(cmd[:1] == ["adb"] and cmd[3:5] == ["install", "-r"] for cmd in self._read_state()["commands"]))
+        st_now = self._read_state()
+        # APK installation reused phonefarm game-deploy (game-install-request@1), NOT bare adb install.
+        self.assertFalse(any(cmd[:1] == ["adb"] and cmd[3:5] == ["install", "-r"] for cmd in st_now["commands"]))
+        self.assertEqual(len(st_now["install_requests"]), 1)
+        ireq = st_now["install_requests"][0]
+        self.assertEqual(ireq["schema"], "phonefarm/game-install-request@1")
+        self.assertEqual(ireq["recipe"]["package"], "com.genymobile.gnirehtet")
+        self.assertEqual(ireq["recipe"]["version_code"], 7)
+        self.assertEqual(ireq["assets"][0]["size"], len(b"PK\x03\x04fake-apk"))
+        # devlock wrapped gnirehtet start (after phonefarm released its own lease).
+        self.assertTrue(any("--serial" in dc and "PH1" in dc for dc in st_now["devlock_calls"]))
 
         # Now start a blocking capture job holding PH1 (device_access=write, resources=[device:PH1])
         gate = self.tmp / "release.gate"
@@ -344,6 +400,20 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
         with sqlite3.connect(self.jobs.tethering.db_path) as db:
             actions = [r[0] for r in db.execute("SELECT action FROM tethering_audit ORDER BY id").fetchall()]
         self.assertEqual(actions, ["relay_start", "enable", "disable"])
+
+        # When phonefarm install fails (e.g. confirmation timeout), job fails with phonefarm report error.
+        s = self._read_state()
+        s["apk_installed"]["PH1"] = False
+        s["phonefarm_install_fail"] = "no answer within 120 s; the waiting commit was abandoned"
+        self._write_state(s)
+        code, fail_en = self.request("POST", "/tethering/phones/PH1/enable", {}, self.admin_headers)
+        self.assertEqual(code, 202, fail_en)
+        done_fail = self._wait_job(fail_en["job_id"])
+        self.assertEqual(done_fail["outcome"], "failed")
+        rep_path = Path(self.jobs.path(fail_en["job_id"], "out", "tethering-report.json"))
+        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+        self.assertEqual(rep["code"], "apk_install_failed")
+        self.assertIn("no answer within 120 s", rep["error"])
 
     def test_fleet_page_submits_leased_jobs_and_updates_status(self):
         base = f"http://{self.address[0]}:{self.address[1]}"
