@@ -5,6 +5,7 @@ and durable per-item audit logging."""
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -221,26 +222,54 @@ def _prune_empty_dirs(root_path):
             pass
 
 
-def _copy_file_atomic(src_path, dst_path, expected_bytes):
+def _sha256_file(path, expected_bytes):
+    h = hashlib.sha256()
+    seen = 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+            seen += len(chunk)
+    if seen != expected_bytes:
+        raise OSError(f"file byte count changed while hashing ({seen} != {expected_bytes})")
+    return h.hexdigest()
+
+
+def _copy_file_atomic(src_path, dst_path, expected_bytes, *, skip_if_present=True, expected_sha256=None, rel_label=None):
+    """Stream `src_path` to `dst_path` atomically while computing SHA-256 in a single read pass.
+    Never re-reads `dst_path`. If `expected_sha256` is given and differs, refuses to commit and raises DiscardError."""
     dst = Path(dst_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.is_file() and not dst.is_symlink() and dst.stat().st_size == expected_bytes:
-        return
+    if skip_if_present and expected_sha256 is None:
+        if dst.is_file() and not dst.is_symlink() and dst.stat().st_size == expected_bytes:
+            return _sha256_file(src_path, expected_bytes)
     tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
     copied = 0
+    h = hashlib.sha256()
     try:
         with open(src_path, "rb") as src_fh, open(tmp, "wb") as dst_fh:
             while True:
                 chunk = src_fh.read(1 << 20)
                 if not chunk:
                     break
+                h.update(chunk)
                 dst_fh.write(chunk)
                 copied += len(chunk)
             dst_fh.flush()
             os.fsync(dst_fh.fileno())
         if copied != expected_bytes:
             raise OSError(f"copied byte count mismatch ({copied} != {expected_bytes})")
+        digest = h.hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            label = rel_label or str(dst.name)
+            raise DiscardError(
+                500, "restore_verify_failed",
+                f"冷存储副本校验失败（SHA-256 不一致）：{label}（期望 {expected_sha256[:12]}，实际 {digest[:12]}）",
+            )
         os.replace(tmp, dst)
+        return digest
     except BaseException:
         try:
             os.unlink(tmp)
@@ -2152,11 +2181,13 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
     if not to_copy:
         raise DiscardError(409, "nothing_to_offload", f"作业 {jid} 没有可迁移的文件")
 
-    # 2. Copy all files atomically to cold storage.
+    # 2. Copy all files atomically to cold storage, hashing source bytes in the same read pass.
+    file_checksums = {}
     for rel, full_path, expected_bytes in to_copy:
-        _copy_file_atomic(full_path, dst_out / rel, expected_bytes)
+        digest = _copy_file_atomic(full_path, dst_out / rel, expected_bytes, skip_if_present=True)
+        file_checksums[rel] = {"bytes": expected_bytes, "sha256": digest}
 
-    # 3. Independent verification pass: every copied file must exist on cold storage at exact size.
+    # 3. Independent size verification pass (no re-read of cold storage).
     verified_bytes = 0
     for rel, _, expected_bytes in to_copy:
         dst_file = dst_out / rel
@@ -2188,6 +2219,7 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
         "protected_files": protected_files,
         "worker_job_id": worker_job_id,
         "note": note,
+        "files": file_checksums,
     }
     meta_src = job_dir / "meta.json"
     cold_meta = dict(record)
@@ -2208,7 +2240,7 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
             os.unlink(full_path)
     _prune_empty_dirs(out_dir)
 
-    # 5. Write center marker + per-job SQLite audit row.
+    # 5. Write center marker (with authoritative per-file sha256) + per-job SQLite audit row.
     _write_json_atomic(job_dir / "output_offloaded.json", record)
     db = sqlite3.connect(db_path, timeout=10, isolation_level=None)
     try:
@@ -2232,7 +2264,23 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
         raise
     finally:
         db.close()
-    return {k: v for k, v in record.items() if k != "schema"}
+    return {k: v for k, v in record.items() if k not in ("schema", "files")}
+
+
+def _load_expected_offload_files(job_dir, cold_root):
+    """Load recorded `{rel: {bytes, sha256}}` manifest from center marker first (authoritative),
+    falling back to cold storage's offload-meta.json. Returns None for legacy records without checksums."""
+    for path in (Path(job_dir) / "output_offloaded.json", Path(cold_root) / "offload-meta.json"):
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        files = doc.get("files") if isinstance(doc, dict) else None
+        if isinstance(files, dict) and files:
+            return files
+    return None
 
 
 def _restore_one_job(entry, target, jobs_dir, db_path, actor, worker_job_id):
@@ -2245,20 +2293,55 @@ def _restore_one_job(entry, target, jobs_dir, db_path, actor, worker_job_id):
     out_dir = job_dir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    to_restore = [(rel, full_path, st.st_size) for rel, full_path, st in _walk_regular_files(cold_out)]
-    if not to_restore:
+    cold_files = {rel: (full_path, st.st_size) for rel, full_path, st in _walk_regular_files(cold_out)}
+    if not cold_files:
         raise DiscardError(409, "cold_copy_empty", f"冷存储路径 {rel_path} 下没有文件")
 
-    for rel, full_path, expected_bytes in to_restore:
-        _copy_file_atomic(full_path, out_dir / rel, expected_bytes)
+    expected_files = _load_expected_offload_files(job_dir, cold_out.parent)
+    if expected_files is not None:
+        # Verify completeness and declared byte sizes before streaming back, then verify SHA-256 during copy.
+        plan = []
+        for rel, meta in sorted(expected_files.items()):
+            norm = _normalize_rel_path(rel)
+            if not norm or not isinstance(meta, dict):
+                raise DiscardError(500, "restore_verify_failed", f"迁移校验记录格式无效：{rel!r}")
+            exp_bytes = meta.get("bytes")
+            exp_sha = meta.get("sha256")
+            if type(exp_bytes) is not int or exp_bytes < 0 or not isinstance(exp_sha, str) or len(exp_sha) != 64:
+                raise DiscardError(500, "restore_verify_failed", f"迁移校验记录缺少有效的 bytes/sha256：{rel}")
+            found = cold_files.get(norm)
+            if found is None:
+                raise DiscardError(500, "restore_verify_failed", f"冷存储副本缺失文件：{norm}")
+            full_path, actual_size = found
+            if actual_size != exp_bytes:
+                raise DiscardError(
+                    500, "restore_verify_failed",
+                    f"冷存储副本文件大小不符：{norm}（实际 {actual_size} != 期望 {exp_bytes}）",
+                )
+            plan.append((norm, full_path, exp_bytes, exp_sha))
 
-    restored_bytes = 0
-    for rel, _, expected_bytes in to_restore:
-        dst_file = out_dir / rel
-        dst_st = os.lstat(dst_file)
-        if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode) or dst_st.st_size != expected_bytes:
-            raise DiscardError(500, "restore_verify_failed", f"取回核对失败：{rel} 大小不符")
-        restored_bytes += expected_bytes
+        restored_bytes = 0
+        for rel, full_path, expected_bytes, expected_sha in plan:
+            _copy_file_atomic(
+                full_path, out_dir / rel, expected_bytes,
+                skip_if_present=False, expected_sha256=expected_sha, rel_label=rel,
+            )
+            restored_bytes += expected_bytes
+        restored_count = len(plan)
+        sha_verified = True
+    else:
+        to_restore = [(rel, full_path, sz) for rel, (full_path, sz) in sorted(cold_files.items())]
+        for rel, full_path, expected_bytes in to_restore:
+            _copy_file_atomic(full_path, out_dir / rel, expected_bytes, skip_if_present=False)
+        restored_bytes = 0
+        for rel, _, expected_bytes in to_restore:
+            dst_file = out_dir / rel
+            dst_st = os.lstat(dst_file)
+            if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode) or dst_st.st_size != expected_bytes:
+                raise DiscardError(500, "restore_verify_failed", f"取回核对失败：{rel} 大小不符")
+            restored_bytes += expected_bytes
+        restored_count = len(to_restore)
+        sha_verified = False
 
     marker = job_dir / "output_offloaded.json"
     if marker.exists():
@@ -2278,7 +2361,7 @@ def _restore_one_job(entry, target, jobs_dir, db_path, actor, worker_job_id):
                VALUES (?, ?, ?, ?, ?, ?, ?, 'restored', ?, ?, 0, ?, NULL)""",
             (
                 offload_id, jid, now, actor or "admin", target["id"], target["name"],
-                rel_path, len(to_restore), restored_bytes, worker_job_id,
+                rel_path, restored_count, restored_bytes, worker_job_id,
             ),
         )
         db.commit()
@@ -2294,8 +2377,9 @@ def _restore_one_job(entry, target, jobs_dir, db_path, actor, worker_job_id):
         "target_name": target["name"],
         "rel_path": rel_path,
         "mode": "restored",
-        "restored_files": len(to_restore),
+        "restored_files": restored_count,
         "restored_bytes": restored_bytes,
+        "sha256_verified": sha_verified,
     }
 
 
