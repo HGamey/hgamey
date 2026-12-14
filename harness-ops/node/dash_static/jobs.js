@@ -202,6 +202,17 @@
     if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`;
     return `${(value / 1024 / 1024).toFixed(1)} MiB`;
   }
+  function discardBytes(value) {
+    if (!Number.isFinite(value)) return '0 B';
+    if (value >= 1024 ** 3) return `${(value / (1024 ** 3)).toFixed(2)} GiB`;
+    return bytes(value);
+  }
+  function discardSummary(d) {
+    if (!d) return '';
+    const parts = [time(d.at), `操作者 ${d.actor || 'admin'}`, `释放 ${discardBytes(d.deleted_bytes)}（${d.deleted_files ?? 0} 个文件）`];
+    if (d.note) parts.push(`说明：${d.note}`);
+    return `输出已丢弃（${parts.join(' · ')}）`;
+  }
   const inputBytes = value => Number.isFinite(value) ? `${bytes(value)}（${value} 字节）` : '未记录';
   function inputLimitFacts(policy) {
     return [['压缩归档上限', inputBytes(policy.compressed_bytes)], ['展开 payload 上限', inputBytes(policy.expanded_bytes)],
@@ -1694,6 +1705,7 @@
         $('job-title').textContent = job.label || job.bin || '未命名历史作业';
         $('job-state').textContent = label; $('job-state').className = `task-state ${kind}`;
         $('detail-updated').textContent = `${readTime()} · 文件可由外部程序修改，不是存储快照`;
+        $('job-discard-notice').hidden = true;
         facts('job-info', [['节点', job.node_id], ['来源', job.source_id], ['来源 revision', job.source_revision], ['作业 ID', job.id], ['命令', job.bin], ['原开始字段', time(job.started)], ['原状态', job.recorded_state], ['原阶段', job.recorded_phase], ['记录中的退出码', job.recorded_exit], ['退出码来源', ({meta: '原 meta', exitcode: '原 exitcode 文件'})[job.recorded_exit_source] || '未记录']]);
         $('historical-record').textContent = JSON.stringify(job.record ?? null, null, 2);
         $('detail-content').hidden = false; $('detail-placeholder').hidden = true;
@@ -1716,7 +1728,16 @@
         if (state) { state.textContent = label; state.className = `task-state ${kind}`; }
       }
       $('detail-updated').textContent = readTime();
-      facts('job-info', [['作业 ID', job.id], ...(job.request_id ? [['请求 ID', job.request_id]] : []), ['命令', job.bin], ['提交 / 旧开始字段', time(job.started)], [job.storage_error || job.phase === 'finalizing' && job.queue?.state !== 'done' ? '候选结束时间（未保存）' : '结束', time(job.ended)], ['记录说明', job.note || '无']]);
+      const discardInfo = job.output_discard;
+      const discardNotice = $('job-discard-notice');
+      if (discardInfo) {
+        discardNotice.textContent = `${discardSummary(discardInfo)}。meta.json 与执行日志仍保留。`;
+        discardNotice.hidden = false;
+      } else {
+        discardNotice.textContent = '';
+        discardNotice.hidden = true;
+      }
+      facts('job-info', [['作业 ID', job.id], ...(job.request_id ? [['请求 ID', job.request_id]] : []), ['命令', job.bin], ['提交 / 旧开始字段', time(job.started)], [job.storage_error || job.phase === 'finalizing' && job.queue?.state !== 'done' ? '候选结束时间（未保存）' : '结束', time(job.ended)], ['记录说明', job.note || '无'], ...(discardInfo ? [['输出状态', discardSummary(discardInfo)]] : [])]);
       renderCommitted(job);
       renderInputPreparation(job);
       $('job-command').textContent = JSON.stringify({bin: job.bin, argv: job.argv || []}, null, 2);
@@ -2863,7 +2884,13 @@
       filesCursor = result.next_cursor || null;
       $('more-artifacts').hidden = !filesCursor;
       const count = $('artifact-list').children.length;
-      message('artifact-message', count ? `已显示 ${count} 项。` : '这个目录还没有输出文件。');
+      if (count) {
+        message('artifact-message', `已显示 ${count} 项。`);
+      } else if (currentJob?.output_discard) {
+        message('artifact-message', `${discardSummary(currentJob.output_discard)}。`);
+      } else {
+        message('artifact-message', '这个目录还没有输出文件。');
+      }
     } catch (error) { if (revision === artifactRevision) message('artifact-message', errorText(error), true); }
     finally {
       if (revision === artifactRevision) {

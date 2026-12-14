@@ -382,8 +382,157 @@
           }
         }, () => {})]);
       render(items);
+      loadUnreferencedJobs();
     } catch (error) { showMessage(`数据集没读出来：${error.message}`, load); }
     finally { $('refresh').disabled = false; }
+  }
+
+  // ── Unreferenced finished job outputs (discardable to reclaim center disk space) ──
+  async function loadUnreferencedJobs(notice = '') {
+    const box = $('unreferenced-jobs');
+    if (!box) return;
+    let data;
+    try { data = await json('/jobs/unreferenced-outputs?limit=100'); }
+    catch (_) { box.hidden = true; return; }
+    const items = data.items || [], recent = data.recent_discards || [];
+    if (!items.length && !recent.length && !notice) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    const fmtTime = ts => ts ? new Date(ts * 1000).toLocaleString('zh-CN', {hour12: false}) : DASH;
+    box.replaceChildren();
+    const head = el('div', null, 'ds-unreferenced-head');
+    const title = el('h2', '未登记作业输出（未被任何已登记结果引用）'); title.id = 'unreferenced-heading';
+    const summary = el('span',
+      `共 ${count(data.unreferenced_count)} 个未引用作业，合计 ${size(data.unreferenced_total_bytes)}`
+      + (data.unreferenced_count > items.length ? `（显示最大的 ${count(items.length)} 个）` : ''),
+      'note');
+    const reloadBtn = el('button', '刷新列表', 'ghost'); reloadBtn.type = 'button';
+    reloadBtn.onclick = () => loadUnreferencedJobs();
+    const right = el('div', null, 'ds-storage-row');
+    right.append(summary, reloadBtn);
+    head.append(title, right);
+    box.append(head);
+
+    const msg = el('p', null, 'ds-compact-msg note'); msg.hidden = true;
+    const setMsg = (text, isErr = false) => { msg.textContent = text || ''; msg.hidden = !text; msg.classList.toggle('task-error', isErr); };
+    if (notice) setMsg(notice);
+    let unlockedAction = null;
+    function showDiscardUnlock(retryFn) {
+      unlockedAction = retryFn;
+      let form = box.querySelector('.ds-unlock');
+      if (!form) {
+        form = el('form', null, 'ds-unlock');
+        const input = el('input'); input.type = 'password'; input.placeholder = '输入操作口令以执行'; input.autocomplete = 'off'; input.required = true;
+        const submit = el('button', '解锁并继续', 'ds-button primary'); submit.type = 'submit';
+        const cancel = el('button', '取消', 'ds-button'); cancel.type = 'button';
+        cancel.onclick = () => { form.remove(); unlockedAction = null; };
+        form.append(el('span', '需要操作口令：', 'note'), input, submit, cancel);
+        form.onsubmit = async ev => {
+          ev.preventDefault();
+          const pw = input.value; input.value = ''; submit.disabled = true;
+          try {
+            await postJson('/steer/unlock', {pw});
+            form.remove(); setMsg('');
+            const fn = unlockedAction; unlockedAction = null;
+            if (fn) await fn();
+          } catch (err) {
+            setMsg(`解锁失败：${err.message}`, true);
+            submit.disabled = false;
+          }
+        };
+        box.append(form);
+      }
+      form.querySelector('input')?.focus();
+    }
+
+    const confirmHost = el('div');
+    if (items.length) {
+      const wrap = el('div', null, 'ds-scroll'), table = el('table', null, 'ds-table');
+      const thead = el('thead'), htr = el('tr');
+      for (const [label, cls] of [['作业 ID'], ['命令'], ['标签'], ['状态'], ['完成时间'], ['输出大小', 'num'], ['文件数', 'num'], ['操作']]) {
+        htr.append(el('th', label, cls));
+      }
+      thead.append(htr); table.append(thead);
+      const tbody = el('tbody');
+      for (const item of items) {
+        const tr = el('tr'); tr.dataset.job = item.job_id;
+        const link = el('a', item.job_id, 'ds-compact-link mono');
+        link.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(item.job_id)}`);
+        const idTd = el('td'); idTd.append(link);
+        const delBtn = el('button', '丢弃', 'ds-button ds-danger'); delBtn.type = 'button';
+        delBtn.onclick = () => {
+          let cbox = confirmHost.querySelector(`.ds-discard-confirm[data-job="${CSS.escape(item.job_id)}"]`);
+          if (cbox) { cbox.remove(); return; }
+          confirmHost.replaceChildren();
+          cbox = el('div', null, 'ds-purge-confirm ds-discard-confirm');
+          cbox.dataset.job = item.job_id;
+          cbox.append(el('p',
+            `确认丢弃未登记作业 ${item.job_id} 的输出目录（${size(item.out_bytes)}，${count(item.out_files)} 个文件）？`
+            + '将删除 _jobs/<id>/out 下的全部文件以释放空间，保留 meta.json 与执行日志，操作不可恢复。'));
+          const noteInput = el('input', null, 'ds-discard-note');
+          noteInput.type = 'text'; noteInput.maxLength = 500;
+          noteInput.placeholder = '说明（可选，例如：采集异常重采）';
+          const actions = el('div', null, 'ds-purge-actions');
+          const okBtn = el('button', `确认丢弃 ${item.job_id}`, 'ds-button ds-danger'); okBtn.type = 'button';
+          const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
+          cancelBtn.onclick = () => cbox.remove();
+          const doDiscard = async () => {
+            okBtn.disabled = true; setMsg(`正在丢弃作业 ${item.job_id} 的输出…`);
+            try {
+              const body = {confirm_job_id: item.job_id};
+              if (noteInput.value.trim()) body.note = noteInput.value.trim();
+              const rec = await postJson(`/jobs/${encodeURIComponent(item.job_id)}/discard-output`, body);
+              cbox.remove();
+              await loadUnreferencedJobs(`已丢弃作业 ${rec.job_id} 的输出（释放 ${size(rec.deleted_bytes)}，${count(rec.deleted_files)} 个文件），已写入审计记录。`);
+            } catch (err) {
+              okBtn.disabled = false;
+              if (err.steer) { setMsg('丢弃作业输出需要管理员操作口令。', true); showDiscardUnlock(doDiscard); }
+              else setMsg(`丢弃失败：${err.message}`, true);
+            }
+          };
+          okBtn.onclick = doDiscard;
+          actions.append(okBtn, cancelBtn);
+          cbox.append(noteInput, actions);
+          confirmHost.append(cbox);
+        };
+        const actTd = el('td'); actTd.append(delBtn);
+        tr.append(
+          idTd,
+          el('td', item.bin || DASH, 'mono'),
+          el('td', item.label || DASH, 'ds-unref-label'),
+          el('td', item.outcome || DASH),
+          el('td', fmtTime(item.ended || item.started)),
+          el('td', size(item.out_bytes), 'num'),
+          el('td', count(item.out_files), 'num'),
+          actTd,
+        );
+        tbody.append(tr);
+      }
+      table.append(tbody); wrap.append(table);
+      box.append(confirmHost, msg, wrap);
+    } else {
+      box.append(confirmHost, msg, el('p', '当前没有未被引用的作业输出。', 'note'));
+    }
+
+    if (recent.length) {
+      const hbox = el('div', null, 'ds-purge-history ds-discard-history');
+      hbox.append(el('p', '最近丢弃记录：', 'note'));
+      for (const h of recent.slice(0, 10)) {
+        const line = el('p', null, 'note mono');
+        const link = el('a', h.job_id, 'ds-compact-link');
+        link.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(h.job_id)}`);
+        line.append(
+          `${fmtTime(h.at)} · ${h.actor} 丢弃 `, link,
+          ` · 释放 ${size(h.deleted_bytes)}（${count(h.deleted_files)} 个文件）`
+          + (h.note ? ` · ${h.note}` : ''),
+        );
+        hbox.append(line);
+      }
+      box.append(hbox);
+    }
+    box.hidden = false;
   }
 
   // ── An opened row

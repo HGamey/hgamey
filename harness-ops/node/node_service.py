@@ -50,6 +50,7 @@ import dataset_compact
 import dataset_download
 import dataset_specs
 import dataset_storage
+import job_discard
 import meeting_requirements
 import phone_tethering
 from directory_tar import DirectoryTar
@@ -666,12 +667,20 @@ class Jobs:
             from node_session import validate_recovery_spec
             validate_recovery_spec(self, spec)
 
+    def _attach_discard(self, jid, meta):
+        discard_svc = getattr(self, "job_discard", None)
+        if discard_svc is not None and isinstance(meta, dict):
+            rec = discard_svc.latest_discard(jid)
+            if rec is not None:
+                meta["output_discard"] = rec
+        return meta
+
     def status(self, jid):
         return self._status(jid, self.dispatch.queue.get(jid), self.center.targets.get(jid))
 
     def _status(self, jid, row, target, *, rows=None, nodes=None):
         if target and target['execution_node_id'] != self.node_id:
-            return self.center.status(jid, record=target, nodes=nodes)
+            return self._attach_discard(jid, self.center.status(jid, record=target, nodes=nodes))
         reason = (row or {}).get("state_reason") or {}
         if reason.get("kind") == "manual_unknown":
             # Releasing the reservation cannot seal output from an unobserved launch.
@@ -733,7 +742,7 @@ class Jobs:
         meta["execution_node_id"] = self.node_id
         if target and target.get("device_selection"):
             meta["device_selection"] = target["device_selection"]
-        return self.dispatch.attach(meta, row, rows)
+        return self._attach_discard(jid, self.dispatch.attach(meta, row, rows))
 
     def _execution_status(self, jid, worker_alive=None):
         meta = self._read_meta(jid)
@@ -1197,6 +1206,9 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
     if not hasattr(jobs, "dataset_specs"):
         jobs.dataset_specs = None if jobs.connection else dataset_specs.DatasetSpecs(jobs, results)
     dataset_specs_svc = jobs.dataset_specs
+    if not hasattr(jobs, "job_discard"):
+        jobs.job_discard = None if jobs.connection else job_discard.JobDiscard(jobs, results)
+    job_discard_svc = jobs.job_discard
     if not hasattr(jobs, "requirements"):
         jobs.requirements = None if jobs.connection else meeting_requirements.MeetingRequirements(jobs, results)
     requirements_svc = jobs.requirements
@@ -1737,6 +1749,15 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                                             "items": job_experiment.commits(jobs.experiment_mirror, jobs.experiment_url, revs)})
                 if parts == ["mcp"]:
                     return self._send(405, b"", extra={"Allow": "POST"})
+                if parts == ["jobs", "unreferenced-outputs"]:
+                    if job_discard_svc is None:
+                        return self._send(404, {"code": "not_found", "error": "unreferenced job outputs live on the center"})
+                    min_bytes = int(q.get("min_bytes", ["0"])[0])
+                    limit = int(q.get("limit", ["100"])[0])
+                    include_empty = q.get("include_empty") == ["1"]
+                    return self._send(200, job_discard_svc.list_unreferenced(
+                        min_bytes=min_bytes, limit=limit, include_empty=include_empty
+                    ))
                 if len(parts) == 2 and parts[0] == "jobs":
                     remote_job = jobs.center.remote(parts[1])
                     if remote_job:
@@ -2222,6 +2243,45 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(400, {"code": "invalid_request", "error": str(error)})
             except OSError as error:
                 return self._send(503, {"code": "export_storage_unavailable", "error": str(error)})
+
+        def _job_discard_post(self, jid, dashboard):
+            self.close_connection = True
+            if not self._upload_write_auth(dashboard):
+                return
+            if not dashboard and self.agent:
+                return self._send(403, {"code": "admin_required", "error": "该操作需要管理员权限"})
+            if job_discard_svc is None:
+                return self._send(404, {"code": "not_found", "error": "job output discard lives on the center"})
+            try:
+                length = self._upload_length(MAX_REQUEST, 1)
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError("discard-output requires application/json")
+                self.connection.settimeout(30)
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise ValueError("discard-output request body was interrupted")
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    raise ValueError("discard-output request must be a JSON object")
+                unknown = set(payload) - {"confirm_job_id", "note"}
+                if unknown:
+                    raise ValueError("unsupported discard-output field(s): " + ", ".join(sorted(unknown)))
+                actor = "dashboard" if dashboard else "admin"
+                rec = job_discard_svc.discard(
+                    jid,
+                    payload.get("confirm_job_id"),
+                    note=payload.get("note"),
+                    actor=actor,
+                )
+                return self._send(200, rec)
+            except job_discard.DiscardError as error:
+                return self._send(error.status, error.payload)
+            except AssetUploadError as error:
+                return self._send(error.status, error.payload)
+            except ValueError as error:
+                return self._send(400, {"code": "invalid_request", "error": str(error)})
+            except (OSError, sqlite3.Error) as error:
+                return self._send(503, {"code": "discard_storage_error", "error": str(error)})
 
         def _attachment_post(self, parts, dashboard):
             self.close_connection = True
@@ -2831,10 +2891,14 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._runtime_refresh(True)
             if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "export-cache":
                 return self._export_cache_post(parts[1], False)
+            if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "discard-output":
+                return self._job_discard_post(unquote(parts[1]), False)
             if parts == ["export-caches", "clear"]:
                 return self._export_cache_clear_all(False)
             if board and len(parts) == 5 and parts[:3] == ["dash", "api", "jobs"] and parts[4] == "export-cache":
                 return self._export_cache_post(parts[3], True)
+            if board and len(parts) == 5 and parts[:3] == ["dash", "api", "jobs"] and parts[4] == "discard-output":
+                return self._job_discard_post(unquote(parts[3]), True)
             if parts[:1] == ["research-attachments"]:
                 return self._attachment_post(parts, False)
             if board and parts[:3] == ["dash", "api", "research-attachments"]:
