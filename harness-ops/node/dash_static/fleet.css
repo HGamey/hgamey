@@ -118,6 +118,24 @@ html:not(.show-tech) .lock-idle :is(#lock-state, #lock-message, #lock-info, .loc
 @media (max-width: 1000px) { .node-directory { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 600px) {
   .directory-panel { padding: 18px; }
+  .tether-row { grid-template-columns: minmax(0, 1fr); }
+}
+
+.tether-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.tether-relay { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.tether-list { list-style: none; margin: 12px 0 0; padding: 0; border-top: 1px solid var(--grid); }
+.tether-row { display: grid; grid-template-columns: minmax(120px, 1.2fr) auto minmax(0, 2fr) auto; align-items: center; gap: 8px 14px; padding: 10px 0; border-bottom: 1px solid var(--grid); font-size: 13px; }
+.tether-phone { min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+.tether-phone strong { font-weight: 600; overflow-wrap: anywhere; }
+.tether-serial { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.tether-checks { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+.tether-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink2); font-variant-numeric: tabular-nums; }
+.tether-chip.ok { border-color: color-mix(in srgb, var(--ok-ink, #1f7a4c) 35%, var(--line)); color: var(--ok-ink, #1f7a4c); }
+.tether-chip.bad { color: var(--muted); }
+.tether-chip.warn { color: var(--amber-ink); border-color: color-mix(in srgb, var(--amber-ink) 35%, var(--line)); }
+.tether-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.tether-unlock { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); font-size: 13px; }
+.tether-unlock input { padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); font: inherit; }
   .node-directory, .registration-fields { grid-template-columns: minmax(0, 1fr); }
   .directory-actions { gap: 8px; }
   .directory-actions button { white-space: normal; }

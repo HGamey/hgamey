@@ -51,6 +51,7 @@ import dataset_download
 import dataset_specs
 import dataset_storage
 import meeting_requirements
+import phone_tethering
 from directory_tar import DirectoryTar
 from email.utils import formatdate
 from node_result_compare import compare_query
@@ -342,10 +343,14 @@ class Jobs:
     def __init__(self, root, bins, data_dir=None, max_running=2, worker_prefix=None, host_capacity=None,
                  history_sources=None, export_cache_root=None,
                  require_device_binding=False, experiment_url=None, dataset_archive=None,
-                 dataset_storage_config=None):
+                 dataset_storage_config=None, gnirehtet_bin=None, gnirehtet_service=None,
+                 gnirehtet_port=None):
         self.root, self.bins = root, bins
         self.dataset_archive = dataset_archive  # SafeRoot of the files that dataset manifests name as archive:<path>
         self.dataset_storage_config = dataset_storage_config
+        self.gnirehtet_bin = gnirehtet_bin
+        self.gnirehtet_service = gnirehtet_service
+        self.gnirehtet_port = gnirehtet_port
         self.history_sources = history_sources if history_sources is not None else []
         self.data_root = os.path.abspath(data_dir or root)
         self.node_id = load_identity(self.data_root)
@@ -417,7 +422,7 @@ class Jobs:
         spec, research_devices = request["spec"], request["research_devices"]
         policy = require_policy(spec)
         binname, argv = spec.get("bin"), spec.get("argv") or []
-        if binname not in self.bins and binname not in {"dataset_compact", "dataset_storage"}:
+        if binname not in self.bins and binname not in {"dataset_compact", "dataset_storage", "phone_tethering"}:
             raise ValueError(f"bin 只能是 {sorted(self.bins)}")
         if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
             raise ValueError("argv 必须是字符串数组")
@@ -447,6 +452,12 @@ class Jobs:
             if spec.get("exe"):
                 raise ValueError("dataset_storage does not support exe replacement")
             dataset_storage.validate_storage_argv(argv)
+        if binname == "phone_tethering":
+            if spec.get("exe"):
+                raise ValueError("phone_tethering does not support exe replacement")
+            phone_tethering.validate_tethering_argv(argv)
+            if device_access(spec) != "write":
+                raise ValueError("phone_tethering requires device_access=write")
         access = device_access(spec)
         if access not in {"none", "write", "recovery"}:
             raise ValueError("device_access must be none, write or recovery")
@@ -582,6 +593,29 @@ class Jobs:
             command = [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset_compact.py")] + command[1:]
         if binname == "dataset_storage":
             command = [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset_storage.py")] + command[1:]
+        if binname == "phone_tethering":
+            tether_svc = getattr(self, "tethering", None)
+            adb_path = (tether_svc.adb_bin() if tether_svc is not None
+                        else (self.bins["adb"][0] if "adb" in self.bins else "")) or ""
+            gnir_path = (tether_svc.gnirehtet_bin() if tether_svc is not None
+                         else phone_tethering._default_gnirehtet_bin(self.gnirehtet_bin)) or ""
+            service_name = (tether_svc.service_name if tether_svc is not None
+                            else self.gnirehtet_service or phone_tethering.DEFAULT_SERVICE)
+            port = str(tether_svc.port if tether_svc is not None
+                       else self.gnirehtet_port or phone_tethering.DEFAULT_PORT)
+            command = [
+                exe,
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "phone_tethering.py"),
+                *command[1:],
+                "--data-root", self.data_root,
+                "--service", service_name,
+                "--port", port,
+                *(["--adb", adb_path] if adb_path else []),
+                *(["--gnirehtet-bin", gnir_path] if gnir_path else []),
+            ]
+            lock_serial = serial_from_argv(argv)
+            if "devlock" in self.bins and os.path.isfile(self.bins["devlock"][0]):
+                external_lock = True
         if binname == "adb" and not spec.get("exe"):
             # The job's own adb call is recorded like any adb its scripts run (job_dispatch.record_adb): the recorder
             # runs this same adb with the same arguments, input and output, and returns its exit status.
@@ -1163,6 +1197,15 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
     if not hasattr(jobs, "requirements"):
         jobs.requirements = None if jobs.connection else meeting_requirements.MeetingRequirements(jobs, results)
     requirements_svc = jobs.requirements
+    if not hasattr(jobs, "tethering"):
+        jobs.tethering = None if jobs.connection else phone_tethering.PhoneTethering(
+            jobs,
+            fleet,
+            gnirehtet_bin=jobs.gnirehtet_bin,
+            service_name=jobs.gnirehtet_service,
+            port=jobs.gnirehtet_port,
+        )
+    tethering_svc = jobs.tethering
     if not hasattr(jobs, "research"):
         jobs.research = None if jobs.connection else NodeResearch(results, node.node_id)
     research = jobs.research
@@ -1396,7 +1439,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             # Dashboard and token clients share contracts. Only explicit /fleet reads
             # activate device metadata sampling; node/jobs reads stay host-only.
             if board and parts[:2] == ["dash", "api"] and (
-                parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"], ["dataset-storage"], ["requirements"])
+                parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"], ["dataset-storage"], ["requirements"], ["tethering"])
                 or parts[2:4] == ["datasets", "specs"]
             ):
                 if not board.authed(self):
@@ -1600,6 +1643,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     ))
                 if len(parts) == 2 and parts[0] == "requirements":
                     return self._send(200, requirements_svc.get(unquote(parts[1])))
+                if parts == ["tethering"]:
+                    if tethering_svc is None:
+                        return self._send(404, {"code": "not_found", "error": "tethering lives on the center"})
+                    return self._send(200, tethering_svc.status(refresh=q.get("refresh") == ["1"]))
                 if parts == ["dataset-storage", "targets"]:
                     return self._send(200, {"schema_version": 1, "targets": dataset_storage_svc.targets()})
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "specs":
@@ -1769,6 +1816,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             except ResultError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
             except meeting_requirements.RequirementError as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
+            except phone_tethering.TetheringError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
             except sqlite3.Error:
                 return self._send(503, {"code": "node_storage_unavailable", "error": "node records could not be read; retain the original ID"})
@@ -2304,6 +2353,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(e.status, {"code": e.code, "error": str(e)})
             except meeting_requirements.RequirementError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
+            except phone_tethering.TetheringError as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
             except RequestConflict as e:
                 return self._send(409, {"code": "request_conflict", "error": str(e)})
             except AssetUploadError as e:
@@ -2412,6 +2463,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(200, value)
             except meeting_requirements.RequirementError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
+            except phone_tethering.TetheringError as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
             except ResultError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
             except RequestConflict as e:
@@ -2422,6 +2475,33 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(e.status, getattr(e, "payload", {"code": "invalid_request", "error": str(e)}))
             except sqlite3.Error:
                 return self._send(503, {"code": "node_storage_unavailable", "error": "requirement write could not be confirmed"})
+            except ValueError as e:
+                return self._send(400, {"code": "invalid_request", "error": str(e)})
+
+        def _tethering_post(self, parts, dashboard):
+            self.close_connection = True
+            if not self._upload_write_auth(dashboard):
+                return
+            if tethering_svc is None:
+                return self._send(404, {"code": "not_found", "error": "tethering lives on the center"})
+            try:
+                actor = self.agent or ("dashboard" if dashboard else "admin")
+                req_id = self.headers.get("X-Request-ID")
+                if parts == ["tethering", "relay", "start"]:
+                    return self._send(200, tethering_svc.start_relay(actor=actor))
+                if len(parts) == 4 and parts[:2] == ["tethering", "phones"] and parts[3] == "enable":
+                    return self._send(202, tethering_svc.enable(unquote(parts[2]), actor=actor, request_id=req_id))
+                if len(parts) == 4 and parts[:2] == ["tethering", "phones"] and parts[3] == "disable":
+                    return self._send(202, tethering_svc.disable(unquote(parts[2]), actor=actor, request_id=req_id))
+                return self._send(404, {"code": "not_found", "error": "no such tethering operation"})
+            except phone_tethering.TetheringError as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
+            except RequestConflict as e:
+                return self._send(409, {"code": "conflict", "error": str(e)})
+            except CapacityExceeded as e:
+                return self._send(e.status, e.payload)
+            except sqlite3.Error:
+                return self._send(503, {"code": "node_storage_unavailable", "error": "tethering audit write failed"})
             except ValueError as e:
                 return self._send(400, {"code": "invalid_request", "error": str(e)})
 
@@ -2436,6 +2516,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             try:
                 return self._send(200, requirements_svc.delete(unquote(parts[1])))
             except meeting_requirements.RequirementError as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
+            except phone_tethering.TetheringError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
             except sqlite3.Error:
                 return self._send(503, {"code": "node_storage_unavailable", "error": "requirement delete could not be confirmed"})
@@ -2764,6 +2846,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._requirements_post(parts, False)
             if board and parts[:3] == ["dash", "api", "requirements"]:
                 return self._requirements_post(parts[2:], True)
+            if parts[:1] == ["tethering"]:
+                return self._tethering_post(parts, False)
+            if board and parts[:3] == ["dash", "api", "tethering"]:
+                return self._tethering_post(parts[2:], True)
             if parts[:1] == ["uploads"]:
                 return self._upload_post(parts, False)
             if board and parts[:3] == ["dash", "api", "uploads"]:
@@ -3085,6 +3171,11 @@ def argument_parser():
                     help="实验仓库地址；bin experiment 的任务按提交号从这里取代码")
     ap.add_argument("--dataset-archive", help="数据集存档目录；数据集清单里 archive:<相对路径> 的文件从这里读，不设则这类文件下载报 409")
     ap.add_argument("--dataset-storage-config", help="中心额外的存储目标配置文件绝对路径（hgamey/dataset-storage@1，仅存中心机，不进仓库）")
+    ap.add_argument("--gnirehtet-bin", help="手机反向网络共享 gnirehtet 可执行文件路径（可选，默认自动探测 PATH 或 ~/gnirehtet/gnirehtet）")
+    ap.add_argument("--gnirehtet-service", default=phone_tethering.DEFAULT_SERVICE,
+                    help="中心机用户级 systemd relay 服务名（默认 gnirehtet-relay.service）")
+    ap.add_argument("--gnirehtet-port", type=bounded_int(1, 65535), default=phone_tethering.DEFAULT_PORT,
+                    help="gnirehtet relay 监听端口（默认 31416）")
     return ap
 
 
@@ -3121,14 +3212,18 @@ def main():
             # 中心数据集精简作业；调用 HGamey/experiments 的 export_compact 与 release
             "dataset_compact": (sys.executable, os.path.dirname(os.path.abspath(__file__))),
             # 中心数据集存储同步与挪动作业（局域网副本、冷存储）
-            "dataset_storage": (sys.executable, os.path.dirname(os.path.abspath(__file__)))}
+            "dataset_storage": (sys.executable, os.path.dirname(os.path.abspath(__file__))),
+            # 中心本机手机反向网络共享开关作业（带设备写租约）
+            "phone_tethering": (sys.executable, os.path.dirname(os.path.abspath(__file__)))}
     if a.contained_phonefarm and not a.worker_prefix:
         ap.error("--contained-phonefarm 需要 --worker-prefix(管理员安装的固定 worker)")
     jobs = Jobs(root, bins, data_dir=a.data_dir, max_running=a.max_running, worker_prefix=a.worker_prefix,
                 host_capacity=host_capacity, history_sources=history_sources, export_cache_root=a.export_cache_root,
                 require_device_binding=a.require_device_binding,
                 experiment_url=a.experiments_url, dataset_archive=dataset_archive,
-                dataset_storage_config=a.dataset_storage_config)
+                dataset_storage_config=a.dataset_storage_config,
+                gnirehtet_bin=a.gnirehtet_bin, gnirehtet_service=a.gnirehtet_service,
+                gnirehtet_port=a.gnirehtet_port)
     if a.contained_phonefarm:
         if jobs.worker_entry is None:
             ap.error("--worker-prefix 的 worker 不支持 jobs.execution-reconcile-v1, 不能跑 contained")
