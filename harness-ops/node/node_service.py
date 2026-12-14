@@ -603,19 +603,22 @@ class Jobs:
                             else self.gnirehtet_service or phone_tethering.DEFAULT_SERVICE)
             port = str(tether_svc.port if tether_svc is not None
                        else self.gnirehtet_port or phone_tethering.DEFAULT_PORT)
+            pf_exe, pf_cwd = self.bins["phonefarm"] if "phonefarm" in self.bins else ("", "")
+            devlock_exe = (self.bins["devlock"][0]
+                           if "devlock" in self.bins and os.path.isfile(self.bins["devlock"][0]) else "")
             command = [
                 exe,
                 os.path.join(os.path.dirname(os.path.abspath(__file__)), "phone_tethering.py"),
                 *command[1:],
                 "--data-root", self.data_root,
+                "--node-id", self.node_id,
                 "--service", service_name,
                 "--port", port,
                 *(["--adb", adb_path] if adb_path else []),
                 *(["--gnirehtet-bin", gnir_path] if gnir_path else []),
+                *(["--phonefarm", pf_exe, "--phonefarm-cwd", pf_cwd] if pf_exe else []),
+                *(["--devlock", devlock_exe, "--owner", owner] if devlock_exe else []),
             ]
-            lock_serial = serial_from_argv(argv)
-            if "devlock" in self.bins and os.path.isfile(self.bins["devlock"][0]):
-                external_lock = True
         if binname == "adb" and not spec.get("exe"):
             # The job's own adb call is recorded like any adb its scripts run (job_dispatch.record_adb): the recorder
             # runs this same adb with the same arguments, input and output, and returns its exit status.

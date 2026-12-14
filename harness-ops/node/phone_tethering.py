@@ -8,6 +8,7 @@ behind active jobs on that phone and is recorded in `/dash/jobs` and `tethering_
 """
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import quote
@@ -29,6 +31,7 @@ SERIAL_RE = re.compile(r"[A-Za-z0-9._:@-]{1,128}\Z")
 INET_RE = re.compile(r"\binet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+)")
 PROBE_TIMEOUT_S = 3.0
 ACTION_TIMEOUT_S = 15.0
+PHONEFARM_INSTALL_TIMEOUT_S = 300.0
 CACHE_TTL_S = 2.0
 ACTIVE_JOB_STATES = ("preparing", "queued", "claimed", "blocked")
 VALID_ACTIONS = {"enable", "disable"}
@@ -292,8 +295,156 @@ def _start_relay_impl(service_name, port, db_path, *, actor="admin", explicit_bi
     return {"ok": True, "already_running": False, "relay": relay}
 
 
+def _aapt2_bin():
+    explicit = os.environ.get("AAPT2_BIN")
+    if explicit:
+        return explicit if (os.path.isabs(explicit) and os.path.isfile(explicit) and os.access(explicit, os.X_OK)) else None
+    found = shutil.which("aapt2")
+    return os.path.abspath(found) if found else None
+
+
+def _inspect_apk_badging(apk_path, runner=_run_cmd):
+    aapt2 = _aapt2_bin()
+    if not aapt2:
+        raise TetheringError(503, "aapt2_unavailable", "安装 APK 需要 aapt2（与 phonefarm game-deploy 共用，请配置 AAPT2_BIN 或 PATH）")
+    rc, out, err = runner([aapt2, "dump", "badging", apk_path], timeout=15.0)
+    if rc != 0:
+        msg = (err or out or f"exit {rc}").strip()
+        raise TetheringError(500, "apk_metadata_failed", f"解析 gnirehtet.apk 失败：{msg}")
+    pkg_line = next((line for line in (out or "").splitlines() if line.startswith("package:")), "")
+    m_name = re.search(r"name='([^']+)'", pkg_line)
+    m_code = re.search(r"versionCode='(\d+)'", pkg_line)
+    if not m_name or not m_code:
+        raise TetheringError(500, "apk_metadata_failed", "无法从 gnirehtet.apk 读取包名和 versionCode")
+    pkg, vcode = m_name.group(1), int(m_code.group(1))
+    if pkg != CLIENT_PACKAGE or vcode <= 0:
+        raise TetheringError(500, "apk_metadata_mismatch", f"gnirehtet.apk 包名或版本不符：{pkg} ({vcode})")
+    return pkg, vcode
+
+
+def _file_sha256_and_size(path):
+    h = hashlib.sha256()
+    total = 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+    return h.hexdigest(), total
+
+
+def _install_client_apk(
+    serial,
+    apk_path,
+    *,
+    phonefarm_bin,
+    phonefarm_cwd,
+    node_id,
+    out_dir,
+    db_path,
+    actor,
+    runner=_run_cmd,
+):
+    """Install gnirehtet.apk via phonefarm's existing `game-deploy` (`game-install-request@1`)
+    flow so root su / Magisk fallback, ColorOS & HONOR confirmation waits (120s), and clean
+    session abandonment are reused rather than running bare `adb install`."""
+    if not phonefarm_bin or not os.path.isfile(phonefarm_bin):
+        record_audit(db_path, actor, "enable", serial, False, "phonefarm binary unavailable for apk install")
+        raise TetheringError(503, "phonefarm_unavailable", "节点未配置 phonefarm 可执行文件，无法复用平台安装流程装 APK")
+    if not apk_path or not os.path.isfile(apk_path):
+        record_audit(db_path, actor, "enable", serial, False, "client apk missing")
+        raise TetheringError(503, "apk_unavailable", f"手机未安装 {CLIENT_PACKAGE} 且节点未找到 gnirehtet.apk")
+
+    real_apk = os.path.realpath(apk_path)
+    stage_dir = os.path.abspath(out_dir or tempfile.mkdtemp(prefix="pf-tether-apk-"))
+    os.makedirs(stage_dir, exist_ok=True)
+    # phonefarm source_file requires O_NOFOLLOW + regular file + nlink == 1
+    st = os.stat(real_apk)
+    if st.st_nlink != 1:
+        staged_apk = os.path.join(stage_dir, "gnirehtet.apk")
+        shutil.copyfile(real_apk, staged_apk)
+    else:
+        staged_apk = real_apk
+
+    pkg, version_code = _inspect_apk_badging(staged_apk, runner=runner)
+    apk_sha256, apk_size = _file_sha256_and_size(staged_apk)
+
+    req_path = os.path.join(stage_dir, "apk-install-request.json")
+    install_out = os.path.join(stage_dir, "apk-install")
+    request_doc = {
+        "schema": "phonefarm/game-install-request@1",
+        "node_id": node_id or "local",
+        "game_id": "gnirehtet",
+        "version": f"v{version_code}",
+        "serial": serial,
+        "mode": "apply",
+        "recipe": {
+            "schema": "phonefarm/game-install-recipe@1",
+            "package": pkg,
+            "version_code": version_code,
+            "apk_sha256": apk_sha256,
+            "apk_asset_name": "gnirehtet.apk",
+        },
+        "assets": [
+            {
+                "name": "gnirehtet.apk",
+                "path": staged_apk,
+                "sha256": apk_sha256,
+                "size": apk_size,
+            }
+        ],
+    }
+    with open(req_path, "w", encoding="utf-8") as fh:
+        json.dump(request_doc, fh, ensure_ascii=False, indent=2)
+
+    pf_env = {k: v for k, v in os.environ.items() if not k.startswith("PF_JOB_") and k != "DEVLOCK_LABEL"}
+    cmd = [
+        phonefarm_bin,
+        "game-deploy",
+        "--request", req_path,
+        "--serial", serial,
+        "--out", install_out,
+        "--json",
+    ]
+    rc, out, err = runner(
+        cmd,
+        cwd=phonefarm_cwd or os.path.dirname(phonefarm_bin),
+        env=pf_env,
+        timeout=PHONEFARM_INSTALL_TIMEOUT_S,
+    )
+    if rc != 0:
+        detail = ""
+        report_file = os.path.join(install_out, "report.json")
+        try:
+            with open(report_file, encoding="utf-8") as fh:
+                rep = json.load(fh)
+            detail = rep.get("error") or ""
+        except (OSError, ValueError):
+            pass
+        if not detail:
+            try:
+                parsed = json.loads(out or "{}")
+                detail = parsed.get("error") or ""
+            except ValueError:
+                pass
+        if not detail:
+            detail = (err or out or f"exit {rc}").strip()
+        record_audit(db_path, actor, "enable", serial, False, f"phonefarm install failed (rc={rc}): {detail}")
+        raise TetheringError(500, "apk_install_failed", f"通过 phonefarm 安装 gnirehtet APK 失败（退出码 {rc}）：{detail}")
+
+
+def _with_devlock(argv, devlock_bin, owner, serial):
+    if devlock_bin and os.path.isfile(devlock_bin) and owner:
+        return [devlock_bin, "run", owner, "--serial", serial, "--", *argv]
+    return argv
+
+
 def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_name, port, db_path,
-                          actor="admin", runner=_run_cmd, port_probe=_port_listening):
+                          actor="admin", phonefarm_bin=None, phonefarm_cwd=None, node_id=None,
+                          out_dir=None, devlock_bin=None, owner=None,
+                          runner=_run_cmd, port_probe=_port_listening):
     if not adb_bin:
         record_audit(db_path, actor, action, serial, False, "adb unavailable")
         raise TetheringError(503, "adb_unavailable", "adb is not configured on this node")
@@ -326,20 +477,28 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
 
         rc_pkg, out_pkg, _ = runner([adb_bin, "-s", serial, "shell", "pm", "path", CLIENT_PACKAGE], timeout=PROBE_TIMEOUT_S)
         if rc_pkg != 0 or not any(line.startswith("package:") for line in (out_pkg or "").splitlines()):
-            if not apk_path:
-                record_audit(db_path, actor, "enable", serial, False, "client apk missing")
-                raise TetheringError(503, "apk_unavailable", f"手机未安装 {CLIENT_PACKAGE} 且节点未找到 gnirehtet.apk")
-            rc_inst, out_inst, err_inst = runner([adb_bin, "-s", serial, "install", "-r", apk_path], timeout=30.0)
-            if rc_inst != 0:
-                msg = (err_inst or out_inst or f"exit {rc_inst}").strip()
-                record_audit(db_path, actor, "enable", serial, False, f"install failed: {msg}")
-                raise TetheringError(500, "apk_install_failed", f"安装 gnirehtet APK 失败：{msg}")
+            _install_client_apk(
+                serial,
+                apk_path,
+                phonefarm_bin=phonefarm_bin,
+                phonefarm_cwd=phonefarm_cwd,
+                node_id=node_id,
+                out_dir=out_dir,
+                db_path=db_path,
+                actor=actor,
+                runner=runner,
+            )
 
         cmd = [bin_path, "start"]
         if int(port) != DEFAULT_PORT:
             cmd += ["-p", str(int(port))]
         cmd.append(serial)
-        rc, out, err = runner(cmd, cwd=os.path.dirname(bin_path), env=env, timeout=ACTION_TIMEOUT_S)
+        rc, out, err = runner(
+            _with_devlock(cmd, devlock_bin, owner, serial),
+            cwd=os.path.dirname(bin_path),
+            env=env,
+            timeout=ACTION_TIMEOUT_S,
+        )
         if rc != 0:
             msg = (err or out or f"exit {rc}").strip()
             record_audit(db_path, actor, "enable", serial, False, msg)
@@ -365,10 +524,18 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
     # action == "disable"
     warnings = []
     if bin_path:
-        rc, out, err = runner([bin_path, "stop", serial], cwd=os.path.dirname(bin_path), env=env, timeout=ACTION_TIMEOUT_S)
+        rc, out, err = runner(
+            _with_devlock([bin_path, "stop", serial], devlock_bin, owner, serial),
+            cwd=os.path.dirname(bin_path),
+            env=env,
+            timeout=ACTION_TIMEOUT_S,
+        )
         if rc != 0:
             warnings.append((err or out or f"stop exit {rc}").strip())
-    runner([adb_bin, "-s", serial, "reverse", "--remove", "localabstract:gnirehtet"], timeout=PROBE_TIMEOUT_S)
+    runner(
+        _with_devlock([adb_bin, "-s", serial, "reverse", "--remove", "localabstract:gnirehtet"], devlock_bin, owner, serial),
+        timeout=PROBE_TIMEOUT_S,
+    )
     relay = _probe_relay(service_name, port, bin_path, runner=runner, port_probe=port_probe)
     probed = _probe_phone(adb_bin, serial, port, relay["running"], runner=runner)
     record_audit(db_path, actor, "disable", serial, not probed["active"], "; ".join(warnings))
@@ -645,8 +812,13 @@ def main(argv=None):
     ap.add_argument("--report", required=True)
     ap.add_argument("--actor", default="admin")
     ap.add_argument("--data-root", required=True)
+    ap.add_argument("--node-id", default="local")
     ap.add_argument("--adb", default="")
     ap.add_argument("--gnirehtet-bin", default="")
+    ap.add_argument("--phonefarm", default="")
+    ap.add_argument("--phonefarm-cwd", default="")
+    ap.add_argument("--devlock", default="")
+    ap.add_argument("--owner", default="")
     ap.add_argument("--service", default=DEFAULT_SERVICE)
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = ap.parse_args(argv)
@@ -654,6 +826,7 @@ def main(argv=None):
     db_path = os.path.join(args.data_root, "_results", "dataset_ops.sqlite3")
     adb_bin = args.adb or os.environ.get("ADB_BIN") or shutil.which("adb")
     gnirehtet_bin = args.gnirehtet_bin or None
+    out_dir = os.path.dirname(os.path.abspath(args.report))
 
     try:
         result = _execute_phone_action(
@@ -665,6 +838,12 @@ def main(argv=None):
             port=args.port,
             db_path=db_path,
             actor=args.actor,
+            phonefarm_bin=args.phonefarm or None,
+            phonefarm_cwd=args.phonefarm_cwd or None,
+            node_id=args.node_id,
+            out_dir=out_dir,
+            devlock_bin=args.devlock or None,
+            owner=args.owner or None,
         )
     except TetheringError as exc:
         report = {"ok": False, "action": args.action, "serial": args.serial, "code": exc.code, "error": str(exc)}

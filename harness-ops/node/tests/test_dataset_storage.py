@@ -5,12 +5,14 @@ import http.client
 import io
 import json
 import os
+import stat
 import sys
 import tarfile
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -385,6 +387,59 @@ class DatasetStorageTests(unittest.TestCase):
             detail.get_by_text("冷存储 · 已挪动并核对").wait_for(state="visible", timeout=30000)
             detail.get_by_text("中心存档 · 已挪走 / 不在盘").wait_for(state="visible", timeout=10000)
             self.assertFalse((self.archive / "frames" / NAMES[0]).exists())
+
+    def test_ssh_tar_real_popen_streams_without_closed_file_or_stderr_deadlock_and_reports_error_tail(self):
+        self._register_compact_dataset("ds-ssh-real")
+        ds = dataset_storage.dataset_download.Dataset(self.jobs.results, "ds-ssh-real")
+        remote_dir = self.tmp / "ssh_dest"
+        fakebin = self.tmp / "fake_ssh_bin"
+        fakebin.mkdir()
+
+        # Fake `ssh` executable run via real subprocess.Popen: emits >100 KiB of stderr
+        # noise while executing the remote shell command against stdin so any missing
+        # stderr draining would deadlock and any closed-stdin flush bug would raise.
+        fake_ssh = fakebin / "ssh"
+        fake_ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import os, subprocess, sys\n"
+            "remote_cmd = sys.argv[-1]\n"
+            "if os.environ.get('FAKE_SSH_FAIL') == '1':\n"
+            "    sys.stderr.write('ssh: connect to host example.invalid: Permission denied (publickey)\\n')\n"
+            "    sys.stderr.flush()\n"
+            "    sys.exit(255)\n"
+            "if 'tar -xf -' in remote_cmd:\n"
+            "    # Emit >100 KiB to stderr before/during reading stdin to exercise pipe draining.\n"
+            "    sys.stderr.write(('W' * 1023 + '\\n') * 120)\n"
+            "    sys.stderr.flush()\n"
+            "rc = subprocess.run(['sh', '-c', remote_cmd], stdin=sys.stdin).returncode\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
+
+        target = {
+            "id": "ssh-local",
+            "name": "测试 SSH 副本",
+            "role": "replica",
+            "kind": "ssh_tar",
+            "layout": "dataset_tar",
+            "remote_dir": str(remote_dir),
+            "verify_shell": "posix",
+            "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
+        }
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}):
+            res = dataset_storage._sync_ssh_tar(ds, target)
+            self.assertTrue(res["verified"], res)
+            self.assertEqual(res["actual_files"], res["expected_files"])
+            self.assertEqual(res["actual_bytes"], res["expected_bytes"])
+            self.assertTrue((remote_dir / "ds-ssh-real" / NAMES[0] / "8x4" / "tonemapped.png").is_file())
+
+            # Failing ssh reports BOTH exit code 255 and stderr tail.
+            with mock.patch.dict(os.environ, {"FAKE_SSH_FAIL": "1"}):
+                with self.assertRaises(dataset_storage.StorageError) as ctx:
+                    dataset_storage._sync_ssh_tar(ds, target)
+                self.assertIn("255", str(ctx.exception))
+                self.assertIn("Permission denied", str(ctx.exception))
 
 
 if __name__ == "__main__":

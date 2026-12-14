@@ -531,6 +531,43 @@ def _ssh_base_cmd(target):
     return cmd
 
 
+_STDIO_TAIL_BYTES = 16 << 10
+
+
+def _drain_stream(stream, holder, limit=_STDIO_TAIL_BYTES):
+    """Drain a child stdout/stderr pipe to EOF so the child never deadlocks on a full pipe."""
+    tail = bytearray()
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            tail.extend(chunk)
+            if len(tail) > limit * 2:
+                del tail[:-limit]
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    if len(tail) > limit:
+        del tail[:-limit]
+    holder.append(bytes(tail))
+
+
+def _format_stdio_tail(err_bytes, out_bytes=b"", limit=600):
+    text = (err_bytes or b"").decode("utf-8", errors="replace").strip()
+    if not text:
+        text = (out_bytes or b"").decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    if len(text) > limit:
+        text = "..." + text[-limit:]
+    return text
+
+
 def _sync_ssh_tar(ds, target):
     """Stream dataset tar over SSH into `remote_dir` and verify exact file count & data bytes remotely."""
     counts = _expected_counts(ds)
@@ -549,14 +586,33 @@ def _sync_ssh_tar(ds, target):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    out_buf, err_buf = [], []
+    t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, out_buf), daemon=True)
+    t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, err_buf), daemon=True)
+    t_out.start()
+    t_err.start()
+    write_err = None
     try:
         archive.write(proc.stdin, 0, archive.size)
-        proc.stdin.close()
-    except BrokenPipeError:
-        pass
-    out_bytes, err_bytes = proc.communicate()
-    if proc.returncode != 0:
-        raise StorageError(f"远端解包失败（退出码 {proc.returncode}）")
+    except (BrokenPipeError, OSError) as exc:
+        write_err = exc
+    finally:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+    proc.wait()
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    err_tail = _format_stdio_tail(err_buf[0] if err_buf else b"", out_buf[0] if out_buf else b"")
+    if proc.returncode != 0 or write_err is not None:
+        detail = f"退出码 {proc.returncode}"
+        if write_err is not None and proc.returncode == 0:
+            detail += f"（写入中断：{write_err}）"
+        if err_tail:
+            detail += f"；stderr：{err_tail}"
+        raise StorageError(f"远端解包失败（{detail}）")
 
     # Independent remote verification: count all files and sum non-json data bytes under <remote_dir>/<rid>.
     if target["verify_shell"] == "powershell":
@@ -579,7 +635,9 @@ def _sync_ssh_tar(ds, target):
         verify_cmd = f"python3 -c {shlex.quote(py_verify)} {shlex.quote(remote_target)}"
     check = subprocess.run([*ssh_cmd, verify_cmd], capture_output=True, text=True)
     if check.returncode != 0:
-        raise StorageError(f"远端核对失败（退出码 {check.returncode}）")
+        tail = _format_stdio_tail((check.stderr or "").encode(), (check.stdout or "").encode())
+        detail = f"退出码 {check.returncode}" + (f"；stderr：{tail}" if tail else "")
+        raise StorageError(f"远端核对失败（{detail}）")
     tokens = check.stdout.strip().split()
     if len(tokens) < 2 or not tokens[0].isdigit() or not tokens[1].isdigit():
         raise StorageError("远端核对输出格式无效")
