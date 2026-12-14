@@ -210,3 +210,109 @@ fn a_phone_still_away_after_the_module_reboot_is_recovered_once_it_is_back() {
     assert_eq!(phone.reboots(), 1);
     assert!(!phone.stage_left());
 }
+
+#[test]
+fn root_without_binder_services_uses_shell_for_pm_and_succeeds() {
+    // Simulates a rooted phone whose su context (e.g. u:r:kernel:s0) cannot see binder services:
+    // `su -c 'id -u'` returns 0, `su -c 'service check package'` prints `not found`, and `su -c 'pm ...'`
+    // fails; system-service commands (`pm`) must run as shell user (uid=2000) and succeed.
+    let phone = Phone::new(&[("PF_FAKE_ROOT", "1"), ("PF_FAKE_ROOT_NO_BINDER", "1")]);
+    let (report, code) = phone.install("install");
+    assert_eq!((code, report["phase"].as_str()), (0, Some("committed")), "{report}");
+    assert_eq!(report["installer"]["root"], true);
+    assert_eq!(report["installer"]["pm_root"], false);
+    assert_eq!(report["installed"]["method"], "package_installer");
+    assert_eq!(report["recovery"]["status"], "verified");
+    assert!(phone.log("service").contains("uid=0 check package"), "root binder visibility was checked");
+    assert!(phone.log("pm").contains("uid=2000 install-create"), "pm fell back to shell user");
+    assert!(!phone.log("pm").contains("uid=0 install-"), "pm must not run as root without binder access");
+    assert!(!phone.stage_left());
+}
+
+#[test]
+fn failed_install_create_settles_cleanly_and_recovers_legacy_session() {
+    // Fresh non-zero install-create failure settles immediately (not recovery_required) and cleans stage.
+    let phone = Phone::new(&[("PF_FAKE_CREATE_FAIL", "1")]);
+    let (report, code) = phone.install("install");
+    assert_eq!((code, report["phase"].as_str()), (2, Some("restored")), "{report}");
+    assert_eq!(report["recovery"]["status"], "verified");
+    assert!(report["installer"]["session_id"].is_null());
+    assert!(!phone.stage_left());
+
+    // Simulate a pre-fix recovery_required session (create_attempted=true, session_id=null, no create_rejected)
+    // whose journal recorded install_create exiting non-zero, and verify `game-deploy recover` settles it.
+    let legacy_dir = phone.root.join("legacy-run/game-deploy");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let boot_id = std::fs::read_to_string(phone.file("proc/sys/kernel/random/boot_id")).unwrap();
+    let boot_id = boot_id.trim().to_string();
+    let token = "legacytok01";
+    let stage = phone.file(&format!("data/local/tmp/pf-install-{token}"));
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::write(stage.join(".phonefarm-owner"), format!("{token}\n")).unwrap();
+    std::fs::write(stage.join("base.apk"), b"dummy").unwrap();
+    let req: Value = serde_json::from_str(&std::fs::read_to_string(phone.request("legacy-req")).unwrap()).unwrap();
+    let legacy_state = json!({
+        "schema": "phonefarm/game-install-session@1",
+        "request": req,
+        "token": token,
+        "boot_id": boot_id,
+        "phase": "applying",
+        "stage_attempted": true,
+        "write_pending": null,
+        "transport_uncertain": false,
+        "create_attempted": true,
+        "session_id": null,
+        "session_abandoned": false,
+        "commit_attempted": false,
+        "commit_confirmed": false,
+        "checks": {},
+        "source_session": null,
+        "root": true,
+        "magisk": false
+    });
+    std::fs::write(legacy_dir.join("session.json"), legacy_state.to_string()).unwrap();
+    std::fs::write(
+        legacy_dir.join("12345-000012.stdout"),
+        format!("cmd: Can't find service: package\n\nPF_GAME_DEPLOY_EXIT:{token}:12:255\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        legacy_dir.join("journal.jsonl"),
+        concat!(
+            "{\"at\":\"2026-12-14T00:00:00Z\",\"operation\":\"install_create\",\"event\":\"start\"}\n",
+            "{\"at\":\"2026-12-14T00:00:01Z\",\"operation\":\"install_create\",\"event\":\"exit\",\"code\":0,\"stdout\":\"12345-000012.stdout\"}\n"
+        ),
+    )
+    .unwrap();
+    let (rec, rec_code) = phone.recover("legacy-run", "legacy-recovery");
+    assert_eq!((rec_code, rec["phase"].as_str()), (0, Some("restored")), "{rec}");
+    assert_eq!(rec["recovery"]["status"], "verified");
+    assert!(!phone.stage_left());
+
+    // Conversely, if recorded stdout shows rc=0 without a parseable session ID, recovery stays required.
+    let ambig_dir = phone.root.join("ambig-run/game-deploy");
+    std::fs::create_dir_all(&ambig_dir).unwrap();
+    let ambig_token = "ambigtok02";
+    let ambig_stage = phone.file(&format!("data/local/tmp/pf-install-{ambig_token}"));
+    std::fs::create_dir_all(&ambig_stage).unwrap();
+    std::fs::write(ambig_stage.join(".phonefarm-owner"), format!("{ambig_token}\n")).unwrap();
+    let mut ambig_state = legacy_state.clone();
+    ambig_state["token"] = json!(ambig_token);
+    std::fs::write(ambig_dir.join("session.json"), ambig_state.to_string()).unwrap();
+    std::fs::write(
+        ambig_dir.join("12345-000012.stdout"),
+        format!("unexpected output\n\nPF_GAME_DEPLOY_EXIT:{ambig_token}:12:0\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        ambig_dir.join("journal.jsonl"),
+        concat!(
+            "{\"at\":\"2026-12-14T00:00:00Z\",\"operation\":\"install_create\",\"event\":\"start\"}\n",
+            "{\"at\":\"2026-12-14T00:00:01Z\",\"operation\":\"install_create\",\"event\":\"exit\",\"code\":0,\"stdout\":\"12345-000012.stdout\"}\n"
+        ),
+    )
+    .unwrap();
+    let (ambig_rec, ambig_code) = phone.recover("ambig-run", "ambig-recovery");
+    assert_eq!((ambig_code, ambig_rec["phase"].as_str()), (2, Some("recovery_required")), "{ambig_rec}");
+    assert_eq!(ambig_rec["recovery"]["status"], "required");
+}

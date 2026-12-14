@@ -427,12 +427,37 @@ class DatasetStorageTests(unittest.TestCase):
             "verify_shell": "posix",
             "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
         }
+        # Pre-existing extra file (like a manual README.md) in the remote dataset dir must be
+        # recorded in extra_files and MUST NOT fail verification.
+        (remote_dir / "ds-ssh-real").mkdir(parents=True, exist_ok=True)
+        (remote_dir / "ds-ssh-real" / "README.md").write_bytes(b"R" * 2468)
+
         with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}):
             res = dataset_storage._sync_ssh_tar(ds, target)
             self.assertTrue(res["verified"], res)
             self.assertEqual(res["actual_files"], res["expected_files"])
             self.assertEqual(res["actual_bytes"], res["expected_bytes"])
+            self.assertEqual(res["extra_files_count"], 1)
+            self.assertEqual(res["extra_files"], [{"path": "README.md", "bytes": 2468}])
             self.assertTrue((remote_dir / "ds-ssh-real" / NAMES[0] / "8x4" / "tonemapped.png").is_file())
+
+            # Missing or size-mismatched manifest file MUST fail verification.
+            expected = dataset_storage._expected_dataset_tar_map(ds)
+            actual = dict(expected)
+            actual["README.md"] = 2468
+            actual[f"{NAMES[0]}/8x4/tonemapped.png"] += 1
+            actual.pop(f"{NAMES[1]}/8x4/tonemapped.png")
+            bad = dataset_storage._compare_manifest_files(expected, actual)
+            self.assertFalse(bad["verified"])
+            self.assertEqual(bad["missing_count"], 1)
+            self.assertEqual(bad["size_mismatch_count"], 1)
+            self.assertEqual(bad["extra_files_count"], 1)
+
+            # Remote inventory parser normalizes Windows backslashes and CRLF.
+            parsed = dataset_storage._parse_remote_inventory(
+                "2468\tREADME.md\r\n128\tframe_000001\\8x4\\tonemapped.png\r\n"
+            )
+            self.assertEqual(parsed, {"README.md": 2468, "frame_000001/8x4/tonemapped.png": 128})
 
             # Failing ssh reports BOTH exit code 255 and stderr tail.
             with mock.patch.dict(os.environ, {"FAKE_SSH_FAIL": "1"}):

@@ -14,7 +14,7 @@ Also: `aapt2 dump ...` for the fixture APK, and `make-apk OUT PACKAGE VERSION_CO
 import fcntl, fnmatch, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time, uuid, zipfile
 
 HERE = pathlib.Path(__file__).resolve()
-TOOLS = ["pm", "su", "id", "getprop", "am", "magisk", "chown", "chcon", "dumpsys"]
+TOOLS = ["pm", "su", "id", "getprop", "am", "magisk", "chown", "chcon", "dumpsys", "service"]
 
 
 def phone():
@@ -146,6 +146,9 @@ def pm(args):
     called("pm", args)
     uid = os.environ.get("FAKE_UID", "2000")
     mode = os.environ.get("PF_FAKE_COMMIT", "ok")
+    if uid == "0" and os.environ.get("PF_FAKE_ROOT_NO_BINDER") == "1":
+        print("cmd: Can't find service: package", file=sys.stderr)
+        return 255
     if args == ["help"]:
         print(PM_HELP)
         return 0
@@ -155,6 +158,9 @@ def pm(args):
         print("\n".join(f"package:{name}" for name in names))
         return 0
     if args[:1] == ["install-create"]:
+        if os.environ.get("PF_FAKE_CREATE_FAIL") == "1":
+            print("cmd: Can't find service: package", file=sys.stderr)
+            return 255
         package, size = args[args.index("--pkg") + 1], int(args[args.index("-S") + 1])
         with State() as state:
             number = state["next"]
@@ -315,6 +321,16 @@ def main():
     if tool == "magisk":
         print("30700")
         return 0
+    if tool == "service":
+        called("service", args)
+        uid = os.environ.get("FAKE_UID", "2000")
+        if args[:2] == ["check", "package"]:
+            if uid == "0" and os.environ.get("PF_FAKE_ROOT_NO_BINDER") == "1":
+                print("Service package: not found")
+            else:
+                print("Service package: found")
+            return 0
+        return 1
     if tool in ("chown", "chcon"):
         return 0
     return 1
