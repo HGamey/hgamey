@@ -925,9 +925,23 @@ def _verified_moved_results(db_path, target_id):
     return {r["result_id"] for r in rows}
 
 
+def _is_compact_result_manifest(rid, res_manifest):
+    """True when a registered result's own metadata identifies it as a compact/archive dataset."""
+    if isinstance(rid, str) and rid.endswith("-compact"):
+        return True
+    if not isinstance(res_manifest, dict):
+        return False
+    for src in res_manifest.get("sources") or []:
+        if isinstance(src, dict) and src.get("name") == "compact-report":
+            return True
+    return "archive:" in json.dumps(res_manifest, ensure_ascii=False)
+
+
 def _protected_source_items(results, exclude_rid, *, db_path=None, target_id=None):
     """All (job_or_none, rel_path) files referenced by any OTHER registered dataset (including
-    superseded versions) that has NOT yet been verified as moved onto `target_id`."""
+    superseded versions) that has NOT yet been verified as moved onto `target_id`.
+    Fails closed (raises StorageError) whenever another dataset's local dataset-manifest is missing
+    or unreadable, or a compact/archive dataset lacks a local dataset-manifest."""
     moved_on_target = _verified_moved_results(db_path, target_id)
     protected = set()
     cursor = None
@@ -941,16 +955,35 @@ def _protected_source_items(results, exclude_rid, *, db_path=None, target_id=Non
             if other == exclude_rid or other in moved_on_target:
                 continue
             try:
-                other_ds = dataset_download.Dataset(results, other)
+                res_manifest = results.manifest(other)
             except ResultError as exc:
-                if exc.code in ("source_not_found", "source_not_downloadable", "result_not_found"):
+                if exc.code == "result_not_found":
                     continue
                 raise StorageError(
-                    f"无法读取已登记数据集 {other} 的清单（{exc}），为防误删共享文件拒绝清理中心源文件"
+                    f"无法读取已登记数据集 {other} 的结果记录（{exc}），为防误删共享文件拒绝清理中心源文件"
                 ) from exc
-            except OSError as exc:
+            sources = res_manifest.get("sources") or []
+            dm_src = next(
+                (s for s in sources if isinstance(s, dict) and s.get("name") == dataset_download.SOURCE),
+                None,
+            )
+            if dm_src is None or dm_src.get("kind") == "external_reference":
+                if _is_compact_result_manifest(other, res_manifest):
+                    raise StorageError(
+                        f"精简版数据集 {other} 缺少可读的本地 dataset-manifest，为防误删归档文件拒绝清理中心源文件"
+                    )
+                for src in sources:
+                    if isinstance(src, dict) and src.get("kind") == "job_output" and src.get("job_id") and src.get("path"):
+                        try:
+                            protected.add((src["job_id"], relative_path(src["path"])))
+                        except ValueError:
+                            pass
+                continue
+            try:
+                other_ds = dataset_download.Dataset(results, other)
+            except (ResultError, OSError) as exc:
                 raise StorageError(
-                    f"读取已登记数据集 {other} 的清单失败（{exc}），为防误删共享文件拒绝清理中心源文件"
+                    f"无法读取已登记数据集 {other} 的清单（{exc}），为防误删共享文件拒绝清理中心源文件"
                 ) from exc
             for _, files in other_ds.frames.values():
                 for f in files:

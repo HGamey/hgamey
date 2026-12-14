@@ -810,6 +810,80 @@ class DatasetStorageTests(unittest.TestCase):
         self.assertEqual(code, 409, err)
         self.assertEqual(err.get("code"), "dataset_source_incomplete")
 
+    def test_move_fails_closed_when_another_compact_manifest_is_missing(self):
+        # 1. Register ds-move-src ([F0, F1]), another compact version ds-other-compact ([F1]),
+        #    and a legacy non-compact dataset ds-legacy-raw with NO dataset-manifest source.
+        self._register_compact_dataset("ds-move-src", version="20261211", frame_subset=FRAMES, index_jid="a1a1a1a1a1a1")
+        other_idx = "b2b2b2b2b2b2"
+        self._register_compact_dataset("ds-other-compact", version="20261212", frame_subset=[FRAMES[1]],
+                                       index_jid=other_idx)
+
+        leg_jid = "c3c3c3c3c3c3"
+        leg_out = Path(self.jobs.dir) / leg_jid / "out"
+        leg_out.mkdir(parents=True, exist_ok=True)
+        (leg_out / "report.json").write_text('{"ok": true}\n', encoding="utf-8")
+        self.jobs._write_meta(leg_jid, {"id": leg_jid, "bin": "fixture", "argv": [], "started": 1.0,
+                                        "ended": 2.0, "state": "finished", "phase": "finished", "outcome": "succeeded", "exit": 0})
+        code, leg_res = self.cli("POST", "/results", {
+            "schema": "phonefarm/result@1", "result_id": "ds-legacy-raw", "title": "早期原始集",
+            "job_id": leg_jid, "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+            "dataset": {"name": "早期原始集", "version": "20261113", "pairing": "real"},
+            "sources": [{"kind": "job_output", "name": "report", "job_id": leg_jid, "path": "report.json"}],
+        })
+        self.assertEqual(code, 201, leg_res)
+
+        # Moving ds-move-src succeeds: ds-legacy-raw (non-compact, no manifest) does NOT block archive moves,
+        # while ds-other-compact's F1 stays protected and only unshared F0 is removed.
+        code, m1 = self.cli("POST", "/results/ds-move-src/storage/move",
+                            {"target_id": "cold-share", "confirm_result_id": "ds-move-src"})
+        self.assertEqual(code, 202, m1)
+        done1 = wait_for_job(self.jobs, m1["job"]["id"])
+        self.assertEqual(done1.get("outcome"), "succeeded", done1)
+        self.assertFalse((self.archive / "frames" / NAMES[0]).exists())
+        self.assertTrue((self.archive / "frames" / NAMES[1] / "8x4" / "tonemapped.png").is_file())
+
+        # 2. Register ds-second-compact ([F1]), then remove ds-other-compact's manifest on disk:
+        #    moving ds-second-compact MUST fail closed and MUST NOT unlink F1 from center archive!
+        self._register_compact_dataset("ds-second-compact", version="20261213", frame_subset=[FRAMES[1]],
+                                       index_jid="e5e5e5e5e5e5")
+        other_man_path = Path(self.jobs.path(other_idx, "out", "ds-other-compact-manifest.json"))
+        other_man_path.unlink()
+
+        code, m2 = self.cli("POST", "/results/ds-second-compact/storage/move",
+                            {"target_id": "cold-share", "confirm_result_id": "ds-second-compact"})
+        self.assertEqual(code, 202, m2)
+        done2 = wait_for_job(self.jobs, m2["job"]["id"])
+        self.assertEqual(done2.get("outcome"), "failed", done2)
+        self.assertTrue((self.archive / "frames" / NAMES[1] / "8x4" / "tonemapped.png").is_file())
+        code, st2 = self.cli("GET", "/results/ds-second-compact/storage")
+        cold2 = next(t for t in st2["targets"] if t["id"] == "cold-share")
+        self.assertEqual(cold2["status"], "failed")
+        self.assertIn("ds-other-compact", cold2["error"] or "")
+        self.assertIn("拒绝清理中心源文件", cold2["error"] or "")
+
+        # 3. Compact dataset registered WITHOUT any dataset-manifest source -> also fails closed!
+        bad_jid = "d4d4d4d4d4d4"
+        bad_out = Path(self.jobs.dir) / bad_jid / "out"
+        bad_out.mkdir(parents=True, exist_ok=True)
+        (bad_out / "compact-report.json").write_text('{"ok": true}\n', encoding="utf-8")
+        self.jobs._write_meta(bad_jid, {"id": bad_jid, "bin": "fixture", "argv": [], "started": 1.0,
+                                        "ended": 2.0, "state": "finished", "phase": "finished", "outcome": "succeeded", "exit": 0})
+        code, bad_res = self.cli("POST", "/results", {
+            "schema": "phonefarm/result@1", "result_id": "ds-missing-man-compact", "title": "缺清单精简版",
+            "job_id": bad_jid, "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+            "dataset": {"name": "缺清单集", "version": "20261214-compact", "pairing": "real"},
+            "sources": [{"kind": "job_output", "name": "compact-report", "job_id": bad_jid, "path": "compact-report.json"}],
+        })
+        self.assertEqual(code, 201, bad_res)
+
+        with self.assertRaises(dataset_storage.StorageError) as ctx:
+            dataset_storage._protected_source_items(
+                self.jobs.results, "ds-other-compact",
+                db_path=self.jobs.dataset_storage.db_path, target_id="cold-share",
+            )
+        self.assertIn("ds-missing-man-compact", str(ctx.exception))
+        self.assertIn("拒绝清理中心源文件", str(ctx.exception))
+
     def test_datasets_page_shows_dedup_summary_exclusive_sizes_and_partial_move_ui(self):
         self._register_compact_dataset("ds-ui-old", version="20261211", frame_subset=FRAMES, index_jid="e5e5e5e5e5e5")
         self._register_compact_dataset("ds-ui-new", version="20261214", frame_subset=[FRAMES[0]],
