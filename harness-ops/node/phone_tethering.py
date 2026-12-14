@@ -128,6 +128,40 @@ def parse_tun0_output(returncode, output):
     return False, None
 
 
+def parse_deviceidle_whitelist(output, package=CLIENT_PACKAGE):
+    """Return True if `package` appears in `dumpsys deviceidle whitelist` output."""
+    for line in (output or "").splitlines():
+        if package in [tok.strip() for tok in line.split(",")]:
+            return True
+    return False
+
+
+def parse_appops_allow(output, op_name):
+    """Return True if `cmd appops get <pkg> <op>` shows `<op>: allow`."""
+    return bool(re.search(rf"\b{re.escape(op_name)}\s*:\s*allow\b", output or "", re.IGNORECASE))
+
+
+def parse_standby_bucket(returncode, output):
+    """Return (active_or_exempt: bool, bucket_label: str | None) from `am get-standby-bucket <pkg>`."""
+    if returncode != 0:
+        return False, None
+    tokens = (output or "").strip().split()
+    if not tokens:
+        return False, None
+    raw = tokens[-1].strip()
+    low = raw.lower()
+    if low in ("exempted", "active"):
+        return True, low
+    if raw.isdigit():
+        val = int(raw)
+        if val <= 5:
+            return True, f"exempted({val})"
+        if val <= 10:
+            return True, f"active({val})"
+        return False, raw
+    return False, raw
+
+
 def validate_tethering_argv(argv):
     """Strict validation of user/spec-supplied argv for `bin=phone_tethering` jobs.
 
@@ -252,6 +286,39 @@ def _probe_phone(adb_bin, serial, port, relay_running, *, runner=_run_cmd):
     )
     apk_installed = rc_pkg == 0 and any(line.startswith("package:") for line in (out_pkg or "").splitlines())
 
+    if apk_installed:
+        rc_wl, out_wl, _ = runner(
+            [adb_bin, "-s", serial, "shell", "dumpsys", "deviceidle", "whitelist"],
+            timeout=PROBE_TIMEOUT_S,
+        )
+        deviceidle_whitelisted = rc_wl == 0 and parse_deviceidle_whitelist(out_wl, CLIENT_PACKAGE)
+
+        rc_ra, out_ra, _ = runner(
+            [adb_bin, "-s", serial, "shell", "cmd", "appops", "get", CLIENT_PACKAGE, "RUN_ANY_IN_BACKGROUND"],
+            timeout=PROBE_TIMEOUT_S,
+        )
+        run_any_bg = rc_ra == 0 and parse_appops_allow(out_ra, "RUN_ANY_IN_BACKGROUND")
+
+        rc_rb, out_rb, _ = runner(
+            [adb_bin, "-s", serial, "shell", "cmd", "appops", "get", CLIENT_PACKAGE, "RUN_IN_BACKGROUND"],
+            timeout=PROBE_TIMEOUT_S,
+        )
+        run_bg = rc_rb == 0 and parse_appops_allow(out_rb, "RUN_IN_BACKGROUND")
+
+        rc_sb, out_sb, _ = runner(
+            [adb_bin, "-s", serial, "shell", "am", "get-standby-bucket", CLIENT_PACKAGE],
+            timeout=PROBE_TIMEOUT_S,
+        )
+        standby_active, standby_bucket = parse_standby_bucket(rc_sb, out_sb)
+    else:
+        deviceidle_whitelisted = False
+        run_any_bg = False
+        run_bg = False
+        standby_active = False
+        standby_bucket = None
+
+    background_exempt = bool(deviceidle_whitelisted and run_any_bg and run_bg and standby_active)
+
     active = bool(relay_running and reverse_ok and tun0_ok)
     if active:
         state = "active"
@@ -265,6 +332,15 @@ def _probe_phone(adb_bin, serial, port, relay_running, *, runner=_run_cmd):
         "tun0": tun0_ok,
         "tun0_ip": tun0_ip,
         "apk_installed": apk_installed,
+        "background_exempt": background_exempt,
+        "background_exemption": {
+            "exempt": background_exempt,
+            "deviceidle_whitelist": deviceidle_whitelisted,
+            "run_any_in_background": run_any_bg,
+            "run_in_background": run_bg,
+            "standby_active": standby_active,
+            "standby_bucket": standby_bucket,
+        },
         "active": active,
         "state": state,
     }
@@ -489,21 +565,24 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
                 runner=runner,
             )
 
-        # Pre-grant ACTIVATE_VPN via shell appops so first-time enable does not stall on
-        # Android's "Connection request" VPN consent dialog.
-        rc_ops, out_ops, err_ops = runner(
-            _with_devlock(
-                [adb_bin, "-s", serial, "shell", "appops", "set", CLIENT_PACKAGE, "ACTIVATE_VPN", "allow"],
-                devlock_bin,
-                owner,
-                serial,
-            ),
-            timeout=PROBE_TIMEOUT_S,
-        )
-        vpn_appops_ok = rc_ops == 0
-        if not vpn_appops_ok:
-            msg = (err_ops or out_ops or f"exit {rc_ops}").strip()
-            print(f"[warn] appops set {CLIENT_PACKAGE} ACTIVATE_VPN allow failed (exit {rc_ops}): {msg}", flush=True)
+        # Pre-grant ACTIVATE_VPN and exempt gnirehtet from Doze / background restrictions /
+        # App Standby so first-time enable does not stall on VPN consent and Android does not
+        # kill gnirehtet between runs.
+        prep_cmds = [
+            ("appops ACTIVATE_VPN", [adb_bin, "-s", serial, "shell", "appops", "set", CLIENT_PACKAGE, "ACTIVATE_VPN", "allow"]),
+            ("deviceidle whitelist", [adb_bin, "-s", serial, "shell", "dumpsys", "deviceidle", "whitelist", f"+{CLIENT_PACKAGE}"]),
+            ("appops RUN_ANY_IN_BACKGROUND", [adb_bin, "-s", serial, "shell", "cmd", "appops", "set", CLIENT_PACKAGE, "RUN_ANY_IN_BACKGROUND", "allow"]),
+            ("appops RUN_IN_BACKGROUND", [adb_bin, "-s", serial, "shell", "cmd", "appops", "set", CLIENT_PACKAGE, "RUN_IN_BACKGROUND", "allow"]),
+            ("standby bucket active", [adb_bin, "-s", serial, "shell", "am", "set-standby-bucket", CLIENT_PACKAGE, "active"]),
+        ]
+        for desc, prep_argv in prep_cmds:
+            rc_prep, out_prep, err_prep = runner(
+                _with_devlock(prep_argv, devlock_bin, owner, serial),
+                timeout=PROBE_TIMEOUT_S,
+            )
+            if rc_prep != 0:
+                msg = (err_prep or out_prep or f"exit {rc_prep}").strip()
+                print(f"[warn] {desc} failed (exit {rc_prep}): {msg}", flush=True)
 
         cmd = [bin_path, "start"]
         if int(port) != DEFAULT_PORT:
@@ -527,7 +606,14 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
             probed = _probe_phone(adb_bin, serial, port, relay["running"], runner=runner)
 
         note = "" if probed["active"] else "已发起启动，如首次开启请在手机屏幕确认 VPN 授权"
-        record_audit(db_path, actor, "enable", serial, True, f"state={probed['state']} tun0={probed['tun0_ip']}")
+        record_audit(
+            db_path,
+            actor,
+            "enable",
+            serial,
+            True,
+            f"state={probed['state']} tun0={probed['tun0_ip']} bg_exempt={probed['background_exempt']}",
+        )
         return {
             "ok": True,
             "action": "enable",
@@ -728,6 +814,8 @@ class PhoneTethering:
                     "tun0": None,
                     "tun0_ip": None,
                     "apk_installed": None,
+                    "background_exempt": None,
+                    "background_exemption": None,
                     "active": False,
                     "state": "offline",
                     "active_job": aj,

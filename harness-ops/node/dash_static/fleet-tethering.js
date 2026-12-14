@@ -123,7 +123,19 @@
         chip('reverse', phone.reverse ? '已建立' : '未建立', phone.reverse ? 'ok' : 'bad'),
         chip('tun0', phone.tun0 ? (phone.tun0_ip || '已启动') : '未启动', phone.tun0 ? 'ok' : 'bad'),
       );
-      if (phone.apk_installed === false) checks.append(chip('APK', '未安装', 'warn'));
+      if (phone.apk_installed === false) {
+        checks.append(chip('APK', '未安装', 'warn'));
+      } else if (phone.background_exempt != null) {
+        const bg = phone.background_exemption || {};
+        const missing = [];
+        if (bg.deviceidle_whitelist === false) missing.push('白名单');
+        if (bg.run_any_in_background === false) missing.push('RUN_ANY');
+        if (bg.run_in_background === false) missing.push('RUN_IN_BG');
+        if (bg.standby_active === false) missing.push(`bucket=${bg.standby_bucket || '未知'}`);
+        const bgChip = chip('后台豁免', phone.background_exempt ? '已豁免' : '未豁免', phone.background_exempt ? 'ok' : 'warn');
+        if (missing.length) bgChip.title = `未就绪项：${missing.join('、')}`;
+        checks.append(bgChip);
+      }
     } else {
       checks.append(chip('reverse', '—', 'bad'), chip('tun0', '—', 'bad'));
     }

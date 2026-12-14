@@ -77,6 +77,28 @@ def handle(st):
             if rest == ["shell", "appops", "set", "com.genymobile.gnirehtet", "ACTIVATE_VPN", "allow"]:
                 st.setdefault("vpn_allowed", {{}})[serial] = True
                 return 0, "", ""
+            if rest == ["shell", "dumpsys", "deviceidle", "whitelist", "+com.genymobile.gnirehtet"]:
+                st.setdefault("deviceidle_whitelist", {{}})[serial] = True
+                return 0, "Added: com.genymobile.gnirehtet\\n", ""
+            if rest == ["shell", "dumpsys", "deviceidle", "whitelist"]:
+                lines = ["system-excidle,com.android.providers.downloads,10042"]
+                if st.get("deviceidle_whitelist", {{}}).get(serial):
+                    lines.append("user,com.genymobile.gnirehtet,10345")
+                return 0, "\\n".join(lines) + "\\n", ""
+            if rest[:5] == ["shell", "cmd", "appops", "set", "com.genymobile.gnirehtet"] and len(rest) == 7 and rest[6] == "allow":
+                st.setdefault("bg_ops", {{}}).setdefault(serial, {{}})[rest[5]] = "allow"
+                return 0, "", ""
+            if rest[:5] == ["shell", "cmd", "appops", "get", "com.genymobile.gnirehtet"] and len(rest) == 6:
+                op = rest[5]
+                mode = st.get("bg_ops", {{}}).get(serial, {{}}).get(op)
+                if mode:
+                    return 0, f"Uid mode: {{op}}: {{mode}}\\n", ""
+                return 0, "No operations.\\n", ""
+            if rest == ["shell", "am", "set-standby-bucket", "com.genymobile.gnirehtet", "active"]:
+                st.setdefault("standby_bucket", {{}})[serial] = "10"
+                return 0, "", ""
+            if rest == ["shell", "am", "get-standby-bucket", "com.genymobile.gnirehtet"]:
+                return 0, st.get("standby_bucket", {{}}).get(serial, "30") + "\\n", ""
             if rest[:2] == ["install", "-r"]:
                 return 1, "", "bare adb install must not be called\\n"
     elif tool == "aapt2":
@@ -148,6 +170,18 @@ class TetheringParserTests(unittest.TestCase):
         tun_out = "28: tun0    inet 10.0.0.2/32 scope global tun0\\       valid_lft forever preferred_lft forever\n"
         self.assertEqual(phone_tethering.parse_tun0_output(0, tun_out), (True, "10.0.0.2/32"))
         self.assertEqual(phone_tethering.parse_tun0_output(1, 'Device "tun0" does not exist.'), (False, None))
+
+        wl_out = "system-excidle,com.android.providers.downloads,10042\nuser,com.genymobile.gnirehtet,10345\n"
+        self.assertTrue(phone_tethering.parse_deviceidle_whitelist(wl_out))
+        self.assertFalse(phone_tethering.parse_deviceidle_whitelist("system-excidle,com.other.app,10001\n"))
+        self.assertTrue(phone_tethering.parse_appops_allow("Uid mode: RUN_ANY_IN_BACKGROUND: allow\n", "RUN_ANY_IN_BACKGROUND"))
+        self.assertFalse(phone_tethering.parse_appops_allow("No operations.\n", "RUN_ANY_IN_BACKGROUND"))
+        self.assertFalse(phone_tethering.parse_appops_allow("RUN_IN_BACKGROUND: ignore\n", "RUN_IN_BACKGROUND"))
+        self.assertEqual(phone_tethering.parse_standby_bucket(0, "5\n"), (True, "exempted(5)"))
+        self.assertEqual(phone_tethering.parse_standby_bucket(0, "10\n"), (True, "active(10)"))
+        self.assertEqual(phone_tethering.parse_standby_bucket(0, "active\n"), (True, "active"))
+        self.assertEqual(phone_tethering.parse_standby_bucket(0, "30\n"), (False, "30"))
+        self.assertEqual(phone_tethering.parse_standby_bucket(1, ""), (False, None))
 
         good = phone_tethering.validate_tethering_argv(
             ["--action", "enable", "--serial", "PH1", "--report", "@out/r.json", "--actor", "admin"]
@@ -316,7 +350,9 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
         self.assertFalse(st["relay"]["running"])
         by_serial = {p["serial"]: p for p in st["phones"]}
         self.assertEqual(by_serial["PH1"]["state"], "off")
+        self.assertFalse(by_serial["PH1"]["background_exempt"])
         self.assertEqual(by_serial["PH2"]["state"], "offline")
+        self.assertIsNone(by_serial["PH2"]["background_exempt"])
 
         # Enable PH1 when APK is missing -> enqueues device_access=write job (202)
         s = self._read_state()
@@ -337,6 +373,18 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
         self.assertTrue(ph1["active"])
         self.assertTrue(ph1["reverse"])
         self.assertEqual(ph1["tun0_ip"], "10.0.0.2/32")
+        self.assertTrue(ph1["background_exempt"])
+        self.assertEqual(
+            ph1["background_exemption"],
+            {
+                "exempt": True,
+                "deviceidle_whitelist": True,
+                "run_any_in_background": True,
+                "run_in_background": True,
+                "standby_active": True,
+                "standby_bucket": "active(10)",
+            },
+        )
         st_now = self._read_state()
         # APK installation reused phonefarm game-deploy (game-install-request@1), NOT bare adb install.
         self.assertFalse(any(cmd[:1] == ["adb"] and cmd[3:5] == ["install", "-r"] for cmd in st_now["commands"]))
@@ -346,21 +394,24 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
         self.assertEqual(ireq["recipe"]["package"], "com.genymobile.gnirehtet")
         self.assertEqual(ireq["recipe"]["version_code"], 7)
         self.assertEqual(ireq["assets"][0]["size"], len(b"PK\x03\x04fake-apk"))
-        # appops set ACTIVATE_VPN allow was executed under devlock before gnirehtet start.
+        # ACTIVATE_VPN + all 4 background-exemption commands ran under devlock before gnirehtet start.
         cmds = st_now["commands"]
-        ops_idx = next(
-            (i for i, c in enumerate(cmds)
-             if c == ["adb", "-s", "PH1", "shell", "appops", "set", "com.genymobile.gnirehtet", "ACTIVATE_VPN", "allow"]),
-            None,
-        )
         start_idx = next(
             (i for i, c in enumerate(cmds) if c[:2] == ["gnirehtet", "start"] and c[-1] == "PH1"),
             None,
         )
-        self.assertIsNotNone(ops_idx, cmds)
         self.assertIsNotNone(start_idx, cmds)
-        self.assertLess(ops_idx, start_idx)
-        # devlock wrapped both appops and gnirehtet start (after phonefarm released its own lease).
+        for expected_cmd in (
+            ["adb", "-s", "PH1", "shell", "appops", "set", "com.genymobile.gnirehtet", "ACTIVATE_VPN", "allow"],
+            ["adb", "-s", "PH1", "shell", "dumpsys", "deviceidle", "whitelist", "+com.genymobile.gnirehtet"],
+            ["adb", "-s", "PH1", "shell", "cmd", "appops", "set", "com.genymobile.gnirehtet", "RUN_ANY_IN_BACKGROUND", "allow"],
+            ["adb", "-s", "PH1", "shell", "cmd", "appops", "set", "com.genymobile.gnirehtet", "RUN_IN_BACKGROUND", "allow"],
+            ["adb", "-s", "PH1", "shell", "am", "set-standby-bucket", "com.genymobile.gnirehtet", "active"],
+        ):
+            idx = next((i for i, c in enumerate(cmds) if c == expected_cmd), None)
+            self.assertIsNotNone(idx, (expected_cmd, cmds))
+            self.assertLess(idx, start_idx)
+        # devlock wrapped prep commands and gnirehtet start (after phonefarm released its own lease).
         self.assertTrue(any("--serial" in dc and "PH1" in dc for dc in st_now["devlock_calls"]))
 
         # Now start a blocking capture job holding PH1 (device_access=write, resources=[device:PH1])
@@ -440,9 +491,10 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
             self.assertEqual(page.goto(base + "/dash/fleet").status, 200)
             page.wait_for_selector('#tethering-list li[data-serial="PH1"]')
 
-            # Relay is initially down, Start Relay button works directly after unlock
+            # Relay is initially down, Start Relay button works directly after unlock; PH1 shows 后台豁免：未豁免
             self.assertIn("relay 未运行", page.text_content("#tethering-relay"))
             self.assertTrue(page.is_visible("#tethering-relay-start"))
+            self.assertIn("后台豁免：未豁免", page.locator('#tethering-list li[data-serial="PH1"]').inner_text())
 
             # Click Enable on PH1 -> prompts steer unlock -> unlocks, submits leased job, polls until active
             page.click('#tethering-list li[data-serial="PH1"] button.tether-enable')
@@ -459,6 +511,7 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
             self.assertIn("已开启", row_text)
             self.assertIn("reverse：已建立", row_text)
             self.assertIn("tun0：10.0.0.2/32", row_text)
+            self.assertIn("后台豁免：已豁免", row_text)
             self.assertIn("relay 运行中", page.text_content("#tethering-relay"))
 
             # Click Disable on PH1 -> submits leased job and returns to off
