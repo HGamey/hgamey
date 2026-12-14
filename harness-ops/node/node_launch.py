@@ -15,7 +15,7 @@ import time
 
 CONFIG_LIMIT = 64 << 10
 TOKEN_LIMIT = 4096
-STOP_SECONDS = 5
+STOP_SECONDS = 30
 
 
 class LaunchError(ValueError):

@@ -67,6 +67,12 @@ def file_lock(path, blocking=True):
         os.close(fd)
 
 
+class ServiceDraining(Exception):
+    """Raised when intake is already draining for a graceful service restart."""
+    status = 503
+    code = "service_restarting"
+
+
 class JobDispatch:
     def __init__(self, jobs, max_running, host_capacity=None):
         self.jobs = jobs
@@ -76,8 +82,23 @@ class JobDispatch:
         self.intake_path = os.path.join(jobs.dir, ".intake.lock")
         self.dispatch_path = os.path.join(jobs.dir, ".dispatcher.lock")
         self.guard = threading.Lock()
+        self._intake_cond = threading.Condition()
+        self._intake_active = 0
+        self._draining = False
         self.thread = None
         self._closed = threading.Event()
+
+    def drain_intake(self, timeout=25.0):
+        """Stop accepting new local submissions and wait for in-flight `_prepare` calls to commit."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._intake_cond:
+            self._draining = True
+            while self._intake_active > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._intake_cond.wait(timeout=remaining)
+            return True
 
     @staticmethod
     def request_key(value):
@@ -112,37 +133,50 @@ class JobDispatch:
 
     def submit(self, spec, body, request_id, *, job_id=None, admit=None):
         key = self.request_key(uuid.uuid4().hex if request_id is None else request_id)
-        with file_lock(self.intake_path):
-            prior = self.queue.by_request(key)
-            if prior and prior["spec"].get("device_binding") and same_binding(
-                    prior["spec"]["device_binding"], spec.get("device_binding")):
-                # Replay hashes the original metadata; retiring lock fields
-                # must not turn an unchanged saved request into new content.
-                saved = prior["spec"]["device_binding"]
-                resources = spec["resources"]
-                if canonical_resources(resources, saved) == prior["resources"]:
-                    resources = prior["spec"]["resources"]
-                spec = {**spec, "device_binding": saved, "resources": resources}
-            fingerprint = request_fingerprint(spec, body)
-            if admit is not None and not prior:
-                admit()
-            if spec.get("recovery_for") and not prior:
-                parent = self.queue.get(spec["recovery_for"])
-                if not parent or parent["state"] not in {"blocked", "done"}:
-                    raise RequestConflict("recovery_for must name a finished job")
-            row, created = self.queue.reserve(key, fingerprint, spec, spec["resources"], job_id=job_id)
-            if created:
+        with self._intake_cond:
+            if self._draining:
+                raise ServiceDraining("node service is restarting; retry with the same request_id")
+            self._intake_active += 1
+        try:
+            with file_lock(self.intake_path):
+                prior = self.queue.by_request(key)
+                if prior and prior["spec"].get("device_binding") and same_binding(
+                        prior["spec"]["device_binding"], spec.get("device_binding")):
+                    # Replay hashes the original metadata; retiring lock fields
+                    # must not turn an unchanged saved request into new content.
+                    saved = prior["spec"]["device_binding"]
+                    resources = spec["resources"]
+                    if canonical_resources(resources, saved) == prior["resources"]:
+                        resources = prior["spec"]["resources"]
+                    spec = {**spec, "device_binding": saved, "resources": resources}
+                fingerprint = request_fingerprint(spec, body)
+                if admit is not None and not prior:
+                    admit()
+                if spec.get("recovery_for") and not prior:
+                    parent = self.queue.get(spec["recovery_for"])
+                    if not parent or parent["state"] not in {"blocked", "done"}:
+                        raise RequestConflict("recovery_for must name a finished job")
+                row, created = self.queue.reserve(key, fingerprint, spec, spec["resources"], job_id=job_id)
+                if created:
+                    jid = row["job_id"]
+                    try:
+                        self.jobs._prepare(row, body)
+                        ready = self.queue.ready(jid)
+                        if ready["state"] == "done":
+                            self.finish_unstarted(row, "cancelled", "cancelled before execution")
+                    except (OSError, ValueError, tarfile.TarError) as error:
+                        self.finish_unstarted(row, "failed", f"input preparation failed: {error}", input_preparation_expected=True)
                 jid = row["job_id"]
-                try:
-                    self.jobs._prepare(row, body)
-                    ready = self.queue.ready(jid)
-                    if ready["state"] == "done":
-                        self.finish_unstarted(row, "cancelled", "cancelled before execution")
-                except (OSError, ValueError, tarfile.TarError) as error:
-                    self.finish_unstarted(row, "failed", f"input preparation failed: {error}", input_preparation_expected=True)
-            jid = row["job_id"]
-        self.start()
-        return self.jobs.status(jid)
+            with self._intake_cond:
+                draining = self._draining
+            if not draining:
+                self.start()
+            return self.jobs.status(jid)
+        finally:
+            with self._intake_cond:
+                self._intake_active -= 1
+                if self._intake_active == 0:
+                    self._intake_cond.notify_all()
 
     @staticmethod
     def unstarted_meta(row, fact):

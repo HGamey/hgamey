@@ -32,7 +32,7 @@ def _open_file(store, rel, flags):
 
 
 def _worker_command(job_dir, lock_fd):
-    return [sys.executable, os.path.abspath(__file__), "--job-dir", job_dir,
+    return [sys.executable, os.path.realpath(__file__), "--job-dir", job_dir,
             "--lock-fd", str(lock_fd)]
 
 

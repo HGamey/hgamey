@@ -81,7 +81,7 @@ import job_budget
 from job_capacity import normalize_slots, check_fit, CapacityExceeded
 from runtime_identity import ConfiguredPrograms, ProgramCompatibilityError
 from job_events import NodeJobEvents, JobEventError
-from job_dispatch import JobDispatch, file_lock, ADB_RECORDER
+from job_dispatch import JobDispatch, ServiceDraining, file_lock, ADB_RECORDER
 from job_queue import RequestConflict, job_priority
 from job_policy import require_policy
 from node_lease import LeaseState, device_access, job_lease_receipts
@@ -591,9 +591,9 @@ class Jobs:
             checkout = os.path.join(jin, job_experiment.CHECKOUT)
             commit = dataset_compact.extract_experiment_commit(argv)
             job_experiment.materialize(self.experiment_mirror, self.experiment_url, commit, checkout)
-            command = [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset_compact.py")] + command[1:]
+            command = [exe, os.path.join(os.path.dirname(os.path.realpath(__file__)), "dataset_compact.py")] + command[1:]
         if binname == "dataset_storage":
-            command = [exe, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset_storage.py")] + command[1:]
+            command = [exe, os.path.join(os.path.dirname(os.path.realpath(__file__)), "dataset_storage.py")] + command[1:]
         if binname == "phone_tethering":
             tether_svc = getattr(self, "tethering", None)
             adb_path = (tether_svc.adb_bin() if tether_svc is not None
@@ -609,7 +609,7 @@ class Jobs:
                            if "devlock" in self.bins and os.path.isfile(self.bins["devlock"][0]) else "")
             command = [
                 exe,
-                os.path.join(os.path.dirname(os.path.abspath(__file__)), "phone_tethering.py"),
+                os.path.join(os.path.dirname(os.path.realpath(__file__)), "phone_tethering.py"),
                 *command[1:],
                 "--data-root", self.data_root,
                 "--node-id", self.node_id,
@@ -3169,6 +3169,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(202 if result.get("pending") else 200, result)
             except RegistryError as e:
                 return self._send(e.status, e.payload)
+            except ServiceDraining as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
             except (DirectoryError, GameError) as e:
                 return self._send(e.status, {"error": str(e), **({"code": e.code} if getattr(e, "code", None) else {})})
             except sqlite3.Error as e:
@@ -3334,9 +3336,23 @@ def main():
     log(f"节点服务 {a.host}:{srv.server_port}  /mcp({len(MCP_ALLOW)} 工具)  /jobs({', '.join(sorted(bins))})"
         f"  entry={os.path.abspath(__file__)}  phonefarm={root}"
         f"  data_root={jobs.data_root}  jobs_root={jobs.dir}  node_id={jobs.node_id}")
+    shutting_down = threading.Event()
+
+    def handle_shutdown(signum, _frame):
+        if shutting_down.is_set():
+            return
+        shutting_down.set()
+        log(f"收到信号 {signum}，停止接收新请求并等待准备中任务落盘…")
+        threading.Thread(target=srv.shutdown, daemon=True, name="http-shutdown").start()
+
+    old_sigterm = signal.signal(signal.SIGTERM, handle_shutdown)
     try:
         srv.serve_forever()
     finally:
+        signal.signal(signal.SIGTERM, old_sigterm)
+        if not jobs.dispatch.drain_intake(timeout=25.0):
+            log("警告：停机等待准备中任务超时（25s），继续退出")
+        jobs.dispatch.close()
         if connector:
             connector.close()
         if remote:

@@ -1,0 +1,462 @@
+"""Tests for restart-safe deployment:
+1. deploy.py automatically installs a KillMode=process systemd drop-in and runs daemon-reload
+   before stopping services whose KillMode is not already 'process' (and leaves compliant units untouched).
+2. job_runtime._worker_command pins the realpath of job_runtime.py across symlink release flips.
+3. End-to-end node_launch + node_service SIGTERM restart preserves:
+   - an actively running job (survives stop, symlink release switch, and new service re-attaches & finalizes);
+   - an in-flight `preparing` job (SIGTERM drains intake cleanly so it commits as `queued`, not `failed`,
+     and runs to completion after the new service starts).
+"""
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+
+NODE = Path(__file__).resolve().parents[1]
+REPO = NODE.parents[1]
+if str(NODE) not in sys.path:
+    sys.path.insert(0, str(NODE))
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+import deploy
+import job_runtime
+
+
+TOKEN = "restart-preserves-jobs-test-credential-not-prod"
+
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class KillModeDropinTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="killmode-test-")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "home"
+        self.home.mkdir()
+
+    def test_missing_killmode_writes_dropin_and_reloads_once(self):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            if "show" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="LoadState=loaded\nKillMode=control-group\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        config = {
+            "stop": [["systemctl", "--user", "stop", "hgamey-hub.service", "hgamey-node-b.service"]],
+        }
+        updated = deploy.ensure_systemd_killmode(config, home=self.home, runner=fake_run)
+        self.assertEqual([u["unit"] for u in updated], ["hgamey-hub.service", "hgamey-node-b.service"])
+        for unit in ("hgamey-hub.service", "hgamey-node-b.service"):
+            dropin = self.home / ".config/systemd/user" / f"{unit}.d" / deploy.KILLMODE_DROPIN_NAME
+            self.assertTrue(dropin.is_file(), dropin)
+            text = dropin.read_text(encoding="utf-8")
+            self.assertIn("[Service]", text)
+            self.assertIn("KillMode=process", text)
+        reloads = [c for c in calls if "daemon-reload" in c]
+        self.assertEqual(reloads, [["systemctl", "--user", "daemon-reload"]])
+
+    def test_existing_killmode_process_does_nothing(self):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            if "show" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="LoadState=loaded\nKillMode=process\n", stderr="")
+            raise AssertionError(f"unexpected call: {argv}")
+
+        config = {
+            "stop": [["systemctl", "--user", "stop", "hgamey-center.service"]],
+        }
+        updated = deploy.ensure_systemd_killmode(config, home=self.home, runner=fake_run)
+        self.assertEqual(updated, [])
+        self.assertFalse((self.home / ".config/systemd/user").exists())
+        self.assertEqual(len(calls), 1)
+        self.assertIn("show", calls[0])
+
+    def test_mixed_units_only_patches_non_process_unit(self):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            if "show" in argv:
+                unit = argv[-1]
+                mode = "process" if unit == "ok.service" else "mixed"
+                return subprocess.CompletedProcess(argv, 0, stdout=f"LoadState=loaded\nKillMode={mode}\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        config = {"stop": [["systemctl", "--user", "stop", "ok.service", "legacy"]]}
+        updated = deploy.ensure_systemd_killmode(config, home=self.home, runner=fake_run)
+        self.assertEqual([u["unit"] for u in updated], ["legacy.service"])
+        self.assertFalse((self.home / ".config/systemd/user/ok.service.d").exists())
+        self.assertTrue((self.home / ".config/systemd/user/legacy.service.d" / deploy.KILLMODE_DROPIN_NAME).is_file())
+        self.assertEqual([c for c in calls if "daemon-reload" in c], [["systemctl", "--user", "daemon-reload"]])
+
+    def test_not_found_unit_does_not_write_dropin(self):
+        def fake_run(argv, **kwargs):
+            if "show" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="LoadState=not-found\nKillMode=control-group\n", stderr="")
+            raise AssertionError(f"unexpected call: {argv}")
+
+        config = {"stop": [["systemctl", "--user", "stop", "missing.service"]]}
+        updated = deploy.ensure_systemd_killmode(config, home=self.home, runner=fake_run)
+        self.assertEqual(updated, [])
+        self.assertFalse((self.home / ".config/systemd/user").exists())
+
+    def test_non_systemd_stop_is_noop(self):
+        config = {"stop": [["sudo", "-n", "/bin/launchctl", "bootout", "system/com.hgamey.node"]]}
+        updated = deploy.ensure_systemd_killmode(config, home=self.home, runner=lambda *a, **k: self.fail("should not run"))
+        self.assertEqual(updated, [])
+
+    def test_worker_command_uses_realpath_across_release_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            rel_a = root / "releases/rev-a/node"
+            rel_a.mkdir(parents=True)
+            real_rt = rel_a / "job_runtime.py"
+            real_rt.write_text("# stub\n", encoding="utf-8")
+            link = root / "harness-ops"
+            link.symlink_to(root / "releases/rev-a")
+            sym_rt = str(link / "node/job_runtime.py")
+            with patch.object(job_runtime, "__file__", sym_rt):
+                cmd = job_runtime._worker_command("/tmp/job", 7)
+            self.assertEqual(cmd[1], str(real_rt))
+            self.assertNotIn("harness-ops", cmd[1])
+
+
+FAKE_PHONEFARM = r"""
+import json, os, pathlib, sys, time
+args = sys.argv[1:]
+if args[:1] == ["runtime-info"]:
+    print(json.dumps({
+        "schema": "phonefarm/runtime-identity@1",
+        "program": "phonefarm",
+        "package_version": "fixture",
+        "build": {"source_revision": "a" * 40, "source_dirty": False, "target": "fixture", "profile": "test"},
+        "supported_protocols": [],
+    }))
+    sys.exit(0)
+if args[:1] == ["lease"]:
+    print(json.dumps({"schema_version": 1, "status": "clear", "entries": []}))
+    sys.exit(0)
+if args[:1] == ["serve"]:
+    # Exit cleanly when parent closes stdin.
+    sys.stdin.read()
+    sys.exit(0)
+if args[:1] == ["wait-flag"]:
+    started = pathlib.Path(args[1])
+    release = pathlib.Path(args[2])
+    out = pathlib.Path(os.environ["PF_JOB_OUT"])
+    started.write_text(str(os.getpid()), encoding="utf-8")
+    deadline = time.monotonic() + 30
+    while not release.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    (out / "result.txt").write_text(f"survived-pid={os.getpid()}\n", encoding="utf-8")
+    print("completed-ok", flush=True)
+    sys.exit(0)
+if args[:1] == ["quick"]:
+    out = pathlib.Path(os.environ["PF_JOB_OUT"])
+    (out / "quick.txt").write_text("prepared-then-ran\n", encoding="utf-8")
+    print("quick-ok", flush=True)
+    sys.exit(0)
+sys.exit(2)
+"""
+
+
+class EndToEndRestartSurvivalTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="restart-survival-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / "home"
+        self.config_dir = self.root / "config"
+        self.data = self.root / "data"
+        self.pf_dir = self.root / "phonefarm"
+        self.gol_dir = self.root / "game_opt_loop"
+        for d in (self.home, self.config_dir, self.data, self.pf_dir, self.gol_dir):
+            d.mkdir(parents=True)
+
+        # Fake phonefarm + game_opt_loop executables
+        pf = self.pf_dir / "phonefarm"
+        pf.write_text("#!" + sys.executable + "\n" + FAKE_PHONEFARM, encoding="utf-8")
+        pf.chmod(0o755)
+        gol = self.gol_dir / "game_opt_loop"
+        gol.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, sys\n"
+            "if sys.argv[1:2] == ['runtime-info']:\n"
+            "    print(json.dumps({'schema':'phonefarm/runtime-identity@1','program':'game_opt_loop',"
+            "'package_version':'fixture','build':{'source_revision':'a'*40,'source_dirty':False,"
+            "'target':'fixture','profile':'test'},'supported_protocols':[]}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        gol.chmod(0o755)
+
+        self.token_file = self.config_dir / "node.token"
+        self.token_file.write_text(TOKEN + "\n", encoding="utf-8")
+        self.port = _free_port()
+        self.launch_cfg = self.config_dir / "launch.json"
+        self.launch_cfg.write_text(json.dumps({
+            "schema": "hgamey/node-launch@1",
+            "node_token_file": str(self.token_file),
+            "service_args": [
+                "--phonefarm", str(self.pf_dir),
+                "--game-opt-loop", str(self.gol_dir),
+                "--data-dir", str(self.data),
+                "--host", "127.0.0.1",
+                "--port", str(self.port),
+            ],
+        }), encoding="utf-8")
+
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "LANG": "C.UTF-8",
+            "HG_CONFIG_DIR": str(self.config_dir),
+            "HG_NODE_PYTHON": sys.executable,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=3)
+
+    def _copy_release(self, dest_dir: Path, revision: str):
+        node_dir = dest_dir / "node"
+        node_dir.mkdir(parents=True, exist_ok=True)
+        for src in NODE.glob("*.py"):
+            shutil.copyfile(src, node_dir / src.name)
+        shutil.copyfile(NODE / "run_node.sh", node_dir / "run_node.sh")
+        (node_dir / "run_node.sh").chmod(0o755)
+        (node_dir / "runtime-build.json").write_text(json.dumps({
+            "schema": "hgamey/source-build@1",
+            "repository": "HGamey/hgamey",
+            "revision": revision,
+            "dirty": False,
+        }), encoding="utf-8")
+        return node_dir
+
+    def _start_launcher(self, cursor: Path, tag: str):
+        log = self.root / f"launcher-{tag}.log"
+        fh = log.open("wb")
+        self.addCleanup(fh.close)
+        proc = subprocess.Popen(
+            ["/bin/sh", str(cursor / "node/run_node.sh"), "--no-tunnel",
+             "--workdir", str(self.root / "work"), "--config", str(self.launch_cfg)],
+            cwd=str(self.root),
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        self.procs.append(proc)
+        return proc, log
+
+    def _call(self, method, path, body=b"", headers=None, timeout=15):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        hdrs = {"Authorization": f"Bearer {TOKEN}", **(headers or {})}
+        try:
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, raw
+        finally:
+            conn.close()
+
+    def _wait_ready(self, proc, log, *, expected_revision=None):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            self.assertIsNone(proc.poll(), log.read_text(errors="replace")[-3000:])
+            try:
+                st, raw = self._call("GET", "/node", timeout=2)
+                if st == 200:
+                    info = json.loads(raw)
+                    rev = (info.get("service") or {}).get("runtime", {}).get("build", {}).get("revision")
+                    if expected_revision is None or rev == expected_revision:
+                        return info
+            except OSError:
+                pass
+            time.sleep(0.1)
+        self.fail("service did not become ready:\n" + log.read_text(errors="replace")[-3000:])
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def test_running_job_survives_service_restart_and_release_flip(self):
+        rev1, rev2 = "1" * 40, "2" * 40
+        r1 = self.root / "releases/rev-1"
+        r2 = self.root / "releases/rev-2"
+        self._copy_release(r1, rev1)
+        self._copy_release(r2, rev2)
+        cursor = self.root / "harness-ops"
+        cursor.symlink_to(r1)
+
+        proc1, log1 = self._start_launcher(cursor, "v1")
+        node1 = self._wait_ready(proc1, log1, expected_revision=rev1)
+        nid = node1["node_id"]
+
+        started_flag = self.root / "job-started.flag"
+        release_flag = self.root / "job-release.flag"
+        spec = {
+            "bin": "phonefarm",
+            "argv": ["wait-flag", str(started_flag), str(release_flag)],
+            "label": "survive-restart-test",
+            "device_access": "none",
+        }
+        st, raw = self._call("POST", "/jobs", b"", {"X-Job": json.dumps(spec), "X-Expected-Node-ID": nid})
+        self.assertEqual(st, 200, raw)
+        jid = json.loads(raw)["id"]
+
+        # Wait until child process is running
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not started_flag.exists():
+            time.sleep(0.05)
+        self.assertTrue(started_flag.exists(), "job child did not start")
+        child_pid = int(started_flag.read_text().strip())
+
+        # Flip symlink to rev-2 and stop launcher 1 (simulating systemd KillMode=process stop)
+        tmp_link = self.root / ".harness-ops.new"
+        tmp_link.symlink_to(r2)
+        os.replace(tmp_link, cursor)
+
+        proc1.terminate()
+        self.assertEqual(proc1.wait(timeout=15), 128 + signal.SIGTERM)
+
+        # While service is completely stopped, the job's child process is STILL ALIVE!
+        self.assertTrue(self._pid_alive(child_pid), "running job child died during service stop!")
+
+        # Start launcher 2 on rev-2
+        proc2, log2 = self._start_launcher(cursor, "v2")
+        self._wait_ready(proc2, log2, expected_revision=rev2)
+
+        # New service observes the surviving running job cleanly
+        st, raw = self._call("GET", f"/jobs/{jid}", headers={"X-Expected-Node-ID": nid})
+        self.assertEqual(st, 200)
+        mid = json.loads(raw)
+        self.assertEqual(mid["state"], "running", mid)
+        self.assertTrue((mid.get("execution") or {}).get("worker_alive"), mid)
+
+        # Allow the job to finish; new service must finalize it as succeeded with exit=0 and intact output!
+        release_flag.write_text("go\n", encoding="utf-8")
+        deadline = time.monotonic() + 15
+        final = None
+        while time.monotonic() < deadline:
+            st, raw = self._call("GET", f"/jobs/{jid}", headers={"X-Expected-Node-ID": nid})
+            final = json.loads(raw)
+            if final["state"] == "finished" and (final.get("queue") or {}).get("state") == "done":
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(final)
+        self.assertEqual(final["phase"], "finished", final)
+        self.assertEqual(final["outcome"], "succeeded", final)
+        self.assertEqual(final["exit"], 0, final)
+        self.assertFalse(final.get("lost"), final)
+        st, out_bytes = self._call("GET", f"/jobs/{jid}/out?path=result.txt", headers={"X-Expected-Node-ID": nid})
+        self.assertEqual(st, 200)
+        self.assertEqual(out_bytes.decode("utf-8"), f"survived-pid={child_pid}\n")
+
+    def test_preparing_job_drains_cleanly_on_sigterm_and_runs_after_restart(self):
+        rev1 = "3" * 40
+        r1 = self.root / "releases/rev-prep"
+        node_dir = self._copy_release(r1, rev1)
+        prep_entered = self.root / "prep-entered.flag"
+        # Wrap job_preparation.prepare so it signals entry and takes 1.2s — long enough for SIGTERM to hit mid-prepare!
+        prep_file = node_dir / "job_preparation.py"
+        prep_file.write_text(
+            prep_file.read_text(encoding="utf-8")
+            + f"\n_orig_prepare = prepare\n"
+            + f"def prepare(*args, **kwargs):\n"
+            + f"    import pathlib, time\n"
+            + f"    pathlib.Path({str(prep_entered)!r}).write_text('in-prep')\n"
+            + f"    time.sleep(1.2)\n"
+            + f"    return _orig_prepare(*args, **kwargs)\n",
+            encoding="utf-8",
+        )
+        cursor = self.root / "harness-ops-prep"
+        cursor.symlink_to(r1)
+
+        proc1, log1 = self._start_launcher(cursor, "prep1")
+        node1 = self._wait_ready(proc1, log1, expected_revision=rev1)
+        nid = node1["node_id"]
+
+        result = {}
+
+        def submit_worker():
+            spec = {"bin": "phonefarm", "argv": ["quick"], "label": "prep-drain-test", "device_access": "none"}
+            try:
+                st, raw = self._call("POST", "/jobs", b"", {"X-Job": json.dumps(spec), "X-Expected-Node-ID": nid}, timeout=20)
+                result["status"] = st
+                result["body"] = json.loads(raw)
+            except Exception as exc:
+                result["error"] = repr(exc)
+
+        t = threading.Thread(target=submit_worker)
+        t.start()
+
+        # Wait until _prepare is actively running, then SIGTERM the launcher!
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not prep_entered.exists():
+            time.sleep(0.02)
+        self.assertTrue(prep_entered.exists(), "POST /jobs did not enter _prepare")
+
+        proc1.terminate()
+        self.assertEqual(proc1.wait(timeout=15), 128 + signal.SIGTERM)
+        t.join(timeout=10)
+
+        self.assertNotIn("error", result, result)
+        self.assertEqual(result.get("status"), 200, result)
+        jid = result["body"]["id"]
+
+        # Restart launcher; the drained job must NOT be failed ("input preparation was interrupted") — it runs and succeeds!
+        proc2, log2 = self._start_launcher(cursor, "prep2")
+        self._wait_ready(proc2, log2, expected_revision=rev1)
+
+        deadline = time.monotonic() + 15
+        final = None
+        while time.monotonic() < deadline:
+            st, raw = self._call("GET", f"/jobs/{jid}", headers={"X-Expected-Node-ID": nid})
+            final = json.loads(raw)
+            if final["state"] == "finished" and (final.get("queue") or {}).get("state") == "done":
+                break
+            time.sleep(0.1)
+        self.assertEqual(final["outcome"], "succeeded", final)
+        self.assertEqual(final["exit"], 0, final)
+        st, out_bytes = self._call("GET", f"/jobs/{jid}/out?path=quick.txt", headers={"X-Expected-Node-ID": nid})
+        self.assertEqual(st, 200)
+        self.assertEqual(out_bytes.decode("utf-8"), "prepared-then-ran\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
