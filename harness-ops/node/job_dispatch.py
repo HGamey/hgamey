@@ -448,6 +448,10 @@ class JobDispatch:
                     env[key] = bins[name][part]
             if os.environ.get("ANDROID_NDK_HOME"):
                 env.setdefault("ANDROID_NDK_HOME", os.environ["ANDROID_NDK_HOME"])
+            env["HG_DATA_ROOT"] = self.jobs.data_root
+            env["HG_JOBS_DIR"] = self.jobs.dir
+            if self.jobs.dataset_archive is not None:
+                env["HG_DATASET_ARCHIVE"] = self.jobs.dataset_archive.path
         if spec["bin"] == "install_secrets":
             # The fixed PF profile omits service credentials and ambient paths.
             env["HG_CONFIG_DIR"] = self.jobs.update_config_dir
