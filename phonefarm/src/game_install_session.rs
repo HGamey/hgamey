@@ -110,9 +110,16 @@ struct State {
     device_binding: Option<DeviceBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lease_scope: Option<String>,
-    /// Package manager commands run as root (`su -c id -u` printed 0).
+    /// Root is available (`su -c id -u` printed 0).
     #[serde(default)]
     root: bool,
+    /// Root context can reach Android's `package` binder service (`su -c 'service check package'`).
+    /// System-service commands (`pm`, `cmd`) default to shell user unless this check succeeds.
+    #[serde(default)]
+    pm_root: bool,
+    /// `pm install-create` definitively exited non-zero without creating a session.
+    #[serde(default)]
+    create_rejected: bool,
     /// Root can write Magisk modules.
     #[serde(default)]
     magisk: bool,
@@ -154,6 +161,8 @@ impl State {
             || (self.phase == "committed" && !self.commit_confirmed && !self.module_verified())
             || (self.module.is_some() && (!self.magisk || self.commit_outcome.is_none()))
             || (self.magisk && !self.root)
+            || (self.pm_root && !self.root)
+            || (self.create_rejected && (!self.create_attempted || self.session_id.is_some()))
             || (matches!(self.phase.as_str(), "prepared" | "checked") && self.stage_attempted)
             || (self.session_abandoned && self.session_id.is_none())
             || (self.stage_attempted && self.boot_id.is_none())
@@ -201,6 +210,8 @@ impl Session {
                 lease_scope: binding.as_ref().map(|_| "device".into()),
                 device_binding: binding,
                 root: false,
+                pm_root: false,
+                create_rejected: false,
                 magisk: false,
                 commit_outcome: None,
                 module: None,
@@ -397,6 +408,20 @@ impl Session {
         // su can exit 0 without root (Magisk's daemon not up): only the printed uid counts.
         let uid = self.shell("root_identity", "su -c 'id -u' 2>/dev/null", 30)?;
         self.state.root = uid.code == 0 && uid.stdout.trim() == "0";
+        // Some rooted phones run su in a kernel context (e.g. u:r:kernel:s0) that cannot see binder
+        // services; only run `pm` as root when root can actually reach the `package` service.
+        let pm_root = if self.state.root {
+            let check = self.shell(
+                "root_package_service",
+                &su("service check package"),
+                30,
+            )?;
+            let out = check.stdout.trim();
+            check.code == 0 && out.contains("found") && !out.contains("not found")
+        } else {
+            false
+        };
+        self.state.pm_root = pm_root;
         let magisk = if self.state.root {
             let check = self.shell(
                 "magisk_modules",
@@ -412,7 +437,7 @@ impl Session {
         self.state.magisk = magisk.is_some();
         self.state.checks["device"] = json!({"user":0,"boot_id":boot,"sdk":sdk,"abis":abis});
         self.state.checks["installer"] = json!({"no_replace_flag":"-R","explicit_session_commands":true,
-            "root":self.state.root,"magisk_version":magisk});
+            "root":self.state.root,"pm_root":self.state.pm_root,"magisk_version":magisk});
         self.absence()?;
         self.read("install_stage_parent","test -d /data/local/tmp && test ! -L /data/local/tmp && test -r /data/local/tmp && test -x /data/local/tmp && test -w /data/local/tmp")?;
         self.read(
@@ -516,6 +541,8 @@ impl Session {
         ));
         let created = self.write("install_create", &create, 60)?;
         if created.code != 0 {
+            self.state.create_rejected = true;
+            self.save()?;
             return Err(
                 "PackageInstaller create result does not establish an owned session".into(),
             );
@@ -567,7 +594,7 @@ impl Session {
         self.save()
     }
     fn pm(&self, command: &str) -> String {
-        if self.state.root {
+        if self.state.pm_root {
             su(command)
         } else {
             command.into()
@@ -685,7 +712,7 @@ impl Session {
             "apk_sha256":self.state.request.recipe.apk_sha256,"observed_at":now(),"signature_verification":"package_installer_at_commit","independent_certificate_audit":"not_performed"});
         self.state.checks["installed"]["method"] = json!(match &module {
             Some(_) => "magisk_module",
-            None if self.state.root => "package_installer_root",
+            None if self.state.pm_root => "package_installer_root",
             None => "package_installer",
         });
         if let Some(module) = &module {
@@ -885,6 +912,67 @@ impl Session {
         )?;
         Ok(())
     }
+    /// True when recovering a legacy session whose journal and recorded command stdout prove
+    /// `install_create` completed on device with a non-zero exit code (meaning no
+    /// PackageInstaller session was ever created, so nothing needs abandoning).
+    fn source_install_create_exited_nonzero(&self) -> bool {
+        let Some(source) = self.state.source_session.as_ref() else {
+            return false;
+        };
+        let Ok(bytes) = crate::confirmation_transport::bounded(&source.join("journal.jsonl"), 4 * 1024 * 1024) else {
+            return false;
+        };
+        let (mut starts, mut exits, mut last_exit_code, mut last_stdout) = (0u64, 0u64, None, None);
+        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let Ok(event) = serde_json::from_slice::<Value>(line) else {
+                return false;
+            };
+            if event["operation"].as_str() != Some("install_create") {
+                continue;
+            }
+            match event["event"].as_str() {
+                Some("start") => starts += 1,
+                Some("exit") => {
+                    exits += 1;
+                    last_exit_code = event["code"].as_i64();
+                    last_stdout = event["stdout"].as_str().map(str::to_owned);
+                }
+                _ => {}
+            }
+        }
+        if starts == 0 || starts != exits || last_exit_code != Some(0) {
+            return false;
+        }
+        let Some(name) = last_stdout else {
+            return false;
+        };
+        if name.is_empty()
+            || !name.ends_with(".stdout")
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+        {
+            return false;
+        }
+        let Ok(out_bytes) = crate::confirmation_transport::bounded(&source.join(&name), 1024 * 1024) else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&out_bytes).replace("\r\n", "\n");
+        let trimmed = text.trim_end_matches('\n');
+        let Some((body, last)) = trimmed.rsplit_once('\n') else {
+            return false;
+        };
+        let prefix = format!("PF_GAME_DEPLOY_EXIT:{}:", self.state.token);
+        let Some(rest) = last.strip_prefix(&prefix) else {
+            return false;
+        };
+        let Some((seq, rc)) = rest.split_once(':') else {
+            return false;
+        };
+        seq.parse::<u64>().is_ok()
+            && rc.parse::<i32>().is_ok_and(|c| (1..=255).contains(&c))
+            && parse_session_id(body).is_err()
+    }
     fn settle_uncommitted(&mut self) -> Result<(), String> {
         self.safe_to_reconcile()?;
         if self.state.commit_attempted && self.state.commit_outcome.is_none() {
@@ -893,7 +981,13 @@ impl Session {
             );
         }
         self.remove_module()?;
-        if self.state.create_attempted && !self.state.session_abandoned && !self.state.commit_attempted {
+        let create_failed = self.state.create_rejected
+            || (self.state.session_id.is_none() && self.source_install_create_exited_nonzero());
+        if self.state.create_attempted
+            && !self.state.session_abandoned
+            && !self.state.commit_attempted
+            && !create_failed
+        {
             let id = self.state.session_id.ok_or(
                 "install-create did not leave an unambiguous session ID; cannot guess or abandon",
             )?;
@@ -901,7 +995,7 @@ impl Session {
                 return Err("uncommitted installer session belongs to a previous process; current ownership cannot be verified, abandon refused".into());
             }
             let abandoned =
-                self.write("install_abandon", &format!("pm install-abandon {id}"), 60)?;
+                self.write("install_abandon", &self.pm(&format!("pm install-abandon {id}")), 60)?;
             if abandoned.code != 0 || abandoned.stdout.trim() != "Success" {
                 return Err("PackageInstaller did not confirm abandonment".into());
             }
@@ -957,7 +1051,7 @@ impl Session {
         value["installer"] = json!({"session_id":self.state.session_id,"abandoned":self.state.session_abandoned,
             "commit_attempted":self.state.commit_attempted,"commit_confirmed":self.state.commit_confirmed,
             "package_retained":self.state.commit_confirmed || self.state.module_verified(),
-            "root":self.state.root,"commit_outcome":self.state.commit_outcome,
+            "root":self.state.root,"pm_root":self.state.pm_root,"commit_outcome":self.state.commit_outcome,
             "method":self.state.checks["installed"]["method"],"module":self.state.module.as_ref().map(|m| &m.id)});
         value["recovery"] = json!({"status":status,"scope":INSTALL_SCOPE,"source_session":self.state.source_session,
             "context_moved":self.state.source_session.as_ref().map(|_|true),"device_restored":"not_claimed"});

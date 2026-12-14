@@ -7,6 +7,7 @@ repository, echoed in public API responses, or placed in job argv.
 """
 from contextlib import contextmanager
 import argparse
+import base64
 import json
 import os
 import re
@@ -400,9 +401,82 @@ def _copy_stream(src, dst_path, expected_bytes):
         raise
 
 
+def _expected_dataset_tar_map(ds):
+    """Exact map of `{rel_path: expected_bytes}` for every file packed under `<ds.rid>/`."""
+    expected = {"dataset-manifest.json": len(ds.manifest)}
+    for name, (entry, files) in ds.frames.items():
+        listed = json.loads(json.dumps(entry))
+        for f in files:
+            listed["tiers"][f["tier"]][f["channel"]]["file"] = f["file"]
+        fj_bytes = (
+            json.dumps({"dataset": ds.rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n"
+        ).encode("utf-8")
+        expected[f"{name}/frame.json"] = len(fj_bytes)
+        for f in files:
+            expected[f"{name}/{f['file']}"] = int(f["bytes"])
+    return expected
+
+
+def _compare_manifest_files(expected, actual):
+    """Verify every manifest file exists with exact size; extra destination files are reported, not failed."""
+    missing = []
+    size_mismatches = []
+    matched_files = 0
+    matched_data_bytes = 0
+    expected_data_bytes = sum(sz for p, sz in expected.items() if not p.endswith(".json"))
+    for rel, exp_sz in expected.items():
+        if rel not in actual:
+            missing.append(rel)
+            continue
+        act_sz = actual[rel]
+        if act_sz == exp_sz:
+            matched_files += 1
+        else:
+            size_mismatches.append({"path": rel, "expected": exp_sz, "actual": act_sz})
+        if not rel.endswith(".json"):
+            matched_data_bytes += act_sz
+    extra_files = [{"path": p, "bytes": actual[p]} for p in sorted(actual) if p not in expected]
+    verified = len(missing) == 0 and len(size_mismatches) == 0
+    return {
+        "expected_files": len(expected),
+        "actual_files": matched_files,
+        "expected_bytes": expected_data_bytes,
+        "actual_bytes": matched_data_bytes,
+        "verified": verified,
+        "missing_count": len(missing),
+        "missing_files": missing[:50],
+        "size_mismatch_count": len(size_mismatches),
+        "size_mismatches": size_mismatches[:50],
+        "extra_files_count": len(extra_files),
+        "extra_files": extra_files[:50],
+    }
+
+
+def _parse_remote_inventory(stdout):
+    """Parse `size<TAB>rel_path` lines returned by remote verification."""
+    actual = {}
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip("\r\n")
+        if not line.strip():
+            continue
+        if "\t" not in line:
+            raise StorageError(f"远端核对输出格式无效：{line[:120]}")
+        sz_str, rel = line.split("\t", 1)
+        sz_str = sz_str.strip()
+        if not sz_str.isdigit():
+            raise StorageError(f"远端核对输出字节数无效：{line[:120]}")
+        norm = rel.strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.lstrip("/")
+        if norm:
+            actual[norm] = int(sz_str)
+    return actual
+
+
 def _sync_directory_dataset_tar(ds, target):
     """Copy full dataset version into `<target.path>/<rid>/` matching dataset_download layout and verify."""
-    counts = _expected_counts(ds)
+    expected = _expected_dataset_tar_map(ds)
     dst_root = Path(target["path"]) / ds.rid
     dst_root.mkdir(parents=True, exist_ok=True)
     (dst_root / "dataset-manifest.json").write_bytes(ds.manifest)
@@ -424,26 +498,18 @@ def _sync_directory_dataset_tar(ds, target):
         if idx % 50 == 0 or idx == len(ds.frames):
             print(f"[{idx}/{len(ds.frames)}] 已同步 {name}", flush=True)
 
-    # Independent verification pass: walk destination and count all files and non-json data bytes.
-    actual_files = 0
-    actual_bytes = 0
+    # Independent per-file verification pass: match every manifest path & size, record extras without failing.
+    actual = {}
     for root_dir, _, filenames in os.walk(dst_root):
         for fn in filenames:
             p = Path(root_dir) / fn
             if p.name.startswith(".") and ".tmp." in p.name:
                 continue
-            st = p.stat()
-            actual_files += 1
-            if not fn.endswith(".json"):
-                actual_bytes += st.st_size
-    verified = actual_files == counts["total_files"] and actual_bytes == counts["data_bytes"]
-    return {
-        "expected_files": counts["total_files"],
-        "actual_files": actual_files,
-        "expected_bytes": counts["data_bytes"],
-        "actual_bytes": actual_bytes,
-        "verified": verified,
-    }
+            if p.is_symlink() or not p.is_file():
+                continue
+            rel = p.relative_to(dst_root).as_posix()
+            actual[rel] = p.stat().st_size
+    return _compare_manifest_files(expected, actual)
 
 
 def _sync_directory_archive_frames(ds, target, archive_root):
@@ -614,23 +680,30 @@ def _sync_ssh_tar(ds, target):
             detail += f"；stderr：{err_tail}"
         raise StorageError(f"远端解包失败（{detail}）")
 
-    # Independent remote verification: count all files and sum non-json data bytes under <remote_dir>/<rid>.
+    # Independent remote verification: list every file (size<TAB>rel_path) under <remote_dir>/<rid>
+    # and match every path & size in this version's manifest. Extra files are recorded, not failed.
+    expected = _expected_dataset_tar_map(ds)
     if target["verify_shell"] == "powershell":
-        win_dir = remote_dir.replace("/", "\\").rstrip("\\") + "\\" + ds.rid
+        win_dir = (remote_dir.replace("/", "\\").rstrip("\\") + "\\" + ds.rid).replace("'", "''")
         ps_script = (
-            f"$f = Get-ChildItem -Recurse -File '{win_dir}'; "
-            f"'' + $f.Count + ' ' + (($f | Where-Object Extension -ne '.json' | Measure-Object Length -Sum).Sum)"
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"$r = (Resolve-Path -LiteralPath '{win_dir}').Path.TrimEnd('\\'); "
+            "Get-ChildItem -LiteralPath $r -Recurse -File | ForEach-Object { "
+            "$rel = $_.FullName.Substring($r.Length + 1).Replace('\\', '/'); "
+            "[Console]::Out.WriteLine(\"$($_.Length)`t$rel\") }"
         )
-        verify_cmd = f'powershell -NoProfile -Command "{ps_script}"'
+        encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+        verify_cmd = f"powershell -NoProfile -EncodedCommand {encoded}"
     else:
         remote_target = remote_dir.rstrip("/") + "/" + ds.rid
         py_verify = (
-            "import os, sys; root=sys.argv[1]; cnt=0; total=0\n"
+            "import os, sys; root=sys.argv[1]\n"
             "for r,_,fs in os.walk(root):\n"
             " for f in fs:\n"
-            "  cnt+=1\n"
-            "  if not f.endswith('.json'): total+=os.path.getsize(os.path.join(r,f))\n"
-            "print(cnt, total)"
+            "  p=os.path.join(r,f)\n"
+            "  if os.path.islink(p) or not os.path.isfile(p): continue\n"
+            "  rel=os.path.relpath(p,root).replace(os.sep,'/')\n"
+            "  print(f'{os.path.getsize(p)}\\t{rel}')\n"
         )
         verify_cmd = f"python3 -c {shlex.quote(py_verify)} {shlex.quote(remote_target)}"
     check = subprocess.run([*ssh_cmd, verify_cmd], capture_output=True, text=True)
@@ -638,18 +711,8 @@ def _sync_ssh_tar(ds, target):
         tail = _format_stdio_tail((check.stderr or "").encode(), (check.stdout or "").encode())
         detail = f"退出码 {check.returncode}" + (f"；stderr：{tail}" if tail else "")
         raise StorageError(f"远端核对失败（{detail}）")
-    tokens = check.stdout.strip().split()
-    if len(tokens) < 2 or not tokens[0].isdigit() or not tokens[1].isdigit():
-        raise StorageError("远端核对输出格式无效")
-    actual_files, actual_bytes = int(tokens[0]), int(tokens[1])
-    verified = actual_files == counts["total_files"] and actual_bytes == counts["data_bytes"]
-    return {
-        "expected_files": counts["total_files"],
-        "actual_files": actual_files,
-        "expected_bytes": counts["data_bytes"],
-        "actual_bytes": actual_bytes,
-        "verified": verified,
-    }
+    actual = _parse_remote_inventory(check.stdout)
+    return _compare_manifest_files(expected, actual)
 
 
 def _protected_source_items(results, exclude_rid):
@@ -774,10 +837,18 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
         now = time.time()
         removed_files, removed_bytes, protected_files = 0, 0, 0
         if not res["verified"]:
-            err = (
-                f"文件数或字节数核对不一致：文件 {res['actual_files']}/{res['expected_files']}，"
+            parts = [
+                f"清单核对不一致：匹配 {res['actual_files']}/{res['expected_files']} 文件，"
                 f"字节 {res['actual_bytes']}/{res['expected_bytes']}"
-            )
+            ]
+            if res.get("missing_count"):
+                parts.append(f"缺失 {res['missing_count']} 个（如 {', '.join(res['missing_files'][:5])}）")
+            if res.get("size_mismatch_count"):
+                sample = ", ".join(
+                    f"{m['path']}({m['actual']}!={m['expected']})" for m in res["size_mismatches"][:5]
+                )
+                parts.append(f"大小不符 {res['size_mismatch_count']} 个（如 {sample}）")
+            err = "；".join(parts)
             record = {
                 "result_id": rid, "target_id": target_id, "target_name": target["name"],
                 "target_role": target["role"], "status": "failed", "mode": mode, "verified": False,
@@ -788,6 +859,10 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
             }
             _record_storage_result(db_path, record)
             raise StorageError(err)
+
+        if res.get("extra_files_count"):
+            sample = ", ".join(f"{e['path']}({e['bytes']}B)" for e in res["extra_files"][:10])
+            print(f"目标目录存在 {res['extra_files_count']} 个额外文件（已记入报告，不计为失败）：{sample}", flush=True)
 
         if mode == "move":
             removed_files, removed_bytes, protected_files = _remove_moved_sources(
@@ -816,6 +891,8 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
             **{k: v for k, v in record.items() if k != "actor"},
             "frames": len(ds.frames),
             "duration_s": duration_s,
+            "extra_files_count": res.get("extra_files_count", 0),
+            "extra_files": res.get("extra_files", []),
         }
         out_path = Path(out_dir)
         out_path.mkdir(parents=True, exist_ok=True)
