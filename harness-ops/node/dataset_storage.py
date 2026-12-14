@@ -91,6 +91,11 @@ def load_storage_config(path):
             raise ValueError(f"storage target {tid}: unsupported layout {layout!r}")
         if kind == "ssh_tar" and layout != "dataset_tar":
             raise ValueError(f"storage target {tid}: ssh_tar only supports dataset_tar layout")
+        auto_sync = entry.get("auto_sync", False)
+        if not isinstance(auto_sync, bool):
+            raise ValueError(f"storage target {tid}: auto_sync must be a boolean")
+        if auto_sync and (role != "replica" or "sync" not in modes):
+            raise ValueError(f"storage target {tid}: auto_sync requires role='replica' and 'sync' in modes")
 
         normalized = {
             "id": tid,
@@ -99,6 +104,7 @@ def load_storage_config(path):
             "kind": kind,
             "modes": modes,
             "layout": layout,
+            "auto_sync": auto_sync,
         }
         if kind == "directory":
             target_path = entry.get("path")
@@ -167,6 +173,7 @@ def public_target(target):
         "kind": target["kind"],
         "layout": target["layout"],
         "modes": list(target["modes"]),
+        "auto_sync": bool(target.get("auto_sync")),
         "can_delete": target["layout"] == "dataset_tar",
         "available": available,
         "unavailable_reason": reason,
@@ -260,6 +267,15 @@ def _open_ops_db(data_root):
                 if col not in cols:
                     db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
         db.execute("CREATE INDEX IF NOT EXISTS dataset_storage_ops_by_result ON dataset_storage_ops(result_id, at DESC)")
+        db.execute("""CREATE TABLE IF NOT EXISTS dataset_storage_auto_sync (
+            result_id TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            at REAL NOT NULL,
+            status TEXT NOT NULL,
+            job_id TEXT,
+            error TEXT,
+            PRIMARY KEY (result_id, target_id)
+        )""")
     return db_path
 
 
@@ -1210,6 +1226,7 @@ class DatasetStorage:
                 "outcome": proj.get("outcome"),
                 "target_id": self._arg(argv, "--target-id"),
                 "mode": self._arg(argv, "--mode"),
+                "actor": spec.get("actor_id"),
                 "started": row["submitted_at"],
                 "ended": proj.get("ended"),
                 "note": proj.get("note"),
@@ -1289,6 +1306,9 @@ class DatasetStorage:
             ).fetchall()
 
         saved_by_target = {r["target_id"]: dict(r) for r in loc_rows}
+        latest_actor_by_target = {}
+        for r in op_rows:
+            latest_actor_by_target.setdefault(r["target_id"], r["actor"])
         jobs_list = self._storage_jobs_for(rid)
         active_by_target = {}
         for j in jobs_list:
@@ -1307,6 +1327,7 @@ class DatasetStorage:
                 **pub,
                 "status": "running" if active else (saved["status"] if saved else "none"),
                 "mode": active["mode"] if active else (saved["mode"] if saved else None),
+                "actor": active["actor"] if active else latest_actor_by_target.get(tid),
                 "verified": bool(saved["verified"]) if saved else False,
                 "verified_at": saved["verified_at"] if saved else None,
                 "actual_files": saved["actual_files"] if saved else None,
@@ -1397,6 +1418,11 @@ class DatasetStorage:
             rows = db.execute(
                 "SELECT * FROM dataset_storage_locations ORDER BY result_id ASC, updated_at DESC"
             ).fetchall()
+            op_actors = {}
+            for r in db.execute(
+                "SELECT result_id, target_id, actor FROM dataset_storage_ops ORDER BY at DESC"
+            ).fetchall():
+                op_actors.setdefault((r["result_id"], r["target_id"]), r["actor"])
 
         active_map = {}
         queue = self.jobs.dispatch.queue
@@ -1417,6 +1443,7 @@ class DatasetStorage:
                 active_map[(j_rid, j_tid)] = {
                     "job_id": row["job_id"],
                     "mode": j_mode,
+                    "actor": spec.get("actor_id"),
                     "queue_state": row["state"],
                 }
 
@@ -1435,11 +1462,13 @@ class DatasetStorage:
                 "role": pub["role"] if pub else r["target_role"],
                 "kind": pub["kind"] if pub else "unconfigured",
                 "layout": pub["layout"] if pub else None,
+                "auto_sync": pub["auto_sync"] if pub else False,
                 "can_delete": pub["can_delete"] if pub else False,
                 "available": pub["available"] if pub else False,
                 "unavailable_reason": pub["unavailable_reason"] if pub else "该存储目标已不在当前中心配置中",
                 "status": "running" if active else r["status"],
                 "mode": active["mode"] if active else r["mode"],
+                "actor": active["actor"] if active else op_actors.get((rid, tid)),
                 "verified": bool(r["verified"]),
                 "verified_at": r["verified_at"],
                 "actual_files": r["actual_files"],
@@ -1465,11 +1494,13 @@ class DatasetStorage:
                 "role": pub["role"],
                 "kind": pub["kind"],
                 "layout": pub["layout"],
+                "auto_sync": pub["auto_sync"],
                 "can_delete": pub["can_delete"],
                 "available": pub["available"],
                 "unavailable_reason": pub["unavailable_reason"],
                 "status": "running",
                 "mode": active["mode"],
+                "actor": active["actor"],
                 "verified": False,
                 "verified_at": None,
                 "actual_files": None,
@@ -1493,6 +1524,97 @@ class DatasetStorage:
     def _db(self, write=False):
         with _db_tx(self.db_path, write=write) as db:
             yield db
+
+    def _is_superseded(self, rid):
+        with self.results._db() as db:
+            row = db.execute(
+                "SELECT 1 FROM supersessions WHERE superseded_id = ? LIMIT 1", (rid,)
+            ).fetchone()
+        return row is not None
+
+    def maybe_auto_sync(self, rid):
+        """Automatically start sync jobs (actor='auto') to `role='replica'` targets with `auto_sync=True`
+        once a non-superseded dataset version is verified in the center archive (`center.kind == 'archive'`
+        and `center.verified is True`). Each `(result_id, target_id)` is attempted at most once; failures
+        are recorded for visibility on /dash/datasets and never silently retried."""
+        rid = identifier(rid)
+        auto_targets = [
+            t for t in self._targets
+            if t["role"] == "replica" and t.get("auto_sync") and "sync" in t["modes"]
+        ]
+        if not auto_targets:
+            return []
+        try:
+            src_manifest = self.results.manifest(rid)
+        except ResultError:
+            return []
+        if not src_manifest.get("dataset"):
+            return []
+        if self._is_superseded(rid):
+            return []
+        try:
+            ds = dataset_download.Dataset(self.results, rid)
+        except ResultError:
+            return []
+        center = self._center_presence(ds)
+        if center["kind"] != "archive" or not center["verified"]:
+            return []
+
+        outcomes = []
+        for target in auto_targets:
+            tid = target["id"]
+            with self._db(write=True) as db:
+                if db.execute(
+                    "SELECT 1 FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                    (rid, tid),
+                ).fetchone():
+                    continue
+                loc = db.execute(
+                    "SELECT status, verified FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
+                    (rid, tid),
+                ).fetchone()
+                if loc and loc["status"] == "synced" and loc["verified"]:
+                    continue
+                now = time.time()
+                db.execute(
+                    "INSERT INTO dataset_storage_auto_sync (result_id, target_id, at, status, job_id, error) "
+                    "VALUES (?, ?, ?, 'starting', NULL, NULL)",
+                    (rid, tid, now),
+                )
+            try:
+                started = self.start(
+                    rid, tid, "sync", actor="auto", request_id=f"auto-sync:{rid}:{tid}"
+                )
+                jid = started["job"]["id"]
+                with self._db(write=True) as db:
+                    db.execute(
+                        "UPDATE dataset_storage_auto_sync SET status='started', job_id=?, error=NULL "
+                        "WHERE result_id=? AND target_id=?",
+                        (jid, rid, tid),
+                    )
+                outcomes.append({"target_id": tid, "status": "started", "job_id": jid, "error": None})
+            except Exception as exc:  # noqa: BLE001
+                err_text = str(exc)[:500]
+                is_running = isinstance(exc, ResultError) and exc.code == "storage_job_running"
+                rec_status = "skipped_active" if is_running else "failed"
+                with self._db(write=True) as db:
+                    db.execute(
+                        "UPDATE dataset_storage_auto_sync SET status=?, error=? WHERE result_id=? AND target_id=?",
+                        (rec_status, err_text, rid, tid),
+                    )
+                if not is_running:
+                    _record_storage_result(self.db_path, {
+                        "result_id": rid, "target_id": tid, "target_name": target["name"],
+                        "target_role": target["role"], "status": "failed", "mode": "sync",
+                        "verified": False, "verified_at": None,
+                        "actual_files": None, "expected_files": None,
+                        "actual_bytes": None, "expected_bytes": None,
+                        "job_id": "", "removed_source_files": 0, "removed_source_bytes": 0,
+                        "protected_files": 0, "error": err_text, "updated_at": time.time(),
+                        "actor": "auto",
+                    })
+                outcomes.append({"target_id": tid, "status": rec_status, "job_id": None, "error": err_text})
+        return outcomes
 
     def start(self, rid, target_id, mode, *, confirm_result_id=None, actor="admin", request_id=None):
         rid = identifier(rid)

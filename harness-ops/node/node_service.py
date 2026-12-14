@@ -2516,6 +2516,11 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if adding:
                     return self._send(200, results.supersede(unquote(parts[1]), payload))
                 value = results.import_report(payload) if parts == ["result-imports"] else results.register(payload)
+                if parts == ["results"] and dataset_storage_svc is not None:
+                    try:
+                        dataset_storage_svc.maybe_auto_sync(value["result_id"])
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"auto-sync check failed for {value['result_id']}: {exc!r}")
                 return self._send(201, value)
             except ResultError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
