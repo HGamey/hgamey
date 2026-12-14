@@ -116,6 +116,17 @@ def handle(handler, method, parts, directory, board, upload_limit, center):
             with closing(SafeRoot(center.local.games.cache.root)) as store, store.open_file('blobs/' + asset['sha256']) as stream:
                 info = describe_file(stream, center.local._sha_cache, center.local._out_guard)
                 handler._stream_out(stream, {**info, 'kind': 'file'}, parse_qs(urlparse(handler.path).query))
+        elif len(route) == 4 and route[:2] == ['node-connect', 'gray-layers'] and method == 'GET':
+            record = center.targets.get(route[2])
+            if record is None or record['execution_node_id'] != node_id:
+                raise DirectoryError(404, 'gray layer destination is not assigned to this execution node')
+            frozen = record['request']['spec'].get('gray_layer') or {}
+            if frozen.get('sha256') != route[3] or getattr(center.local, 'gray_layers', None) is None:
+                raise DirectoryError(404, 'gray layer is not declared by this job')
+            store, stream = center.local.gray_layers.open_blob(route[3])
+            with closing(store), stream:
+                info = describe_file(stream, center.local._sha_cache, center.local._out_guard)
+                handler._stream_out(stream, {**info, 'kind': 'file'}, parse_qs(urlparse(handler.path).query))
         elif len(route) == 4 and route[:2] == ['node-connect', 'inputs'] and method == 'GET':
             record = center.targets.get(route[2])
             if record is None or record['execution_node_id'] != node_id:

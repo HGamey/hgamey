@@ -38,7 +38,8 @@ def _worker_command(job_dir, lock_fd):
 
 
 SHARED_ENV = ("PF_APPROVAL_PUBKEY", "PF_APPROVAL_DECISION_DIR", "PF_APPROVAL_POLICY",
-              "DEVLOCK_DIR", "PHONEFARM_STATE_DIR", "PF_OCR_DEPS")
+              "DEVLOCK_DIR", "PHONEFARM_STATE_DIR", "PF_OCR_DEPS",
+              "PF_GRAY_LAYER_SO", "PF_GRAY_LAYER_ID", "PF_GRAY_LAYER_COMMIT", "PF_GRAY_LAYER_SHA256")
 
 def launch(store, jid, job_dir, command, cwd, env, execution_policy=None, contained_config=None,
            privileged_entry=None, service_at_launch=None, time_budget=None, disk_guard=None, app_snapshot=None):

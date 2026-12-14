@@ -83,3 +83,30 @@
 .scene-source > label { display: grid; gap: 6px; width: min(100%, 380px); color: var(--ink2); font-size: 13px; }
 .scene-source > button { margin-top: 10px; }
 .scene-source .command-box { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.gl-panel { border: 1px solid var(--line); border-radius: 8px; background: var(--card); padding: 20px; margin-top: 24px; }
+.gl-panel .section-heading > div:first-child { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.gl-head-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.gl-table-wrap { overflow-x: auto; margin-top: 12px; }
+.gl-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.gl-table th, .gl-table td { text-align: left; padding: 10px 8px; border-top: 1px solid var(--grid); vertical-align: top; }
+.gl-table thead th { border-top: 0; border-bottom: 1px solid var(--line); color: var(--muted); font-weight: 600; font-size: 12px; }
+.gl-row-default { background: var(--blue-soft); }
+.gl-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.gl-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.gl-badge-default { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; background: var(--blue); color: #fff; }
+.gl-badge-warn { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; background: var(--bad-ink); color: #fff; }
+.gl-cell-note { max-width: 300px; overflow-wrap: anywhere; }
+.gl-cell-evidence { max-width: 220px; overflow-wrap: anywhere; }
+.gl-job-link { display: inline-block; margin-right: 6px; }
+.gl-register-box { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--grid); }
+.gl-form { margin-top: 12px; display: grid; gap: 12px; }
+.gl-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.gl-form label { display: grid; gap: 6px; font-size: 12px; color: var(--ink2); min-width: 0; }
+.gl-form-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.gl-check { display: flex !important; align-items: center; gap: 8px; font-size: 13px !important; color: var(--ink) !important; cursor: pointer; }
+.gl-check input[type="checkbox"] { width: auto; }
+.gl-audit-list { list-style: none; padding: 0; margin: 10px 0 0; font-size: 12px; color: var(--ink2); }
+.gl-audit-item { padding: 6px 0; border-top: 1px solid var(--grid); overflow-wrap: anywhere; }
+.gl-audit-item:first-child { border-top: 0; }
+@media (max-width: 720px) { .gl-form-grid { grid-template-columns: minmax(0, 1fr); } }

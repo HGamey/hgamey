@@ -56,12 +56,48 @@
       </div>
     </section>
   </div>
+  <section id="gray-layers-panel" class="gl-panel" aria-labelledby="gl-heading">
+    <div class="section-heading">
+      <div><h2 id="gl-heading">灰层版本</h2><span id="gl-count" class="count-label"></span></div>
+      <div class="gl-head-actions"><button id="gl-clear-default" class="ghost" type="button" hidden disabled>取消默认（回退内置）</button><button id="gl-refresh" class="ghost" type="button">刷新灰层</button></div>
+    </div>
+    <p id="gl-default-summary" class="note" role="status">正在读取灰层版本…</p>
+    <p id="gl-action-message" class="note" role="status"></p>
+    <p id="gl-empty" class="note" hidden></p>
+    <div class="gl-table-wrap">
+      <table id="gl-table" class="gl-table" hidden>
+        <thead><tr><th>版本 ID</th><th>源码提交</th><th>SHA-256 / 大小</th><th>说明</th><th>回归证据</th><th>登记</th><th>操作</th></tr></thead>
+        <tbody id="gl-tbody"></tbody>
+      </table>
+    </div>
+    <details id="gl-register-details" class="asset-details gl-register-box">
+      <summary>登记新灰层版本（需解锁操作）</summary>
+      <form id="gl-register-form" class="gl-form">
+        <div class="gl-form-grid">
+          <label>层文件（.so）<input id="gl-file" type="file" accept=".so" required></label>
+          <label>源码提交（internal sha）<input id="gl-commit" type="text" placeholder="例如 0123abcd" required spellcheck="false" autocomplete="off"></label>
+          <label>版本 ID（可选，默认同提交）<input id="gl-id" type="text" placeholder="留空则使用源码提交" spellcheck="false" autocomplete="off"></label>
+          <label>回归证据作业 ID（空格或逗号分隔）<input id="gl-evidence" type="text" placeholder="12 位作业 ID，如 0123456789ab" spellcheck="false" autocomplete="off"></label>
+        </div>
+        <label class="gl-note-label">说明<textarea id="gl-note" rows="2" placeholder="适用范围、修复内容与验证说明"></textarea></label>
+        <div class="gl-form-footer">
+          <label class="gl-check"><input id="gl-set-default" type="checkbox">登记后立即设为默认版本</label>
+          <button id="gl-register-submit" class="ghost primary" type="submit" disabled>上传并登记</button>
+        </div>
+      </form>
+    </details>
+    <details id="gl-audit-details" class="asset-details">
+      <summary>默认切换与登记审计记录</summary>
+      <ul id="gl-audit-list" class="gl-audit-list"></ul>
+    </details>
+  </section>
   <section class="game-request-lookup" aria-labelledby="lookup-heading"><h2 id="lookup-heading">按请求 ID 找回</h2><form id="lookup-form"><label for="request-id">请求 ID</label><div class="lookup-input"><input id="request-id" autocomplete="off" spellcheck="false" maxlength="128" required><button id="request-lookup" class="ghost" type="submit">查询原任务</button></div></form><p class="note">断线或回包不确定时先查询，不自动新建任务。浏览器保留未确认请求的绑定和 ID；任务历史来自节点持久记录。</p><p id="lookup-message" class="note" role="status"></p><a id="lookup-job" hidden>查看找到的原任务</a></section>
 </main>
 <footer class="foot">资源缓存、新装、存储初始化、资源部署和场景验证分别留证。仅显式提交的初始化尝试可能有界启动应用并随后停止；首次运行配置保留。</footer>
 <script src="/dash/static/target.js"></script>
 <script src="/dash/static/games-upload.js"></script>
 <script src="/dash/static/games-deploy.js"></script>
+<script src="/dash/static/games-layers.js"></script>
 <script src="/dash/static/games.js"></script>
 </body>
 </html>

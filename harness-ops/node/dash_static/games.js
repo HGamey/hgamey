@@ -21,6 +21,10 @@
     refresh: binding => current && selected === `${binding.game_id}/${binding.version}` ? selectVersion(current, true) : Promise.resolve(),
     auth: loadAccess
   });
+  const grayLayers = window.createGrayLayers ? window.createGrayLayers({
+    context: () => ({canWrite: !!(access?.steer && HGTarget.canWrite() && !accessBusy), disposed}),
+    auth: loadAccess
+  }) : {load: () => Promise.resolve(), update: () => {}};
   const text = value => value == null || value === '' ? '未提供' : String(value);
   const validID = value => typeof value === 'string' && ID.test(value);
   const time = value => typeof value === 'number' ? new Date(value * 1000).toLocaleString() : '未记录';
@@ -112,6 +116,7 @@
     $('register-query').disabled = registrationBusy || !!(registrationPending && HGTarget.problem(registrationPending.target || null));
     $('registration-close').disabled = registrationBusy;
     renderPrepare();
+    grayLayers.update();
   }
   async function loadAccess() {
     accessBusy = true; renderAccess();
@@ -325,7 +330,7 @@
     } catch (error) { message('lookup-message', error.status === 404 ? '尚未找到此请求。保留原请求 ID，稍后查询或明确使用原 ID 重试；没有自动创建新任务。' : `查询失败：${error.message}。保留原请求，不自动重发。`, true); }
     finally { lookupBusy = false; $('request-lookup').disabled = false; $('request-lookup').setAttribute('aria-busy', 'false'); renderPrepare(); }
   }
-  $('refresh-all').addEventListener('click', () => { loadGames(); loadNode(); if (current) selectVersion(current, true); });
+  $('refresh-all').addEventListener('click', () => { loadGames(); loadNode(); grayLayers.load(); if (current) selectVersion(current, true); });
   $('refresh-detail').addEventListener('click', () => { if (current) selectVersion(current, true); });
   $('game-search').addEventListener('input', renderList);
   $('register-open').addEventListener('click', () => { $('registration-panel').hidden = false; $('manifest-input').focus(); });
@@ -341,9 +346,9 @@
   $('prepare-query').addEventListener('click', () => { const attempt = pending.get(selected); if (attempt) { $('request-id').value = attempt.request_id; lookup(attempt.request_id, selected); } });
   $('lookup-form').addEventListener('submit', event => { event.preventDefault(); const id = $('request-id').value.trim(); const owner = [...pending].find(([, value]) => value.request_id === id); lookup(id, owner?.[0] || null); });
   window.addEventListener('pagehide', () => { disposed = true; deployments.stop(); uploads.pause('页面已离开，停止发送；原上传 ID 保留，回来后重选文件并查询续传。'); ++listRevision; ++detailRevision; detailController?.abort(); closeUnlock(); });
-  window.addEventListener('pageshow', event => { if (event.persisted) { disposed = false; loadAccess(); loadNode(); loadGames(); if (current) selectVersion(current, true); } });
+  window.addEventListener('pageshow', event => { if (event.persisted) { disposed = false; loadAccess(); loadNode(); loadGames(); grayLayers.load(); if (current) selectVersion(current, true); } });
   document.addEventListener('hgamey-target-change', () => { renderAccess(); if(registrationPending && HGTarget.problem(registrationPending.target || null)) message('registration-message', HGTarget.problem(registrationPending.target || null), true); });
-  readSaved(); renderAccess(); loadAccess(); loadNode();
+  readSaved(); renderAccess(); loadAccess(); loadNode(); grayLayers.load();
   if (registrationPending) { $('registration-panel').hidden = false; message('registration-message', `有未确认登记 ${registrationPending.game_id}/${registrationPending.version}。先读取原版本，未保存旧清单草稿。`); }
   const hash = new URLSearchParams(location.hash.slice(1)), initial = {game_id: hash.get('game'), version: hash.get('version')};
   loadGames().then(() => { if (!disposed && validID(initial.game_id) && validID(initial.version)) selectVersion(initial); });
