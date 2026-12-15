@@ -9,8 +9,9 @@ BINDING_SCHEMA = "phonefarm/device-binding@1"
 SCOPES_SCHEMA = "phonefarm/device-scopes@1"
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 STATES = {"clear", "held", "blocked", "unknown"}
-SESSION_VALUES = {"--out", "--serial", "--package", "--mode", "--so", "--actor-id",
-                  "--evidence-origin", "--max-seconds", "--power-policy"}
+SESSION_VALUES = {"--out", "--serial", "--package", "--mode", "--api", "--so", "--actor-id",
+                  "--evidence-origin", "--max-seconds", "--power-policy",
+                  "--wm-size", "--wm-density", "--knob"}
 LOCK_VALUES = {"--lock-label", "--lock-wait", "--lock-poll"}
 
 

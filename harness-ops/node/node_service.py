@@ -41,7 +41,7 @@ from node_identity import load_identity
 from node_history import JobHistory, HistoryError, load_history_config
 from job_export_cache import ExportCache, validate_root as validate_export_cache_root
 from device_registry import DeviceRegistry, RegistryError, LIMIT as MAX_DEVICE_REGISTRY
-from device_scope import (DeviceScope, validate_job as validate_device_job,
+from device_scope import (DeviceScope, SESSION_VALUES, validate_job as validate_device_job,
                           serial_from_argv, binding_argument, same_binding, canonical_resources)
 from center_export import CenterExports, CenterExportError
 import center_import
@@ -302,8 +302,7 @@ def _pid_alive(pid):
 def _job_lock_args(argv, owner):
     """An explicit CLI label must not turn separate jobs into nested owners."""
     result, i = [], 0
-    values = ({"--serial", "--so", "--mode", "--package", "--out", "--max-seconds", "--actor-id", "--power-policy",
-               "--evidence-origin", "--request-id", "--request", "--session"} if argv[:1] == ["gray-layer"] else
+    values = (SESSION_VALUES | {"--request-id", "--request", "--session"} if argv[:1] == ["gray-layer"] else
               {"--serial", "--out", "--pairs", "--mode", "--evidence-origin"} if argv[:1] == ["gray-ab"] else set())
     while i < len(argv):
         arg = argv[i]

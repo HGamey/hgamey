@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import test_node_games as fixture
-from device_scope import conflicts, resource, scope, lease_problem, DeviceScope
+from device_scope import conflicts, resource, scope, lease_problem, DeviceScope, validate_job
 from device_registry import DeviceRegistry, RegistryError, ERROR_SCHEMA
 from job_queue import JobQueue
 from node_service import readonly_token
@@ -445,6 +445,47 @@ class DeviceScopeTests(unittest.TestCase):
             self.assertIsNone(queue.claim_next(4), "same device aliases remain exclusive")
             settled(sibling, "done")
             self.assertEqual(queue.claim_next(3)["job_id"], leaf)
+
+    def test_scoped_gray_session_accepts_replay_knob_api_and_wm_flags(self):
+        base = {
+            "bin": "phonefarm",
+            "device_access": "write",
+            "device_binding": bound("A", "usb-a"),
+            "argv": [
+                "gray-layer", "session",
+                "--serial", "usb-a",
+                "--package", "com.example.game",
+                "--api", "vulkan",
+                "--mode", "replay",
+                "--wm-size", "1440x3184",
+                "--wm-density", "616",
+                "--knob", "framedump_replay=deadbeef",
+                "--knob", "framedump_replay_heights=540,720,1080,1440",
+                "--out", "@out",
+                "--max-seconds", "300",
+                "--keep-prop",
+            ],
+        }
+        self.assertEqual(validate_job(base), bound("A", "usb-a"))
+
+        # Missing value for any of the session value flags is rejected.
+        for flag in ("--knob", "--api", "--wm-size", "--wm-density"):
+            with self.subTest(missing_value=flag):
+                bad = {**base, "argv": [*base["argv"], flag]}
+                with self.assertRaisesRegex(ValueError, f"{flag} requires a value"):
+                    validate_job(bad)
+
+        # A flag value token (e.g. --knob value) cannot inject a duplicate --serial.
+        knob_with_serial_like_val = {
+            **base,
+            "argv": [*base["argv"], "--knob", "--serial"],
+        }
+        self.assertEqual(validate_job(knob_with_serial_like_val), bound("A", "usb-a"))
+
+        # Unknown flags remain rejected.
+        unknown = {**base, "argv": [*base["argv"], "--unknown-flag"]}
+        with self.assertRaisesRegex(ValueError, "unsupported scoped device argument: --unknown-flag"):
+            validate_job(unknown)
 
 
 
