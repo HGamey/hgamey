@@ -2148,6 +2148,140 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(code, 202, ob2)
         self.assertEqual(_wait_for_job(self.jobs, ob2["job"]["id"]).get("outcome"), "succeeded")
 
+        # 5. Distinct target root whose `job-outputs/` is symlinked to cold-a's `job-outputs/` MUST be
+        #    rejected on offload (single, batch, and worker), leaving center files & cold-a intact!
+        cold_shared_root = self.tmp / "cold-storage-distinct-root"
+        cold_shared_root.mkdir(parents=True)
+        os.symlink(str(self.cold_dir / "job-outputs"), str(cold_shared_root / "job-outputs"))
+        cfg["targets"].append({
+            "id": "cold-shared-jobs", "name": "共用子目录冷库", "role": "cold", "kind": "directory",
+            "modes": ["sync", "move"], "layout": "archive_frames", "path": str(cold_shared_root),
+            "min_free_bytes": 0,
+        })
+        self.storage_config.write_text(json.dumps(cfg), encoding="utf-8")
+        loaded_targets = dataset_storage.load_storage_config(str(self.storage_config))
+        self.jobs.dataset_storage._targets = tuple(loaded_targets)
+
+        j_sub = "dddd77770004"
+        self._make_job(j_sub, {"a.bin": b"S" * 16000, "b.bin": b"T" * 8000}, label="共用job-outputs防重迁测试")
+        code, os1 = self.cli("POST", f"/jobs/{j_sub}/offload-output", {
+            "confirm_job_id": j_sub, "target_id": "cold-a",
+        })
+        self.assertEqual(code, 202, os1)
+        self.assertEqual(_wait_for_job(self.jobs, os1["job"]["id"]).get("outcome"), "succeeded")
+        code, rs1 = self.cli("POST", f"/jobs/{j_sub}/restore-output", {"confirm_job_id": j_sub})
+        self.assertEqual(code, 202, rs1)
+        self.assertEqual(_wait_for_job(self.jobs, rs1["job"]["id"]).get("outcome"), "succeeded")
+        cold_sub_a = self.cold_dir / "job-outputs" / j_sub
+
+        def partial_eio_sub(path, *a, **kw):
+            if Path(path) == cold_sub_a:
+                (cold_sub_a / "out" / "a.bin").unlink()
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rmtree(path, *a, **kw)
+
+        with mock.patch.object(job_discard.shutil, "rmtree", side_effect=partial_eio_sub):
+            code, ps_err = self.cli("POST", f"/jobs/{j_sub}/discard-output", {
+                "confirm_job_id": j_sub, "scope": "cold", "target_id": "cold-a",
+            })
+        self.assertEqual(code, 503, ps_err)
+
+        # Single, batch, and worker offload to cold-shared-jobs MUST fail closed (`409 invalid_cold_dir`),
+        # and center files stay untouched!
+        code, sh_s = self.cli("POST", f"/jobs/{j_sub}/offload-output", {
+            "confirm_job_id": j_sub, "target_id": "cold-shared-jobs",
+        })
+        self.assertEqual(code, 409, sh_s)
+        self.assertEqual(sh_s["code"], "invalid_cold_dir")
+        code, sh_b = self.cli("POST", "/jobs/cleanup/batch", {
+            "action": "offload", "job_ids": [j_sub], "target_id": "cold-shared-jobs", "confirm_count": 1,
+        })
+        self.assertEqual(code, 409, sh_b)
+        self.assertEqual(sh_b["code"], "invalid_cold_dir")
+        with self.assertRaises(job_discard.DiscardError) as sh_w:
+            job_discard._offload_one_job(
+                {"job_id": j_sub, "mode": "full", "protected_paths": []},
+                loaded_targets[3], self.jobs.dir, self.jobs.job_discard.db_path,
+                "admin", None, "ff0000000100", all_targets=loaded_targets,
+            )
+        self.assertEqual(sh_w.exception.code, "invalid_cold_dir")
+        self.assertTrue((Path(self.jobs.dir) / j_sub / "out" / "a.bin").is_file())
+        # Finish cold-a discard cleanly.
+        code, fin_sub = self.cli("POST", f"/jobs/{j_sub}/discard-output", {
+            "confirm_job_id": j_sub, "scope": "cold", "target_id": "cold-a",
+        })
+        self.assertEqual(code, 200, fin_sub)
+
+        # 6. Real `shutil.rmtree` succeeds completely, ONLY the post-delete `lstat` hits transient `EIO`:
+        #    persists `unverified_deleted` with full deleted_bytes & root identity; dropped mountpoint with
+        #    a different dummy `job-outputs/` still fails closed `409 cold_copy_missing`; once the real
+        #    volume is back, retrying completes the same `discard_id` AND unblocks re-offload to cold-a!
+        j_post = "dddd77770005"
+        self._make_job(j_post, {"a.bin": b"P" * 24000, "b.bin": b"Q" * 8000}, label="删后探测短暂EIO可续记测试")
+        code, op1 = self.cli("POST", f"/jobs/{j_post}/offload-output", {
+            "confirm_job_id": j_post, "target_id": "cold-a",
+        })
+        self.assertEqual(code, 202, op1)
+        self.assertEqual(_wait_for_job(self.jobs, op1["job"]["id"]).get("outcome"), "succeeded")
+
+        cold_post_dir = self.cold_dir / "job-outputs" / j_post
+        post_planned_bytes, post_planned_files = job_discard._dir_size_and_files(str(cold_post_dir))
+
+        def eio_only_after_rmtree(p, *a, **kw):
+            try:
+                return real_lstat(p, *a, **kw)
+            except FileNotFoundError:
+                if Path(p) == cold_post_dir:
+                    raise OSError(errno.EIO, "Transient EIO on post-delete lstat")
+                raise
+
+        with mock.patch.object(job_discard.os, "lstat", side_effect=eio_only_after_rmtree):
+            code, pe_err = self.cli("POST", f"/jobs/{j_post}/discard-output", {
+                "confirm_job_id": j_post, "scope": "cold", "target_id": "cold-a",
+            })
+        self.assertEqual(code, 503, pe_err)
+        self.assertEqual(pe_err["code"], "discard_storage_error")
+        self.assertEqual(pe_err["status"], "unverified_deleted")
+        self.assertEqual(pe_err["deleted_bytes"], post_planned_bytes)
+        self.assertEqual(pe_err["deleted_files"], post_planned_files)
+        post_did = pe_err["discard_id"]
+        self.assertFalse(cold_post_dir.exists(), "real rmtree actually removed the directory")
+        self.assertTrue((Path(self.jobs.dir) / j_post / "output_offloaded.json").is_file())
+
+        # Dropped mountpoint with a different dummy `job-outputs/` MUST NOT finalize `unverified_deleted`!
+        cold_post_backing = self.tmp / "cold-post-unmounted"
+        self.cold_dir.rename(cold_post_backing)
+        (self.cold_dir / "job-outputs").mkdir(parents=True)
+        try:
+            code, drop_err = self.cli("POST", f"/jobs/{j_post}/discard-output", {
+                "confirm_job_id": j_post, "scope": "cold", "target_id": "cold-a",
+            })
+            self.assertEqual(code, 409, drop_err)
+            self.assertEqual(drop_err["code"], "cold_copy_missing")
+            self.assertTrue((Path(self.jobs.dir) / j_post / "output_offloaded.json").is_file())
+        finally:
+            shutil.rmtree(self.cold_dir)
+            cold_post_backing.rename(self.cold_dir)
+
+        # Once the real volume is online (same job-outputs dev:ino), retry finalizes post_did cleanly!
+        code, post_ok = self.cli("POST", f"/jobs/{j_post}/discard-output", {
+            "confirm_job_id": j_post, "scope": "cold", "target_id": "cold-a",
+        })
+        self.assertEqual(code, 200, post_ok)
+        self.assertEqual(post_ok["discard_id"], post_did)
+        self.assertEqual(post_ok["status"], "completed")
+        self.assertEqual(post_ok["deleted_bytes"], post_planned_bytes)
+        self.assertEqual(post_ok["deleted_files"], post_planned_files)
+        self.assertFalse((Path(self.jobs.dir) / j_post / "output_offloaded.json").exists())
+
+        # Re-offloading to cold-a is now unblocked!
+        (Path(self.jobs.dir) / j_post / "out" / "fresh.bin").write_bytes(b"N" * 4096)
+        code, re_ok = self.cli("POST", f"/jobs/{j_post}/offload-output", {
+            "confirm_job_id": j_post, "target_id": "cold-a",
+        })
+        self.assertEqual(code, 202, re_ok)
+        self.assertEqual(_wait_for_job(self.jobs, re_ok["job"]["id"]).get("outcome"), "succeeded")
+
 
 if __name__ == "__main__":
     unittest.main()

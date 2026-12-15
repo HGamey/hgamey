@@ -224,10 +224,12 @@
   function discardSummary(d) {
     if (!d) return '';
     const isCold = d.scope === 'cold';
-    const partial = d.status === 'partial_failed';
-    const heading = partial
-      ? (isCold ? '冷存储副本部分丢弃失败' : '输出部分丢弃失败')
-      : (isCold ? '冷存储副本已丢弃' : '输出已丢弃');
+    const partial = d.status === 'partial_failed' || d.status === 'unverified_deleted';
+    const heading = d.status === 'unverified_deleted'
+      ? '冷存储副本删除待核验'
+      : partial
+        ? (isCold ? '冷存储副本部分丢弃失败' : '输出部分丢弃失败')
+        : (isCold ? '冷存储副本已丢弃' : '输出已丢弃');
     const parts = [time(d.at), `操作者 ${d.actor || 'admin'}`];
     if (partial) {
       parts.push(`已释放 ${discardBytes(d.deleted_bytes)} / 计划 ${discardBytes(d.planned_bytes)}（${d.deleted_files ?? 0}/${d.planned_files ?? 0} 个文件）`);
@@ -1770,8 +1772,8 @@
       const discardNotice = $('job-discard-notice');
       if (offloadInfo) {
         discardNotice.replaceChildren();
-        const partialFailNote = offloadInfo.discard_status === 'partial_failed'
-          ? '上次丢弃冷存储副本中途失败，副本已不完整且不可取回；请点击右侧按钮继续完成剩余删除。 '
+        const partialFailNote = offloadInfo.discard_status === 'partial_failed' || offloadInfo.discard_status === 'unverified_deleted'
+          ? '上次丢弃冷存储副本未核验完成，副本已不可取回；请点击右侧按钮继续完成清理与审计。 '
           : `取回方式：点击右侧按钮自动拷回中心，或在冷存储 ${offloadInfo.target_name || offloadInfo.target_id} 的 ${offloadInfo.rel_path} 下直接读取。 `;
         discardNotice.append(
           document.createTextNode(
@@ -1804,7 +1806,7 @@
           discardNotice.append(btn);
         }
         if (offloadInfo.can_discard) {
-          const isResume = offloadInfo.discard_status === 'partial_failed';
+          const isResume = offloadInfo.discard_status === 'partial_failed' || offloadInfo.discard_status === 'unverified_deleted';
           const delBtn = document.createElement('button');
           delBtn.type = 'button';
           delBtn.className = 'ghost danger';

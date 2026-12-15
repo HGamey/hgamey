@@ -926,8 +926,8 @@
               : item.cold_state === 'historical_copy'
                 ? '历史冷存储副本：'
                 : '已迁至冷存储';
-            const partialNote = item.discard_status === 'partial_failed'
-              ? ` · 上次丢弃中断（已删 ${size(item.discard_deleted_bytes)} / 计划 ${size(item.discard_planned_bytes)}，可重试继续完成）`
+            const partialNote = item.discard_status === 'partial_failed' || item.discard_status === 'unverified_deleted'
+              ? ` · 上次丢弃未核验完成（已删 ${size(item.discard_deleted_bytes)} / 计划 ${size(item.discard_planned_bytes)}，可重试继续完成）`
               : '';
             descTd.append(el('div',
               `${stateNote}「${item.cold_target_name || item.cold_target_id}」（${item.cold_rel_path || ''}）${availNote}${partialNote}`,
@@ -1003,7 +1003,7 @@
 
         if (item.can_discard && item.job_id) {
           const isCold = item.category === 'offloaded_job';
-          const isResume = isCold && item.discard_status === 'partial_failed';
+          const isResume = isCold && (item.discard_status === 'partial_failed' || item.discard_status === 'unverified_deleted');
           const delBtn = el('button', isResume ? '继续丢弃冷副本' : (isCold ? '丢弃冷副本' : '丢弃'), 'ds-button ds-danger'); delBtn.type = 'button';
           if (discardBlocked) {
             delBtn.disabled = true;
@@ -1145,9 +1145,11 @@
             ? '丢弃冷副本'
             : h.mode === 'discard_failed'
               ? '丢弃冷副本部分失败'
-              : h.mode === 'discard_pending'
-                ? '丢弃冷副本中'
-                : h.mode === 'leftover' ? '迁残留' : '迁冷存储';
+              : h.mode === 'discard_unverified'
+                ? '丢弃冷副本待核验'
+                : h.mode === 'discard_pending'
+                  ? '丢弃冷副本中'
+                  : h.mode === 'leftover' ? '迁残留' : '迁冷存储';
         line.append(
           `${fmtTime(h.at)} · ${h.actor} ${verb} `, link,
           ` → ${h.target_name}（${size(h.offloaded_bytes)}，${count(h.offloaded_files)} 文件）`
@@ -1165,7 +1167,7 @@
         const line = el('p', null, 'note mono');
         const link = el('a', h.job_id, 'ds-compact-link');
         link.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(h.job_id)}`);
-        const partial = h.status === 'partial_failed';
+        const partial = h.status === 'partial_failed' || h.status === 'unverified_deleted';
         const verb = h.scope === 'cold'
           ? (partial ? '丢弃冷副本部分失败' : '丢弃冷副本')
           : (partial ? '丢弃部分失败' : '丢弃');
