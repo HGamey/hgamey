@@ -490,6 +490,7 @@ class DatasetStorageTests(unittest.TestCase):
             "role": "replica",
             "kind": "ssh_tar",
             "layout": "dataset_tar",
+            "min_free_bytes": 0,
             "remote_dir": str(remote_dir),
             "verify_shell": "posix",
             "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
@@ -1699,6 +1700,211 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
             bg_svc.close()
             self.assertIsNotNone(bg_jid, "periodic background sweep did not catch up deferred dataset")
             self.assertEqual(wait_for_job(self.jobs, bg_jid).get("outcome"), "succeeded")
+
+    def test_alloc_overhead_ssh_midstream_and_postwrite_guard_opaque_disk_resource_and_worker_race(self):
+        # 1. Allocation overhead: 7 tiny files (~3 KB) must estimate >= 28672 B (4 KiB blocks + new dir blocks),
+        #    so a target with only +4 KiB above floor is rejected BEFORE writing any file.
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = False
+        self._register_compact_dataset("ds-alloc-1", version="20261222", index_jid="cc1100000001")
+        ds = dataset_storage.dataset_download.Dataset(self.jobs.results, "ds-alloc-1")
+        rep_target = self.jobs.dataset_storage._by_id["auto-replica"]
+        cold_target = self.jobs.dataset_storage._by_id["cold-share"]
+        raw_sum = sum(dataset_storage._expected_dataset_tar_map(ds).values())
+        est_dir = dataset_storage._estimate_required_bytes(ds, rep_target, str(self.archive))
+        self.assertGreater(est_dir, raw_sum)
+        self.assertGreaterEqual(est_dir, 7 * 4096)
+
+        def make_probe(free_bytes):
+            return {
+                "ok": True, "free_bytes": free_bytes, "total_bytes": 1 << 40,
+                "min_free_bytes": self.floor_bytes, "below_floor": free_bytes < self.floor_bytes,
+                "checked_at": time.time(), "error": None,
+            }
+
+        with mock.patch.object(dataset_storage, "probe_target_space", return_value=make_probe(self.floor_bytes + 4096)):
+            code, err = self.cli("POST", "/results/ds-alloc-1/storage/sync", {"target_id": "auto-replica"})
+            self.assertEqual(code, 409, err)
+            self.assertEqual(err["code"], "target_space_insufficient")
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-alloc-1", "auto-replica", "sync", str(self.tmp / "alloc_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "ff2200000001", "admin",
+                )
+        self.assertFalse((self.auto_replica_dir / "ds-alloc-1").exists())
+
+        # 2. Directory move post-write check: if external write drops space below floor AFTER copying files,
+        #    run_storage_job MUST raise TargetSpaceError BEFORE removing center sources or recording moved!
+        move_calls = {"n": 0}
+
+        def drop_before_commit(target, **kw):
+            move_calls["n"] += 1
+            # Pass pre-check & all file copies; fail on the post-write verification probe!
+            # Count how many files will be copied: 4 pngs + 2 frame.json + 1 frames.txt + 1 precheck = 8
+            if move_calls["n"] <= 8:
+                return make_probe(self.floor_bytes + 10_000_000)
+            return make_probe(self.floor_bytes - 4096)
+
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=drop_before_commit):
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-alloc-1", "cold-share", "move", str(self.tmp / "move_post_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "ff2200000002", "admin",
+                )
+        # Center archive frames MUST still exist and status MUST NOT be moved!
+        self.assertTrue((self.archive / "frames" / NAMES[0] / "8x4" / "tonemapped.png").is_file())
+        code, st_after_move = self.cli("GET", "/results/ds-alloc-1/storage")
+        cold_entry = next(t for t in st_after_move["targets"] if t["id"] == "cold-share")
+        self.assertEqual(cold_entry["status"], "failed")
+
+        # 3. SSH tar (real local tar via fake ssh):
+        #    (a) Post-unpack check catches concurrent 4 KiB external drop -> NEVER returns synced!
+        #    (b) Mid-stream check aborts tar early on both POSIX and Windows PowerShell when space drops!
+        remote_dir = self.tmp / "ssh_space_remote"
+        remote_dir.mkdir()
+        fakebin = self.tmp / "fake_ssh_space_guard"
+        fakebin.mkdir()
+        fake_ssh = fakebin / "ssh"
+        fake_ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "sys.exit(subprocess.run(['sh', '-c', sys.argv[-1]], stdin=sys.stdin).returncode)\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
+
+        ssh_target = {
+            "id": "ssh-win-sim", "name": "远端副本", "role": "replica", "kind": "ssh_tar",
+            "modes": ["sync"], "layout": "dataset_tar", "auto_sync": False,
+            "min_free_bytes": self.floor_bytes, "disk_group": "win-c",
+            "remote_dir": str(remote_dir), "verify_shell": "posix",
+            "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
+        }
+        ssh_cfg = self.tmp / "ssh_storage.json"
+        ssh_cfg.write_text(json.dumps({
+            "schema": "hgamey/dataset-storage@1",
+            "targets": [ssh_target],
+        }), encoding="utf-8")
+
+        ssh_probe_calls = {"n": 0}
+
+        def ssh_drop_after_unpack(target, **kw):
+            ssh_probe_calls["n"] += 1
+            # Call 1 is pre-check in run_storage_job -> OK; Call 2 is post-unpack check -> 4 KiB below floor!
+            if ssh_probe_calls["n"] == 1:
+                return make_probe(self.floor_bytes + 1_000_000)
+            return make_probe(self.floor_bytes - 4096)
+
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=ssh_drop_after_unpack):
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-alloc-1", "ssh-win-sim", "sync", str(self.tmp / "ssh_post_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                    self.node_id, "ff2200000003", "admin",
+                )
+        self.assertGreaterEqual(ssh_probe_calls["n"], 2)
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
+            loc = db.execute(
+                "SELECT status, verified FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
+                ("ds-alloc-1", "ssh-win-sim"),
+            ).fetchone()
+        self.assertEqual(loc["status"], "failed")
+        self.assertEqual(loc["verified"], 0)
+
+        # (b) Mid-stream abort on SSH (both POSIX and Windows PowerShell target shapes):
+        for shell_kind in ("posix", "powershell"):
+            mid_target = {**ssh_target, "verify_shell": shell_kind}
+            if shell_kind == "powershell":
+                mid_target["remote_dir"] = "C:/Datasets/HGamey"
+            mid_probes = {"n": 0}
+
+            def drop_mid_stream(target, **kw):
+                mid_probes["n"] += 1
+                return make_probe(self.floor_bytes - 4096)
+
+            fake_proc = mock.Mock()
+            fake_proc.stdin = io.BytesIO()
+            fake_proc.stdout = io.BytesIO(b"")
+            fake_proc.stderr = io.BytesIO(b"")
+            fake_proc.wait.return_value = -15
+            with mock.patch.object(dataset_storage, "SSH_TRANSFER_CHECK_BYTES", 512), \
+                 mock.patch.object(dataset_storage.subprocess, "Popen", return_value=fake_proc), \
+                 mock.patch.object(dataset_storage, "probe_target_space", side_effect=drop_mid_stream):
+                with self.assertRaises(dataset_storage.TargetSpaceError):
+                    dataset_storage._sync_ssh_tar(ds, mid_target)
+            self.assertEqual(mid_probes["n"], 1, f"mid-stream check must abort after first chunk ({shell_kind})")
+            fake_proc.terminate.assert_called_once()
+
+        # 4. Internal `disk_group` ("win-c") MUST NEVER leak into POST 202 or GET /jobs/<id> `resources`,
+        #    while both targets sharing `disk_group` still share the exact same opaque write-lock resource!
+        k_rep = self.jobs.dataset_storage.disk_resource_key(rep_target)
+        k_cold = self.jobs.dataset_storage.disk_resource_key(cold_target)
+        self.assertEqual(k_rep, k_cold)
+        self.assertNotIn("win-c", k_rep)
+
+        cfg_zero = json.loads(self.config_path.read_text(encoding="utf-8"))
+        for t in cfg_zero["targets"]:
+            t["min_free_bytes"] = 0
+        self.config_path.write_text(json.dumps(cfg_zero), encoding="utf-8")
+        for t in self.jobs.dataset_storage._targets:
+            t["min_free_bytes"] = 0
+
+        code, started = self.cli("POST", "/results/ds-alloc-1/storage/sync", {"target_id": "auto-replica"})
+        self.assertEqual(code, 202, started)
+        self.assertNotIn("win-c", json.dumps(started))
+        jid = started["job"]["id"]
+        wait_for_job(self.jobs, jid)
+        code, jst = self.cli("GET", f"/jobs/{jid}")
+        self.assertEqual(code, 200, jst)
+        self.assertNotIn("win-c", json.dumps(jst))
+        self.assertIn(f"storage-write:{k_rep}", jst["resources"])
+
+        # 5. Race condition regression: worker writes `deferred_space` BEFORE `self.start()` returns to
+        #    `_attempt_auto_sync_one` -> submitter MUST NOT overwrite `deferred_space` with `started`!
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = True
+        self.jobs.dataset_storage._targets[0]["min_free_bytes"] = self.floor_bytes
+        cfg_hi = json.loads(self.config_path.read_text(encoding="utf-8"))
+        cfg_hi["targets"][0]["min_free_bytes"] = self.floor_bytes
+        self.config_path.write_text(json.dumps(cfg_hi), encoding="utf-8")
+
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = False
+        self._register_compact_dataset("ds-race-1", version="20261223", index_jid="cc1100000002")
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = True
+
+        def fake_start_worker_already_deferred(rid, tid, mode, **kw):
+            # Simulate worker finishing with TargetSpaceError BEFORE start() returns!
+            with mock.patch.object(dataset_storage, "probe_target_space", return_value=make_probe(self.floor_bytes - 4096)):
+                with self.assertRaises(dataset_storage.TargetSpaceError):
+                    dataset_storage.run_storage_job(
+                        rid, tid, mode, str(self.tmp / "race_out"),
+                        self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                        self.node_id, "ff2200000009", "auto",
+                    )
+            return {"job": {"id": "ff2200000009"}}
+
+        with mock.patch.object(self.jobs.dataset_storage, "start", side_effect=fake_start_worker_already_deferred):
+            outcomes = self.jobs.dataset_storage.maybe_auto_sync("ds-race-1")
+        self.assertEqual(len(outcomes), 1, outcomes)
+        self.assertEqual(outcomes[0]["status"], "deferred_space", outcomes)
+
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
+            arow = db.execute(
+                "SELECT status, job_id FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                ("ds-race-1", "auto-replica"),
+            ).fetchone()
+        self.assertEqual(arow["status"], "deferred_space")
+
+        # Now restore space and verify retry_deferred_auto_sync picks up ds-race-1 and succeeds!
+        cfg_hi["targets"][0]["min_free_bytes"] = 0
+        self.config_path.write_text(json.dumps(cfg_hi), encoding="utf-8")
+        self.jobs.dataset_storage._targets[0]["min_free_bytes"] = 0
+        retried = self.jobs.dataset_storage.retry_deferred_auto_sync()
+        race_out = next((o for o in retried if o["result_id"] == "ds-race-1"), None)
+        self.assertIsNotNone(race_out, retried)
+        self.assertEqual(race_out["status"], "started")
+        self.assertEqual(wait_for_job(self.jobs, race_out["job_id"]).get("outcome"), "succeeded")
 
 
 if __name__ == "__main__":

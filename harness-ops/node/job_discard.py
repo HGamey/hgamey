@@ -237,7 +237,7 @@ def _sha256_file(path, expected_bytes):
     return h.hexdigest()
 
 
-def _copy_file_atomic(src_path, dst_path, expected_bytes, *, skip_if_present=True, expected_sha256=None, rel_label=None):
+def _copy_file_atomic(src_path, dst_path, expected_bytes, *, skip_if_present=True, expected_sha256=None, rel_label=None, space_guard=None):
     """Stream `src_path` to `dst_path` atomically while computing SHA-256 in a single read pass.
     Never re-reads `dst_path`. If `expected_sha256` is given and differs, refuses to commit and raises DiscardError."""
     dst = Path(dst_path)
@@ -257,6 +257,11 @@ def _copy_file_atomic(src_path, dst_path, expected_bytes, *, skip_if_present=Tru
                 h.update(chunk)
                 dst_fh.write(chunk)
                 copied += len(chunk)
+                if space_guard is not None:
+                    try:
+                        space_guard.during_write(len(chunk))
+                    except dataset_storage.TargetSpaceError as exc:
+                        raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
             dst_fh.flush()
             os.fsync(dst_fh.fileno())
         if copied != expected_bytes:
@@ -1557,8 +1562,9 @@ class JobDiscard:
         with storage._space_lock:
             _, busy_jids = self._active_offload_jobs()
             entry = self._prepare_job_for_offload(jid, refs_map, detail, busy_jids)
+            _, _, _, _, _, _, required_alloc = _inventory_offload_entry(entry, target["_target"], self.jobs.dir)
             try:
-                storage.ensure_target_space_for_write_locked(target["_target"], entry["reclaimable_bytes"])
+                storage.ensure_target_space_for_write_locked(target["_target"], required_alloc)
             except dataset_storage.ResultError as exc:
                 raise DiscardError(exc.status, exc.code, str(exc), extra=exc.extra) from exc
 
@@ -1583,7 +1589,7 @@ class JobDiscard:
             }
             job = self.jobs.start(spec, b"", request_id=request_id)
             if job.get("state") != "finished":
-                storage.record_space_reservation(job["id"], target["id"], entry["reclaimable_bytes"])
+                storage.record_space_reservation(job["id"], target["id"], required_alloc)
         return {
             "schema_version": 1,
             "job_id": jid,
@@ -1763,8 +1769,11 @@ class JobDiscard:
                 total_apparent = sum(e["apparent_bytes"] for e in entries)
                 total_reclaimable = sum(e["reclaimable_bytes"] for e in entries)
                 total_files = sum(e["files"] for e in entries)
+                total_required_alloc = sum(
+                    _inventory_offload_entry(e, target["_target"], self.jobs.dir)[6] for e in entries
+                )
                 try:
-                    storage.ensure_target_space_for_write_locked(target["_target"], total_reclaimable)
+                    storage.ensure_target_space_for_write_locked(target["_target"], total_required_alloc)
                 except dataset_storage.ResultError as exc:
                     raise DiscardError(exc.status, exc.code, str(exc), extra=exc.extra) from exc
                 plan_id = self._write_offload_plan({
@@ -1787,7 +1796,7 @@ class JobDiscard:
                 }
                 job = self.jobs.start(spec, b"", request_id=request_id)
                 if job.get("state") != "finished":
-                    storage.record_space_reservation(job["id"], target["id"], total_reclaimable)
+                    storage.record_space_reservation(job["id"], target["id"], total_required_alloc)
             return {
                 "schema_version": 1,
                 "action": "offload",
@@ -2186,10 +2195,13 @@ def _inventory_offload_entry(entry, target, jobs_dir):
     out_dir = job_dir / "out"
     if not out_dir.is_dir() or out_dir.is_symlink():
         raise DiscardError(409, "invalid_out_dir", f"作业 {jid} 输出目录不存在或非法")
-    dst_out = Path(target["path"]) / "job-outputs" / jid / "out"
+    bs = dataset_storage._target_block_size(target)
+    dst_base = Path(target["path"])
+    dst_out = dst_base / "job-outputs" / jid / "out"
     to_copy = []
     protected_files = 0
     remaining_bytes = 0
+    rels_to_write = []
     for rel, full_path, st in _walk_regular_files(out_dir):
         if mode == "leftover" and _is_protected_rel(rel, protected_set):
             protected_files += 1
@@ -2201,7 +2213,20 @@ def _inventory_offload_entry(entry, target, jobs_dir):
         except OSError:
             already = False
         if not already:
-            remaining_bytes += st.st_size
+            remaining_bytes += dataset_storage._allocated_bytes(st.st_size, bs)
+            rels_to_write.append(f"job-outputs/{jid}/out/{rel}")
+    # Account for offload-meta.json (per-file sha256 manifest + job_meta) and any missing directories.
+    if to_copy:
+        meta_est = len(to_copy) * 160 + 4096
+        meta_src = job_dir / "meta.json"
+        try:
+            if meta_src.is_file() and not meta_src.is_symlink():
+                meta_est += meta_src.stat().st_size
+        except OSError:
+            pass
+        remaining_bytes += dataset_storage._allocated_bytes(meta_est, bs)
+        rels_to_write.append(f"job-outputs/{jid}/offload-meta.json")
+        remaining_bytes += dataset_storage._count_missing_dirs(dst_base, rels_to_write) * bs
     return jid, mode, job_dir, out_dir, to_copy, protected_files, remaining_bytes
 
 
@@ -2236,7 +2261,10 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
                 space_guard.before_write(expected_bytes)
             except dataset_storage.TargetSpaceError as exc:
                 raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
-        digest = _copy_file_atomic(full_path, dst_file, expected_bytes, skip_if_present=True)
+        digest = _copy_file_atomic(
+            full_path, dst_file, expected_bytes, skip_if_present=True,
+            space_guard=None if already else space_guard,
+        )
         if not already:
             space_guard.note_written(expected_bytes)
         file_checksums[rel] = {"bytes": expected_bytes, "sha256": digest}
@@ -2283,6 +2311,12 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
         except (OSError, ValueError):
             pass
     _write_json_atomic(dst_root / "offload-meta.json", cold_meta)
+
+    # Post-write space floor check BEFORE deleting center originals or recording offload completion.
+    try:
+        dataset_storage.check_target_space(target, 0)
+    except dataset_storage.TargetSpaceError as exc:
+        raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
 
     # 4. Verification passed -> now remove ONLY the verified files from center `_jobs/<jid>/out/`.
     for rel, full_path, expected_bytes in to_copy:

@@ -8,6 +8,7 @@ repository, echoed in public API responses, or placed in job argv.
 from contextlib import contextmanager
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -41,8 +42,11 @@ MAX_SAFE_INT = (1 << 53) - 1
 SPACE_PROBE_TIMEOUT_S = 15
 SPACE_CACHE_TTL_S = 30.0
 AUTO_SYNC_RETRY_INTERVAL_S = 180.0
+DEFAULT_ALLOC_BLOCK_BYTES = 4096
 MID_TRANSFER_CHECK_BYTES = 32 << 20
 MID_TRANSFER_CHECK_INTERVAL_S = 2.0
+SSH_TRANSFER_CHECK_BYTES = 64 << 20
+SSH_TRANSFER_CHECK_INTERVAL_S = 10.0
 
 
 class StorageError(Exception):
@@ -377,45 +381,116 @@ def check_target_space(target, required_bytes, *, reserved_bytes=0, timeout=SPAC
     return probe
 
 
+def _target_block_size(target):
+    """Filesystem allocation block size (>= 4 KiB) for conservative disk usage estimation."""
+    if target.get("kind") == "directory":
+        try:
+            st = os.statvfs(target["path"])
+            bs = st.f_frsize or st.f_bsize
+            if bs and bs > 0:
+                return max(DEFAULT_ALLOC_BLOCK_BYTES, int(bs))
+        except OSError:
+            pass
+    return DEFAULT_ALLOC_BLOCK_BYTES
+
+
+def _allocated_bytes(size, block_size=DEFAULT_ALLOC_BLOCK_BYTES):
+    """Round a file size up to the target filesystem's allocation block size."""
+    sz = max(0, int(size))
+    if sz == 0:
+        return 0
+    bs = max(DEFAULT_ALLOC_BLOCK_BYTES, int(block_size))
+    return ((sz + bs - 1) // bs) * bs
+
+
+def _count_missing_dirs(base_dir, rel_paths):
+    """Count distinct directory levels under `base_dir` needed for `rel_paths` that do not exist yet."""
+    seen = set()
+    missing = 0
+    base_p = Path(base_dir)
+    if not base_p.exists():
+        seen.add("")
+        missing += 1
+    for rel in rel_paths:
+        parts = rel.split("/")[:-1]
+        cur = ""
+        for part in parts:
+            cur = f"{cur}/{part}" if cur else part
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if not (base_p / cur).exists():
+                missing += 1
+    return missing
+
+
 class MidTransferSpaceGuard:
-    """Throttled statvfs guard during directory transfers so concurrent external writes cannot
-    push a local/mounted target below `min_free_bytes` mid-job."""
+    """Fail-closed per-file and mid-file statvfs guard during directory transfers so concurrent
+    external writes or filesystem allocation overhead cannot push a target below `min_free_bytes`."""
 
     def __init__(self, target, remaining_bytes):
         self.target = target
+        self.block_size = _target_block_size(target)
         self.remaining_bytes = max(0, int(remaining_bytes))
-        self.since_check_bytes = 0
+        self.in_file_written = 0
+        self.since_chunk_check = 0
         self.last_check = time.monotonic()
 
     def before_write(self, file_bytes):
         if self.target.get("kind") != "directory":
             return
-        file_bytes = max(0, int(file_bytes))
+        file_alloc = _allocated_bytes(file_bytes, self.block_size)
+        check_target_space(self.target, max(self.remaining_bytes, file_alloc))
+        self.in_file_written = 0
+        self.since_chunk_check = 0
+        self.last_check = time.monotonic()
+
+    def during_write(self, chunk_bytes):
+        if self.target.get("kind") != "directory":
+            return
+        chunk_bytes = max(0, int(chunk_bytes))
+        self.in_file_written += chunk_bytes
+        self.since_chunk_check += chunk_bytes
         now = time.monotonic()
         if (
-            file_bytes < MID_TRANSFER_CHECK_BYTES
-            and self.since_check_bytes < MID_TRANSFER_CHECK_BYTES
+            self.since_chunk_check < MID_TRANSFER_CHECK_BYTES
             and (now - self.last_check) < MID_TRANSFER_CHECK_INTERVAL_S
         ):
             return
-        check_target_space(self.target, max(self.remaining_bytes, file_bytes))
-        self.since_check_bytes = 0
+        rem = max(0, self.remaining_bytes - self.in_file_written)
+        check_target_space(self.target, rem)
+        self.since_chunk_check = 0
         self.last_check = now
 
     def note_written(self, file_bytes):
-        file_bytes = max(0, int(file_bytes))
-        self.remaining_bytes = max(0, self.remaining_bytes - file_bytes)
-        self.since_check_bytes += file_bytes
+        file_alloc = _allocated_bytes(file_bytes, self.block_size)
+        self.remaining_bytes = max(0, self.remaining_bytes - file_alloc)
+        self.in_file_written = 0
+        self.since_chunk_check = 0
 
 
 def _estimate_required_bytes(ds, target, archive_root=None):
-    """Estimate bytes that will be written to `target` for dataset `ds`."""
+    """Estimate allocated disk bytes (including block rounding & new directory blocks) that will be
+    written to `target` for dataset `ds`."""
     if target["kind"] == "ssh_tar":
-        return sum(_expected_dataset_tar_map(ds).values())
+        expected = _expected_dataset_tar_map(ds)
+        bs = DEFAULT_ALLOC_BLOCK_BYTES
+        file_alloc = sum(_allocated_bytes(sz, bs) for sz in expected.values())
+        # Count `<rid>` plus every distinct subdirectory level unpacked under `<remote_dir>/<rid>`.
+        dirs = {""}
+        for rel in expected:
+            parts = rel.split("/")[:-1]
+            cur = ""
+            for part in parts:
+                cur = f"{cur}/{part}" if cur else part
+                dirs.add(cur)
+        return file_alloc + len(dirs) * bs
     if target["kind"] == "directory" and target["layout"] == "dataset_tar":
         expected = _expected_dataset_tar_map(ds)
+        bs = _target_block_size(target)
         dst_root = Path(target["path"]) / ds.rid
         needed = 0
+        rels_to_write = []
         for rel, sz in expected.items():
             p = dst_root / rel
             try:
@@ -423,12 +498,17 @@ def _estimate_required_bytes(ds, target, archive_root=None):
                     continue
             except OSError:
                 pass
-            needed += sz
+            needed += _allocated_bytes(sz, bs)
+            rels_to_write.append(rel)
+        if rels_to_write:
+            needed += _count_missing_dirs(dst_root, rels_to_write) * bs
         return needed
     if target["kind"] == "directory" and target["layout"] == "archive_frames":
+        bs = _target_block_size(target)
         dst_base = Path(target["path"])
         dst_frames = dst_base / "frames"
         needed = 0
+        rels_to_write = []
         for name, (entry, files) in ds.frames.items():
             folder = dst_frames / name
             for f in files:
@@ -438,7 +518,8 @@ def _estimate_required_bytes(ds, target, archive_root=None):
                         continue
                 except OSError:
                     pass
-                needed += int(f["bytes"])
+                needed += _allocated_bytes(int(f["bytes"]), bs)
+                rels_to_write.append(f"frames/{name}/{f['file']}")
             dst_fj = folder / "frame.json"
             try:
                 has_fj = dst_fj.is_file() and not dst_fj.is_symlink() and dst_fj.stat().st_size > 0
@@ -448,23 +529,29 @@ def _estimate_required_bytes(ds, target, archive_root=None):
                 src_fj = Path(archive_root) / "frames" / name / "frame.json" if archive_root else None
                 try:
                     if src_fj is not None and src_fj.is_file():
-                        needed += src_fj.stat().st_size
+                        fj_len = src_fj.stat().st_size
                     else:
                         listed = json.loads(json.dumps(entry))
                         for f in files:
                             listed["tiers"][f["tier"]][f["channel"]]["file"] = f["file"]
-                        needed += len((json.dumps({"dataset": ds.rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
+                        fj_len = len((json.dumps({"dataset": ds.rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
                 except OSError:
-                    needed += 4096
+                    fj_len = bs
+                needed += _allocated_bytes(fj_len, bs)
+                rels_to_write.append(f"frames/{name}/frame.json")
         frames_txt_len = len(("\n".join(ds.frames.keys()) + "\n").encode("utf-8"))
         dst_ftxt = dst_base / "datasets" / ds.rid / "frames.txt"
         try:
-            if not (dst_ftxt.is_file() and not dst_ftxt.is_symlink() and dst_ftxt.stat().st_size == frames_txt_len):
-                needed += frames_txt_len
+            has_ftxt = dst_ftxt.is_file() and not dst_ftxt.is_symlink() and dst_ftxt.stat().st_size == frames_txt_len
         except OSError:
-            needed += frames_txt_len
+            has_ftxt = False
+        if not has_ftxt:
+            needed += _allocated_bytes(frames_txt_len, bs)
+            rels_to_write.append(f"datasets/{ds.rid}/frames.txt")
+        if rels_to_write:
+            needed += _count_missing_dirs(dst_base, rels_to_write) * bs
         return needed
-    return _expected_counts(ds)["data_bytes"]
+    return _allocated_bytes(_expected_counts(ds)["data_bytes"])
 
 
 def _expected_counts(ds):
@@ -572,6 +659,10 @@ def _open_ops_db(data_root):
             target_id TEXT NOT NULL,
             required_bytes INTEGER NOT NULL,
             created_at REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS dataset_storage_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         )""")
     return db_path
 
@@ -710,7 +801,7 @@ class _WorkerJobs:
 
 # ── Transfer & verification backends ──
 
-def _copy_stream(src, dst_path, expected_bytes):
+def _copy_stream(src, dst_path, expected_bytes, *, space_guard=None):
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst_path.with_name(f".{dst_path.name}.tmp.{os.getpid()}")
     written = 0
@@ -722,6 +813,8 @@ def _copy_stream(src, dst_path, expected_bytes):
                     break
                 out.write(chunk)
                 written += len(chunk)
+                if space_guard is not None:
+                    space_guard.during_write(len(chunk))
         if written != expected_bytes:
             raise StorageError(f"{dst_path.name}: 写入 {written} 字节，预期 {expected_bytes} 字节")
         os.replace(tmp, dst_path)
@@ -828,7 +921,7 @@ def _sync_directory_dataset_tar(ds, target, *, space_guard=None):
             if space_guard is not None:
                 space_guard.before_write(f["bytes"])
             with ds.open(f) as stream:
-                _copy_stream(stream, dst_file, f["bytes"])
+                _copy_stream(stream, dst_file, f["bytes"], space_guard=space_guard)
             if space_guard is not None:
                 space_guard.note_written(f["bytes"])
         fj_text = json.dumps({"dataset": ds.rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n"
@@ -873,7 +966,7 @@ def _sync_directory_archive_frames(ds, target, archive_root, *, space_guard=None
             if space_guard is not None:
                 space_guard.before_write(f["bytes"])
             with ds.open(f) as stream:
-                _copy_stream(stream, dst_file, f["bytes"])
+                _copy_stream(stream, dst_file, f["bytes"], space_guard=space_guard)
             if space_guard is not None:
                 space_guard.note_written(f["bytes"])
         # Preserve original archive frame.json if present; if already moved off center, keep valid destination frame.json.
@@ -909,7 +1002,11 @@ def _sync_directory_archive_frames(ds, target, archive_root, *, space_guard=None
     if archive_root:
         src_readme = Path(archive_root) / "frames" / "README.md"
         if src_readme.is_file() and not (dst_base / "README.md").exists():
+            if space_guard is not None:
+                space_guard.before_write(src_readme.stat().st_size)
             shutil.copyfile(src_readme, dst_base / "README.md")
+            if space_guard is not None:
+                space_guard.note_written(src_readme.stat().st_size)
 
     # Independent verification pass: check every expected frame & file under dst_frames.
     actual_files = 0
@@ -996,10 +1093,11 @@ def _format_stdio_tail(err_bytes, out_bytes=b"", limit=600):
 
 
 def _sync_ssh_tar(ds, target):
-    """Stream dataset tar over SSH into `remote_dir` and verify exact file count & data bytes remotely."""
-    counts = _expected_counts(ds)
+    """Stream dataset tar over SSH into `remote_dir`, enforcing mid-stream & post-write target
+    free-space floor (both Windows PowerShell and POSIX), and verify exact manifest files remotely."""
     archive = dataset_download.Archive(ds, None)
     archive.check()
+    total_alloc = _estimate_required_bytes(ds, target)
     ssh_cmd = _ssh_base_cmd(target)
     remote_dir = target["remote_dir"]
     if target["verify_shell"] == "powershell":
@@ -1019,8 +1117,29 @@ def _sync_ssh_tar(ds, target):
     t_out.start()
     t_err.start()
     write_err = None
+    space_err = None
     try:
-        archive.write(proc.stdin, 0, archive.size)
+        sent = 0
+        since_check = 0
+        last_check = time.monotonic()
+        check_bytes = max(1, int(SSH_TRANSFER_CHECK_BYTES))
+        while sent < archive.size:
+            step = min(1 << 20, max(1, check_bytes - since_check), archive.size - sent)
+            end = sent + step
+            archive.write(proc.stdin, sent, end)
+            sent = end
+            since_check += step
+            if sent < archive.size and (
+                since_check >= check_bytes or (time.monotonic() - last_check) >= SSH_TRANSFER_CHECK_INTERVAL_S
+            ):
+                proc.stdin.flush()
+                rem_ratio = (archive.size - sent) / archive.size if archive.size > 0 else 0.0
+                rem_est = max(archive.size - sent, int(total_alloc * rem_ratio))
+                check_target_space(target, rem_est)
+                since_check = 0
+                last_check = time.monotonic()
+    except TargetSpaceError as exc:
+        space_err = exc
     except (BrokenPipeError, OSError) as exc:
         write_err = exc
     finally:
@@ -1029,6 +1148,19 @@ def _sync_ssh_tar(ds, target):
                 proc.stdin.close()
         except OSError:
             pass
+    if space_err is not None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        raise space_err
     proc.wait()
     t_out.join(timeout=5)
     t_err.join(timeout=5)
@@ -1073,7 +1205,10 @@ def _sync_ssh_tar(ds, target):
         detail = f"退出码 {check.returncode}" + (f"；stderr：{tail}" if tail else "")
         raise StorageError(f"远端核对失败（{detail}）")
     actual = _parse_remote_inventory(check.stdout)
-    return _compare_manifest_files(expected, actual)
+    result = _compare_manifest_files(expected, actual)
+    # Post-write space floor verification: refuse to report synced if remote volume dropped below floor.
+    check_target_space(target, 0)
+    return result
 
 
 def _safe_version_dirname(rid):
@@ -1535,6 +1670,10 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
             sample = ", ".join(f"{e['path']}({e['bytes']}B)" for e in res["extra_files"][:10])
             print(f"目标目录存在 {res['extra_files_count']} 个额外文件（已记入报告，不计为失败）：{sample}", flush=True)
 
+        # Post-write space floor check before removing center sources or recording synced/moved.
+        if target["kind"] == "directory":
+            check_target_space(target, 0)
+
         if mode == "move":
             removed_files, removed_bytes, protected_files = _remove_moved_sources(
                 ds, results, jobs_dir, archive_root, db_path=db_path, target_id=target_id
@@ -1628,6 +1767,7 @@ class DatasetStorage:
         self._targets = load_storage_config(config_path) if config_path else []
         self._by_id = {t["id"]: t for t in self._targets}
         self.db_path = _open_ops_db(jobs.data_root)
+        self._disk_salt = self._load_or_create_disk_salt()
         self._dedup_lock = threading.Lock()
         self._dedup_cache = None
         self._space_lock = threading.Lock()
@@ -1691,15 +1831,31 @@ class DatasetStorage:
             self._space_cache[tid] = (time.monotonic(), dict(probed))
         return probed
 
+    def _load_or_create_disk_salt(self):
+        with self._db(write=True) as db:
+            db.execute(
+                "INSERT OR IGNORE INTO dataset_storage_meta (key, value) VALUES ('disk_resource_salt', ?)",
+                (secrets.token_hex(16),),
+            )
+            row = db.execute(
+                "SELECT value FROM dataset_storage_meta WHERE key='disk_resource_salt'"
+            ).fetchone()
+        return row["value"]
+
     def disk_resource_key(self, target):
+        """Opaque, stable scheduling key for mutual exclusion across targets sharing a disk.
+        Never exposes raw `disk_group` names or host filesystem `st_dev` numbers."""
         if target.get("disk_group"):
-            return f"group:{target['disk_group']}"
-        if target["kind"] == "directory":
+            raw_key = f"group:{target['disk_group']}"
+        elif target["kind"] == "directory":
             try:
-                return f"dev:{os.stat(target['path']).st_dev}"
+                raw_key = f"dev:{os.stat(target['path']).st_dev}"
             except OSError:
-                pass
-        return f"target:{target['id']}"
+                raw_key = f"target:{target['id']}"
+        else:
+            raw_key = f"target:{target['id']}"
+        digest = hashlib.sha256(f"{self._disk_salt}:{raw_key}".encode("utf-8")).hexdigest()[:16]
+        return f"disk-{digest}"
 
     def _same_disk_target_ids(self, target):
         ids = {target["id"]}
@@ -2568,7 +2724,7 @@ class DatasetStorage:
                     attempt = int(existing["attempts"] or 0) + 1
                     was_deferred = True
                     cur = db.execute(
-                        "UPDATE dataset_storage_auto_sync SET status='starting', attempts=?, at=? "
+                        "UPDATE dataset_storage_auto_sync SET status='starting', job_id=NULL, attempts=?, at=? "
                         "WHERE result_id=? AND target_id=? AND status='deferred_space'",
                         (attempt, now, rid, tid),
                     )
@@ -2580,11 +2736,23 @@ class DatasetStorage:
                 started = self.start(rid, tid, "sync", actor="auto", request_id=req_id)
                 jid = started["job"]["id"]
                 with self._db(write=True) as db:
-                    db.execute(
+                    cur = db.execute(
                         "UPDATE dataset_storage_auto_sync SET status='started', job_id=?, error=NULL, at=? "
-                        "WHERE result_id=? AND target_id=?",
-                        (jid, time.time(), rid, tid),
+                        "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=? AND job_id IS NULL",
+                        (jid, time.time(), rid, tid, attempt),
                     )
+                    if cur.rowcount == 0:
+                        row = db.execute(
+                            "SELECT status, job_id, error FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                            (rid, tid),
+                        ).fetchone()
+                        return {
+                            "result_id": rid,
+                            "target_id": tid,
+                            "status": row["status"] if row else "started",
+                            "job_id": (row["job_id"] if (row and row["job_id"]) else jid),
+                            "error": row["error"] if row else None,
+                        }
                 return {"result_id": rid, "target_id": tid, "status": "started", "job_id": jid, "error": None}
             except Exception as exc:  # noqa: BLE001
                 err_text = str(exc)[:500]
@@ -2593,8 +2761,8 @@ class DatasetStorage:
                     with self._db(write=True) as db:
                         db.execute(
                             "UPDATE dataset_storage_auto_sync SET status='deferred_space', job_id=NULL, error=?, at=? "
-                            "WHERE result_id=? AND target_id=?",
-                            (err_text, now, rid, tid),
+                            "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
+                            (err_text, now, rid, tid, attempt),
                         )
                     _record_storage_result(
                         self.db_path,
@@ -2622,15 +2790,15 @@ class DatasetStorage:
                         with self._db(write=True) as db:
                             db.execute(
                                 "UPDATE dataset_storage_auto_sync SET status='deferred_space', at=? "
-                                "WHERE result_id=? AND target_id=?",
-                                (now, rid, tid),
+                                "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
+                                (now, rid, tid, attempt),
                             )
                         return {"result_id": rid, "target_id": tid, "status": "deferred_space", "job_id": None, "error": err_text}
                     with self._db(write=True) as db:
                         db.execute(
                             "UPDATE dataset_storage_auto_sync SET status='skipped_active', error=?, at=? "
-                            "WHERE result_id=? AND target_id=?",
-                            (err_text, now, rid, tid),
+                            "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
+                            (err_text, now, rid, tid, attempt),
                         )
                     return {"result_id": rid, "target_id": tid, "status": "skipped_active", "job_id": None, "error": err_text}
 
@@ -2638,8 +2806,8 @@ class DatasetStorage:
                     with self._db(write=True) as db:
                         db.execute(
                             "UPDATE dataset_storage_auto_sync SET status='deferred_space', error=?, at=? "
-                            "WHERE result_id=? AND target_id=?",
-                            (err_text, now, rid, tid),
+                            "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
+                            (err_text, now, rid, tid, attempt),
                         )
                     _record_storage_result(
                         self.db_path,
@@ -2660,8 +2828,8 @@ class DatasetStorage:
                 with self._db(write=True) as db:
                     db.execute(
                         "UPDATE dataset_storage_auto_sync SET status='failed', error=?, at=? "
-                        "WHERE result_id=? AND target_id=?",
-                        (err_text, now, rid, tid),
+                        "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
+                        (err_text, now, rid, tid, attempt),
                     )
                 _record_storage_result(self.db_path, {
                     "result_id": rid, "target_id": tid, "target_name": target["name"],
