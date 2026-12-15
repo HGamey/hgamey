@@ -2,7 +2,7 @@
 use crate::{
     confirmation_transport::{bounded, journal, new_file, quote as q},
     devlease::{durable_replace, Lease},
-    graylayer::{self, LAYER_NAME, LAYER_PROPERTIES, SO, STATE},
+    graylayer::{self, LayerApi, LAYER_NAME, LAYER_PROPERTIES, SO, STATE},
 };
 use serde_json::{json, Map, Value};
 use std::{cell::RefCell, collections::{BTreeMap, HashSet}, fs, path::{Path, PathBuf}, time::{Duration, Instant}};
@@ -170,6 +170,19 @@ impl Session {
     fn require_eval(&self) -> Result<(), String> { require_parent(&self.state.borrow()) }
     fn package(&self) -> String { self.state.borrow()["package"].as_str().unwrap().into() }
     fn remote(&self) -> String { self.state.borrow()["remote"].as_str().unwrap().into() }
+    fn api(&self) -> LayerApi { session_api(&self.state.borrow()).unwrap_or(LayerApi::Vulkan) }
+
+    pub fn configure_api(&self, api: LayerApi) -> Result<(), String> {
+        self.ready()?;
+        if self.state.borrow()["stage"] != "new" {
+            return Err("layer API must be configured before prepare".into());
+        }
+        if api == LayerApi::Gles {
+            self.state.borrow_mut()["api"] = json!("gles");
+            self.save()?;
+        }
+        Ok(())
+    }
     fn ready(&self) -> Result<(), String> {
         pending_clear(&self.state.borrow())?;
         if let Some(error) = &*self.stopped.borrow() { return Err(error.clone()); }
@@ -408,16 +421,24 @@ impl Session {
         if self.state.borrow()["stage"] != "new" {
             return Err("session knobs must be configured before prepare".into());
         }
+        let api = self.api();
         let mut effective = BTreeMap::new();
         let replay_dir = if mode == "replay" {
             let package = self.package();
             let token = self.state.borrow()["token"].as_str().unwrap_or("").to_owned();
             let dir = managed_replay_dir(&package, &token)?;
-            effective.insert("debug.knobs.framedump".into(), "1".into());
-            effective.insert("debug.knobs.framedump_dir".into(), dir.clone());
-            effective.insert("debug.knobs.framedump_go".into(), String::new());
-            effective.insert("debug.knobs.framedump_stop".into(), String::new());
-            effective.insert("debug.knobs.framedump_n".into(), "16".into());
+            if api == LayerApi::Gles {
+                effective.insert("debug.knobs.gles_replay".into(), "1".into());
+                effective.insert("debug.knobs.gles_replay_base".into(), dir.clone());
+                effective.insert("debug.knobs.gles_replay_go".into(), String::new());
+                effective.insert("debug.knobs.gles_replay_fmt".into(), "platform".into());
+            } else {
+                effective.insert("debug.knobs.framedump".into(), "1".into());
+                effective.insert("debug.knobs.framedump_dir".into(), dir.clone());
+                effective.insert("debug.knobs.framedump_go".into(), String::new());
+                effective.insert("debug.knobs.framedump_stop".into(), String::new());
+                effective.insert("debug.knobs.framedump_n".into(), "16".into());
+            }
             Some(dir)
         } else {
             None
@@ -425,8 +446,11 @@ impl Session {
         for (raw_name, value) in knobs {
             let prop = normalize_knob_name(raw_name)?;
             validate_knob_value(value)?;
-            if replay_dir.is_some() && prop == "debug.knobs.framedump_dir" {
-                return Err("debug.knobs.framedump_dir is managed by replay mode".into());
+            if replay_dir.is_some()
+                && ((api == LayerApi::Vulkan && prop == "debug.knobs.framedump_dir")
+                    || (api == LayerApi::Gles && prop == "debug.knobs.gles_replay_base"))
+            {
+                return Err(format!("{prop} is managed by replay mode"));
             }
             effective.insert(prop, value.clone());
         }
@@ -446,26 +470,32 @@ impl Session {
         if boot.is_empty() || !boot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             return self.stop("invalid device boot identity".into());
         }
+        let api = self.api();
         let native = self.native_dir()?;
-        let mut check_absent = vec![STATE.to_string(), format!("{native}/{SO}"), self.remote()];
+        let mut check_absent = vec![
+            api.state_path().to_string(),
+            format!("{native}/{}", api.so_name()),
+            self.remote(),
+        ];
         if let Some(dir) = self.state.borrow().get("replay_dir").and_then(Value::as_str) {
             check_absent.push(dir.to_owned());
         }
         for path in check_absent {
             if self.present(&path)? { return self.stop(format!("pre-existing installation/session path; refusing overwrite: {path}")); }
         }
+        let api_props = api.layer_properties();
         let mut properties = Map::new();
-        for property in LAYER_PROPERTIES {
+        for &property in api_props {
             properties.insert(property.into(), json!(self.property(property)?));
         }
-        if properties["debug.vulkan.layers"] != "" {
-            return self.stop("global Vulkan layer is already enabled; reconcile it before capture".into());
+        if properties[api.global_prop()] != "" {
+            return self.stop(format!("global {} layer is already enabled; reconcile it before capture", api.as_str()));
         }
         let extra_keys: Vec<String> = self
             .startup_knobs
             .borrow()
             .keys()
-            .filter(|k| !LAYER_PROPERTIES.contains(&k.as_str()))
+            .filter(|k| !api_props.contains(&k.as_str()))
             .cloned()
             .collect();
         let mut extra_properties = Map::new();
@@ -536,14 +566,16 @@ impl Session {
         if let Some(rejection) = graylayer::mode_admission_rejection(mode, so.is_some()) {
             return Err(rejection.to_string());
         }
-        let properties = control_properties(mode)?;
+        let api = self.api();
+        let properties = control_properties_for(api, mode)?;
         self.install_mode(so, false, None, None, false, Some(properties))
     }
 
-    fn install_mode(&self, so: Option<&str>, ts: bool, extras: Option<&str>, storeop: Option<&str>, frameaudit: bool, control: Option<[&str; 13]>) -> Result<(), String> {
+    fn install_mode(&self, so: Option<&str>, ts: bool, extras: Option<&str>, storeop: Option<&str>, frameaudit: bool, control: Option<Vec<&'static str>>) -> Result<(), String> {
         self.ready()?;
         if self.state.borrow()["stage"] != "prepared" { return Err("gray capture must be prepared before install".into()); }
-        let local = so.map(str::to_owned).unwrap_or_else(graylayer::layer_so_path);
+        let api = self.api();
+        let local = so.map(str::to_owned).unwrap_or_else(|| api.default_so_path());
         let local = crate::eval::resolve_path(&local).ok_or("layer SO not found")?;
         let metadata = fs::metadata(&local).map_err(|e| e.to_string())?;
         if !metadata.is_file() || metadata.len() == 0 { return Err("layer SO must be a nonempty regular file".into()); }
@@ -553,8 +585,9 @@ impl Session {
         self.install_owned_layer(&local)?;
         let package = self.package();
         let startup_knobs = self.startup_knobs.borrow().clone();
-        for (index, property) in LAYER_PROPERTIES.into_iter().enumerate().filter(|(_, p)| *p != "debug.vulkan.layers") {
-            let value = if property == graylayer::TARGET_PROP {
+        let api_props = api.layer_properties();
+        for (index, &property) in api_props.iter().enumerate().filter(|(_, p)| **p != api.global_prop()) {
+            let value = if property == api.target_prop() {
                 package.as_str()
             } else if let Some(override_val) = startup_knobs.get(property) {
                 override_val.as_str()
@@ -573,11 +606,11 @@ impl Session {
             self.set_property(property, value)?;
         }
         for (property, value) in &startup_knobs {
-            if !LAYER_PROPERTIES.contains(&property.as_str()) {
+            if !api_props.contains(&property.as_str()) {
                 self.set_property(property, value)?;
             }
         }
-        self.set_property("debug.vulkan.layers", LAYER_NAME)?;
+        self.set_property(api.global_prop(), api.global_value())?;
         self.launch_target(&component, &extras)
     }
 
@@ -639,12 +672,15 @@ impl Session {
             return Err("layer installation requires active outputs and no existing owned installation".into());
         }
         drop(state);
+        let api = self.api();
+        let so = api.so_name();
+        let state_path = api.state_path();
         let remote = self.remote();
         // adb push runs as shell; a root-owned 0755 directory would reject it.
         self.write_update("create_staging", &["shell".into(), format!("mkdir -- {}", q(&remote))], |s| s["staging_created"] = json!(true))?;
-        self.write_update("push_layer", &["push".into(), local.to_string_lossy().into(), format!("{remote}/{SO}")], |_| {})?;
-        let installed = format!("{}/{SO}", self.state.borrow()["native_dir"].as_str().unwrap());
-        self.root_update("install_layer", &format!("cp -- {} {}", q(&format!("{remote}/{SO}")), q(&installed)), |s| s["installation_owned"] = json!(true))?;
+        self.write_update("push_layer", &["push".into(), local.to_string_lossy().into(), format!("{remote}/{so}")], |_| {})?;
+        let installed = format!("{}/{so}", self.state.borrow()["native_dir"].as_str().unwrap());
+        self.root_update("install_layer", &format!("cp -- {} {}", q(&format!("{remote}/{so}")), q(&installed)), |s| s["installation_owned"] = json!(true))?;
         self.root_write("layer_mode", &format!("chmod 755 {}", q(&installed)))?;
         self.root_write("layer_owner", &format!("chown system:system {}", q(&installed)))?;
         self.root_write("layer_context", &format!("chcon u:object_r:apk_data_file:s0 {}", q(&installed)))?;
@@ -655,8 +691,8 @@ impl Session {
             return self.stop("installed layer mode/owner/context readback differs".into());
         }
         let registration = format!("{}|{}", self.package(), self.state.borrow()["native_dir"].as_str().unwrap());
-        self.root_update("register_layer", &format!("printf '%s\\n' {} > {}", q(&registration), q(STATE)), |s| s["state_owned"] = json!(true))?;
-        if self.root_read("registration_readback", &format!("cat {}", q(STATE)))?.trim_end_matches('\n') != registration {
+        self.root_update("register_layer", &format!("printf '%s\\n' {} > {}", q(&registration), q(state_path)), |s| s["state_owned"] = json!(true))?;
+        if self.root_read("registration_readback", &format!("cat {}", q(state_path)))?.trim_end_matches('\n') != registration {
             return self.stop("layer registration readback differs".into());
         }
         Ok(())
@@ -869,7 +905,7 @@ impl Session {
         }
     }
 
-    pub fn narrow(&self) -> Result<(), String> { self.set_property("debug.vulkan.layers", "") }
+    pub fn narrow(&self) -> Result<(), String> { self.set_property(self.api().global_prop(), "") }
     pub fn set_storeop(&self, on: bool) -> Result<(), String> { self.set_property(graylayer::STOREOP_ON_PROP, if on { "1" } else { "0" }) }
     pub fn trigger(&self, go: u32) -> Result<(), String> { self.set_property(graylayer::FA_GO_PROP, &go.to_string()) }
     pub fn tap(&self, x: u32, y: u32) -> Result<(), String> { self.write("tap", &format!("input tap {x} {y}")) }
@@ -885,7 +921,9 @@ impl Session {
 
 
     fn json_output(&self, audit: bool, go: Option<u32>) -> Result<Option<Value>, String> {
-        for path in output_paths(&self.package()).into_iter().filter(|p| p.contains("knobs_frameaudit") == audit) {
+        let api = self.api();
+        let audit_stem = api.output_stems()[1];
+        for path in output_paths_for(&self.package(), api).into_iter().filter(|p| p.contains(audit_stem) == audit) {
             if !self.present(&path)? { continue; }
             let text = self.root_read("capture_json", &format!("cat {}", q(&path)))?;
             let value: Value = serde_json::from_str(&text).map_err(|e| format!("invalid capture JSON at {path}: {e}"))?;
@@ -895,10 +933,12 @@ impl Session {
     }
     pub fn marker(&self) -> Result<Option<Value>, String> { self.json_output(false, None) }
     /// Like `marker()`, but treats a transient JSON parse error (e.g. while the layer
-    /// is rewriting `knobs_layer_out.json` in place) as `Ok(None)` while still failing on
-    /// any transport or device error.
+    /// is rewriting `knobs_layer_out.json` / `gles_layer_out.json` in place) as `Ok(None)`
+    /// while still failing on any transport or device error.
     pub fn marker_if_valid(&self) -> Result<Option<Value>, String> {
-        for path in output_paths(&self.package()).into_iter().filter(|p| !p.contains("knobs_frameaudit")) {
+        let api = self.api();
+        let audit_stem = api.output_stems()[1];
+        for path in output_paths_for(&self.package(), api).into_iter().filter(|p| !p.contains(audit_stem)) {
             if !self.present(&path)? { continue; }
             let text = self.root_read("capture_json", &format!("cat {}", q(&path)))?;
             if let Ok(value) = serde_json::from_str::<Value>(&text) {
@@ -914,14 +954,16 @@ impl Session {
     /// always restores it.
     pub fn set_knob_property(&self, raw_name: &str, value: &str) -> Result<(), String> {
         self.ready()?;
+        let api = self.api();
         let prop = normalize_knob_name(raw_name)?;
         validate_knob_value(value)?;
         if self.state.borrow().get("replay_dir").and_then(Value::as_str).is_some()
-            && prop == "debug.knobs.framedump_dir"
+            && ((api == LayerApi::Vulkan && prop == "debug.knobs.framedump_dir")
+                || (api == LayerApi::Gles && prop == "debug.knobs.gles_replay_base"))
         {
-            return Err("debug.knobs.framedump_dir is managed by replay mode".into());
+            return Err(format!("{prop} is managed by replay mode"));
         }
-        let tracked = LAYER_PROPERTIES.contains(&prop.as_str())
+        let tracked = api.layer_properties().contains(&prop.as_str())
             || self
                 .state
                 .borrow()
@@ -1165,12 +1207,15 @@ impl Session {
         if self.state.borrow()["boot_id"].as_str() != Some(boot.trim()) { return self.stop("device boot changed; original values cannot be applied automatically".into()); }
         let expected_native = self.state.borrow()["native_dir"].as_str().ok_or("missing native directory")?.to_owned();
         if expected_native != self.native_dir()? { return self.stop("target installation directory changed; recovery refused".into()); }
+        let api = self.api();
+        let so = api.so_name();
+        let state_path = api.state_path();
         let uninstalled_refbench = completion_owner(&self.state.borrow())? == REFBENCH_OWNER && self.state.borrow()["installation_owned"] == false;
         if uninstalled_refbench {
-            self.expect_presence(&format!("{expected_native}/{SO}"), false)?;
+            self.expect_presence(&format!("{expected_native}/{so}"), false)?;
         }
         let state_owned = self.state.borrow()["state_owned"] == true;
-        if self.present(STATE)? {
+        if self.present(state_path)? {
             if !state_owned { return self.stop("unowned layer registration appeared; recovery refused".into()); }
             self.check_registration()?;
         }
@@ -1186,19 +1231,19 @@ impl Session {
                 local_errors.push(error);
             }
         }
-        let installed = format!("{}/{SO}", self.state.borrow()["native_dir"].as_str().unwrap());
+        let installed = format!("{}/{so}", self.state.borrow()["native_dir"].as_str().unwrap());
         if self.state.borrow()["installation_owned"] == true {
             self.root_write("remove_layer", &format!("rm -f -- {}", q(&installed)))?;
             self.expect_presence(&installed, false)?;
         }
-        if state_owned && self.present(STATE)? {
+        if state_owned && self.present(state_path)? {
             self.check_registration()?;
-            self.root_write("remove_registration", &format!("rm -f -- {}", q(STATE)))?;
+            self.root_write("remove_registration", &format!("rm -f -- {}", q(state_path)))?;
         }
-        self.expect_presence(STATE, false)?;
+        self.expect_presence(state_path, false)?;
         let staging_created = self.state.borrow()["staging_created"] == true;
         if staging_created && self.present(&self.remote())? {
-            self.root_write("remove_staging_layer", &format!("rm -f -- {}", q(&format!("{}/{SO}", self.remote()))))?;
+            self.root_write("remove_staging_layer", &format!("rm -f -- {}", q(&format!("{}/{so}", self.remote()))))?;
             let entries = self.entries(&self.remote())?.ok_or("staging directory disappeared during recovery")?;
             if !entries.is_empty() { return self.stop("unexpected staging files; directory preserved".into()); }
             self.root_write("remove_staging_directory", &format!("rmdir -- {}", q(&self.remote())))?;
@@ -1217,7 +1262,7 @@ impl Session {
             self.expect_presence(&dir, false)?;
         }
         let originals = self.state.borrow()["properties"].clone();
-        for property in LAYER_PROPERTIES { self.set_property(property, originals[property].as_str().ok_or("missing original property")?)?; }
+        for &property in api.layer_properties() { self.set_property(property, originals[property].as_str().ok_or("missing original property")?)?; }
         let extra_originals: Vec<(String, String)> = self
             .state
             .borrow()
@@ -1270,7 +1315,7 @@ impl Session {
     }
 
     fn check_registration(&self) -> Result<(), String> {
-        let registration = self.root_read("recovery_registration", &format!("cat {}", q(STATE)))?;
+        let registration = self.root_read("recovery_registration", &format!("cat {}", q(self.api().state_path())))?;
         let expected = format!("{}|{}", self.package(), self.state.borrow()["native_dir"].as_str().unwrap());
         if registration.trim_end_matches('\n') != expected {
             return self.stop("layer registration no longer matches this session".into());
@@ -1408,8 +1453,8 @@ pub(crate) fn normalize_knob_name(raw: &str) -> Result<String, String> {
         return Err(format!("invalid knob name {raw:?}"));
     }
     let full = format!("debug.knobs.{suffix}");
-    if full == graylayer::TARGET_PROP {
-        return Err("debug.knobs.target is managed by --package".into());
+    if full == graylayer::TARGET_PROP || full == graylayer::GLES_TARGET_PROP {
+        return Err(format!("{full} is managed by --package"));
     }
     Ok(full)
 }
@@ -1467,8 +1512,23 @@ fn managed_replay_dir(package: &str, token: &str) -> Result<String, String> {
     Err("target package name is too long for managed replay directory property".into())
 }
 
+fn session_api(state: &Value) -> Result<LayerApi, String> {
+    match state.get("api") {
+        None | Some(Value::Null) => Ok(LayerApi::Vulkan),
+        Some(v) => match v.as_str() {
+            Some("vulkan") => Ok(LayerApi::Vulkan),
+            Some("gles") => Ok(LayerApi::Gles),
+            _ => Err("invalid gray session api".into()),
+        },
+    }
+}
+
 fn output_paths(package: &str) -> Vec<String> {
-    ["knobs_layer_out", "knobs_frameaudit"].into_iter().flat_map(|name| [
+    output_paths_for(package, LayerApi::Vulkan)
+}
+
+fn output_paths_for(package: &str, api: LayerApi) -> Vec<String> {
+    api.output_stems().iter().flat_map(|name| [
         format!("/storage/emulated/0/Android/data/{package}/files/{name}.json"),
         format!("/data/data/{package}/{name}.json"),
         format!("/data/local/tmp/{name}.{package}.json"),
@@ -1479,14 +1539,15 @@ fn valid_label(value: &str) -> bool {
 }
 fn valid_marker(name: &str) -> bool {
     valid_label(name) && name.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        && !matches!(name, "knobs_layer_out.json" | "knobs_frameaudit.json")
+        && !matches!(name, "knobs_layer_out.json" | "knobs_frameaudit.json" | "gles_layer_out.json" | "gles_audit.json")
 }
 fn launch_marker_path(package: &str, marker: &str) -> String {
     format!("/storage/emulated/0/Android/data/{package}/files/{marker}")
 }
 fn session_output_paths(state: &Value) -> Result<Vec<String>, String> {
     let package = state["package"].as_str().ok_or("missing gray package")?;
-    let mut paths = output_paths(package);
+    let api = session_api(state)?;
+    let mut paths = output_paths_for(package, api);
     if let Some(marker) = state["launch_marker"].as_str() {
         if !valid_marker(marker) { return Err("invalid gray launch marker filename".into()); }
         paths.push(launch_marker_path(package, marker));
@@ -1591,8 +1652,10 @@ fn valid_session_directory(dir: &Path, owner: &str, token: &str) -> bool {
 
 // Sessions saved before debug.knobs.target joined LAYER_PROPERTIES never set it; it had no other writer.
 fn with_target_original(state: &mut Value) {
-    if let Some(properties) = state.get_mut("properties").and_then(Value::as_object_mut).filter(|m| !m.is_empty()) {
-        properties.entry(graylayer::TARGET_PROP).or_insert_with(|| json!(""));
+    if session_api(state).unwrap_or(LayerApi::Vulkan) == LayerApi::Vulkan {
+        if let Some(properties) = state.get_mut("properties").and_then(Value::as_object_mut).filter(|m| !m.is_empty()) {
+            properties.entry(graylayer::TARGET_PROP).or_insert_with(|| json!(""));
+        }
     }
 }
 
@@ -1608,6 +1671,27 @@ fn control_properties(mode: &str) -> Result<[&'static str; 13], String> {
         "debug.knobs.frameaudit_ts" if mode == "frameaudit-ts" => "1",
         _ => "0",
     }))
+}
+
+fn control_properties_for(api: LayerApi, mode: &str) -> Result<Vec<&'static str>, String> {
+    match api {
+        LayerApi::Vulkan => Ok(control_properties(mode)?.to_vec()),
+        LayerApi::Gles => {
+            if !matches!(mode, "probe" | "frameaudit" | "replay") {
+                return Err(format!("unsupported GLES gray control mode: {mode}; expected probe, frameaudit, or replay"));
+            }
+            Ok(api
+                .layer_properties()
+                .iter()
+                .map(|&property| match property {
+                    "debug.gles.layers" => api.global_value(),
+                    "debug.knobs.gles_audit" if mode == "frameaudit" => "1",
+                    "debug.knobs.gles_replay" if mode == "replay" => "1",
+                    _ => "",
+                })
+                .collect())
+        }
+    }
 }
 
 /// The display rotation `dumpsys input` reports: its touch mappers' `SurfaceOrientation: N`, or where there is none
@@ -1780,13 +1864,15 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
             return Err("invalid gray session managed replay directory".into());
         }
     }
+    let api = session_api(state)?;
+    let api_props = api.layer_properties();
     if let Some(extra) = state.get("extra_properties") {
         let Some(obj) = extra.as_object() else {
             return Err("invalid gray session extra properties".into());
         };
         for (prop, val) in obj {
             let normalized = normalize_knob_name(prop)?;
-            if normalized != *prop || LAYER_PROPERTIES.contains(&prop.as_str()) {
+            if normalized != *prop || api_props.contains(&prop.as_str()) {
                 return Err("invalid gray session extra property name".into());
             }
             let Some(s) = val.as_str() else {
@@ -1803,9 +1889,9 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
     if state["stage"] != "new" {
         if state["boot_id"].as_str().is_none_or(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
             || state["native_dir"].as_str().is_none_or(|s| !graylayer::valid_install_dir(s))
-            || state["properties"].as_object().is_none_or(|m| m.len() != LAYER_PROPERTIES.len())
-            || LAYER_PROPERTIES.iter().any(|p| state["properties"][*p].as_str().is_none_or(|s| s.len() > graylayer::PROP_VALUE_MAX || s.contains(['\n', '\r', '\0'])))
-            || state["properties"]["debug.vulkan.layers"] != "" {
+            || state["properties"].as_object().is_none_or(|m| m.len() != api_props.len())
+            || api_props.iter().any(|p| state["properties"][*p].as_str().is_none_or(|s| s.len() > graylayer::PROP_VALUE_MAX || s.contains(['\n', '\r', '\0'])))
+            || state["properties"][api.global_prop()] != "" {
             return Err("invalid gray session original values".into());
         }
         let files = state["files"].as_array().ok_or("missing gray session files")?;
@@ -2178,5 +2264,32 @@ mod tests {
         ] {
             assert!(!valid_managed_replay_dir("com.example.fixture", bad), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn gles_session_api_properties_and_marker_contract() {
+        assert_eq!(session_api(&json!({})).unwrap(), LayerApi::Vulkan);
+        assert_eq!(session_api(&json!({"api": "gles"})).unwrap(), LayerApi::Gles);
+        assert!(session_api(&json!({"api": "dx12"})).is_err());
+
+        let props = control_properties_for(LayerApi::Gles, "replay").unwrap();
+        assert_eq!(props.len(), LayerApi::Gles.layer_properties().len());
+        assert_eq!(props[0], LayerApi::Gles.global_value());
+        assert!(control_properties_for(LayerApi::Gles, "probe").is_ok());
+        assert!(control_properties_for(LayerApi::Gles, "frameaudit").is_ok());
+        assert!(control_properties_for(LayerApi::Gles, "loadop").is_err());
+
+        assert!(normalize_knob_name("gles_target").is_err());
+        assert_eq!(normalize_knob_name("gles_replay_heights").unwrap(), "debug.knobs.gles_replay_heights");
+
+        let pkg = "com.example.glesapp";
+        let paths = output_paths_for(pkg, LayerApi::Gles);
+        assert!(paths.iter().any(|p| p.ends_with("/gles_layer_out.json")));
+        assert!(paths.iter().any(|p| p.ends_with("/gles_audit.json")));
+        assert!(!valid_marker("gles_layer_out.json"));
+        assert_eq!(
+            marker_rendered_frames(&json!({"layer_loaded": true, "pkg": pkg, "frames": 30}), pkg),
+            Some(30)
+        );
     }
 }

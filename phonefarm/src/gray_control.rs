@@ -1,7 +1,7 @@
 //! One live gray-layer owner; host-only clients publish bounded, immutable actions.
 use crate::gray_eval_session::Parent;
 use crate::gray_session::Session;
-use crate::graylayer::GrayCliAdmission;
+use crate::graylayer::{GrayCliAdmission, LayerApi};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
@@ -355,6 +355,7 @@ struct Args {
     binding: Option<crate::device_registry::DeviceBinding>,
     package: Option<String>,
     mode: String,
+    api: LayerApi,
     so: Option<String>,
     actor: String,
     origin: String,
@@ -413,6 +414,7 @@ fn parse(args: &[String]) -> Result<Args> {
                     | "--serial"
                     | "--package"
                     | "--mode"
+                    | "--api"
                     | "--so"
                     | "--actor-id"
                     | "--evidence-origin"
@@ -446,6 +448,9 @@ fn parse(args: &[String]) -> Result<Args> {
             }
             "--package" => a.package = Some(value.clone()),
             "--mode" => a.mode = value.clone(),
+            "--api" => {
+                a.api = LayerApi::parse(value).map_err(|e| err("invalid_request", e))?;
+            }
             "--so" => a.so = Some(value.clone()),
             "--actor-id" => a.actor = value.clone(),
             "--evidence-origin" => a.origin = value.clone(),
@@ -537,10 +542,19 @@ fn parse(args: &[String]) -> Result<Args> {
                 "an explicit supported --mode is required",
             ));
         }
-        if a.mode == "replay" && a.knobs.contains_key("debug.knobs.framedump_dir") {
+        if a.api == LayerApi::Gles && !matches!(a.mode.as_str(), "probe" | "frameaudit" | "replay") {
             return Err(err(
                 "invalid_request",
-                "debug.knobs.framedump_dir is managed by replay mode",
+                "GLES session supports --mode probe, frameaudit, or replay",
+            ));
+        }
+        if a.mode == "replay"
+            && ((a.api == LayerApi::Vulkan && a.knobs.contains_key("debug.knobs.framedump_dir"))
+                || (a.api == LayerApi::Gles && a.knobs.contains_key("debug.knobs.gles_replay_base")))
+        {
+            return Err(err(
+                "invalid_request",
+                "replay directory knob is managed by replay mode",
             ));
         }
     }
@@ -1416,6 +1430,9 @@ fn start(a: &Args) -> Result<(Value, i32)> {
         d["device_binding"] = json!(binding);
         d["lease_scope"] = json!("device");
     }
+    if a.api == LayerApi::Gles {
+        d["api"] = json!("gles");
+    }
     if a.wm_size.is_some() || a.wm_density.is_some() {
         d["display_override"] = json!({"wm_size": a.wm_size, "wm_density": a.wm_density});
     }
@@ -1425,6 +1442,7 @@ fn start(a: &Args) -> Result<(Value, i32)> {
     store.write(DESCRIPTOR, &d, false)?;
     let package = a.package.as_deref().unwrap().to_owned();
     let preparation = (|| -> Result<DeferredNarrow> {
+        base.configure_api(a.api).map_err(device)?;
         base.configure_display(a.wm_size.as_deref(), a.wm_density).map_err(device)?;
         if let Some(replay_dir) = base.configure_knobs(&a.mode, &a.knobs).map_err(device)? {
             d["replay_dir"] = json!(replay_dir);
@@ -2900,5 +2918,26 @@ mod tests {
         assert_eq!(DeferredNarrow::poll_interval(Duration::from_secs(0)), Duration::from_secs(1));
         assert_eq!(DeferredNarrow::poll_interval(Duration::from_secs(30)), Duration::from_secs(2));
         assert_eq!(DeferredNarrow::poll_interval(Duration::from_secs(90)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn gles_session_cli_api_validation() {
+        let base = |mode: &str, extra: &[&str]| {
+            let mut v: Vec<String> = vec![
+                "session", "--api", "gles", "--mode", mode, "--package", "com.example.glesapp",
+                "--serial", "S", "--out", "/tmp/unused",
+            ].into_iter().map(str::to_owned).collect();
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+        let p = parse(&base("replay", &["--knob", "gles_replay_heights=540,720,1080,1440"])).unwrap();
+        assert_eq!(p.api, LayerApi::Gles);
+        assert_eq!(p.mode, "replay");
+        assert!(parse(&base("probe", &[])).is_ok());
+        assert!(parse(&base("frameaudit", &[])).is_ok());
+        assert!(parse(&base("loadop", &[])).is_err());
+        assert!(parse(&base("passdump", &[])).is_err());
+        assert!(parse(&base("replay", &["--knob", "gles_replay_base=/tmp/x"])).is_err());
+        assert!(parse(&base("replay", &["--knob", "gles_target=com.other.pkg"])).is_err());
     }
 }
