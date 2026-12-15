@@ -824,6 +824,69 @@ class JobDiscardTests(unittest.TestCase):
         self.assertEqual(self.jobs.export_cache.inspect(j_sib)["count"], 0)
         self.assertEqual(list((Path(self.jobs.dir) / j_sib).glob(".outcache-*")), [])
 
+        # (d) Finding 2 (round 2): old/ is cached, new/ holds export_lock, discard-output gets real
+        #     export_busy and pauses RIGHT AFTER inspect(clear=True) raises export_busy while new/
+        #     finishes and releases export_lock -> because pending clear was registered BEFORE trying
+        #     the lock, new/'s teardown still clears old/ and disk has ZERO cache files!
+        j_handoff = "f1f1f1f10004"
+        payload_old, payload_new = os.urandom(12_000), os.urandom(12_000)
+        self._make_job(j_handoff, {"old/a.bin": payload_old, "new/b.bin": payload_new}, label="race-busy-handoff")
+        code_old, _ = _http_get_out(f"/jobs/{j_handoff}/out?path=old")
+        self.assertEqual(code_old, 200)
+        self.assertEqual(self.jobs.export_cache.inspect(j_handoff)["count"], 2)
+
+        new_entered = threading.Event()
+        new_release = threading.Event()
+        busy_seen = threading.Event()
+        busy_resume = threading.Event()
+        real_inspect = self.jobs.export_cache.inspect
+
+        def pause_new(directory, output, limits=None, space_fd=None):
+            sig = real_archive(directory, output, limits=limits, space_fd=space_fd)
+            new_entered.set()
+            new_release.wait(10)
+            return sig
+
+        def pause_after_busy(jid, *, clear=False):
+            try:
+                return real_inspect(jid, clear=clear)
+            except Exception:
+                if clear and jid == j_handoff and not busy_seen.is_set():
+                    busy_seen.set()
+                    busy_resume.wait(10)
+                raise
+
+        res_d_dl = {}
+        res_d_disc = {}
+
+        def _dl_d():
+            res_d_dl["out"] = _http_get_out(f"/jobs/{j_handoff}/out?path=new")
+
+        def _disc_d():
+            res_d_disc["out"] = self.cli("POST", f"/jobs/{j_handoff}/discard-output", {"confirm_job_id": j_handoff})
+
+        with mock.patch.object(node_service, "archive_directory", side_effect=pause_new), \
+             mock.patch.object(self.jobs.export_cache, "inspect", side_effect=pause_after_busy):
+            t_dl = threading.Thread(target=_dl_d)
+            t_dl.start()
+            self.assertTrue(new_entered.wait(5))
+            t_disc = threading.Thread(target=_disc_d)
+            t_disc.start()
+            self.assertTrue(busy_seen.wait(5), "discard-output never hit export_busy")
+            # Release the last builder while discard-output is paused right after export_busy!
+            new_release.set()
+            t_dl.join(10)
+            busy_resume.set()
+            t_disc.join(10)
+
+        self.assertEqual(res_d_disc["out"][0], 200, res_d_disc["out"])
+        self.assertEqual(res_d_dl["out"][0], 200)
+        with tarfile.open(fileobj=io.BytesIO(res_d_dl["out"][1]), mode="r:gz") as tf:
+            self.assertEqual(tf.extractfile("./b.bin").read(), payload_new)
+        self.assertEqual(self.jobs.export_cache.inspect(j_handoff)["count"], 0,
+                         "last lock-holder must clear pre-existing old/ cache even if discard pauses after export_busy")
+        self.assertEqual(list((Path(self.jobs.dir) / j_handoff).glob(".outcache-*")), [])
+
 
 def _wait_for_job(jobs, jid, timeout=30.0):
     deadline = time.monotonic() + timeout

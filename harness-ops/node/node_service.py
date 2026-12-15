@@ -2862,10 +2862,32 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             except (ValueError, TypeError, OverflowError) as e:
                 return self._send(400, {"code": "invalid_result", "error": str(e)})
 
+        def _verify_stream_blob(self, blob, info):
+            try:
+                ensure_unchanged(blob)
+            except ArtifactChanged:
+                if info.get("kind") != "tar.gz" or not info.get("sha256"):
+                    raise
+                # Concurrent LRU eviction or cache clear unlinks the directory entry (st_nlink -> 0,
+                # bumping st_ctime_ns) without changing the open archive inode. Allow only when the
+                # inode is unlinked, its identity/size/mtime match, and re-hashing confirms exact sha256.
+                st_now = os.fstat(blob.fileno())
+                old_stamp = getattr(blob, "artifact_stamp", None)
+                if (
+                    old_stamp is None
+                    or st_now.st_nlink != 0
+                    or (st_now.st_dev, st_now.st_ino, st_now.st_mode, st_now.st_size, st_now.st_mtime_ns)
+                    != old_stamp[:5]
+                ):
+                    raise
+                refreshed = describe_file(blob, jobs._sha_cache, jobs._out_guard)
+                if refreshed["size"] != info["size"] or refreshed["sha256"] != info["sha256"]:
+                    raise
+
         def _stream_out(self, blob, info, q, *, media_type=None, filename=None):
             is_tar = info["kind"] == "tar"
             if not is_tar:
-                ensure_unchanged(blob)
+                self._verify_stream_blob(blob, info)
             if "meta" in q:
                 return self._send(200, info)
             size, etag = info["size"], info["etag"]
@@ -2893,7 +2915,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         return self._send(416, b"", extra={"Content-Range": f"bytes */{size}"})
                     status = 206
             if not is_tar:
-                ensure_unchanged(blob)
+                self._verify_stream_blob(blob, info)
             self.send_response(status)
             mime = {"tar": "application/x-tar", "tar.gz": "application/gzip"}.get(info["kind"], "application/octet-stream")
             self.send_header("Content-Type", media_type or mime)

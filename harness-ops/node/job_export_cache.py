@@ -52,7 +52,7 @@ class ExportCache:
         self._access_seq = 0
         self._last_access = {}
         self._job_gen = {}
-        self._pending_clear_jobs = set()
+        self._pending_clear_gen = {}
         self._eviction_pending = False
         self._evict_lock = threading.Lock()
         if self.configured_root is not None:
@@ -107,35 +107,46 @@ class ExportCache:
 
     def has_pending_clear(self, jid):
         with self._access_lock:
-            return jid in self._pending_clear_jobs
+            return jid in self._pending_clear_gen
 
     def _consume_pending_clear_locked(self, jid):
         """While caller ALREADY holds `export_lock(self.original, jid)`, drain any deferred clear for `jid`."""
         with self._access_lock:
-            if jid not in self._pending_clear_jobs:
-                return False
-            self._pending_clear_jobs.discard(jid)
+            target = self._pending_clear_gen.get(jid, 0)
+        if not target:
+            return False
         try:
             self._inspect(jid, clear=True)
         except (ExportError, OSError):
-            pass
+            return False
+        with self._access_lock:
+            if self._pending_clear_gen.get(jid, 0) <= target:
+                self._pending_clear_gen.pop(jid, None)
         return True
 
     def drain_pending_clear(self, jid):
-        """Acquire `export_lock` outside the builder's lock to finish a deferred clear for `jid`."""
+        """Acquire `export_lock` outside the builder's lock to finish a deferred clear for `jid`.
+        Never removes `_pending_clear_gen[jid]` until the lock is actually held and clear runs."""
         with self._access_lock:
-            if jid not in self._pending_clear_jobs:
+            if jid not in self._pending_clear_gen:
                 return False
-            self._pending_clear_jobs.discard(jid)
         try:
-            self.inspect(jid, clear=True)
-            return True
-        except ExportError as error:
-            if isinstance(getattr(error, "payload", None), dict) and error.payload.get("code") == "export_busy":
+            with export_lock(self.original, jid):
                 with self._access_lock:
-                    self._pending_clear_jobs.add(jid)
-            return False
-        except OSError:
+                    target = self._pending_clear_gen.get(jid, 0)
+                if not target:
+                    return True
+                self._inspect(jid, clear=True)
+                with self._access_lock:
+                    if self._pending_clear_gen.get(jid, 0) <= target:
+                        self._pending_clear_gen.pop(jid, None)
+            if self.eviction_pending():
+                try:
+                    self.evict_if_needed()
+                except Exception:  # noqa: BLE001
+                    pass
+            return True
+        except (ExportError, OSError):
             return False
 
     def _unlink_published_inodes_fd(self, directory, jid, cache_name, archive_ino, meta_ino):
@@ -208,30 +219,36 @@ class ExportCache:
 
     def clear_job_best_effort(self, jid):
         """Best-effort cleanup of regenerable export caches for one job.
-        Bumps the per-job invalidation generation so in-flight builders skip publishing stale caches,
-        fast-paths without touching `.out-export.lock` when no cache files exist, and records a
-        deferred clear if another export currently holds `export_lock`."""
+        Registers the pending clear generation BEFORE probing or attempting `export_lock` so an
+        active builder releasing `export_lock` can never miss the handoff (zero lost-wakeup window).
+        Still fast-paths without creating `.out-export.lock` when no cache files exist."""
         out = {"deleted_files": 0, "deleted_bytes": 0, "skipped_busy": False}
         if self.error or not re.fullmatch(r"[0-9a-f]{12}", str(jid or "")):
             return out
         with self._access_lock:
-            self._job_gen[jid] = self._job_gen.get(jid, 0) + 1
+            gen = self._job_gen.get(jid, 0) + 1
+            self._job_gen[jid] = gen
+            self._pending_clear_gen[jid] = gen
         try:
             preview = self._inspect(jid, clear=False)
         except (ExportError, OSError):
             return out
         if preview["count"] == 0 and preview["complete"]:
+            with self._access_lock:
+                if self._pending_clear_gen.get(jid, 0) == gen:
+                    self._pending_clear_gen.pop(jid, None)
             return out
         try:
             cleared = self.inspect(jid, clear=True)
         except ExportError as error:
             if isinstance(getattr(error, "payload", None), dict) and error.payload.get("code") == "export_busy":
                 out["skipped_busy"] = True
-                with self._access_lock:
-                    self._pending_clear_jobs.add(jid)
             return out
         except OSError:
             return out
+        with self._access_lock:
+            if self._pending_clear_gen.get(jid, 0) <= gen:
+                self._pending_clear_gen.pop(jid, None)
         deleted = cleared.get("deleted") or {}
         out["deleted_files"] = int(deleted.get("count") or 0)
         out["deleted_bytes"] = int(deleted.get("bytes") or 0)

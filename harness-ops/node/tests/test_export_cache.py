@@ -745,6 +745,81 @@ class ExportCacheTests(unittest.TestCase):
                 self.assertFalse(jobs.export_cache.eviction_pending())
                 self.assertLessEqual(jobs.export_cache.overview()["totals"]["bytes"], cap)
 
+    def test_concurrent_eviction_does_not_409_open_cached_http_download_while_mutation_still_409s(self):
+        """Finding 1 (round 2): request A opens a cached tar.gz FD and pauses before HTTP response headers;
+        request B publishes and evicts A's cache entry (unlinking it and bumping st_ctime_ns). Request A
+        must still return HTTP 200 with intact archive bytes, while real archive content mutation still 409s."""
+        with tempfile.TemporaryDirectory(prefix="export-evict-race-") as temporary, ExitStack() as cleanup:
+            root = Path(temporary).resolve()
+            cap = 10_000
+            jobs = Jobs(str(root / "node"), {}, export_cache_max_bytes=cap)
+            cleanup.callback(jobs._read_root.close)
+            cleanup.callback(jobs.export_cache.close)
+
+            j_a, j_b = "333333330001", "333333330002"
+            data_a, data_b = os.urandom(6_500), os.urandom(6_500)
+            for jid, data in ((j_a, data_a), (j_b, data_b)):
+                (Path(jobs.path(jid)) / "out").mkdir(parents=True)
+                (Path(jobs.path(jid)) / "out" / "f.bin").write_bytes(data)
+                jobs._write_meta(jid, {"id": jid, "bin": "fixture", "started": 1, "exit": 0})
+
+            with endpoint(jobs) as (_url, request):
+                # Warm cache for j_a.
+                code0, _, body0 = request(f"/jobs/{j_a}/out")
+                self.assertEqual(code0, 200)
+                self.assertEqual(jobs.export_cache.inspect(j_a)["count"], 2)
+
+                # Pause request A right after out_blob() returns its cached FD, before _stream_out() checks stamp.
+                a_opened = threading.Event()
+                a_resume = threading.Event()
+                real_out_blob = jobs.out_blob
+
+                def hooked_out_blob(jid, *args, **kwargs):
+                    res = real_out_blob(jid, *args, **kwargs)
+                    if jid == j_a and not a_opened.is_set():
+                        a_opened.set()
+                        a_resume.wait(10)
+                    return res
+
+                a_res = {}
+
+                def run_a():
+                    a_res["out"] = request(f"/jobs/{j_a}/out")
+
+                with patch.object(jobs, "out_blob", side_effect=hooked_out_blob):
+                    t_a = threading.Thread(target=run_a)
+                    t_a.start()
+                    self.assertTrue(a_opened.wait(5))
+                    # Request B publishes (~6.8 KB) and evicts j_a's cache (~6.8 KB) under 10 KB cap!
+                    code_b, _, body_b = request(f"/jobs/{j_b}/out")
+                    self.assertEqual(code_b, 200)
+                    self.assertEqual(jobs.export_cache.inspect(j_a)["count"], 0)
+                    self.assertEqual(jobs.export_cache.inspect(j_b)["count"], 2)
+                    a_resume.set()
+                    t_a.join(10)
+
+                self.assertEqual(a_res["out"][0], 200, "concurrent LRU eviction must not turn cached HTTP download into 409")
+                self.assertEqual(a_res["out"][2], body0)
+                with tarfile.open(fileobj=io.BytesIO(a_res["out"][2]), mode="r:gz") as tf:
+                    self.assertEqual(tf.extractfile("./f.bin").read(), data_a)
+
+                # Negative control: real in-place content mutation of cached archive MUST still return 409!
+                tar_path = next(Path(jobs.path(j_b)).glob(".outcache-*.tar.gz"))
+
+                def mutate_after_open(jid, *args, **kwargs):
+                    opened, info = real_out_blob(jid, *args, **kwargs)
+                    if jid == j_b:
+                        with tar_path.open("r+b") as w:
+                            w.seek(0)
+                            b0 = w.read(1)
+                            w.seek(0)
+                            w.write(bytes([b0[0] ^ 0xFF]))
+                    return opened, info
+
+                with patch.object(jobs, "out_blob", side_effect=mutate_after_open):
+                    code_mut, _, _ = request(f"/jobs/{j_b}/out")
+                self.assertEqual(code_mut, 409, "actual archive content mutation must still be rejected with 409")
+
 
 if __name__ == "__main__":
     unittest.main()
