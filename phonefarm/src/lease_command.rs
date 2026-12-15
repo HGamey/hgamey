@@ -25,6 +25,13 @@ pub(crate) struct Output {
     pub stdout_path: PathBuf,
 }
 
+#[derive(Debug)]
+pub(crate) struct FileOutput {
+    pub code: i32,
+    pub stderr: String,
+    pub bytes: u64,
+}
+
 fn group_gone(pid: u32) -> bool {
     (unsafe { libc::kill(-(pid as i32), 0) == -1 })
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
@@ -67,11 +74,15 @@ fn output_file(path: &Path) -> Result<File, String> {
 }
 
 fn within_limit(file: &File) -> Result<(), String> {
+    within_bytes(file, OUTPUT_LIMIT)
+}
+
+fn within_bytes(file: &File, limit: u64) -> Result<(), String> {
     let size = file
         .metadata()
         .map_err(|e| format!("command output metadata: {e}"))?
         .len();
-    if size > OUTPUT_LIMIT {
+    if size > limit {
         return Err("command output limit exceeded".into());
     }
     Ok(())
@@ -101,6 +112,94 @@ pub(crate) fn run(
     timeout: Duration,
 ) -> Result<Output, String> {
     supervise(lease, program, args, dir, operation, timeout, false)
+}
+
+/// Stream stdout directly to a new file (up to `max_bytes`), keeping stderr bounded
+/// at `OUTPUT_LIMIT` and retaining the exact same lease/process-group supervision.
+pub(crate) fn run_to_file(
+    lease: &Lease,
+    program: &Path,
+    args: &[String],
+    dir: &Path,
+    destination: &Path,
+    max_bytes: u64,
+    operation: &str,
+    timeout: Duration,
+) -> Result<FileOutput, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("command output directory: {e}"))?;
+    let stem = format!(
+        "{}-{:06}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(destination)
+        .map_err(|e| format!("command output {}: {e}", destination.display()))?;
+    let err = output_file(&dir.join(format!("{stem}.stderr")))?;
+    let mut command = crate::fd_lock::transport_command(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().map_err(|e| e.to_string())?)
+        .stderr(err.try_clone().map_err(|e| e.to_string())?)
+        .process_group(0);
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or("command timeout is too large")?;
+    lease.command(&mut command)?;
+    let lifeline = crate::fd_lock::transport_lifeline(&mut command)?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("{operation}: command could not spawn: {e}"))?;
+    let _parent_pipe = {
+        let (parent, child_end) = lifeline;
+        drop(child_end);
+        parent
+    };
+    let result: Result<ExitStatus, String> = loop {
+        if let Err(error) = within_bytes(&out, max_bytes).and_then(|_| within_limit(&err)) {
+            break Err(error);
+        }
+        if Instant::now() >= deadline {
+            break Err("command deadline exceeded".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let grace = Instant::now() + Duration::from_millis(100);
+                while !group_gone(child.id()) && Instant::now() < grace {
+                    std::thread::sleep(POLL);
+                }
+                if !group_gone(child.id()) {
+                    break Err("command exited but its process group remains live/unknown".into());
+                }
+                break Ok(status);
+            }
+            Ok(None) => std::thread::sleep(POLL),
+            Err(e) => break Err(format!("command wait failed: {e}")),
+        }
+    };
+    let gone = result.is_ok() || stop_and_reap(&mut child);
+    let status = result.map_err(|e| {
+        format!("{operation}: {e}; local_group_gone={gone}; remote activity not verified stopped")
+    })?;
+    within_bytes(&out, max_bytes)?;
+    let bytes = out
+        .metadata()
+        .map_err(|e| format!("command output metadata: {e}"))?
+        .len();
+    out.sync_all().map_err(|e| e.to_string())?;
+    Ok(FileOutput {
+        code: status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+        stderr: read_output(err)?,
+        bytes,
+    })
 }
 
 /// Same-executable workers must call worker_guard before doing any device work.
@@ -379,5 +478,39 @@ mod tests {
         assert_eq!(lease.recovery_context(), Some(context.as_path()));
         drop(lease);
         drop(scratch.lease());
+    }
+
+    #[test]
+    fn run_to_file_streams_binary_and_enforces_byte_limit() {
+        let scratch = Scratch::new();
+        let lease = scratch.lease();
+        let dest = scratch.0.join("streamed.bin");
+        let result = run_to_file(
+            &lease,
+            Path::new("/bin/sh"),
+            &["-c".into(), "printf '\\000\\001hello\\r\\n\\377'".into()],
+            &scratch.0.join("commands"),
+            &dest,
+            64,
+            "stream-ok",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!((result.code, result.bytes), (0, 10));
+        assert_eq!(fs::read(&dest).unwrap(), b"\x00\x01hello\r\n\xff");
+
+        let too_big = scratch.0.join("too-big.bin");
+        let err = run_to_file(
+            &lease,
+            Path::new("/bin/sh"),
+            &["-c".into(), "printf '0123456789abcdef'".into()],
+            &scratch.0.join("commands"),
+            &too_big,
+            8,
+            "stream-limit",
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(err.contains("output limit exceeded"), "{err}");
     }
 }

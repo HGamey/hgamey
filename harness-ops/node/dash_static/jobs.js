@@ -1361,7 +1361,7 @@
     if ($('template-apply').disabled || pendingRequest || submissionBusy) return;
     const serial = submissionBinding()?.serial || $('template-serial').value.trim(), pkg = $('template-package').value.trim();
     const mode = $('template-mode').value, seconds = Number($('template-seconds').value), policy = $('template-power').value;
-    if (!serial || !pkg || !['frameaudit', 'frameaudit-ts', 'probe', 'target', 'passdump', 'loadop'].includes(mode) ||
+    if (!serial || !pkg || !['frameaudit', 'frameaudit-ts', 'replay', 'probe', 'target', 'passdump', 'loadop'].includes(mode) ||
         !Number.isInteger(seconds) || seconds < 1 || seconds > 3600 || !['observe', 'battery'].includes(policy)) {
       message('template-status', '请填写设备、包名、支持的模式、1–3600 秒预算及供电策略；尚未填入。', true); return;
     }

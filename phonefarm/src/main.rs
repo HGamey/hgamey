@@ -291,7 +291,7 @@ CTS:   test-batch (--profile P.json | --module pkg/runner | --module oh:bundle/m
        game-deploy --request FILE --serial S --out DIR [--device-binding JSON] --json
        game-deploy recover --session SOURCE --serial S --out RECOVERY_OUT --json
 灰档:  gray-layer status [--serial S] | off [pkg] [--serial S] [--json]
-       gray-layer session --mode MODE --package PKG --serial S --out DIR [--max-seconds 900] [--power-policy observe|battery] [--actor-id agent] [--so 层.so] [--keep-prop]
+       gray-layer session --mode MODE --package PKG --serial S --out DIR [--max-seconds 900] [--power-policy observe|battery] [--actor-id agent] [--so 层.so] [--knob NAME=VALUE]... [--keep-prop]
        gray-layer session-status --out DIR [--request-id ID] --json
        gray-layer session-action --out DIR --request REQUEST.json|- --json
        gray-layer session-recover --session DIR --serial S --json

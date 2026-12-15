@@ -164,6 +164,9 @@ pub fn strip_lock_args(args: &mut Vec<String>) -> Result<LockOpts, String> {
                     | "--intensity"
                     | "--timeout-seconds"
                     | "--device-binding"
+                    | "--wm-size"
+                    | "--wm-density"
+                    | "--knob"
             ),
             "gray-ab" => matches!(
                 a.as_str(),
