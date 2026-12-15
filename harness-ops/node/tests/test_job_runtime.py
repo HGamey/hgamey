@@ -473,6 +473,44 @@ class JobRuntimeTests(unittest.TestCase):
                             self.assertTrue(any(f["operation"] == "disk_observation" for f in evidence["faults"]))
                 self.fault_assertions.append(scenario)
 
+    def test_runner_alive_shared_probe_does_not_race_launch_or_other_readers(self):
+        import fcntl
+        import threading
+        # 1. Two concurrent status readers on an unlocked runner.lock must not
+        #    falsely report a live worker (LOCK_SH is compatible with LOCK_SH).
+        jid_probe = self.job()
+        lock_path = self.root / jid_probe / "runner.lock"
+        lock_path.touch(mode=0o600)
+        with lock_path.open("rb") as reader:
+            fcntl.flock(reader.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.assertFalse(runtime.runner_alive(self.store, jid_probe))
+        # While an exclusive worker/finalizer lock is held, runner_alive is True.
+        with lock_path.open("r+b") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(runtime.runner_alive(self.store, jid_probe))
+            with self.assertRaisesRegex(ValueError, "already has a live worker"):
+                runtime._acquire_runner_lock(self.store, jid_probe, create_atomic=True, retry_seconds=0.01)
+
+        # 2. Repeated launches under tight concurrent runner_alive() polling
+        #    must never see an unlocked runner.lock or fail spuriously.
+        for _ in range(40):
+            jid = self.job()
+            stop = threading.Event()
+            def poller():
+                while not stop.is_set():
+                    runtime.runner_alive(self.store, jid)
+            threads = [threading.Thread(target=poller, daemon=True) for _ in range(3)]
+            for t in threads:
+                t.start()
+            try:
+                worker = self.start(jid, "pass")
+                meta = self.finished(jid, worker)
+                self.assertEqual((meta["outcome"], meta["exit"]), ("succeeded", 0))
+            finally:
+                stop.set()
+                for t in threads:
+                    t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

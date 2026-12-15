@@ -365,21 +365,27 @@ class JobDispatch:
     def _run(self):
         try:
             while not self._closed.is_set():
-                with file_lock(self.dispatch_path, blocking=False) as acquired:
-                    if acquired:
-                        while not self._closed.is_set() and self._pending():
-                            self.tick()
-                            self.last_error = None
-                            self._closed.wait(0.2)
-                # Release the flock before publishing an idle thread. A submit
-                # racing this check either keeps this loop alive or starts a new one.
-                with self.guard:
-                    if self._closed.is_set() or not self._pending():
-                        self.thread = None
-                        return
-                self._closed.wait(0.2)
-        except Exception as error:
-            self.last_error = f"{type(error).__name__}: {error}"
+                try:
+                    with file_lock(self.dispatch_path, blocking=False) as acquired:
+                        if acquired:
+                            while not self._closed.is_set() and self._pending():
+                                self.tick()
+                                self.last_error = None
+                                self._closed.wait(0.2)
+                    # Release the flock before publishing an idle thread. A submit
+                    # racing this check either keeps this loop alive or starts a new one.
+                    with self.guard:
+                        if self._closed.is_set() or not self._pending():
+                            self.thread = None
+                            return
+                    self._closed.wait(0.2)
+                except Exception as error:
+                    self.last_error = f"{type(error).__name__}: {error}"
+                    self._closed.wait(1.0)
+        finally:
+            with self.guard:
+                if self.thread is threading.current_thread():
+                    self.thread = None
 
     def tick(self):
         groups = {}
@@ -571,8 +577,16 @@ class JobDispatch:
                                       **({"time_budget": spec["time_budget"]} if "time_budget" in spec else {}),
                                       **({"disk_guard": spec["disk_guard"]} if "disk_guard" in spec else {}),
                                       service_at_launch=getattr(self.jobs, "service_at_launch", None))
-        except OSError as error:
-            self.finish_unstarted(row, "failed", f"worker could not start: {error}")
+        except (OSError, ValueError) as error:
+            try:
+                with self.jobs._read_root.open_file(jid + "/launch.json"):
+                    already_launched = True
+            except FileNotFoundError:
+                already_launched = False
+            except (OSError, ValueError):
+                already_launched = True
+            if not already_launched and not job_runtime.runner_alive(self.jobs._read_root, jid):
+                self.finish_unstarted(row, "failed", f"worker could not start: {error}")
             return
         threading.Thread(target=proc.wait, daemon=True).start()
 

@@ -125,6 +125,38 @@ class JobLifecycleTests(unittest.TestCase):
         self.assertEqual(self.queue.get(jid)['state'], 'blocked')
         self.assertIsNone(self.queue.get(jid)['host_capacity_release'])
 
+    def test_launch_value_error_before_start_fails_unstarted_and_dispatcher_survives_tick_error(self):
+        # 1. A ValueError from job_runtime.launch before launch.json is created
+        #    must record an unstarted failure instead of stranding the job in claimed.
+        jid = self.submit('usb-a')
+        claimed = self.queue.claim_next(1)
+        with patch('job_runtime.launch', side_effect=ValueError('fixture: invalid launch config')):
+            self.jobs.dispatch.launch(claimed)
+        view = self.jobs.status(jid)
+        self.assertEqual((view['state'], view['outcome'], view['queue']['state']), ('finished', 'failed', 'done'))
+        self.assertIn('invalid launch config', view.get('note', ''))
+
+        # 2. A transient exception inside tick() must be recorded in last_error
+        #    without killing the dispatcher loop; the next cycle still runs and completes the job.
+        jid2 = self.submit('usb-b')
+        calls = {'n': 0}
+        real_tick = self.jobs.dispatch.tick
+
+        def flaky_tick():
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise RuntimeError('fixture: transient tick error')
+            return real_tick()
+
+        self.jobs.dispatch.start = self.jobs.dispatch.__class__.start.__get__(self.jobs.dispatch)
+        self.addCleanup(self.jobs.dispatch.close)
+        with patch.object(self.jobs.dispatch, 'tick', side_effect=flaky_tick):
+            self.jobs.dispatch.start()
+            until(lambda: self.jobs.status(jid2)['queue']['state'] == 'done', 10.0)
+        self.assertGreaterEqual(calls['n'], 2)
+        self.assertEqual(self.jobs.status(jid2)['outcome'], 'succeeded')
+        self.assertIsNone(self.jobs.dispatch.last_error)
+
 
 if __name__ == '__main__':
     unittest.main()
