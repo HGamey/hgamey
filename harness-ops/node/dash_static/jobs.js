@@ -224,6 +224,9 @@
   function discardSummary(d) {
     if (!d) return '';
     const parts = [time(d.at), `操作者 ${d.actor || 'admin'}`, `释放 ${discardBytes(d.deleted_bytes)}（${d.deleted_files ?? 0} 个文件）`];
+    if (d.cold_target_name || d.cold_target_id) {
+      parts.push(`含冷存储 ${d.cold_target_name || d.cold_target_id} 副本（${discardBytes(d.cold_deleted_bytes ?? 0)}，${d.cold_deleted_files ?? 0} 个文件）`);
+    }
     if (d.note) parts.push(`说明：${d.note}`);
     return `输出已丢弃（${parts.join(' · ')}）`;
   }
@@ -1754,10 +1757,7 @@
       const discardInfo = job.output_discard;
       const offloadInfo = job.output_offload;
       const discardNotice = $('job-discard-notice');
-      if (discardInfo) {
-        discardNotice.textContent = `${discardSummary(discardInfo)}。meta.json 与执行日志仍保留。`;
-        discardNotice.hidden = false;
-      } else if (offloadInfo) {
+      if (offloadInfo) {
         discardNotice.replaceChildren();
         discardNotice.append(
           document.createTextNode(
@@ -1790,6 +1790,62 @@
           };
           discardNotice.append(btn);
         }
+        if (offloadInfo.can_discard) {
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'ghost danger';
+          delBtn.textContent = '丢弃冷存储副本';
+          delBtn.onclick = () => {
+            let cbox = discardNotice.querySelector('.job-cold-discard-confirm');
+            if (cbox) { cbox.remove(); return; }
+            cbox = document.createElement('div');
+            cbox.className = 'job-cold-discard-confirm';
+            cbox.style.marginTop = '8px';
+            const warn = document.createElement('p');
+            warn.textContent = `确认永久删除冷存储「${offloadInfo.target_name || offloadInfo.target_id}」中作业 ${job.id} 的副本（${discardBytes(offloadInfo.offloaded_bytes)}，${offloadInfo.offloaded_files ?? 0} 个文件）？操作不可恢复，保留 meta.json 与日志并记入审计。`;
+            const noteInput = document.createElement('input');
+            noteInput.type = 'text';
+            noteInput.maxLength = 500;
+            noteInput.placeholder = '说明（可选）';
+            noteInput.style.marginRight = '8px';
+            const okBtn = document.createElement('button');
+            okBtn.type = 'button';
+            okBtn.className = 'ghost danger';
+            okBtn.textContent = `确认丢弃 ${job.id}`;
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'ghost';
+            cancelBtn.textContent = '取消';
+            cancelBtn.onclick = () => cbox.remove();
+            okBtn.onclick = async () => {
+              okBtn.disabled = true;
+              try {
+                const payload = {confirm_job_id: job.id};
+                if (noteInput.value.trim()) payload.note = noteInput.value.trim();
+                const res = await fetch(HGTarget.url(`${API}/jobs/${encodeURIComponent(job.id)}/discard-output`), {
+                  method: 'POST',
+                  credentials: 'same-origin',
+                  headers: {'Content-Type': 'application/json', 'X-HG': '1'},
+                  body: JSON.stringify(payload),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+                cbox.remove();
+                await selectJob(job.id, true);
+                message('detail-message', `已丢弃作业 ${job.id} 的冷存储副本（释放 ${discardBytes(data.deleted_bytes)}，${data.deleted_files ?? 0} 个文件），已写入审计记录。`);
+              } catch (err) {
+                okBtn.disabled = false;
+                message('detail-message', `丢弃冷存储副本失败（需先解锁管理员操作口令）：${err.message}`, true);
+              }
+            };
+            cbox.append(warn, noteInput, okBtn, ' ', cancelBtn);
+            discardNotice.append(cbox);
+          };
+          discardNotice.append(' ', delBtn);
+        }
+        discardNotice.hidden = false;
+      } else if (discardInfo) {
+        discardNotice.textContent = `${discardSummary(discardInfo)}。meta.json 与执行日志仍保留。`;
         discardNotice.hidden = false;
       } else {
         discardNotice.textContent = '';
