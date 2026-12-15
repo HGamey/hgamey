@@ -2015,9 +2015,15 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(drow, (first_did, "partial_failed", 20000, planned_bytes))
         self.assertEqual(omode, "discard_failed")
 
-        # 2b. Unmounted volume leaving an existing empty `job-outputs/` dir on the mountpoint during
-        #     retry of `partial_failed` MUST fail closed `409 cold_copy_missing` and preserve audit,
-        #     output_offloaded.json, and remaining files on the real volume once remounted!
+        # 2b. Unmounted volume (empty dummy `job-outputs/`) AND swapped backup volume containing a copy
+        #     of the SAME job during retry of `partial_failed` MUST both fail closed `409 cold_volume_mismatch`
+        #     without touching the swapped backup, `output_offloaded.json`, or `cold_root_identity`!
+        with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+            orig_inv_root_id = db.execute(
+                "SELECT cold_root_identity FROM job_output_discards WHERE discard_id=?",
+                (first_did,),
+            ).fetchone()[0]
+        self.assertTrue(orig_inv_root_id)
         cold_backing = self.tmp / "cold-storage-unmounted-backing"
         self.cold_dir.rename(cold_backing)
         (self.cold_dir / "job-outputs").mkdir(parents=True)
@@ -2026,18 +2032,33 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 "confirm_job_id": j_inv, "scope": "cold", "target_id": "cold-a",
             })
             self.assertEqual(code, 409, um_err)
-            self.assertEqual(um_err["code"], "cold_copy_missing")
+            self.assertEqual(um_err["code"], "cold_volume_mismatch")
             self.assertTrue((Path(self.jobs.dir) / j_inv / "output_offloaded.json").is_file())
+
+            # Now place a backup copy of the SAME job on the swapped volume -> MUST still fail closed!
+            swapped_inv_backup = self.cold_dir / "job-outputs" / j_inv / "out" / "backup.bin"
+            swapped_inv_backup.parent.mkdir(parents=True)
+            swapped_inv_backup.write_bytes(b"BACKUP-INV" * 500)
+            (self.cold_dir / "job-outputs" / j_inv / "offload-meta.json").write_text("{}", encoding="utf-8")
+            code, sw_err = self.cli("POST", f"/jobs/{j_inv}/discard-output", {
+                "confirm_job_id": j_inv, "scope": "cold", "target_id": "cold-a",
+            })
+            self.assertEqual(code, 409, sw_err)
+            self.assertEqual(sw_err["code"], "cold_volume_mismatch")
+            self.assertEqual(swapped_inv_backup.read_bytes(), b"BACKUP-INV" * 500, "swapped volume backup must stay intact")
+            self.assertTrue((Path(self.jobs.dir) / j_inv / "output_offloaded.json").is_file())
+
             with sqlite3.connect(self.jobs.job_discard.db_path) as db:
                 drow_um = db.execute(
-                    "SELECT discard_id, status, deleted_bytes, planned_bytes FROM job_output_discards WHERE job_id=?",
+                    "SELECT discard_id, status, deleted_bytes, planned_bytes, cold_root_identity "
+                    "FROM job_output_discards WHERE job_id=?",
                     (j_inv,),
                 ).fetchone()
                 omode_um = db.execute(
                     "SELECT mode FROM job_output_offloads WHERE job_id=? ORDER BY rowid DESC LIMIT 1",
                     (j_inv,),
                 ).fetchone()[0]
-            self.assertEqual(drow_um, (first_did, "partial_failed", 20000, planned_bytes))
+            self.assertEqual(drow_um, (first_did, "partial_failed", 20000, planned_bytes, orig_inv_root_id))
             self.assertEqual(omode_um, "discard_failed")
         finally:
             shutil.rmtree(self.cold_dir)
@@ -2248,7 +2269,16 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertFalse(cold_post_dir.exists(), "real rmtree actually removed the directory")
         self.assertTrue((Path(self.jobs.dir) / j_post / "output_offloaded.json").is_file())
 
-        # Dropped mountpoint with a different dummy `job-outputs/` MUST NOT finalize `unverified_deleted`!
+        with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+            orig_post_root_id = db.execute(
+                "SELECT cold_root_identity FROM job_output_discards WHERE discard_id=?",
+                (post_did,),
+            ).fetchone()[0]
+        self.assertTrue(orig_post_root_id)
+
+        # 6a. Dropped mountpoint (empty dummy `job-outputs/`) AND swapped volume containing a backup
+        #     copy of the SAME job MUST fail closed `409 cold_volume_mismatch` — NEVER rebinding
+        #     `cold_root_identity`, NEVER deleting the swapped volume's backup, NEVER unlinking marker!
         cold_post_backing = self.tmp / "cold-post-unmounted"
         self.cold_dir.rename(cold_post_backing)
         (self.cold_dir / "job-outputs").mkdir(parents=True)
@@ -2257,13 +2287,109 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 "confirm_job_id": j_post, "scope": "cold", "target_id": "cold-a",
             })
             self.assertEqual(code, 409, drop_err)
-            self.assertEqual(drop_err["code"], "cold_copy_missing")
+            self.assertEqual(drop_err["code"], "cold_volume_mismatch")
             self.assertTrue((Path(self.jobs.dir) / j_post / "output_offloaded.json").is_file())
+
+            swapped_post_backup = self.cold_dir / "job-outputs" / j_post / "out" / "only_backup.bin"
+            swapped_post_backup.parent.mkdir(parents=True)
+            swapped_post_backup.write_bytes(b"ONLY-BACKUP" * 1024)
+            (self.cold_dir / "job-outputs" / j_post / "offload-meta.json").write_text("{}", encoding="utf-8")
+            code, swap_err = self.cli("POST", f"/jobs/{j_post}/discard-output", {
+                "confirm_job_id": j_post, "scope": "cold", "target_id": "cold-a",
+            })
+            self.assertEqual(code, 409, swap_err)
+            self.assertEqual(swap_err["code"], "cold_volume_mismatch")
+            self.assertEqual(swapped_post_backup.read_bytes(), b"ONLY-BACKUP" * 1024, "swapped volume backup must NOT be deleted")
+            self.assertTrue((self.cold_dir / "job-outputs" / j_post / "offload-meta.json").is_file())
+            self.assertTrue((Path(self.jobs.dir) / j_post / "output_offloaded.json").is_file())
+            with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+                drow_sw = db.execute(
+                    "SELECT discard_id, status, deleted_bytes, cold_root_identity "
+                    "FROM job_output_discards WHERE discard_id=?",
+                    (post_did,),
+                ).fetchone()
+                omode_sw = db.execute(
+                    "SELECT mode FROM job_output_offloads WHERE job_id=? ORDER BY rowid DESC LIMIT 1",
+                    (j_post,),
+                ).fetchone()[0]
+            self.assertEqual(drow_sw, (post_did, "unverified_deleted", post_planned_bytes, orig_post_root_id))
+            self.assertEqual(omode_sw, "discard_unverified")
         finally:
             shutil.rmtree(self.cold_dir)
             cold_post_backing.rename(self.cold_dir)
 
-        # Once the real volume is online (same job-outputs dev:ino), retry finalizes post_did cleanly!
+        # 6b. Even on the EXACT SAME volume, if `job-outputs/<jid>` unexpectedly reappears while
+        #     `unverified_deleted`, retry MUST NOT recursively delete it (`409 cold_copy_reappeared`)!
+        reappeared_file = cold_post_dir / "out" / "reappeared.bin"
+        reappeared_file.parent.mkdir(parents=True)
+        reappeared_file.write_bytes(b"KEEP-ME" * 256)
+        try:
+            code, reap_err = self.cli("POST", f"/jobs/{j_post}/discard-output", {
+                "confirm_job_id": j_post, "scope": "cold", "target_id": "cold-a",
+            })
+            self.assertEqual(code, 409, reap_err)
+            self.assertEqual(reap_err["code"], "cold_copy_reappeared")
+            self.assertEqual(reappeared_file.read_bytes(), b"KEEP-ME" * 256, "reappeared dir must NEVER be rmtree'd")
+            self.assertTrue((Path(self.jobs.dir) / j_post / "output_offloaded.json").is_file())
+            with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+                drow_reap = db.execute(
+                    "SELECT discard_id, status, deleted_bytes, cold_root_identity "
+                    "FROM job_output_discards WHERE discard_id=?",
+                    (post_did,),
+                ).fetchone()
+            self.assertEqual(drow_reap, (post_did, "unverified_deleted", post_planned_bytes, orig_post_root_id))
+        finally:
+            shutil.rmtree(cold_post_dir)
+
+        # 6c. On the EXACT SAME volume, if pre-check `lstat` confirms absence AND the second `lstat`
+        #     in the confirmation path hits a transient `EIO`, `unverified_deleted` + `orig_post_root_id`
+        #     MUST be preserved (NEVER downgraded to `in_progress` or `partial_failed`!), so the next
+        #     normal retry finalizes `post_did` cleanly and unblocks re-offload!
+        import inspect
+        probe_counts = {"precheck": 0, "confirm": 0}
+        real_lstat_or_none = job_discard._lstat_or_none
+
+        def eio_on_confirm_lstat(p):
+            if Path(p) == cold_post_dir:
+                frame = inspect.currentframe().f_back
+                caller = ""
+                while frame is not None:
+                    if frame.f_code.co_filename.endswith("job_discard.py"):
+                        caller = frame.f_code.co_name
+                        break
+                    frame = frame.f_back
+                if caller == "_validate_cold_copies_for_discard":
+                    probe_counts["precheck"] += 1
+                elif caller == "discard":
+                    probe_counts["confirm"] += 1
+                    raise OSError(errno.EIO, "Transient EIO on confirmation lstat")
+            return real_lstat_or_none(p)
+
+        with mock.patch.object(job_discard, "_lstat_or_none", side_effect=eio_on_confirm_lstat):
+            code, v2_err = self.cli("POST", f"/jobs/{j_post}/discard-output", {
+                "confirm_job_id": j_post, "scope": "cold", "target_id": "cold-a",
+            })
+        self.assertEqual(probe_counts, {"precheck": 1, "confirm": 1}, "must pass precheck absence and hit EIO on confirmation")
+        self.assertEqual(code, 503, v2_err)
+        self.assertEqual(v2_err["code"], "discard_storage_error")
+        self.assertEqual(v2_err["status"], "unverified_deleted")
+        self.assertEqual(v2_err["discard_id"], post_did)
+        self.assertEqual(v2_err["deleted_bytes"], post_planned_bytes)
+        self.assertTrue((Path(self.jobs.dir) / j_post / "output_offloaded.json").is_file())
+        with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+            drow_v2 = db.execute(
+                "SELECT discard_id, status, deleted_bytes, cold_root_identity "
+                "FROM job_output_discards WHERE discard_id=?",
+                (post_did,),
+            ).fetchone()
+            omode_v2 = db.execute(
+                "SELECT mode FROM job_output_offloads WHERE job_id=? ORDER BY rowid DESC LIMIT 1",
+                (j_post,),
+            ).fetchone()[0]
+        self.assertEqual(drow_v2, (post_did, "unverified_deleted", post_planned_bytes, orig_post_root_id))
+        self.assertEqual(omode_v2, "discard_unverified")
+
+        # Once the real volume is online & healthy (same job-outputs dev:ino), retry finalizes post_did cleanly!
         code, post_ok = self.cli("POST", f"/jobs/{j_post}/discard-output", {
             "confirm_job_id": j_post, "scope": "cold", "target_id": "cold-a",
         })

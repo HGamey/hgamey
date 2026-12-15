@@ -1597,24 +1597,37 @@ class JobDiscard:
             root_identity = f"{st_root.st_dev}:{st_root.st_ino}"
             incomplete = self._find_incomplete_cold_discard(jid, tid)
             cold_job_dir = cold_jobs_root / jid
-            st_dir = _lstat_or_none(cold_job_dir)
-            if st_dir is None:
-                # Allow finalizing a missing `job-outputs/<jid>` ONLY when `shutil.rmtree` already
-                # completed cleanly on this EXACT mounted `job-outputs/` volume (`st_dev:st_ino`)
-                # and only the post-delete probe failed transiently (`status == 'unverified_deleted'`).
-                # In ALL other cases (including `partial_failed` or a dropped mountpoint whose
-                # dummy `job-outputs/` has a different dev:ino), fail closed `409 cold_copy_missing`!
-                can_finalize_unverified = (
-                    incomplete is not None
-                    and incomplete[0].get("status") == "unverified_deleted"
-                    and bool(incomplete[0].get("cold_root_identity"))
-                    and incomplete[0].get("cold_root_identity") == root_identity
-                )
-                if not can_finalize_unverified:
+            if incomplete is not None:
+                prev_disc = incomplete[0]
+                prev_status = prev_disc.get("status")
+                prev_root_id = prev_disc.get("cold_root_identity")
+                if not prev_root_id or prev_root_id != root_identity:
                     raise DiscardError(
-                        409, "cold_copy_missing",
-                        f"冷存储 {target['name']} 上未找到副本目录 job-outputs/{jid}（冷存储可能未挂载或副本已缺失），拒绝标记为已丢弃，已保留原迁移与取回记录",
+                        409,
+                        "cold_volume_mismatch",
+                        f"冷存储 {target['name']} 当前挂载的 job-outputs 目录身份与未完成删除记录（{prev_disc['discard_id']}，"
+                        f"状态 {prev_status}）不一致（疑似已换卷或卸载），拒绝续删或结清审计并保留原记录",
+                        extra={"discard_id": prev_disc["discard_id"], "status": prev_status},
                     )
+            st_dir = _lstat_or_none(cold_job_dir)
+            if incomplete is not None and incomplete[0].get("status") == "unverified_deleted":
+                # `shutil.rmtree` already finished cleanly on this EXACT mounted `job-outputs/`
+                # volume (`prev_root_id == root_identity`). Retrying `unverified_deleted` is
+                # STRICTLY a verification/finalization pass and MUST NEVER recursively delete
+                # any directory that appears at `job-outputs/<jid>`.
+                if st_dir is not None:
+                    raise DiscardError(
+                        409,
+                        "cold_copy_reappeared",
+                        f"冷存储 {target['name']} 未核验删除记录（{incomplete[0]['discard_id']}）对应的副本目录"
+                        f" job-outputs/{jid} 再次出现，拒绝再次递归删除并保留原记录",
+                        extra={"discard_id": incomplete[0]["discard_id"], "status": "unverified_deleted"},
+                    )
+            elif st_dir is None:
+                raise DiscardError(
+                    409, "cold_copy_missing",
+                    f"冷存储 {target['name']} 上未找到副本目录 job-outputs/{jid}（冷存储可能未挂载或副本已缺失），拒绝标记为已丢弃，已保留原迁移与取回记录",
+                )
             else:
                 if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
                     raise DiscardError(
@@ -1645,7 +1658,7 @@ class JobDiscard:
                         409, "cold_copy_missing",
                         f"冷存储 {target['name']} 副本目录 job-outputs/{jid} 不完整（缺少 out 与 offload-meta.json），拒绝标记为已丢弃",
                     )
-            plan.append((target, rel_path, cold_job_dir, active, incomplete, root_identity))
+            plan.append((target, rel_path, cold_jobs_root, cold_job_dir, active, incomplete, root_identity))
         return plan
 
     @staticmethod
@@ -1778,39 +1791,177 @@ class JobDiscard:
             #    partway (e.g. EIO), update BOTH tables to `partial_failed` / `discard_failed` with
             #    the bytes already removed so nothing disappears unaudited and retrying resumes the
             #    exact same audit record and planned totals.
-            for target, rel_path, cold_job_dir, active, incomplete, root_identity in cold_plan:
+            for target, rel_path, cold_jobs_root, cold_job_dir, active, incomplete, root_identity in cold_plan:
                 start_now = time.time()
-                resuming_unverified = False
-                if incomplete is not None:
+                if incomplete is not None and incomplete[0].get("status") == "unverified_deleted":
+                    # Verification-only path for a previously completed `shutil.rmtree` whose post-delete
+                    # probe hit transient IO error. NEVER downgrade to `in_progress`/`partial_failed`,
+                    # NEVER rebind `cold_root_identity`, and NEVER call `shutil.rmtree` on this path!
                     prev_disc, prev_off = incomplete
                     cold_did = prev_disc["discard_id"]
+                    locked_root_id = prev_disc.get("cold_root_identity")
                     c_planned_files = int(prev_disc.get("planned_files") or 0)
                     c_planned_bytes = int(prev_disc.get("planned_bytes") or 0)
-                    prev_gone_files = int(prev_disc.get("cold_deleted_files") or 0)
-                    prev_gone_bytes = int(prev_disc.get("cold_deleted_bytes") or 0)
                     eff_note = cleaned_note if cleaned_note is not None else prev_disc.get("note")
-                    resuming_unverified = (
-                        prev_disc.get("status") == "unverified_deleted"
-                        and bool(prev_disc.get("cold_root_identity"))
-                        and prev_disc.get("cold_root_identity") == root_identity
-                    )
-                    with self._db(True) as db:
-                        db.execute(
-                            """UPDATE job_output_discards
-                               SET at=?, actor=?, note=?, status='in_progress', error=NULL, cold_root_identity=?
-                               WHERE discard_id=?""",
-                            (start_now, actor_name, eff_note, root_identity, cold_did),
-                        )
-                        if prev_off is not None:
-                            offload_did = prev_off["offload_id"]
-                            db.execute(
-                                """UPDATE job_output_offloads
-                                   SET at=?, actor=?, mode='discard_pending', note=?
-                                   WHERE offload_id=?""",
-                                (start_now, actor_name, eff_note, offload_did),
+                    offload_did = prev_off["offload_id"] if prev_off is not None else None
+                    try:
+                        cur_st_root = _lstat_or_none(cold_jobs_root)
+                        if (
+                            cur_st_root is None
+                            or stat.S_ISLNK(cur_st_root.st_mode)
+                            or not stat.S_ISDIR(cur_st_root.st_mode)
+                            or not locked_root_id
+                            or f"{cur_st_root.st_dev}:{cur_st_root.st_ino}" != locked_root_id
+                        ):
+                            raise DiscardError(
+                                409,
+                                "cold_volume_mismatch",
+                                f"冷存储 {target['name']} 当前挂载的 job-outputs 目录身份与未核验删除记录（{cold_did}）不一致，拒绝结清审计并保留原记录",
+                                extra={"discard_id": cold_did, "status": "unverified_deleted"},
                             )
-                        else:
-                            offload_did = "jd-" + secrets.token_hex(6)
+                        cur_st_dir = _lstat_or_none(cold_job_dir)
+                        if cur_st_dir is not None:
+                            raise DiscardError(
+                                409,
+                                "cold_copy_reappeared",
+                                f"冷存储 {target['name']} 未核验删除记录（{cold_did}）对应的副本目录 job-outputs/{jid} 再次出现，拒绝再次递归删除并保留原记录",
+                                extra={"discard_id": cold_did, "status": "unverified_deleted"},
+                            )
+                    except OSError as exc:
+                        fail_now = time.time()
+                        err_msg = str(exc)
+                        off_fail_note = (f"{eff_note} | " if eff_note else "") + f"unverified_deleted: {err_msg}"
+                        with self._db(True) as db:
+                            db.execute(
+                                """UPDATE job_output_discards
+                                   SET at=?, actor=?, deleted_files=?, deleted_bytes=?,
+                                       cold_deleted_files=?, cold_deleted_bytes=?,
+                                       status='unverified_deleted', error=?
+                                   WHERE discard_id=?""",
+                                (
+                                    fail_now, actor_name, c_planned_files, c_planned_bytes,
+                                    c_planned_files, c_planned_bytes, err_msg, cold_did,
+                                ),
+                            )
+                            if offload_did is not None:
+                                db.execute(
+                                    """UPDATE job_output_offloads
+                                       SET at=?, actor=?, mode='discard_unverified', note=?
+                                       WHERE offload_id=?""",
+                                    (fail_now, actor_name, off_fail_note[:1000], offload_did),
+                                )
+                        latest_rec = self._load_latest_discard_from_db(jid)
+                        with self._guard:
+                            self._offload_cache = None
+                            if latest_rec is not None:
+                                self._discarded_by_id[jid] = latest_rec
+                        raise DiscardError(
+                            503,
+                            "discard_storage_error",
+                            f"核验冷存储「{target['name']}」已删除副本时发生 IO 错误（保留原审计 {cold_did}，"
+                            f"状态 unverified_deleted，原卷身份不变，恢复后可原样重试结清）：{err_msg}",
+                            extra={
+                                "discard_id": cold_did,
+                                "status": "unverified_deleted",
+                                "scope": "cold",
+                                "cold_target_id": target["id"],
+                                "cold_target_name": target["name"],
+                                "planned_files": c_planned_files,
+                                "planned_bytes": c_planned_bytes,
+                                "deleted_files": c_planned_files,
+                                "deleted_bytes": c_planned_bytes,
+                                "cold_deleted_files": c_planned_files,
+                                "cold_deleted_bytes": c_planned_bytes,
+                            },
+                        ) from exc
+                else:
+                    if incomplete is not None:
+                        prev_disc, prev_off = incomplete
+                        cold_did = prev_disc["discard_id"]
+                        locked_root_id = prev_disc.get("cold_root_identity")
+                        c_planned_files = int(prev_disc.get("planned_files") or 0)
+                        c_planned_bytes = int(prev_disc.get("planned_bytes") or 0)
+                        prev_gone_files = int(prev_disc.get("cold_deleted_files") or 0)
+                        prev_gone_bytes = int(prev_disc.get("cold_deleted_bytes") or 0)
+                        eff_note = cleaned_note if cleaned_note is not None else prev_disc.get("note")
+                        cur_st_root = _lstat_or_none(cold_jobs_root)
+                        if (
+                            cur_st_root is None
+                            or stat.S_ISLNK(cur_st_root.st_mode)
+                            or not stat.S_ISDIR(cur_st_root.st_mode)
+                            or not locked_root_id
+                            or f"{cur_st_root.st_dev}:{cur_st_root.st_ino}" != locked_root_id
+                        ):
+                            raise DiscardError(
+                                409,
+                                "cold_volume_mismatch",
+                                f"冷存储 {target['name']} 当前挂载的 job-outputs 目录身份与未完成删除记录（{cold_did}）不一致，拒绝续删并保留原记录",
+                                extra={"discard_id": cold_did, "status": prev_disc.get("status")},
+                            )
+                        with self._db(True) as db:
+                            db.execute(
+                                """UPDATE job_output_discards
+                                   SET at=?, actor=?, note=?, status='in_progress', error=NULL
+                                   WHERE discard_id=?""",
+                                (start_now, actor_name, eff_note, cold_did),
+                            )
+                            if prev_off is not None:
+                                offload_did = prev_off["offload_id"]
+                                db.execute(
+                                    """UPDATE job_output_offloads
+                                       SET at=?, actor=?, mode='discard_pending', note=?
+                                       WHERE offload_id=?""",
+                                    (start_now, actor_name, eff_note, offload_did),
+                                )
+                            else:
+                                offload_did = "jd-" + secrets.token_hex(6)
+                                db.execute(
+                                    """INSERT INTO job_output_offloads
+                                       (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
+                                        offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
+                                       VALUES (?, ?, ?, ?, ?, ?, ?, 'discard_pending', ?, ?, 0, ?, ?)""",
+                                    (
+                                        offload_did, jid, start_now, actor_name,
+                                        target["id"], target["name"], rel_path,
+                                        c_planned_files, c_planned_bytes, cold_did, eff_note,
+                                    ),
+                                )
+                    else:
+                        locked_root_id = root_identity
+                        c_planned_bytes, c_planned_files, inv_exact, inv_err = _measure_dir_strict(cold_job_dir)
+                        if not inv_exact:
+                            raise DiscardError(
+                                503, "discard_storage_error",
+                                f"删除前盘点冷存储「{target['name']}」副本目录失败，拒绝删除并保留原迁移记录：{inv_err}",
+                            )
+                        cur_st_root = _lstat_or_none(cold_jobs_root)
+                        if (
+                            cur_st_root is None
+                            or stat.S_ISLNK(cur_st_root.st_mode)
+                            or not stat.S_ISDIR(cur_st_root.st_mode)
+                            or f"{cur_st_root.st_dev}:{cur_st_root.st_ino}" != locked_root_id
+                        ):
+                            raise DiscardError(
+                                409,
+                                "cold_volume_mismatch",
+                                f"冷存储 {target['name']} 在删除前盘点期间目录身份发生变化（疑似换卷或卸载），拒绝删除并保留原迁移记录",
+                            )
+                        prev_gone_files, prev_gone_bytes = 0, 0
+                        eff_note = cleaned_note
+                        cold_did = "jd-" + secrets.token_hex(6)
+                        offload_did = "jd-" + secrets.token_hex(6)
+                        with self._db(True) as db:
+                            db.execute(
+                                """INSERT INTO job_output_discards
+                                   (discard_id, job_id, at, actor, deleted_files, deleted_bytes, note,
+                                    cold_target_id, cold_target_name, cold_deleted_files, cold_deleted_bytes,
+                                    scope, status, planned_files, planned_bytes, error, cold_root_identity)
+                                   VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, 0, 0, 'cold', 'in_progress', ?, ?, NULL, ?)""",
+                                (
+                                    cold_did, jid, start_now, actor_name, eff_note,
+                                    target["id"], target["name"], c_planned_files, c_planned_bytes, locked_root_id,
+                                ),
+                            )
                             db.execute(
                                 """INSERT INTO job_output_offloads
                                    (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
@@ -1822,141 +1973,123 @@ class JobDiscard:
                                     c_planned_files, c_planned_bytes, cold_did, eff_note,
                                 ),
                             )
-                else:
-                    c_planned_bytes, c_planned_files, inv_exact, inv_err = _measure_dir_strict(cold_job_dir)
-                    if not inv_exact:
-                        raise DiscardError(
-                            503, "discard_storage_error",
-                            f"删除前盘点冷存储「{target['name']}」副本目录失败，拒绝删除并保留原迁移记录：{inv_err}",
-                        )
-                    prev_gone_files, prev_gone_bytes = 0, 0
-                    eff_note = cleaned_note
-                    cold_did = "jd-" + secrets.token_hex(6)
-                    offload_did = "jd-" + secrets.token_hex(6)
-                    with self._db(True) as db:
-                        db.execute(
-                            """INSERT INTO job_output_discards
-                               (discard_id, job_id, at, actor, deleted_files, deleted_bytes, note,
-                                cold_target_id, cold_target_name, cold_deleted_files, cold_deleted_bytes,
-                                scope, status, planned_files, planned_bytes, error, cold_root_identity)
-                               VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, 0, 0, 'cold', 'in_progress', ?, ?, NULL, ?)""",
-                            (
-                                cold_did, jid, start_now, actor_name, eff_note,
-                                target["id"], target["name"], c_planned_files, c_planned_bytes, root_identity,
-                            ),
-                        )
-                        db.execute(
-                            """INSERT INTO job_output_offloads
-                               (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
-                                offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, 'discard_pending', ?, ?, 0, ?, ?)""",
-                            (
-                                offload_did, jid, start_now, actor_name,
-                                target["id"], target["name"], rel_path,
-                                c_planned_files, c_planned_bytes, cold_did, eff_note,
-                            ),
-                        )
-                with self._guard:
-                    self._offload_cache = None
+                    with self._guard:
+                        self._offload_cache = None
 
-                rmtree_ok = False
-                try:
-                    pre_st = _lstat_or_none(cold_job_dir)
-                    if pre_st is None:
-                        if resuming_unverified:
-                            # Confirmed gone on the exact same mounted job-outputs volume after a
-                            # previous clean rmtree whose post-delete probe hit transient IO error.
-                            rmtree_ok = True
-                        else:
+                    rmtree_ok = False
+                    try:
+                        pre_st = _lstat_or_none(cold_job_dir)
+                        if pre_st is None:
                             raise FileNotFoundError(str(cold_job_dir))
-                    else:
                         shutil.rmtree(cold_job_dir)
                         rmtree_ok = True
+                        post_st_root = _lstat_or_none(cold_jobs_root)
+                        if (
+                            post_st_root is None
+                            or stat.S_ISLNK(post_st_root.st_mode)
+                            or not stat.S_ISDIR(post_st_root.st_mode)
+                            or f"{post_st_root.st_dev}:{post_st_root.st_ino}" != locked_root_id
+                        ):
+                            raise OSError(f"删除后冷存储 {target['name']} 的 job-outputs 目录身份变化，暂未核验")
                         if _lstat_or_none(cold_job_dir) is not None:
                             rmtree_ok = False
                             raise OSError(f"删除后冷存储 {target['name']} 副本目录 {jid} 仍然存在")
-                except OSError as exc:
-                    fail_now = time.time()
-                    if rmtree_ok:
-                        # `shutil.rmtree` already finished cleanly without error; ONLY the post-delete
-                        # verification `lstat` encountered a transient IO error. Persist a distinct
-                        # `unverified_deleted` state bound to `root_identity` so retrying once the
-                        # volume recovers confirms absence on that exact volume and finalizes the audit.
-                        fail_status = "unverified_deleted"
-                        fail_off_mode = "discard_unverified"
-                        gone_bytes = c_planned_bytes
-                        gone_files = c_planned_files
-                    else:
-                        fail_status = "partial_failed"
-                        fail_off_mode = "discard_failed"
-                        if isinstance(exc, FileNotFoundError) and str(exc) == str(cold_job_dir):
-                            gone_bytes = prev_gone_bytes
-                            gone_files = prev_gone_files
+                    except OSError as exc:
+                        fail_now = time.time()
+                        if rmtree_ok:
+                            # `shutil.rmtree` already finished cleanly without error; ONLY the post-delete
+                            # verification encountered a transient IO error or mount drop. Persist a
+                            # distinct `unverified_deleted` state bound to `locked_root_id` so retrying
+                            # once the exact original volume recovers confirms absence and finalizes audit.
+                            fail_status = "unverified_deleted"
+                            fail_off_mode = "discard_unverified"
+                            gone_bytes = c_planned_bytes
+                            gone_files = c_planned_files
                         else:
-                            try:
-                                still_st = _lstat_or_none(cold_job_dir)
-                            except OSError:
-                                still_st = "unknown"
-                            if still_st is None:
-                                gone_bytes = c_planned_bytes
-                                gone_files = c_planned_files
-                            elif still_st == "unknown":
+                            fail_status = "partial_failed"
+                            fail_off_mode = "discard_failed"
+                            if isinstance(exc, FileNotFoundError) and str(exc) == str(cold_job_dir):
                                 gone_bytes = prev_gone_bytes
                                 gone_files = prev_gone_files
                             else:
-                                rem_bytes, rem_files, exact, _ = _measure_dir_strict(cold_job_dir)
-                                if exact:
-                                    gone_bytes = max(prev_gone_bytes, min(c_planned_bytes, c_planned_bytes - rem_bytes))
-                                    gone_files = max(prev_gone_files, min(c_planned_files, c_planned_files - rem_files))
+                                same_vol = False
+                                try:
+                                    err_st_root = _lstat_or_none(cold_jobs_root)
+                                    same_vol = (
+                                        err_st_root is not None
+                                        and not stat.S_ISLNK(err_st_root.st_mode)
+                                        and stat.S_ISDIR(err_st_root.st_mode)
+                                        and f"{err_st_root.st_dev}:{err_st_root.st_ino}" == locked_root_id
+                                    )
+                                except OSError:
+                                    same_vol = False
+                                if not same_vol:
+                                    still_st = "unknown"
                                 else:
+                                    try:
+                                        still_st = _lstat_or_none(cold_job_dir)
+                                    except OSError:
+                                        still_st = "unknown"
+                                if still_st is None:
+                                    gone_bytes = c_planned_bytes
+                                    gone_files = c_planned_files
+                                elif still_st == "unknown":
                                     gone_bytes = prev_gone_bytes
                                     gone_files = prev_gone_files
-                    err_msg = str(exc)
-                    off_fail_note = (f"{eff_note} | " if eff_note else "") + f"{fail_status}: {err_msg}"
-                    with self._db(True) as db:
-                        db.execute(
-                            """UPDATE job_output_discards
-                               SET at=?, actor=?, deleted_files=?, deleted_bytes=?,
-                                   cold_deleted_files=?, cold_deleted_bytes=?,
-                                   status=?, error=?, cold_root_identity=?
-                               WHERE discard_id=?""",
-                            (
-                                fail_now, actor_name, gone_files, gone_bytes,
-                                gone_files, gone_bytes, fail_status, err_msg, root_identity, cold_did,
-                            ),
-                        )
-                        db.execute(
-                            """UPDATE job_output_offloads
-                               SET at=?, actor=?, mode=?, note=?
-                               WHERE offload_id=?""",
-                            (fail_now, actor_name, fail_off_mode, off_fail_note[:1000], offload_did),
-                        )
-                    cold_deleted_files += gone_files
-                    cold_deleted_bytes += gone_bytes
-                    latest_rec = self._load_latest_discard_from_db(jid)
-                    with self._guard:
-                        self._offload_cache = None
-                        if latest_rec is not None:
-                            self._discarded_by_id[jid] = latest_rec
-                    raise DiscardError(
-                        503,
-                        "discard_storage_error",
-                        f"删除冷存储「{target['name']}」副本时发生 IO 错误（已持久化审计 {cold_did}，"
-                        f"状态 {fail_status}，已删 {gone_bytes} / 计划 {c_planned_bytes} 字节，可原样重试继续完成）：{err_msg}",
-                        extra={
-                            "discard_id": cold_did,
-                            "status": fail_status,
-                            "scope": "cold",
-                            "cold_target_id": target["id"],
-                            "cold_target_name": target["name"],
-                            "planned_files": c_planned_files,
-                            "planned_bytes": c_planned_bytes,
-                            "deleted_files": gone_files,
-                            "deleted_bytes": gone_bytes,
-                            "cold_deleted_files": gone_files,
-                            "cold_deleted_bytes": gone_bytes,
-                        },
-                    ) from exc
+                                else:
+                                    rem_bytes, rem_files, exact, _ = _measure_dir_strict(cold_job_dir)
+                                    if exact:
+                                        gone_bytes = max(prev_gone_bytes, min(c_planned_bytes, c_planned_bytes - rem_bytes))
+                                        gone_files = max(prev_gone_files, min(c_planned_files, c_planned_files - rem_files))
+                                    else:
+                                        gone_bytes = prev_gone_bytes
+                                        gone_files = prev_gone_files
+                        err_msg = str(exc)
+                        off_fail_note = (f"{eff_note} | " if eff_note else "") + f"{fail_status}: {err_msg}"
+                        with self._db(True) as db:
+                            db.execute(
+                                """UPDATE job_output_discards
+                                   SET at=?, actor=?, deleted_files=?, deleted_bytes=?,
+                                       cold_deleted_files=?, cold_deleted_bytes=?,
+                                       status=?, error=?
+                                   WHERE discard_id=?""",
+                                (
+                                    fail_now, actor_name, gone_files, gone_bytes,
+                                    gone_files, gone_bytes, fail_status, err_msg, cold_did,
+                                ),
+                            )
+                            db.execute(
+                                """UPDATE job_output_offloads
+                                   SET at=?, actor=?, mode=?, note=?
+                                   WHERE offload_id=?""",
+                                (fail_now, actor_name, fail_off_mode, off_fail_note[:1000], offload_did),
+                            )
+                        cold_deleted_files += gone_files
+                        cold_deleted_bytes += gone_bytes
+                        latest_rec = self._load_latest_discard_from_db(jid)
+                        with self._guard:
+                            self._offload_cache = None
+                            if latest_rec is not None:
+                                self._discarded_by_id[jid] = latest_rec
+                        raise DiscardError(
+                            503,
+                            "discard_storage_error",
+                            f"删除冷存储「{target['name']}」副本时发生 IO 错误（已持久化审计 {cold_did}，"
+                            f"状态 {fail_status}，已删 {gone_bytes} / 计划 {c_planned_bytes} 字节，可原样重试继续完成）：{err_msg}",
+                            extra={
+                                "discard_id": cold_did,
+                                "status": fail_status,
+                                "scope": "cold",
+                                "cold_target_id": target["id"],
+                                "cold_target_name": target["name"],
+                                "planned_files": c_planned_files,
+                                "planned_bytes": c_planned_bytes,
+                                "deleted_files": gone_files,
+                                "deleted_bytes": gone_bytes,
+                                "cold_deleted_files": gone_files,
+                                "cold_deleted_bytes": gone_bytes,
+                            },
+                        ) from exc
 
                 cold_now = time.time()
                 with self._db(True) as db:
@@ -1971,12 +2104,25 @@ class JobDiscard:
                             c_planned_files, c_planned_bytes, cold_did,
                         ),
                     )
-                    db.execute(
-                        """UPDATE job_output_offloads
-                           SET at=?, actor=?, mode='discarded', offloaded_files=?, offloaded_bytes=?, note=?
-                           WHERE offload_id=?""",
-                        (cold_now, actor_name, c_planned_files, c_planned_bytes, eff_note, offload_did),
-                    )
+                    if offload_did is not None:
+                        db.execute(
+                            """UPDATE job_output_offloads
+                               SET at=?, actor=?, mode='discarded', offloaded_files=?, offloaded_bytes=?, note=?
+                               WHERE offload_id=?""",
+                            (cold_now, actor_name, c_planned_files, c_planned_bytes, eff_note, offload_did),
+                        )
+                    else:
+                        db.execute(
+                            """INSERT INTO job_output_offloads
+                               (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
+                                offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, 'discarded', ?, ?, 0, ?, ?)""",
+                            (
+                                "jd-" + secrets.token_hex(6), jid, cold_now, actor_name,
+                                target["id"], target["name"], rel_path,
+                                c_planned_files, c_planned_bytes, cold_did, eff_note,
+                            ),
+                        )
                 if active is not None:
                     try:
                         os.unlink(job_dir / "output_offloaded.json")
