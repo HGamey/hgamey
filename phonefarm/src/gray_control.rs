@@ -18,7 +18,7 @@ const CONTROL: &str = "gray-control";
 const SCHEMA: &str = "phonefarm/gray-control@1";
 const ACTION: &str = "phonefarm/gray-control-action@1";
 const RECEIPT: &str = "phonefarm/gray-control-action-result@1";
-const LIMIT: usize = crate::gray_session::CONTROL_SESSION_JSON_LIMIT;
+const LIMIT: usize = 64 * 1024;
 const MAX_REQUESTS: usize = 1024;
 const FRAME_AGE_SECONDS: i64 = 30;
 const REPLAY_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -644,7 +644,10 @@ fn descriptor(store: &Store) -> Result<Value> {
     if !safe_id(sid) || !sid.starts_with("gray-session-") || sid != rel {
         return Err(err("invalid_request", "invalid session identity/path"));
     }
-    let m = store.read(&format!("{rel}/session.json"))?;
+    let m = store.read_limit(
+        &format!("{rel}/session.json"),
+        crate::gray_session::CONTROL_SESSION_JSON_LIMIT,
+    )?;
     if !matches!(
         m["schema"].as_str(),
         Some("phonefarm/gray-capture-session@2" | "phonefarm/gray-capture-session@3")
@@ -3034,5 +3037,40 @@ mod tests {
             "com.example.glesapp",
             LayerApi::Gles,
         ).is_err());
+    }
+
+    #[test]
+    fn descriptor_reads_archived_gles_session_json_above_64kib() {
+        let (_temp, store, _d) = fixture();
+        let nested_prefix = "/tmp/".to_owned() + &"nested_dir_segment_xxxxxxxx/".repeat(40);
+        assert!(nested_prefix.len() > 1050);
+        let mut files = Vec::new();
+        for idx in 0..96 {
+            files.push(json!({
+                "path": format!("/storage/emulated/0/Android/data/com.example.fixture/files/gles_audit_{idx}.json"),
+                "backup": format!("/storage/emulated/0/Android/data/com.example.fixture/files/.phonefarm-gray-tok-gles_audit_{idx}.json.bak"),
+                "original_present": true,
+                "acquired": true,
+                "backup_done": true,
+                "restored": true,
+                "archive": format!("{nested_prefix}gray-session-test/output-g1-{idx}-99999-1797321920000000000.raw"),
+            }));
+        }
+        let manifest = json!({
+            "schema": "phonefarm/gray-capture-session@2",
+            "control_session_id": "gray-session-test",
+            "completion_owner": "gray_layer_control",
+            "serial": "fake",
+            "package": "com.example.fixture",
+            "api": "gles",
+            "gles_audit_tags": (1..=32).collect::<Vec<u32>>(),
+            "files": files,
+        });
+        let raw = serde_json::to_vec_pretty(&manifest).unwrap();
+        assert!(raw.len() > LIMIT, "fixture should exceed generic 64KiB LIMIT (got {})", raw.len());
+        assert!(raw.len() < crate::gray_session::CONTROL_SESSION_JSON_LIMIT);
+        store.write("gray-session-test/session.json", &manifest, true).unwrap();
+        let desc = descriptor(&store).expect("descriptor should read archived session.json up to 256KiB");
+        assert_eq!(desc["session_id"], "gray-session-test");
     }
 }

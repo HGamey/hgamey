@@ -933,7 +933,7 @@ impl Session {
         let pkg = self.package();
         let token = self.state.borrow()["token"].as_str().unwrap_or("").to_owned();
         let candidates = gles_audit_tag_paths(&pkg, tag);
-        gles_audit_tag_fits(&self.state.borrow(), tag, &candidates)?;
+        gles_audit_tag_fits(&self.state.borrow(), &self.dir, tag, &candidates)?;
         let mut new_entries = Vec::with_capacity(candidates.len());
         for path in &candidates {
             let (parent, name) = split_path(path)?;
@@ -1648,13 +1648,16 @@ fn output_paths_for(package: &str, api: LayerApi) -> Vec<String> {
         format!("/data/local/tmp/{name}.{package}.json"),
     ]).collect()
 }
-pub(crate) const CONTROL_SESSION_JSON_LIMIT: usize = 64 * 1024;
+/// Dedicated bounded read limit for `{session}/session.json` shared between
+/// `gray_control::descriptor` and GLES audit tag admission budgeting.
+pub(crate) const CONTROL_SESSION_JSON_LIMIT: usize = 256 * 1024;
 const GLES_AUDIT_TAG_LIMIT: usize = 32;
-/// Reserve headroom below `CONTROL_SESSION_JSON_LIMIT` so subsequent backup,
-/// stop, and recovery writes never push `session.json` past the control reader cap.
-const GLES_AUDIT_STATE_BUDGET: usize = 52 * 1024;
+/// Reserve headroom below `CONTROL_SESSION_JSON_LIMIT` for non-file recovery/stage
+/// fields while `gles_audit_tag_fits` explicitly projects worst-case archive paths
+/// for every tracked file entry.
+const GLES_AUDIT_STATE_BUDGET: usize = CONTROL_SESSION_JSON_LIMIT - 32 * 1024;
 
-fn gles_audit_tag_fits(state: &Value, tag: u32, candidates: &[String]) -> Result<(), String> {
+fn gles_audit_tag_fits(state: &Value, session_dir: &Path, tag: u32, candidates: &[String]) -> Result<(), String> {
     let existing = state
         .get("gles_audit_tags")
         .and_then(Value::as_array)
@@ -1684,6 +1687,22 @@ fn gles_audit_tag_fits(state: &Value, tag: u32, candidates: &[String]) -> Result
             "restored": true,
             "archive": null,
         }));
+    }
+    // Account for worst-case absolute archive paths that stop()/recover() may write
+    // into every tracked file entry (matches `archive()` filename pattern).
+    for (idx, entry) in files.iter_mut().enumerate() {
+        if let Some(obj) = entry.as_object_mut() {
+            if obj.get("archive").is_none_or(Value::is_null) {
+                let archive_path = session_dir.join(format!(
+                    "output-g999999-{idx}-9999999-99999999999999999999.raw"
+                ));
+                obj.insert("archive".into(), json!(archive_path));
+            }
+            obj.insert("original_present".into(), json!(true));
+            obj.insert("acquired".into(), json!(true));
+            obj.insert("backup_done".into(), json!(true));
+            obj.insert("restored".into(), json!(true));
+        }
     }
     let projected = serde_json::to_vec_pretty(&simulated).map_err(|e| e.to_string())?.len();
     if projected > GLES_AUDIT_STATE_BUDGET {
@@ -2505,6 +2524,12 @@ mod tests {
     fn gles_audit_tag_budget_stays_within_control_session_read_limit() {
         let pkg = "com.example.very.long.android.game.package.name.for.budget.test";
         let token = "1234567890abcdef1234567890abcdef";
+        // Simulate a deeply nested 1,100-byte --out session directory (like CI / long job paths)
+        let nested_out = PathBuf::from("/tmp").join(
+            (0..22).map(|i| format!("nested_session_output_segment_{i:02}_xxxxxxxxxxxxxxxx")).collect::<PathBuf>(),
+        ).join("gray-session-123456");
+        assert!(nested_out.to_string_lossy().len() > 1050);
+
         let mut state = json!({
             "schema": CONTROL_RESOURCE_SCHEMA,
             "serial": "SER123456",
@@ -2540,8 +2565,8 @@ mod tests {
         });
         for tag in 1..=(GLES_AUDIT_TAG_LIMIT as u32) {
             let candidates = gles_audit_tag_paths(pkg, tag);
-            gles_audit_tag_fits(&state, tag, &candidates)
-                .unwrap_or_else(|e| panic!("tag {tag} should fit within budget: {e}"));
+            gles_audit_tag_fits(&state, &nested_out, tag, &candidates)
+                .unwrap_or_else(|e| panic!("tag {tag} should fit within budget even on 1.1KiB nested out dir: {e}"));
             if state.get("gles_audit_tags").and_then(Value::as_array).is_none() {
                 state["gles_audit_tags"] = json!([]);
             }
@@ -2560,31 +2585,63 @@ mod tests {
                 }));
             }
         }
-        let serialized_len = serde_json::to_vec_pretty(&state).unwrap().len();
+        // Populate EVERY tracked file with a real nested archive path (simulating full stop/archive)
+        let mut archived_state = state.clone();
+        for (idx, f) in archived_state["files"].as_array_mut().unwrap().iter_mut().enumerate() {
+            f["archive"] = json!(nested_out.join(format!("output-g1-{idx}-99999-1797321920000000000.raw")));
+            f["restored"] = json!(true);
+        }
+        let archived_len = serde_json::to_vec_pretty(&archived_state).unwrap().len();
         assert!(
-            serialized_len <= GLES_AUDIT_STATE_BUDGET,
-            "32 tags serialized to {serialized_len} > budget {GLES_AUDIT_STATE_BUDGET}"
+            archived_len <= GLES_AUDIT_STATE_BUDGET,
+            "32 archived tags on 1.1KiB nested path serialized to {archived_len} > budget {GLES_AUDIT_STATE_BUDGET}"
         );
         assert!(
-            serialized_len < CONTROL_SESSION_JSON_LIMIT,
-            "32 tags serialized to {serialized_len} >= control read limit {CONTROL_SESSION_JSON_LIMIT}"
+            archived_len < CONTROL_SESSION_JSON_LIMIT,
+            "32 archived tags serialized to {archived_len} >= control read limit {CONTROL_SESSION_JSON_LIMIT}"
         );
+
         // 33rd tag is rejected before mutating state or device
         let over_candidates = gles_audit_tag_paths(pkg, (GLES_AUDIT_TAG_LIMIT as u32) + 1);
-        let err = gles_audit_tag_fits(&state, (GLES_AUDIT_TAG_LIMIT as u32) + 1, &over_candidates)
+        let err = gles_audit_tag_fits(&state, &nested_out, (GLES_AUDIT_TAG_LIMIT as u32) + 1, &over_candidates)
             .unwrap_err();
         assert!(err.contains("limit"), "unexpected error: {err}");
 
-        // Byte-budget guard also rejects before hitting CONTROL_SESSION_JSON_LIMIT even below tag count cap
-        let mut bloated = json!({
-            "token": token,
-            "gles_audit_tags": [1],
-            "files": [],
-            "padding": "x".repeat(GLES_AUDIT_STATE_BUDGET - 512),
-        });
-        let err_bytes = gles_audit_tag_fits(&bloated, 2, &gles_audit_tag_paths(pkg, 2)).unwrap_err();
-        assert!(err_bytes.contains("budget exceeded"), "unexpected error: {err_bytes}");
-        bloated["padding"] = json!("");
-        assert!(gles_audit_tag_fits(&bloated, 2, &gles_audit_tag_paths(pkg, 2)).is_ok());
+        // Extremely deep session_dir (~3.2 KiB) hits the archive-inclusive byte budget
+        // BEFORE ever exceeding CONTROL_SESSION_JSON_LIMIT during archiving!
+        let extreme_out = PathBuf::from("/tmp").join(
+            (0..64).map(|i| format!("extremely_deep_nested_segment_{i:02}_xxxxxxxxxxxxxxxxxxxx")).collect::<PathBuf>(),
+        ).join("gray-session-123456");
+        let mut deep_state = state.clone();
+        deep_state["gles_audit_tags"] = json!([]);
+        deep_state["files"] = json!([]);
+        let mut admitted = 0u32;
+        for tag in 1..=(GLES_AUDIT_TAG_LIMIT as u32) {
+            let candidates = gles_audit_tag_paths(pkg, tag);
+            if gles_audit_tag_fits(&deep_state, &extreme_out, tag, &candidates).is_err() {
+                break;
+            }
+            admitted = tag;
+            deep_state["gles_audit_tags"].as_array_mut().unwrap().push(json!(tag));
+            let files = deep_state["files"].as_array_mut().unwrap();
+            for path in &candidates {
+                let (parent, name) = split_path(path).unwrap();
+                files.push(json!({
+                    "path": path,
+                    "backup": format!("{parent}/.phonefarm-gray-{token}-{name}.bak"),
+                    "original_present": true,
+                    "acquired": true,
+                    "backup_done": true,
+                    "restored": true,
+                    "archive": extreme_out.join(format!("output-g1-{}-99999-1797321920000000000.raw", files.len())),
+                }));
+            }
+        }
+        assert!(admitted > 0 && admitted < GLES_AUDIT_TAG_LIMIT as u32, "expected byte budget cap before 32 tags on 3.2KiB path, got admitted={admitted}");
+        let deep_archived_len = serde_json::to_vec_pretty(&deep_state).unwrap().len();
+        assert!(
+            deep_archived_len < CONTROL_SESSION_JSON_LIMIT,
+            "deep archived state {deep_archived_len} must remain readable under {CONTROL_SESSION_JSON_LIMIT}"
+        );
     }
 }
