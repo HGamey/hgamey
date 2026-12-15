@@ -25,7 +25,14 @@ DEFAULT_FILENAMES = {
 }
 FALLBACK_PATHS = {
     "vulkan": "knobs/gray/build/out/libVkLayer_refknobs.so",
-    "gles": "knobs/gray/build/out/libGLES_layer_refknobs.so",
+    "gles": "knobs/gray/gles_build/out/libGLES_layer_refknobs.so",
+}
+_CLI_API_ALIASES = {
+    "vulkan": "vulkan",
+    "vk": "vulkan",
+    "gles": "gles",
+    "opengles": "gles",
+    "egl": "gles",
 }
 DEFAULT_FILENAME = DEFAULT_FILENAMES[DEFAULT_API]
 ELF_MAGIC = b"\x7fELF"
@@ -164,8 +171,21 @@ def _extract_so_arg(argv):
     return False, None
 
 
+def _parse_cli_api(raw):
+    if not isinstance(raw, str):
+        raise ValueError(f"unsupported --api {raw!r}; expected vulkan or gles")
+    key = raw.strip().lower()
+    if key not in _CLI_API_ALIASES:
+        raise ValueError(f"unsupported --api {raw!r}; expected vulkan or gles")
+    return _CLI_API_ALIASES[key]
+
+
 def _extract_command_api(binname, argv):
-    """Return the target graphics API ('vulkan' or 'gles') for a phonefarm gray-layer command, or None if unspecified."""
+    """Return the target graphics API ('vulkan' or 'gles') for a phonefarm gray-layer command, or None if N/A.
+
+    Mirrors phonefarm's LayerApi::parse (--api <vulkan|vk|gles|opengles|egl>), rejects
+    unsupported --api=... syntax, invalid values, and conflicting repeated --api flags.
+    """
     if binname != "phonefarm" or not isinstance(argv, list) or not argv:
         return None
     sub = argv[0]
@@ -173,14 +193,26 @@ def _extract_command_api(binname, argv):
         return DEFAULT_API
     if sub != "gray-layer" or len(argv) < 2 or argv[1] in _NON_LAYER_GRAY_SUBS:
         return None
-    for idx, arg in enumerate(argv):
-        if arg == "--api":
-            val = (argv[idx + 1] if idx + 1 < len(argv) else "").strip().lower()
-            return val if val in SUPPORTED_APIS else None
+    if any(a in ("--help", "-h") for a in argv):
+        return None
+    seen = []
+    idx = 1
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            break
         if arg.startswith("--api="):
-            val = arg[len("--api="):].strip().lower()
-            return val if val in SUPPORTED_APIS else None
-    return DEFAULT_API
+            raise ValueError("phonefarm gray-layer expects '--api <vulkan|gles>', not '--api=...'")
+        if arg == "--api":
+            if idx + 1 >= len(argv):
+                raise ValueError("--api requires a value (vulkan or gles)")
+            seen.append(_parse_cli_api(argv[idx + 1]))
+            idx += 2
+            continue
+        idx += 1
+    if len(set(seen)) > 1:
+        raise ValueError("conflicting --api values in gray-layer command")
+    return seen[-1] if seen else DEFAULT_API
 
 
 def _uses_layer_placeholder(argv):
@@ -239,15 +271,17 @@ def validate_frozen_spec(value):
         raise ValueError("gray_layer.selection must be 'default' or 'explicit'")
     if not isinstance(api, str) or api not in SUPPORTED_APIS:
         raise ValueError("gray_layer.api must be 'vulkan' or 'gles'")
-    return {
+    out = {
         "layer_id": lid,
-        "api": api,
         "source_commit": commit,
         "sha256": sha,
         "size_bytes": size,
         "filename": filename,
         "selection": selection,
     }
+    if api != DEFAULT_API:
+        out["api"] = api
+    return out
 
 
 def _blob_dir(data_root):
@@ -441,18 +475,30 @@ class GrayLayers:
         acols = {r["name"] for r in conn.execute("PRAGMA table_info(gray_layer_audit)")}
         if "api" not in acols:
             conn.execute("ALTER TABLE gray_layer_audit ADD COLUMN api TEXT NOT NULL DEFAULT 'vulkan'")
-        # Backfill per-API defaults table from legacy singleton table if present.
-        has_vk = conn.execute("SELECT 1 FROM gray_layer_defaults WHERE api = ?", (DEFAULT_API,)).fetchone()
-        if not has_vk:
-            legacy = conn.execute(
-                "SELECT layer_id, updated_by, updated_at, note FROM gray_layer_default WHERE singleton = 1"
-            ).fetchone()
-            if legacy is not None:
-                conn.execute(
-                    "INSERT INTO gray_layer_defaults (api, layer_id, updated_by, updated_at, note) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (DEFAULT_API, legacy["layer_id"], legacy["updated_by"], legacy["updated_at"], legacy["note"]),
-                )
+        # Sync per-API defaults table with legacy singleton table, preserving any
+        # newer Vulkan default change (including clearing to NULL) made during a rollback.
+        vk_row = conn.execute(
+            "SELECT layer_id, updated_by, updated_at, note FROM gray_layer_defaults WHERE api = ?",
+            (DEFAULT_API,),
+        ).fetchone()
+        legacy = conn.execute(
+            "SELECT layer_id, updated_by, updated_at, note FROM gray_layer_default WHERE singleton = 1"
+        ).fetchone()
+        if legacy is not None and (
+            vk_row is None
+            or float(legacy["updated_at"]) > float(vk_row["updated_at"])
+            or (
+                float(legacy["updated_at"]) == float(vk_row["updated_at"])
+                and legacy["layer_id"] != vk_row["layer_id"]
+            )
+        ):
+            conn.execute(
+                "INSERT INTO gray_layer_defaults (api, layer_id, updated_by, updated_at, note) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(api) DO UPDATE SET layer_id=excluded.layer_id, "
+                "updated_by=excluded.updated_by, updated_at=excluded.updated_at, note=excluded.note",
+                (DEFAULT_API, legacy["layer_id"], legacy["updated_by"], legacy["updated_at"], legacy["note"]),
+            )
         conn.commit()
 
     def _row_api(self, row):
@@ -791,8 +837,6 @@ class GrayLayers:
         if raw is None:
             if explicit_custom_so or not resolve_default or not _needs_default_gray_layer(binname, argv):
                 return spec
-            if binname == "phonefarm" and argv[:1] == ["gray-layer"] and command_api is None:
-                return spec
             rec = self.default(api=default_api)
             if rec is None:
                 if uses_placeholder:
@@ -830,15 +874,18 @@ class GrayLayers:
 
     @staticmethod
     def _freeze(rec, selection):
-        return {
+        api = rec.get("api", DEFAULT_API)
+        frozen = {
             "layer_id": rec["layer_id"],
-            "api": rec.get("api", DEFAULT_API),
             "source_commit": rec["source_commit"],
             "sha256": rec["sha256"],
             "size_bytes": rec["size_bytes"],
             "filename": rec["filename"],
             "selection": selection,
         }
+        if api != DEFAULT_API:
+            frozen["api"] = api
+        return frozen
 
 
 def parse_register_request(headers, body):

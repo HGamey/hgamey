@@ -106,7 +106,7 @@
             : `未设置 Vulkan 默认登记版本（回退 ${data.fallbacks?.vulkan || data.fallback || 'knobs/gray/build/out/libVkLayer_refknobs.so'}）`;
           const glesText = glesDefaultId
             ? `；GLES 默认：${glesDefaultId}${glesItem ? `（commit ${glesItem.source_commit} · sha256 ${glesItem.sha256.slice(0, 12)} · ${bytes(glesItem.size_bytes)}）` : ''}`
-            : '；GLES 默认：未设置（回退内置）';
+            : `；GLES 默认：未设置（回退 ${data.fallbacks?.gles || 'knobs/gray/gles_build/out/libGLES_layer_refknobs.so'}）`;
           summaryEl.textContent = `${vkText}${glesText}。gray-layer 作业未指定 --so 时按 --api 自动使用对应默认版本并分发到执行机。`;
           summaryEl.className = 'note';
         }

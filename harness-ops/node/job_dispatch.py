@@ -557,9 +557,23 @@ class JobDispatch:
             env["PF_GRAY_LAYER_API"] = gl_api
             if gl_api == "gles":
                 env["PF_GLES_LAYER_SO"] = prepared["gray_layer_path"]
+            else:
+                env.pop("PF_GLES_LAYER_SO", None)
             env["PF_GRAY_LAYER_ID"] = gl["layer_id"]
             env["PF_GRAY_LAYER_COMMIT"] = gl["source_commit"]
             env["PF_GRAY_LAYER_SHA256"] = gl["sha256"]
+        else:
+            # Strip inherited generic PF_GRAY_LAYER_* (typically pointing at a host
+            # Vulkan .so) for GLES commands that did not select a registered GLES layer.
+            import gray_layers as _gl
+            try:
+                cmd_api = _gl._extract_command_api(spec.get("bin"), spec.get("argv"))
+            except ValueError:
+                cmd_api = None
+            if cmd_api == "gles":
+                for key in ("PF_GRAY_LAYER_SO", "PF_GRAY_LAYER_API", "PF_GRAY_LAYER_ID",
+                            "PF_GRAY_LAYER_COMMIT", "PF_GRAY_LAYER_SHA256"):
+                    env.pop(key, None)
         execution_scope = scope(spec, observation)
         execution_binding = execution_scope.get("binding", {})
         if execution_binding and not execution_binding.get("legacy_serial"):
