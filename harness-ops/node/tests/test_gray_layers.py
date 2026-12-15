@@ -21,7 +21,7 @@ import test_execution_node_role as role
 import dash
 import gray_layers
 from http_server_fixture import start_http_server
-from node_service import Jobs, make_handler
+from node_service import Jobs, make_handler, readonly_token
 
 
 def make_elf(tag: bytes, size: int = 4096) -> bytes:
@@ -207,7 +207,7 @@ class GrayLayerLocalTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(dl_bytes, so_b)
 
-        # Agent token cannot register or switch default (403 admin_required), but can read
+        # Agent token can read and register (recording actor), but cannot set_default (403 admin_required)
         self.jobs.agents.create({"name": "tester-agent", "note": "test"})
         agent_tok = self.jobs.agents.issue_token("tester-agent")["token"]
         agent_headers = {
@@ -219,13 +219,84 @@ class GrayLayerLocalTests(unittest.TestCase):
         self.assertEqual(listed["default_layer_id"], "1111aaaa")
         self.assertEqual(len(listed["items"]), 2)
 
-        code, err = self.register_binary(make_elf(b"agent-try", 4096), {"source_commit": "deadbeef"}, headers=agent_headers)
-        self.assertEqual(code, 403)
+        # Agent register succeeds and records actor=agent:<name> without changing default
+        so_agent = make_elf(b"agent-reg", 4096)
+        code, reg_agent = self.register_binary(
+            so_agent,
+            {"source_commit": "deadbeef", "note": "agent 登记测试", "evidence_jobs": ["eeeeeeeeeeee"]},
+            headers=agent_headers,
+        )
+        self.assertEqual(code, 201, reg_agent)
+        self.assertTrue(reg_agent["created"])
+        self.assertEqual(reg_agent["layer"]["layer_id"], "deadbeef")
+        self.assertEqual(reg_agent["layer"]["registered_by"], "agent:tester-agent")
+        self.assertFalse(reg_agent["layer"]["is_default"])
+
+        # An agent named "admin" (allowed by node_agents) must still be distinguishable
+        # from the system admin identity in both registered_by and audit.actor, and still
+        # cannot set_default.
+        self.jobs.agents.create({"name": "admin", "note": "shadow-name-test"})
+        shadow_tok = self.jobs.agents.issue_token("admin")["token"]
+        shadow_headers = {
+            "Authorization": f"Bearer {shadow_tok}",
+            "X-Expected-Node-ID": self.node_id,
+        }
+        code, reg_shadow = self.register_binary(
+            make_elf(b"agent-named-admin", 4096),
+            {"source_commit": "9999eeee", "note": "同名 agent 区分来源"},
+            headers=shadow_headers,
+        )
+        self.assertEqual(code, 201, reg_shadow)
+        self.assertEqual(reg_shadow["layer"]["registered_by"], "agent:admin")
+        code, err = self.request_json("POST", "/gray-layers/default", {"layer_id": "9999eeee"}, headers=shadow_headers)
+        self.assertEqual(code, 403, err)
         self.assertEqual(err["code"], "admin_required")
 
+        # Agent register with set_default=True is refused (403 admin_required) and does not register
+        code, err = self.register_binary(
+            make_elf(b"agent-try-default", 4096),
+            {"source_commit": "cafebabe", "set_default": True},
+            headers=agent_headers,
+        )
+        self.assertEqual(code, 403, err)
+        self.assertEqual(err["code"], "admin_required")
+        code, _ = self.request_json("GET", "/gray-layers/cafebabe", headers=self.admin_headers)
+        self.assertEqual(code, 404)
+
+        # Agent cannot call POST /gray-layers/default (set or clear)
         code, err = self.request_json("POST", "/gray-layers/default", {"layer_id": "2222bbbb"}, headers=agent_headers)
         self.assertEqual(code, 403)
         self.assertEqual(err["code"], "admin_required")
+        code, err = self.request_json("POST", "/gray-layers/default", {"layer_id": None}, headers=agent_headers)
+        self.assertEqual(code, 403)
+        self.assertEqual(err["code"], "admin_required")
+
+        # Agent register via JSON (so_base64) also succeeds and records actor; set_default=True is refused
+        so_agent_json = make_elf(b"agent-json-reg", 4096)
+        code, reg_json = self.request_json("POST", "/gray-layers", {
+            "source_commit": "0123abcd",
+            "note": "agent json 登记",
+            "so_base64": base64.b64encode(so_agent_json).decode("ascii"),
+        }, headers=agent_headers)
+        self.assertEqual(code, 201, reg_json)
+        self.assertEqual(reg_json["layer"]["registered_by"], "agent:tester-agent")
+        self.assertFalse(reg_json["layer"]["is_default"])
+
+        code, err = self.request_json("POST", "/gray-layers", {
+            "source_commit": "abcd0123",
+            "set_default": True,
+            "so_base64": base64.b64encode(make_elf(b"agent-json-default", 4096)).decode("ascii"),
+        }, headers=agent_headers)
+        self.assertEqual(code, 403, err)
+        self.assertEqual(err["code"], "admin_required")
+
+        # Read-only token still cannot register
+        ro_headers = {
+            "Authorization": f"Bearer {readonly_token(core.ADMIN)}",
+            "X-Expected-Node-ID": self.node_id,
+        }
+        code, _ = self.register_binary(make_elf(b"ro-try", 4096), {"source_commit": "feedface"}, headers=ro_headers)
+        self.assertEqual(code, 401)
 
         # Admin switches default to 2222bbbb, then clears default back to fallback
         code, sw = self.request_json("POST", "/gray-layers/default", {"layer_id": "2222bbbb", "note": "回归通过"}, headers=self.admin_headers)
@@ -241,8 +312,19 @@ class GrayLayerLocalTests(unittest.TestCase):
         code, final_list = self.request_json("GET", "/gray-layers", headers=self.admin_headers)
         self.assertEqual(code, 200)
         self.assertIsNone(final_list["default_layer_id"])
-        actions = [a["action"] for a in final_list["audit"]]
-        self.assertEqual(actions[:4], ["clear_default", "set_default", "register", "set_default"])
+        actions = [(a["action"], a["actor"]) for a in final_list["audit"]]
+        self.assertEqual(
+            actions[:7],
+            [
+                ("clear_default", "admin"),
+                ("set_default", "admin"),
+                ("register", "agent:tester-agent"),
+                ("register", "agent:admin"),
+                ("register", "agent:tester-agent"),
+                ("register", "admin"),
+                ("set_default", "admin"),
+            ],
+        )
 
     def test_job_fallback_default_explicit_placeholder_and_idempotency(self):
         # 1. No default configured -> gray-layer job falls back (no PF_GRAY_LAYER_SO, no gray_layer field)

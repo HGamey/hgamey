@@ -2463,11 +2463,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             self.close_connection = True
             if not self._upload_write_auth(dashboard):
                 return
-            if not dashboard and self.agent:
-                return self._send(403, {"code": "admin_required", "error": "灰层版本管理需要管理员权限"})
+            is_agent = bool(not dashboard and self.agent)
             if jobs.gray_layers is None:
                 return self._send(404, {"code": "not_found", "error": "gray layers live on the center"})
-            actor = "dashboard" if dashboard else "admin"
+            actor = f"agent:{self.agent}" if is_agent else ("dashboard" if dashboard else "admin")
             try:
                 if parts == ["gray-layers"]:
                     max_body = gray_layers.MAX_SO_BYTES + (24 << 20)
@@ -2485,6 +2484,11 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     if len(raw) != length:
                         raise gray_layers.GrayLayerError(400, "upload_incomplete", "gray layer upload body was interrupted")
                     so_bytes, meta = gray_layers.parse_register_request(self.headers, raw)
+                    set_default = meta.get("set_default", False)
+                    if not isinstance(set_default, bool):
+                        raise gray_layers.GrayLayerError(400, "invalid_request", "set_default must be a boolean")
+                    if is_agent and set_default:
+                        return self._send(403, {"code": "admin_required", "error": "设置默认灰层版本需要管理员权限"})
                     record, created = jobs.gray_layers.register(
                         so_bytes,
                         source_commit=meta.get("source_commit"),
@@ -2492,7 +2496,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         note=meta.get("note") or "",
                         evidence_jobs=meta.get("evidence_jobs"),
                         filename=meta.get("filename"),
-                        set_default=meta.get("set_default", False),
+                        set_default=set_default,
                         actor=actor,
                     )
                     return self._send(201 if created else 200, {
@@ -2502,6 +2506,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         "layer": record,
                     })
                 if parts == ["gray-layers", "default"]:
+                    if is_agent:
+                        return self._send(403, {"code": "admin_required", "error": "设置默认灰层版本需要管理员权限"})
                     length = self._upload_length(MAX_REQUEST, 1)
                     if self.headers.get_content_type() != "application/json":
                         raise ValueError("gray-layers/default requires application/json")
