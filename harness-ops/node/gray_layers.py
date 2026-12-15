@@ -290,7 +290,7 @@ def validate_frozen_spec(value, *, binname=None, argv=None):
     return out
 
 
-def same_frozen_spec(prior_gl, cur_gl, *, store=None):
+def same_frozen_spec(prior_gl, cur_gl, *, store=None, jobs=None, jid=None):
     """Return True when cur_gl represents the same registered layer as prior_gl on idempotent retry.
 
     Only bridges a legacy 6-field GLES record (saved before the api field existed) and its upgraded
@@ -300,8 +300,6 @@ def same_frozen_spec(prior_gl, cur_gl, *, store=None):
         return False
     if prior_gl == cur_gl:
         return True
-    if store is None:
-        return False
     legacy_keys = {"layer_id", "source_commit", "sha256", "size_bytes", "filename", "selection"}
     if set(prior_gl) != legacy_keys or set(cur_gl) != (legacy_keys | {"api"}):
         return False
@@ -310,12 +308,21 @@ def same_frozen_spec(prior_gl, cur_gl, *, store=None):
         return False
     if any(prior_gl[k] != cur_gl[k] for k in legacy_keys):
         return False
-    try:
-        rec = store.get(cur_gl["layer_id"])
-    except GrayLayerError:
+    if store is not None:
+        try:
+            rec = store.get(cur_gl["layer_id"])
+        except GrayLayerError:
+            return False
+    elif jobs is not None and jid is not None:
+        try:
+            rec = _fetch_layer_meta_from_center(jobs, jid, cur_gl)
+        except ValueError:
+            return False
+    else:
         return False
     return (
-        rec.get("api") == api
+        isinstance(rec, dict)
+        and rec.get("api") == api
         and rec.get("sha256") == cur_gl["sha256"]
         and rec.get("size_bytes") == cur_gl["size_bytes"]
         and rec.get("source_commit") == cur_gl["source_commit"]

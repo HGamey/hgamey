@@ -165,7 +165,9 @@ class JobDispatch:
                 if prior and gray_layers.same_frozen_spec(
                         prior["spec"].get("gray_layer"),
                         spec.get("gray_layer"),
-                        store=getattr(self.jobs, "gray_layers", None)):
+                        store=getattr(self.jobs, "gray_layers", None),
+                        jobs=self.jobs,
+                        jid=prior["job_id"]):
                     # Replay hashes the original metadata; a legacy 6-field GLES record
                     # stored before the api field existed must still match on retry.
                     spec = {**spec, "gray_layer": prior["spec"]["gray_layer"]}

@@ -190,18 +190,23 @@ class JobCenter:
     def transfer(self, record, body):
         if record.get('stop'):
             return self.status(record['id'])
+        request = record['request']
+        if (isinstance((request.get('spec') or {}).get('gray_layer'), dict)
+                and getattr(self.local, 'gray_layers', None) is not None):
+            resolved_spec = self.local.gray_layers.resolve_for_spec(request['spec'], resolve_default=False)
+            request = {**request, 'spec': resolved_spec}
         if record['execution_node_id'] == self.local.node_id:
             from job_capacity import check_fit
             if self.targets.mark_sent(record['id']):
-                job = self.local.accept(record['request'], body, record['request_id'], job_id=record['id'],
-                    admit=lambda: check_fit(record['request']['spec'], self.local.dispatch.queue.capacity()))
+                job = self.local.accept(request, body, record['request_id'], job_id=record['id'],
+                    admit=lambda: check_fit(request['spec'], self.local.dispatch.queue.capacity()))
                 self.observe(record, job)
             return self.status(record['id'])
         with self._guard:
             self._delivering[record['id']] += 1
         try:
             response = self.rpc(record, 'POST', '/node/executions/' + record['id'], body,
-                {'X-Execution': json.dumps({**record['request'], 'center_id': self.local.node_id}),
+                {'X-Execution': json.dumps({**request, 'center_id': self.local.node_id}),
                  'X-Request-ID': 'center:' + self.local.node_id + ':' + record['id']},
                 deliver=lambda: self.targets.mark_sent(record['id']))
         except ConnectionError:

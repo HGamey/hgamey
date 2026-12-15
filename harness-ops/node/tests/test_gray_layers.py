@@ -1327,6 +1327,104 @@ class GrayLayerMultiNodeTests(unittest.TestCase):
         self.assertIsNone(obs_unconf)
         self.assertIn("cannot verify gray layer", st_unconf.get("note") or "")
 
+        # 5. Undelivered legacy 6-field GLES job saved on center (sent_at=None) -> upgraded retry
+        # with identical request body and request_id reuses the original job ID and executes once.
+        raw_gles_spec = {
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+            "gray_layer": "gles-2222bbbb",
+            "execution_node_id": self.worker.node_id,
+            "device_access": "none",
+        }
+        legacy_target_spec = {
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+            "gray_layer": {**legacy_gles, "selection": "explicit"},
+            "device_access": "none",
+        }
+        req_undelivered = "req-undelivered-legacy-gles"
+        self.center.jobs.center.targets.reserve({
+            "id": "ee0011223344",
+            "request_id": self.center.jobs.dispatch.request_key(req_undelivered),
+            "fingerprint": _req_fp(raw_gles_spec, b""),
+            "execution_node_id": self.worker.node_id,
+            "request": {"spec": legacy_target_spec, "research_devices": []},
+            "submitted_at": time.time(),
+            "device_selection": None,
+            "sent_at": None,
+            "stop": None,
+            "observation": None,
+        })
+        launches = []
+        orig_launch = self.worker.dispatch._launch_locked
+
+        def _counting_launch(row):
+            if row["job_id"] == "ee0011223344":
+                launches.append(row["job_id"])
+            return orig_launch(row)
+
+        with patch.object(self.worker.dispatch, "_launch_locked", side_effect=_counting_launch):
+            code1, job1 = self.center.call(
+                "POST", "/jobs", None,
+                headers={"X-Job": json.dumps(raw_gles_spec), "X-Request-ID": req_undelivered},
+            )
+            self.assertEqual(code1, 200, job1)
+            self.assertEqual(job1["id"], "ee0011223344")
+            st_undel, obs_undel = _wait_worker_job("ee0011223344")
+            self.assertEqual(st_undel["outcome"], "succeeded", st_undel)
+            self.assertIsNotNone(obs_undel)
+            self.assertEqual(obs_undel["so_sha256"], sha_gles)
+            self.assertEqual(obs_undel["pf_gray_layer_api"], "gles")
+            self.assertEqual(obs_undel["pf_gles_layer_so"], obs_undel["pf_gray_layer_so"])
+
+            # Retrying again returns the same job ID and does not launch a second execution
+            code2, job2 = self.center.call(
+                "POST", "/jobs", None,
+                headers={"X-Job": json.dumps(raw_gles_spec), "X-Request-ID": req_undelivered},
+            )
+            self.assertEqual(code2, 200, job2)
+            self.assertEqual(job2["id"], "ee0011223344")
+            self.assertEqual(launches, ["ee0011223344"])
+
+        # 6. Undelivered legacy 6-field cross-API / unregistered records are still refused (400)
+        # before delivery, leaving no job directory on the worker.
+        for bad_jid, bad_req_id, bad_gl in (
+            ("ff0011223344", "req-undelivered-cross-api", legacy_vk),
+            ("ff0011223355", "req-undelivered-unregistered", {**legacy_gles, "layer_id": "gles-not-registered"}),
+        ):
+            bad_raw = {
+                "bin": "phonefarm",
+                "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+                "execution_node_id": self.worker.node_id,
+                "device_access": "none",
+            }
+            self.center.jobs.center.targets.reserve({
+                "id": bad_jid,
+                "request_id": self.center.jobs.dispatch.request_key(bad_req_id),
+                "fingerprint": _req_fp(bad_raw, b""),
+                "execution_node_id": self.worker.node_id,
+                "request": {
+                    "spec": {
+                        "bin": "phonefarm",
+                        "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+                        "gray_layer": bad_gl,
+                        "device_access": "none",
+                    },
+                    "research_devices": [],
+                },
+                "submitted_at": time.time(),
+                "device_selection": None,
+                "sent_at": None,
+                "stop": None,
+                "observation": None,
+            })
+            bad_code, bad_body = self.center.call(
+                "POST", "/jobs", None,
+                headers={"X-Job": json.dumps(bad_raw), "X-Request-ID": bad_req_id},
+            )
+            self.assertEqual(bad_code, 400, (bad_jid, bad_body))
+            self.assertFalse((Path(self.worker.dir) / bad_jid).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
