@@ -204,6 +204,11 @@ Agent 每轮从这里开始（最短完整路径）：
   同标签依次 begin/checkpoint/finish；每次明确操作使用独立请求 ID，未知结果仍查询原 ID，不自动重发。
   label 为1–64位ASCII字母、数字、下划线或短横线；不自动导航。latest_quality 可跨客户端读取共享阶段和原件。
   collected 只表示证据齐全，不代表同场景/画质通过/设备恢复；原图和派生半尺寸预览分别保留。
+- 通用灰层重放沿 gray-layer session --mode replay [--knob NAME=VALUE]... 启动，会话内通过 session-action 触发：
+  {"schema":"phonefarm/gray-control-action@1","request_id":"replay-1","session_id":"SESSION",
+   "actor_id":"agent","control_epoch":1,"action":"replay","params":{"label":"seg1","frames":16,"knobs":{}}}
+  需 action_capabilities.replay=1 与当前 controller/epoch；产物拉回 @out/gray-control/artifacts/replay-<label>/
+  并清理设备临时段目录，会话结束或恢复时还原全部已写 debug.knobs.* 属性并清会话重放目录。
 - gray-layer session --power-policy observe|battery 在创建时固定，默认 observe；observe 不请求改变充电控制。
   battery 在首次 sample 准备，跨轮保持，最终 stop/recover 还原绑定原值；选择策略不代表已经放电或功耗合格。
   whole-sampler 平均功率与 trace 窗口积分估计分别记录；后者可用性由同期电池样本与窗口资格决定，缺失为未知。

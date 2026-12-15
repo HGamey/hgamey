@@ -562,3 +562,20 @@ print(json.dumps({'schema':'phonefarm/gray-control-action-result@1','session_id'
             self.assertEqual(run.call_count, 1)
             self.assertEqual(json.loads(run.call_args.kwargs["input"]), action)
             self.assertLessEqual(run.call_args.kwargs["timeout"], 5)
+
+    def test_replay_session_and_action_passthrough(self):
+        self.assertTrue(is_gray_session({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "session", "--mode", "replay", "--package", "com.example.fixture",
+                     "--serial", "fake-device", "--knob", "framedump_replay=deadbeef", "--out", "@out"],
+        }))
+        jid, out, action = self.prepare()
+        replay_action = {
+            **action,
+            "request_id": "replay-1",
+            "action": "replay",
+            "params": {"label": "seg_1", "frames": 16, "heights": [540, 720], "knobs": {"framedump_replay_probe": 0}},
+        }
+        receipt = self.jobs.session(jid, action=replay_action)
+        self.assertEqual((receipt["request_id"], receipt["status"]), ("replay-1", "accepted"))
+        self.assertEqual(json.loads((out / "helper-input.json").read_text()), replay_action)

@@ -3,7 +3,7 @@ use crate::gray_eval_session::Parent;
 use crate::gray_session::Session;
 use crate::graylayer::GrayCliAdmission;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Write};
@@ -21,6 +21,11 @@ const RECEIPT: &str = "phonefarm/gray-control-action-result@1";
 const LIMIT: usize = 64 * 1024;
 const MAX_REQUESTS: usize = 1024;
 const FRAME_AGE_SECONDS: i64 = 30;
+const REPLAY_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const REPLAY_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const REPLAY_MAX_FILES: usize = 4096;
+const REPLAY_RECEIPT_FILE_LIST_LIMIT: usize = 128;
+const REPLAY_DEFAULT_TIMEOUT_SECONDS: u64 = 90;
 const ACTIONS: &[&str] = &[
     "capture",
     "sample",
@@ -30,6 +35,7 @@ const ACTIONS: &[&str] = &[
     "marker",
     "audit",
     "trigger",
+    "replay",
     "narrow",
     "take_control",
     "release_control",
@@ -355,6 +361,7 @@ struct Args {
     power_policy: String,
     wm_size: Option<String>,
     wm_density: Option<u32>,
+    knobs: BTreeMap<String, String>,
     seconds: u64,
     request: Option<String>,
     request_id: Option<String>,
@@ -413,6 +420,7 @@ fn parse(args: &[String]) -> Result<Args> {
                     | "--power-policy"
                     | "--wm-size"
                     | "--wm-density"
+                    | "--knob"
                     | "--device-binding"
             ),
             "session-status" => matches!(key, "--out" | "--request-id"),
@@ -453,6 +461,16 @@ fn parse(args: &[String]) -> Result<Args> {
                     crate::gray_session::parse_wm_density(value)
                         .map_err(|e| err("invalid_request", e))?,
                 );
+            }
+            "--knob" => {
+                let (raw_name, raw_val) = value
+                    .split_once('=')
+                    .ok_or_else(|| err("invalid_request", "--knob requires NAME=VALUE"))?;
+                let prop = crate::gray_session::normalize_knob_name(raw_name)
+                    .map_err(|e| err("invalid_request", e))?;
+                crate::gray_session::validate_knob_value(raw_val)
+                    .map_err(|e| err("invalid_request", e))?;
+                a.knobs.insert(prop, raw_val.to_owned());
             }
             "--request" => a.request = Some(value.clone()),
             "--request-id" => a.request_id = Some(value.clone()),
@@ -510,12 +528,19 @@ fn parse(args: &[String]) -> Result<Args> {
                 | "loadop"
                 | "frameaudit"
                 | "frameaudit-ts"
+                | "replay"
                 | "copyprobe"
                 | "upop"
         ) {
             return Err(err(
                 "invalid_request",
                 "an explicit supported --mode is required",
+            ));
+        }
+        if a.mode == "replay" && a.knobs.contains_key("debug.knobs.framedump_dir") {
+            return Err(err(
+                "invalid_request",
+                "debug.knobs.framedump_dir is managed by replay mode",
             ));
         }
     }
@@ -548,7 +573,7 @@ pub fn run(args: &[String]) -> i32 {
         let a = parse(args)?;
         if a.help {
             return Ok((
-                json!({"usage":"gray-layer session --mode MODE --package PKG --serial S --out DIR [--max-seconds 900] [--power-policy observe|battery]; session-status --out DIR [--request-id ID] --json; session-action --out DIR --request FILE|- --json; session-recover --session DIR --serial S --json"}),
+                json!({"usage":"gray-layer session --mode MODE --package PKG --serial S --out DIR [--max-seconds 900] [--power-policy observe|battery] [--knob NAME=VALUE]...; session-status --out DIR [--request-id ID] --json; session-action --out DIR --request FILE|- --json; session-recover --session DIR --serial S --json"}),
                 0,
             ));
         }
@@ -799,6 +824,9 @@ fn validate_request(r: &Value) -> Result<()> {
                 return Err(err("invalid_request", "go must be 1..u32::MAX"));
             }
         }
+        "replay" => {
+            parse_replay_params(p, string(r, "request_id")?)?;
+        }
         "take_control" => {
             exact(p, &["kind", "ttl_seconds"])?;
             if !matches!(string(p, "kind")?, "agent" | "human")
@@ -879,6 +907,228 @@ fn sample_capability(d: &Value, r: &Value) -> Result<()> {
     }
     Ok(())
 }
+struct ReplayParams {
+    label: String,
+    timeout_seconds: u64,
+    knobs: BTreeMap<String, String>,
+}
+
+fn parse_replay_params(p: &Value, default_label: &str) -> Result<ReplayParams> {
+    let obj = p
+        .as_object()
+        .ok_or_else(|| err("invalid_request", "replay params must be an object"))?;
+    const ALLOWED_KEYS: &[&str] = &[
+        "label",
+        "frames",
+        "timeout_seconds",
+        "heights",
+        "tiers",
+        "atts",
+        "channels",
+        "sig",
+        "probe",
+        "knobs",
+    ];
+    for key in obj.keys() {
+        if !ALLOWED_KEYS.contains(&key.as_str()) {
+            return Err(err("invalid_request", format!("unknown replay param {key}")));
+        }
+    }
+    if obj.contains_key("heights") && obj.contains_key("tiers") {
+        return Err(err("invalid_request", "specify either heights or tiers, not both"));
+    }
+    let label = match obj.get("label") {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| err("invalid_request", "replay label must be a string"))?;
+            if !safe_id(s) {
+                return Err(err("invalid_request", "invalid replay label"));
+            }
+            s.to_owned()
+        }
+        None => default_label.to_owned(),
+    };
+    let timeout_seconds = match obj.get("timeout_seconds") {
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| err("invalid_request", "timeout_seconds must be an integer"))?;
+            if !(5..=600).contains(&n) {
+                return Err(err("invalid_request", "timeout_seconds must be 5..=600"));
+            }
+            n
+        }
+        None => REPLAY_DEFAULT_TIMEOUT_SECONDS,
+    };
+    let mut knobs = BTreeMap::new();
+    if let Some(v) = obj.get("frames") {
+        let n = v
+            .as_u64()
+            .ok_or_else(|| err("invalid_request", "frames must be an integer"))?;
+        if !(1..=36000).contains(&n) {
+            return Err(err("invalid_request", "frames must be 1..=36000"));
+        }
+        knobs.insert("debug.knobs.framedump_n".into(), n.to_string());
+    }
+    if let Some(v) = obj.get("heights").or_else(|| obj.get("tiers")) {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| err("invalid_request", "heights/tiers must be an array of integers"))?;
+        if arr.is_empty() || arr.len() > 16 {
+            return Err(err("invalid_request", "heights/tiers must have 1..=16 entries"));
+        }
+        let mut parts = Vec::with_capacity(arr.len());
+        for item in arr {
+            let h = item
+                .as_u64()
+                .ok_or_else(|| err("invalid_request", "height tier must be an integer"))?;
+            if !(64..=8192).contains(&h) {
+                return Err(err("invalid_request", "height tier must be 64..=8192"));
+            }
+            parts.push(h.to_string());
+        }
+        let joined = parts.join(",");
+        crate::gray_session::validate_knob_value(&joined)
+            .map_err(|e| err("invalid_request", e))?;
+        knobs.insert("debug.knobs.framedump_replay_heights".into(), joined);
+    }
+    if let Some(v) = obj.get("atts") {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| err("invalid_request", "atts must be an array of integers"))?;
+        if arr.is_empty() || arr.len() > 16 {
+            return Err(err("invalid_request", "atts must have 1..=16 entries"));
+        }
+        let mut parts = Vec::with_capacity(arr.len());
+        for item in arr {
+            let idx = item
+                .as_u64()
+                .ok_or_else(|| err("invalid_request", "attachment index must be an integer"))?;
+            if idx > 31 {
+                return Err(err("invalid_request", "attachment index must be 0..=31"));
+            }
+            parts.push(idx.to_string());
+        }
+        let joined = parts.join(",");
+        crate::gray_session::validate_knob_value(&joined)
+            .map_err(|e| err("invalid_request", e))?;
+        knobs.insert("debug.knobs.framedump_replay_atts".into(), joined);
+    }
+    if let Some(v) = obj.get("channels") {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| err("invalid_request", "channels must be an array of strings"))?;
+        if arr.is_empty() || arr.len() > 16 {
+            return Err(err("invalid_request", "channels must have 1..=16 entries"));
+        }
+        let mut parts = Vec::with_capacity(arr.len());
+        for item in arr {
+            let ch = item
+                .as_str()
+                .ok_or_else(|| err("invalid_request", "channel must be a string"))?;
+            if ch.is_empty()
+                || ch.len() > 32
+                || !ch.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Err(err("invalid_request", format!("invalid channel name {ch:?}")));
+            }
+            parts.push(ch.to_owned());
+        }
+        let joined = parts.join(",");
+        crate::gray_session::validate_knob_value(&joined)
+            .map_err(|e| err("invalid_request", e))?;
+        knobs.insert("debug.knobs.framedump_beauty_read".into(), joined);
+    }
+    if let Some(v) = obj.get("sig") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| err("invalid_request", "sig must be a string"))?;
+        if s.is_empty()
+            || s.len() > 64
+            || !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+        {
+            return Err(err("invalid_request", "invalid replay pass signature"));
+        }
+        knobs.insert("debug.knobs.framedump_replay".into(), s.to_owned());
+    }
+    if let Some(v) = obj.get("probe") {
+        let b = v
+            .as_bool()
+            .ok_or_else(|| err("invalid_request", "probe must be a boolean"))?;
+        knobs.insert(
+            "debug.knobs.framedump_replay_probe".into(),
+            if b { "1" } else { "0" }.into(),
+        );
+    }
+    if let Some(v) = obj.get("knobs") {
+        let map = v
+            .as_object()
+            .ok_or_else(|| err("invalid_request", "knobs must be an object"))?;
+        if map.len() > 32 {
+            return Err(err("invalid_request", "at most 32 knobs per replay action"));
+        }
+        for (raw_name, raw_val) in map {
+            let prop = crate::gray_session::normalize_knob_name(raw_name)
+                .map_err(|e| err("invalid_request", e))?;
+            if matches!(
+                prop.as_str(),
+                "debug.knobs.framedump_dir"
+                    | "debug.knobs.framedump_go"
+                    | "debug.knobs.framedump_stop"
+            ) {
+                return Err(err(
+                    "invalid_request",
+                    format!("{prop} is managed by the replay action"),
+                ));
+            }
+            let val = match raw_val {
+                Value::String(s) => s.clone(),
+                Value::Bool(b) => if *b { "1" } else { "0" }.into(),
+                Value::Number(n) => {
+                    if let Some(u) = n.as_u64() {
+                        u.to_string()
+                    } else if let Some(i) = n.as_i64() {
+                        i.to_string()
+                    } else {
+                        return Err(err("invalid_request", format!("knob {raw_name} must be string, integer or boolean")));
+                    }
+                }
+                _ => {
+                    return Err(err(
+                        "invalid_request",
+                        format!("knob {raw_name} must be string, integer or boolean"),
+                    ))
+                }
+            };
+            crate::gray_session::validate_knob_value(&val)
+                .map_err(|e| err("invalid_request", e))?;
+            knobs.insert(prop, val);
+        }
+    }
+    Ok(ReplayParams {
+        label,
+        timeout_seconds,
+        knobs,
+    })
+}
+
+fn replay_capability(d: &Value, r: &Value) -> Result<()> {
+    if r["action"] == "replay"
+        && (d["action_capabilities"]["replay"] != 1
+            || !d["allowed_actions"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "replay"))
+            || d["replay_dir"].as_str().is_none())
+    {
+        return Err(err(
+            "invalid_request",
+            "this session does not support replay; start a replay mode control session",
+        ));
+    }
+    Ok(())
+}
+
 fn quality_capability(d: &Value, r: &Value) -> Result<()> {
     if r["action"] == "quality"
         && (d["action_capabilities"]["quality"] != 1
@@ -925,6 +1175,7 @@ fn publish(store: &Store, r: &Value) -> Result<Value> {
     }
     sample_capability(&d, r)?;
     quality_capability(&d, r)?;
+    replay_capability(&d, r)?;
     let pending = store.requests()?;
     if pending.iter().any(|e| e["request"]["action"] == "stop") {
         return Err(err("session_closed", "stop is already queued"));
@@ -1039,10 +1290,86 @@ fn job_identity(store: &Store) -> Result<Value> {
 fn allowed(mode: &str) -> Value {
     json!(ACTIONS
         .iter()
-        .filter(|a| !matches!(**a, "trigger" | "audit")
-            || matches!(mode, "frameaudit" | "frameaudit-ts"))
+        .filter(|a| {
+            if matches!(**a, "trigger" | "audit") {
+                matches!(mode, "frameaudit" | "frameaudit-ts")
+            } else if **a == "replay" {
+                mode == "replay"
+            } else {
+                true
+            }
+        })
         .copied()
         .collect::<Vec<_>>())
+}
+
+struct DeferredNarrow {
+    pending: bool,
+    started_at: Instant,
+    next_check: Instant,
+}
+
+impl DeferredNarrow {
+    fn inactive() -> Self {
+        let now = Instant::now();
+        Self {
+            pending: false,
+            started_at: now,
+            next_check: now,
+        }
+    }
+
+    fn active(now: Instant) -> Self {
+        Self {
+            pending: true,
+            started_at: now,
+            next_check: now + Self::poll_interval(Duration::ZERO),
+        }
+    }
+
+    fn poll_interval(elapsed: Duration) -> Duration {
+        if elapsed < Duration::from_secs(20) {
+            Duration::from_secs(1)
+        } else if elapsed < Duration::from_secs(60) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(5)
+        }
+    }
+
+    fn should_poll(&self, now: Instant) -> bool {
+        self.pending && now >= self.next_check
+    }
+
+    fn schedule_next(&mut self, now: Instant) {
+        self.next_check = now + Self::poll_interval(now.saturating_duration_since(self.started_at));
+    }
+}
+
+fn apply_marker_narrow(
+    store: &Store,
+    base: &Session,
+    d: &mut Value,
+    package: &str,
+    marker: &Value,
+    deferred: &mut DeferredNarrow,
+) -> Result<bool> {
+    if !deferred.pending {
+        return Ok(false);
+    }
+    let Some(frames) = crate::gray_session::marker_rendered_frames(marker, package) else {
+        return Ok(false);
+    };
+    base.narrow().map_err(device)?;
+    deferred.pending = false;
+    d["attachment_evidence"] = json!({
+        "kind": "instance_marker",
+        "application_presented": true,
+        "frames": frames,
+        "global_layer_narrowed": true,
+    });
+    save_descriptor(store, d)?;
+    Ok(true)
 }
 fn save_descriptor(store: &Store, d: &mut Value) -> Result<()> {
     d["updated_at"] = json!(now());
@@ -1081,7 +1408,7 @@ fn start(a: &Args) -> Result<(Value, i32)> {
     let deadline = Instant::now() + Duration::from_secs(a.seconds);
     let mut d = json!({"schema":SCHEMA,"producer":"phonefarm","session_id":sid,"session_path":sid,"job_id":job,
         "serial":a.serial,"package":a.package,"mode":a.mode,"phase":"starting","accepting":false,
-        "controller":{"actor_id":a.actor,"kind":"agent","epoch":1,"expires_at":null},"allowed_actions":allowed(&a.mode),"action_capabilities":{"sample":2,"quality":1},"latest_quality":null,
+        "controller":{"actor_id":a.actor,"kind":"agent","epoch":1,"expires_at":null},"allowed_actions":allowed(&a.mode),"action_capabilities":{"sample":2,"quality":1,"replay":1},"latest_quality":null,
         "power":parent.control_power_state().map_err(device)?,"latest_image":null,"recovery":{"status":"not_reported","session_path":sid,"reports":[],"error":null},
         "created_at":now(),"updated_at":now(),"deadline_at":(chrono::Utc::now()+chrono::Duration::seconds(a.seconds as i64)).to_rfc3339(),
         "max_seconds":a.seconds,"frame_max_age_seconds":FRAME_AGE_SECONDS,"keep_prop":a.keep,"stop_reason":null});
@@ -1092,15 +1419,23 @@ fn start(a: &Args) -> Result<(Value, i32)> {
     if a.wm_size.is_some() || a.wm_density.is_some() {
         d["display_override"] = json!({"wm_size": a.wm_size, "wm_density": a.wm_density});
     }
+    if !a.knobs.is_empty() {
+        d["knobs"] = json!(a.knobs);
+    }
     store.write(DESCRIPTOR, &d, false)?;
-    let preparation = (|| -> Result<()> {
+    let package = a.package.as_deref().unwrap().to_owned();
+    let preparation = (|| -> Result<DeferredNarrow> {
         base.configure_display(a.wm_size.as_deref(), a.wm_density).map_err(device)?;
+        if let Some(replay_dir) = base.configure_knobs(&a.mode, &a.knobs).map_err(device)? {
+            d["replay_dir"] = json!(replay_dir);
+        }
         base.prepare().map_err(device)?;
         if STOP.load(Ordering::SeqCst) || Instant::now() >= deadline {
             return Err(err("stopped", "stopped before installation"));
         }
         base.install_control(a.so.as_deref(), &a.mode)
             .map_err(device)?;
+        let mut deferred = DeferredNarrow::inactive();
         if !a.keep {
             let until = (Instant::now() + Duration::from_secs(80)).min(deadline);
             if base.declares_renderer().map_err(device)? {
@@ -1111,13 +1446,30 @@ fn start(a: &Args) -> Result<(Value, i32)> {
                 d["attachment_evidence"] = json!({"kind":"application_present","application_presented":true,"instance":proof});
             } else {
                 // Existing clients can open a control channel without declaring ownership of a renderer.
+                // Multi-Activity apps (e.g. LaunchActivity HWUI -> GameActivity) emit a frames=0 marker
+                // before the main renderer initializes; keep debug.vulkan.layers set until frames > 0.
                 loop {
                     if STOP.load(Ordering::SeqCst) || Instant::now() >= deadline {
                         return Err(err("stopped", "stopped while waiting for layer marker"));
                     }
-                    if base.marker().map_err(device)?.is_some() {
-                        base.narrow().map_err(device)?;
-                        d["attachment_evidence"] = json!({"kind":"instance_marker","application_presented":null});
+                    if let Some(marker) = base.marker_if_valid().map_err(device)? {
+                        if let Some(frames) = crate::gray_session::marker_rendered_frames(&marker, &package) {
+                            base.narrow().map_err(device)?;
+                            d["attachment_evidence"] = json!({
+                                "kind": "instance_marker",
+                                "application_presented": true,
+                                "frames": frames,
+                                "global_layer_narrowed": true,
+                            });
+                        } else {
+                            deferred = DeferredNarrow::active(Instant::now());
+                            d["attachment_evidence"] = json!({
+                                "kind": "instance_marker",
+                                "application_presented": null,
+                                "frames": 0,
+                                "global_layer_narrowed": false,
+                            });
+                        }
                         break;
                     }
                     if Instant::now() >= until {
@@ -1127,14 +1479,14 @@ fn start(a: &Args) -> Result<(Value, i32)> {
                 }
             }
         }
-        Ok(())
+        Ok(deferred)
     })();
     let (stop_request, failure) = match preparation {
-        Ok(()) => {
+        Ok(deferred) => {
             d["phase"] = json!("ready");
             d["accepting"] = json!(true);
             save_descriptor(&store, &mut d)?;
-            serve(&store, &parent, &mut d, deadline, &a.actor)
+            serve(&store, &parent, &mut d, deadline, &a.actor, deferred)
         }
         Err(e) => {
             let message = public_text(&base, &e.message);
@@ -1167,9 +1519,12 @@ fn serve(
     d: &mut Value,
     deadline: Instant,
     original_actor: &str,
+    mut deferred: DeferredNarrow,
 ) -> (Option<Value>, Option<String>) {
     let base = &parent.base;
+    let package = d["package"].as_str().unwrap_or("").to_owned();
     let mut used_go = HashSet::new();
+    let mut used_replay_labels = HashSet::new();
     loop {
         if STOP.load(Ordering::SeqCst) || Instant::now() >= deadline {
             d["stop_reason"] = json!(if STOP.load(Ordering::SeqCst) {
@@ -1201,6 +1556,7 @@ fn serve(
                     return Ok(Some(record));
                 }
             }
+            let mut ran_action = false;
             for envelope in pending {
                 let r = &envelope["request"];
                 validate_request(r)?;
@@ -1234,6 +1590,8 @@ fn serve(
                     r,
                     original_actor,
                     &mut used_go,
+                    &mut used_replay_labels,
+                    &mut deferred,
                     deadline,
                     number(&envelope, "sequence")?,
                 );
@@ -1278,7 +1636,14 @@ fn serve(
                 }
                 d["phase"] = json!("ready");
                 save_descriptor(store, d)?;
+                ran_action = true;
                 break;
+            }
+            if !ran_action && deferred.should_poll(Instant::now()) {
+                deferred.schedule_next(Instant::now());
+                if let Some(marker) = base.marker_if_valid().map_err(device)? {
+                    apply_marker_narrow(store, base, d, &package, &marker, &mut deferred)?;
+                }
             }
             Ok(None)
         })();
@@ -1332,6 +1697,8 @@ fn execute(
     r: &Value,
     original: &str,
     used_go: &mut HashSet<u32>,
+    used_replay_labels: &mut HashSet<String>,
+    deferred: &mut DeferredNarrow,
     deadline: Instant,
     sequence: u64,
 ) -> Result<Value> {
@@ -1345,7 +1712,7 @@ fn execute(
     let p = &r["params"];
     if matches!(
         action,
-        "tap" | "swipe" | "trigger" | "narrow" | "release_control" | "sample" | "quality"
+        "tap" | "swipe" | "trigger" | "replay" | "narrow" | "release_control" | "sample" | "quality"
     ) {
         require_controller(d, r)?;
     }
@@ -1505,7 +1872,16 @@ fn execute(
         }
         "narrow" => {
             base.narrow().map_err(device)?;
+            deferred.pending = false;
+            if let Some(ev) = d.get_mut("attachment_evidence").and_then(Value::as_object_mut) {
+                ev.insert("global_layer_narrowed".into(), json!(true));
+                save_descriptor(store, d)?;
+            }
             Ok(json!({"global_layer_property_cleared":true,"target_layer_unloaded":false}))
+        }
+        "replay" => {
+            replay_capability(d, r)?;
+            execute_replay(store, base, d, r, used_replay_labels, deferred, deadline)
         }
         "trigger" => {
             frameaudit_mode(d)?;
@@ -1540,6 +1916,10 @@ fn execute(
                     "requested gray evidence is not available yet",
                 ));
             };
+            if action == "marker" {
+                let package = d["package"].as_str().unwrap_or("").to_owned();
+                apply_marker_narrow(store, base, d, &package, &value, deferred)?;
+            }
             let path = format!("{CONTROL}/artifacts/{id}.json");
             store.write(&path, &value, false)?;
             Ok(
@@ -1557,6 +1937,236 @@ fn frameaudit_mode(d: &Value) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn execute_replay(
+    store: &Store,
+    base: &Session,
+    d: &mut Value,
+    r: &Value,
+    used_replay_labels: &mut HashSet<String>,
+    deferred: &mut DeferredNarrow,
+    deadline: Instant,
+) -> Result<Value> {
+    let id = string(r, "request_id")?;
+    let params = parse_replay_params(&r["params"], id)?;
+    if used_replay_labels.contains(&params.label) {
+        return Err(err(
+            "conflict",
+            "replay label was already triggered in this session; use a new label",
+        ));
+    }
+    let replay_dir = string(d, "replay_dir")?.to_owned();
+    let package = string(d, "package")?.to_owned();
+    for (prop, val) in &params.knobs {
+        base.set_knob_property(prop, val).map_err(device)?;
+    }
+    used_replay_labels.insert(params.label.clone());
+    base.set_knob_property("debug.knobs.framedump_go", &params.label)
+        .map_err(device)?;
+
+    let seg_dir = format!("{replay_dir}/{}", params.label);
+    let wait_deadline = (Instant::now() + Duration::from_secs(params.timeout_seconds)).min(deadline);
+    let mut last_alive_check = Instant::now();
+    let mut refused = false;
+    loop {
+        let names = base.list_remote_dir(&seg_dir).map_err(device)?.unwrap_or_default();
+        if names.iter().any(|name| name == "refused.json") {
+            refused = true;
+            break;
+        }
+        if names.iter().any(|name| name == "summary.json") {
+            break;
+        }
+        if STOP.load(Ordering::SeqCst) || Instant::now() >= wait_deadline {
+            let _ = base.set_knob_property("debug.knobs.framedump_stop", &params.label);
+            let stopped = STOP.load(Ordering::SeqCst);
+            return Err(err(
+                if stopped { "stopped" } else { "timeout" },
+                if stopped {
+                    "stopped while waiting for replay output".into()
+                } else {
+                    format!(
+                        "timed out waiting for replay summary.json after {}s",
+                        params.timeout_seconds
+                    )
+                },
+            ));
+        }
+        if last_alive_check.elapsed() >= Duration::from_secs(5) {
+            last_alive_check = Instant::now();
+            if !base.target_alive().map_err(device)? {
+                let final_names = base.list_remote_dir(&seg_dir).map_err(device)?.unwrap_or_default();
+                if final_names.iter().any(|name| name == "refused.json") {
+                    refused = true;
+                    break;
+                }
+                if final_names.iter().any(|name| name == "summary.json") {
+                    break;
+                }
+                return Err(err(
+                    "device_error",
+                    "target process exited before replay completed",
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let rel_dir = format!("{CONTROL}/artifacts/replay-{}", params.label);
+    if refused {
+        store.mkdir(&rel_dir)?;
+        let mut detail = String::new();
+        if let Ok(entries) = base.stat_remote_regular_files(&seg_dir) {
+            if let Some((_, size)) = entries.iter().find(|(n, _)| n == "refused.json") {
+                if *size <= 1024 * 1024 {
+                    let local_refused = store.path.join(&rel_dir).join("refused.json");
+                    if base
+                        .pull_remote_file(
+                            &format!("{seg_dir}/refused.json"),
+                            &local_refused,
+                            *size,
+                            1024 * 1024,
+                            30_000,
+                        )
+                        .is_ok()
+                    {
+                        detail = fs::read_to_string(&local_refused)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned();
+                    }
+                }
+            }
+        }
+        let _ = base.remove_replay_segment(&params.label);
+        return Err(err(
+            "replay_refused",
+            if detail.is_empty() {
+                format!("layer refused replay ({rel_dir}/refused.json)")
+            } else {
+                format!("layer refused replay ({rel_dir}/refused.json): {detail}")
+            },
+        ));
+    }
+
+    let entries = base.stat_remote_regular_files(&seg_dir).map_err(device)?;
+    if entries.len() > REPLAY_MAX_FILES {
+        return Err(err(
+            "invalid_request",
+            format!(
+                "replay produced {} files, exceeding limit {REPLAY_MAX_FILES}",
+                entries.len()
+            ),
+        ));
+    }
+    let mut planned_total: u64 = 0;
+    for (name, size) in &entries {
+        if *size > REPLAY_MAX_FILE_BYTES {
+            return Err(err(
+                "invalid_request",
+                format!(
+                    "replay file {name} ({size} bytes) exceeds per-file limit ({REPLAY_MAX_FILE_BYTES} bytes)"
+                ),
+            ));
+        }
+        planned_total = planned_total.saturating_add(*size);
+        if planned_total > REPLAY_MAX_TOTAL_BYTES {
+            return Err(err(
+                "invalid_request",
+                format!(
+                    "replay output ({planned_total} bytes) exceeds per-action limit ({REPLAY_MAX_TOTAL_BYTES} bytes)"
+                ),
+            ));
+        }
+    }
+
+    store.mkdir(&rel_dir)?;
+    let mut pulled_files = Vec::with_capacity(entries.len());
+    let mut total_bytes: u64 = 0;
+    let mut summary_path: Option<String> = None;
+    let mut replay_manifest_path: Option<String> = None;
+    for (name, size) in entries {
+        let remote_path = format!("{seg_dir}/{name}");
+        let rel_file = format!("{rel_dir}/{name}");
+        let local_path = store.path.join(&rel_file);
+        let timeout_ms = (size / (1024 * 1024) * 2000).clamp(60_000, 300_000);
+        let written = base
+            .pull_remote_file(&remote_path, &local_path, size, REPLAY_MAX_FILE_BYTES, timeout_ms)
+            .map_err(device)?;
+        if name == "summary.json" {
+            summary_path = Some(rel_file.clone());
+        } else if name == "replay.json" {
+            replay_manifest_path = Some(rel_file.clone());
+        }
+        total_bytes = total_bytes.saturating_add(written);
+        pulled_files.push(json!({
+            "name": name,
+            "path": rel_file,
+            "size_bytes": written,
+        }));
+    }
+
+    let mut marker_path: Option<String> = None;
+    let mut marker_val = None;
+    for attempt in 0..3 {
+        if let Some(m) = base.marker_if_valid().map_err(device)? {
+            marker_val = Some(m);
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if let Some(marker) = marker_val {
+        apply_marker_narrow(store, base, d, &package, &marker, deferred)?;
+        let mpath = format!("{rel_dir}/marker.json");
+        if store.optional(&mpath)?.is_none() {
+            store.write(&mpath, &marker, false)?;
+            marker_path = Some(mpath);
+        }
+    }
+
+    base.remove_replay_segment(&params.label).map_err(device)?;
+
+    let observed_at = now();
+    let manifest_path = format!("{rel_dir}/replay-manifest.json");
+    let manifest = json!({
+        "schema": "phonefarm/gray-control-replay@1",
+        "label": params.label,
+        "path": rel_dir,
+        "knobs": params.knobs,
+        "summary_path": summary_path,
+        "replay_manifest_path": replay_manifest_path,
+        "marker_path": marker_path,
+        "total_bytes": total_bytes,
+        "file_count": pulled_files.len(),
+        "files": pulled_files,
+        "device_cleaned": true,
+        "observed_at": observed_at,
+    });
+    store.write(&manifest_path, &manifest, false)?;
+
+    let truncated = pulled_files.len() > REPLAY_RECEIPT_FILE_LIST_LIMIT;
+    let receipt_files = if truncated {
+        pulled_files[..REPLAY_RECEIPT_FILE_LIST_LIMIT].to_vec()
+    } else {
+        pulled_files
+    };
+    Ok(json!({
+        "label": params.label,
+        "path": rel_dir,
+        "manifest_path": manifest_path,
+        "summary_path": summary_path,
+        "replay_manifest_path": replay_manifest_path,
+        "marker_path": marker_path,
+        "total_bytes": total_bytes,
+        "file_count": manifest["file_count"],
+        "files": receipt_files,
+        "files_truncated": truncated,
+        "device_cleaned": true,
+        "observed_at": observed_at,
+    }))
 }
 fn capture_image(
     store: &Store,
@@ -2186,5 +2796,109 @@ mod tests {
         assert!(parse(&base(&["--wm-size", "100x100"])).is_err());
         assert!(parse(&base(&["--wm-density", "50"])).is_err());
         assert!(parse(&base(&["--wm-density", "616;id"])).is_err());
+    }
+
+    #[test]
+    fn replay_mode_cli_knobs_and_action_validation() {
+        let base = |mode: &str, extra: &[&str]| {
+            let mut v: Vec<String> = vec![
+                "session", "--mode", mode, "--package", "com.example.fixture",
+                "--serial", "S", "--out", "/tmp/unused",
+            ].into_iter().map(str::to_owned).collect();
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+        let parsed = parse(&base("replay", &[
+            "--knob", "framedump_replay=deadbeef",
+            "--knob", "debug.knobs.framedump_replay_heights=540,720,1080,1440",
+            "--knob", "framedump_replay_probe=1",
+        ])).unwrap();
+        assert_eq!(parsed.mode, "replay");
+        assert_eq!(parsed.knobs.get("debug.knobs.framedump_replay").map(String::as_str), Some("deadbeef"));
+        assert_eq!(parsed.knobs.get("debug.knobs.framedump_replay_heights").map(String::as_str), Some("540,720,1080,1440"));
+        assert_eq!(parsed.knobs.get("debug.knobs.framedump_replay_probe").map(String::as_str), Some("1"));
+        assert!(admission(&base("replay", &["--knob", "framedump_n=16"])).is_ok());
+        assert!(parse(&base("replay", &["--knob", "framedump_dir=/data/local/tmp/x"])).is_err());
+        assert!(parse(&base("replay", &["--knob", "target=com.other.pkg"])).is_err());
+        assert!(parse(&base("replay", &["--knob", "missing_equals"])).is_err());
+
+        // Allowed actions split cleanly between replay and frameaudit.
+        let replay_actions = allowed("replay");
+        assert!(replay_actions.as_array().unwrap().contains(&json!("replay")));
+        assert!(replay_actions.as_array().unwrap().contains(&json!("capture")));
+        assert!(!replay_actions.as_array().unwrap().contains(&json!("trigger")));
+        let fa_actions = allowed("frameaudit");
+        assert!(!fa_actions.as_array().unwrap().contains(&json!("replay")));
+        assert!(fa_actions.as_array().unwrap().contains(&json!("trigger")));
+
+        // Action request validation and parameter mapping.
+        let mut req = request("rep-1");
+        req["action"] = json!("replay");
+        req["params"] = json!({});
+        validate_request(&req).unwrap();
+        let default_p = parse_replay_params(&req["params"], "rep-1").unwrap();
+        assert_eq!(default_p.label, "rep-1");
+        assert_eq!(default_p.timeout_seconds, REPLAY_DEFAULT_TIMEOUT_SECONDS);
+        assert!(default_p.knobs.is_empty());
+
+        req["params"] = json!({
+            "label": "seg_city_1",
+            "frames": 24,
+            "heights": [540, 720, 1080, 1440],
+            "atts": [0, 3],
+            "channels": ["albedo", "depth"],
+            "sig": "deadbeef",
+            "probe": false,
+            "timeout_seconds": 120,
+            "knobs": {
+                "framedump_beauty_tone_check": 1,
+                "framedump_n": 32,
+                "custom_flag": true
+            }
+        });
+        validate_request(&req).unwrap();
+        let full_p = parse_replay_params(&req["params"], "rep-1").unwrap();
+        assert_eq!(full_p.label, "seg_city_1");
+        assert_eq!(full_p.timeout_seconds, 120);
+        // Explicit knobs override convenience fields cleanly.
+        assert_eq!(full_p.knobs["debug.knobs.framedump_n"], "32");
+        assert_eq!(full_p.knobs["debug.knobs.framedump_replay_heights"], "540,720,1080,1440");
+        assert_eq!(full_p.knobs["debug.knobs.framedump_replay_atts"], "0,3");
+        assert_eq!(full_p.knobs["debug.knobs.framedump_beauty_read"], "albedo,depth");
+        assert_eq!(full_p.knobs["debug.knobs.framedump_replay"], "deadbeef");
+        assert_eq!(full_p.knobs["debug.knobs.framedump_replay_probe"], "0");
+        assert_eq!(full_p.knobs["debug.knobs.framedump_beauty_tone_check"], "1");
+        assert_eq!(full_p.knobs["debug.knobs.custom_flag"], "1");
+
+        for bad_params in [
+            json!({"unknown_field": 1}),
+            json!({"heights": [540], "tiers": [720]}),
+            json!({"frames": 0}),
+            json!({"timeout_seconds": 1}),
+            json!({"label": "../escape"}),
+            json!({"knobs": {"framedump_go": "x"}}),
+            json!({"knobs": {"framedump_dir": "/tmp/x"}}),
+            json!({"knobs": {"framedump_stop": "x"}}),
+            json!({"knobs": {"target": "com.other"}}),
+        ] {
+            req["params"] = bad_params.clone();
+            assert!(validate_request(&req).is_err(), "accepted {bad_params}");
+        }
+
+        // Capability check requires replay=1, replay in allowed_actions, and replay_dir.
+        req["params"] = json!({});
+        let mut d = json!({
+            "allowed_actions": ["capture", "replay"],
+            "action_capabilities": {"sample": 2, "quality": 1, "replay": 1},
+            "replay_dir": "/data/data/com.example.fixture/files/pfr_abcd1234",
+        });
+        replay_capability(&d, &req).unwrap();
+        d.as_object_mut().unwrap().remove("replay_dir");
+        assert!(replay_capability(&d, &req).is_err());
+
+        // DeferredNarrow backoff schedule.
+        assert_eq!(DeferredNarrow::poll_interval(Duration::from_secs(0)), Duration::from_secs(1));
+        assert_eq!(DeferredNarrow::poll_interval(Duration::from_secs(30)), Duration::from_secs(2));
+        assert_eq!(DeferredNarrow::poll_interval(Duration::from_secs(90)), Duration::from_secs(5));
     }
 }
