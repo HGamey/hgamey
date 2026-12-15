@@ -534,14 +534,18 @@ class JobDiscard:
         for t in getattr(storage, "_targets", ()):
             if t.get("role") == "cold" and t.get("kind") == "directory":
                 avail, reason = dataset_storage._target_availability(t)
+                space = storage.probe_space(t, fresh=False)
                 out.append({
                     "id": t["id"],
                     "name": t["name"],
                     "role": t["role"],
                     "kind": t["kind"],
+                    "min_free_bytes": int(t.get("min_free_bytes", dataset_storage.DEFAULT_MIN_FREE_BYTES)),
+                    "space": space,
                     "available": avail,
                     "unavailable_reason": reason,
                     "_path": t["path"],
+                    "_target": t,
                 })
         return out
 
@@ -1546,30 +1550,40 @@ class JobDiscard:
                 "迁移作业输出到冷存储必须显式确认 confirm_job_id 且与路径作业 ID 一致",
             )
         target = self._resolve_cold_target(target_id)
+        storage = self.jobs.dataset_storage
         refs_map, unknown_refs, detail = self._analyze_references()
         self._raise_if_unknown_refs(unknown_refs, "迁到冷存储")
-        _, busy_jids = self._active_offload_jobs()
-        entry = self._prepare_job_for_offload(jid, refs_map, detail, busy_jids)
 
-        plan_id = self._write_offload_plan({
-            "schema": OFFLOAD_SCHEMA,
-            "mode": "offload-batch",
-            "target_id": target["id"],
-            "target_name": target["name"],
-            "actor": actor or "admin",
-            "note": cleaned_note,
-            "jobs": [entry],
-        })
-        verb = "迁走采集残留" if entry["mode"] == "leftover" else "迁移作业输出"
-        spec = {
-            "bin": "job_offload",
-            "argv": ["--mode", "offload-batch", "--target-id", target["id"], "--plan", plan_id, "--out", "@out"],
-            "label": f"{verb}：{jid} → {target['name']}",
-            "device_access": "none",
-            "resources": [f"job-offload:{jid}"],
-            **({"actor_id": actor} if actor else {}),
-        }
-        job = self.jobs.start(spec, b"", request_id=request_id)
+        with storage._space_lock:
+            _, busy_jids = self._active_offload_jobs()
+            entry = self._prepare_job_for_offload(jid, refs_map, detail, busy_jids)
+            try:
+                storage.ensure_target_space_for_write_locked(target["_target"], entry["reclaimable_bytes"])
+            except dataset_storage.ResultError as exc:
+                raise DiscardError(exc.status, exc.code, str(exc), extra=exc.extra) from exc
+
+            plan_id = self._write_offload_plan({
+                "schema": OFFLOAD_SCHEMA,
+                "mode": "offload-batch",
+                "target_id": target["id"],
+                "target_name": target["name"],
+                "actor": actor or "admin",
+                "note": cleaned_note,
+                "jobs": [entry],
+            })
+            verb = "迁走采集残留" if entry["mode"] == "leftover" else "迁移作业输出"
+            disk_key = storage.disk_resource_key(target["_target"])
+            spec = {
+                "bin": "job_offload",
+                "argv": ["--mode", "offload-batch", "--target-id", target["id"], "--plan", plan_id, "--out", "@out"],
+                "label": f"{verb}：{jid} → {target['name']}",
+                "device_access": "none",
+                "resources": [f"job-offload:{jid}", f"storage-write:{disk_key}"],
+                **({"actor_id": actor} if actor else {}),
+            }
+            job = self.jobs.start(spec, b"", request_id=request_id)
+            if job.get("state") != "finished":
+                storage.record_space_reservation(job["id"], target["id"], entry["reclaimable_bytes"])
         return {
             "schema_version": 1,
             "job_id": jid,
@@ -1742,29 +1756,38 @@ class JobDiscard:
                     "遗留归档硬链接树不支持迁到冷存储，请单独或批量丢弃",
                 )
             target = self._resolve_cold_target(target_id)
-            _, busy_jids = self._active_offload_jobs()
-            entries = [self._prepare_job_for_offload(jid, refs_map, detail, busy_jids) for jid in jids]
-            total_apparent = sum(e["apparent_bytes"] for e in entries)
-            total_reclaimable = sum(e["reclaimable_bytes"] for e in entries)
-            total_files = sum(e["files"] for e in entries)
-            plan_id = self._write_offload_plan({
-                "schema": OFFLOAD_SCHEMA,
-                "mode": "offload-batch",
-                "target_id": target["id"],
-                "target_name": target["name"],
-                "actor": actor or "admin",
-                "note": cleaned_note,
-                "jobs": entries,
-            })
-            spec = {
-                "bin": "job_offload",
-                "argv": ["--mode", "offload-batch", "--target-id", target["id"], "--plan", plan_id, "--out", "@out"],
-                "label": f"批量迁冷存储（{len(entries)} 个作业）→ {target['name']}",
-                "device_access": "none",
-                "resources": [f"job-offload:{e['job_id']}" for e in entries[:32]],
-                **({"actor_id": actor} if actor else {}),
-            }
-            job = self.jobs.start(spec, b"", request_id=request_id)
+            storage = self.jobs.dataset_storage
+            with storage._space_lock:
+                _, busy_jids = self._active_offload_jobs()
+                entries = [self._prepare_job_for_offload(jid, refs_map, detail, busy_jids) for jid in jids]
+                total_apparent = sum(e["apparent_bytes"] for e in entries)
+                total_reclaimable = sum(e["reclaimable_bytes"] for e in entries)
+                total_files = sum(e["files"] for e in entries)
+                try:
+                    storage.ensure_target_space_for_write_locked(target["_target"], total_reclaimable)
+                except dataset_storage.ResultError as exc:
+                    raise DiscardError(exc.status, exc.code, str(exc), extra=exc.extra) from exc
+                plan_id = self._write_offload_plan({
+                    "schema": OFFLOAD_SCHEMA,
+                    "mode": "offload-batch",
+                    "target_id": target["id"],
+                    "target_name": target["name"],
+                    "actor": actor or "admin",
+                    "note": cleaned_note,
+                    "jobs": entries,
+                })
+                disk_key = storage.disk_resource_key(target["_target"])
+                spec = {
+                    "bin": "job_offload",
+                    "argv": ["--mode", "offload-batch", "--target-id", target["id"], "--plan", plan_id, "--out", "@out"],
+                    "label": f"批量迁冷存储（{len(entries)} 个作业）→ {target['name']}",
+                    "device_access": "none",
+                    "resources": [f"storage-write:{disk_key}"] + [f"job-offload:{e['job_id']}" for e in entries[:31]],
+                    **({"actor_id": actor} if actor else {}),
+                }
+                job = self.jobs.start(spec, b"", request_id=request_id)
+                if job.get("state") != "finished":
+                    storage.record_space_reservation(job["id"], target["id"], total_reclaimable)
             return {
                 "schema_version": 1,
                 "action": "offload",
@@ -2155,7 +2178,7 @@ def _write_json_atomic(path, obj):
         raise
 
 
-def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_id):
+def _inventory_offload_entry(entry, target, jobs_dir):
     jid = _validate_job_id(entry["job_id"])
     mode = entry.get("mode") or "full"
     protected_set = set(entry.get("protected_paths") or ())
@@ -2163,28 +2186,59 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
     out_dir = job_dir / "out"
     if not out_dir.is_dir() or out_dir.is_symlink():
         raise DiscardError(409, "invalid_out_dir", f"作业 {jid} 输出目录不存在或非法")
+    dst_out = Path(target["path"]) / "job-outputs" / jid / "out"
+    to_copy = []
+    protected_files = 0
+    remaining_bytes = 0
+    for rel, full_path, st in _walk_regular_files(out_dir):
+        if mode == "leftover" and _is_protected_rel(rel, protected_set):
+            protected_files += 1
+            continue
+        to_copy.append((rel, full_path, st.st_size))
+        dst_file = dst_out / rel
+        try:
+            already = dst_file.is_file() and not dst_file.is_symlink() and dst_file.stat().st_size == st.st_size
+        except OSError:
+            already = False
+        if not already:
+            remaining_bytes += st.st_size
+    return jid, mode, job_dir, out_dir, to_copy, protected_files, remaining_bytes
+
+
+def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_id):
+    jid, mode, job_dir, out_dir, to_copy, protected_files, remaining_bytes = _inventory_offload_entry(
+        entry, target, jobs_dir
+    )
+    if not to_copy:
+        raise DiscardError(409, "nothing_to_offload", f"作业 {jid} 没有可迁移的文件")
+
+    try:
+        dataset_storage.check_target_space(target, remaining_bytes)
+    except dataset_storage.TargetSpaceError as exc:
+        raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
 
     rel_path = f"job-outputs/{jid}/out"
     dst_root = Path(target["path"]) / "job-outputs" / jid
     dst_out = dst_root / "out"
     dst_out.mkdir(parents=True, exist_ok=True)
 
-    # 1. Inventory non-protected files to copy.
-    to_copy = []
-    protected_files = 0
-    for rel, full_path, st in _walk_regular_files(out_dir):
-        if mode == "leftover" and _is_protected_rel(rel, protected_set):
-            protected_files += 1
-            continue
-        to_copy.append((rel, full_path, st.st_size))
-
-    if not to_copy:
-        raise DiscardError(409, "nothing_to_offload", f"作业 {jid} 没有可迁移的文件")
-
     # 2. Copy all files atomically to cold storage, hashing source bytes in the same read pass.
+    space_guard = dataset_storage.MidTransferSpaceGuard(target, remaining_bytes)
     file_checksums = {}
     for rel, full_path, expected_bytes in to_copy:
-        digest = _copy_file_atomic(full_path, dst_out / rel, expected_bytes, skip_if_present=True)
+        dst_file = dst_out / rel
+        try:
+            already = dst_file.is_file() and not dst_file.is_symlink() and dst_file.stat().st_size == expected_bytes
+        except OSError:
+            already = False
+        if not already:
+            try:
+                space_guard.before_write(expected_bytes)
+            except dataset_storage.TargetSpaceError as exc:
+                raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
+        digest = _copy_file_atomic(full_path, dst_file, expected_bytes, skip_if_present=True)
+        if not already:
+            space_guard.note_written(expected_bytes)
         file_checksums[rel] = {"bytes": expected_bytes, "sha256": digest}
 
     # 3. Independent size verification pass (no re-read of cold storage).
@@ -2406,6 +2460,14 @@ def run_offload_worker(mode, target_id, plan_id, out_dir, data_root, jobs_dir, s
 
     results_list = []
     if mode == "offload-batch":
+        total_remaining = 0
+        for entry in entries:
+            _, _, _, _, _, _, rem = _inventory_offload_entry(entry, target, jobs_dir)
+            total_remaining += rem
+        try:
+            dataset_storage.check_target_space(target, total_remaining)
+        except dataset_storage.TargetSpaceError as exc:
+            raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
         print(f"开始批量迁移 {len(entries)} 个作业输出到冷存储 {target['name']} ({target_id})", flush=True)
         for idx, entry in enumerate(entries, 1):
             rec = _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_id)

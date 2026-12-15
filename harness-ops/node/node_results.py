@@ -23,9 +23,10 @@ OUTCOMES = {"gain", "no_gain", "regression", "failed", "not_run", "unknown"}
 
 
 class ResultError(ValueError):
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, *, extra=None):
         super().__init__(message)
         self.status, self.code = status, code
+        self.extra = dict(extra) if isinstance(extra, dict) else None
 
 
 def encoded(value):

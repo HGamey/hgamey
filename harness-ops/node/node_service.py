@@ -1734,7 +1734,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if parts == ["datasets", "specs"]:
                     return self._send(200, dataset_specs_svc.all_datasets())
                 if parts == ["datasets", "storage"]:
-                    return self._send(200, dataset_storage_svc.all_datasets())
+                    return self._send(200, dataset_storage_svc.all_datasets(refresh=q.get("refresh") == ["1"]))
                 if parts == ["requirements"]:
                     return self._send(200, requirements_svc.list(
                         group=(q.get("group") or [None])[0],
@@ -1747,11 +1747,11 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         return self._send(404, {"code": "not_found", "error": "tethering lives on the center"})
                     return self._send(200, tethering_svc.status(refresh=q.get("refresh") == ["1"]))
                 if parts == ["dataset-storage", "targets"]:
-                    return self._send(200, {"schema_version": 1, "targets": dataset_storage_svc.targets()})
+                    return self._send(200, {"schema_version": 1, "targets": dataset_storage_svc.targets(refresh=q.get("refresh") == ["1"])})
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "specs":
                     return self._send(200, dataset_specs_svc.get(unquote(parts[1])))
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "storage":
-                    return self._send(200, dataset_storage_svc.status(unquote(parts[1])))
+                    return self._send(200, dataset_storage_svc.status(unquote(parts[1]), refresh=q.get("refresh") == ["1"]))
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "purge-raw":
                     compact_rid = (q.get("compact_result_id") or [None])[0]
                     plan, _ = dataset_compact_svc.purge_plan(unquote(parts[1]), compact_result_id=compact_rid)
@@ -1949,7 +1949,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             except (ResearchError, MediaError, RegistryError, JobEventError, HistoryError) as e:
                 return self._send(e.status, e.payload)
             except ResultError as e:
-                return self._send(e.status, {"code": e.code, "error": str(e)})
+                body = {"code": e.code, "error": str(e)}
+                if getattr(e, "extra", None):
+                    body.update(e.extra)
+                return self._send(e.status, body)
             except meeting_requirements.RequirementError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
             except phone_tethering.TetheringError as e:
@@ -2738,7 +2741,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         log(f"auto-sync check failed for {value['result_id']}: {exc!r}")
                 return self._send(201, value)
             except ResultError as e:
-                return self._send(e.status, {"code": e.code, "error": str(e)})
+                body = {"code": e.code, "error": str(e)}
+                if getattr(e, "extra", None):
+                    body.update(e.extra)
+                return self._send(e.status, body)
             except meeting_requirements.RequirementError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
             except phone_tethering.TetheringError as e:
@@ -2854,7 +2860,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             except phone_tethering.TetheringError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
             except ResultError as e:
-                return self._send(e.status, {"code": e.code, "error": str(e)})
+                body = {"code": e.code, "error": str(e)}
+                if getattr(e, "extra", None):
+                    body.update(e.extra)
+                return self._send(e.status, body)
             except RequestConflict as e:
                 return self._send(409, {"code": "conflict", "error": str(e)})
             except CapacityExceeded as e:
@@ -3743,6 +3752,8 @@ def main():
         jobs.center.close()
         if jobs.games:
             jobs.games.close()
+        if getattr(jobs, "dataset_storage", None) is not None:
+            jobs.dataset_storage.close()
         jobs.history.close()
         jobs.export_cache.close()
         fleet.close()

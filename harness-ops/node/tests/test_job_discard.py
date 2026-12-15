@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -724,6 +725,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
             "targets": [{
                 "id": "cold-share", "name": "冷存储", "role": "cold", "kind": "directory",
                 "modes": ["sync", "move"], "layout": "archive_frames", "path": str(self.cold_dir),
+                "min_free_bytes": 0,
             }],
         }), encoding="utf-8")
 
@@ -736,6 +738,8 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.addCleanup(self.jobs._read_root.close)
 
         def stop_workers():
+            if getattr(self.jobs, "dataset_storage", None) is not None:
+                self.jobs.dataset_storage.close()
             self.jobs.dispatch.close()
             for row in self.jobs.dispatch.queue.rows():
                 deadline = time.monotonic() + 10.0
@@ -1127,6 +1131,104 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual((jdir / "out" / "sub" / "a.bin").read_bytes(), data_a)
         self.assertEqual((jdir / "out" / "sub" / "b.bin").read_bytes(), data_b)
         self.assertFalse((jdir / "output_offloaded.json").exists())
+
+    def test_offload_single_batch_and_worker_enforce_target_min_free_bytes_fail_closed(self):
+        import dataset_storage
+
+        j1 = "cccc33330001"
+        j2 = "cccc33330002"
+        self._make_job(j1, {"a.bin": b"X" * 20000}, label="迁冷空间单条测试")
+        self._make_job(j2, {"b.bin": b"Y" * 20000}, label="迁冷空间批量测试")
+
+        floor = 60 << 30
+        self.jobs.dataset_storage._targets[0]["min_free_bytes"] = floor
+        cfg = json.loads(self.storage_config.read_text(encoding="utf-8"))
+        cfg["targets"][0]["min_free_bytes"] = floor
+        self.storage_config.write_text(json.dumps(cfg), encoding="utf-8")
+
+        def make_probe(free_bytes, *, ok=True, error=None):
+            return lambda target, **kw: {
+                "ok": ok, "free_bytes": free_bytes if ok else None,
+                "total_bytes": (1 << 40) if ok else None,
+                "min_free_bytes": target["min_free_bytes"],
+                "below_floor": (not ok) or (free_bytes < target["min_free_bytes"]),
+                "checked_at": time.time(), "error": error,
+            }
+
+        # 1. Single offload rejected 409 target_space_insufficient when free - required < floor.
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(floor + 19999)):
+            code, err = self.cli("POST", f"/jobs/{j1}/offload-output", {"confirm_job_id": j1})
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "target_space_insufficient")
+        self.assertEqual(err["free_bytes"], floor + 19999)
+        self.assertEqual(err["required_bytes"], 20000)
+        self.assertEqual(err["min_free_bytes"], floor)
+        self.assertIn("剩余", err["error"])
+        self.assertIn("需要", err["error"])
+        self.assertIn("保底", err["error"])
+
+        # 2. Fail-closed when statvfs probe fails.
+        with mock.patch.object(
+            dataset_storage, "probe_target_space",
+            side_effect=make_probe(None, ok=False, error="无法读取存储目录剩余空间"),
+        ):
+            code, err = self.cli("POST", f"/jobs/{j1}/offload-output", {"confirm_job_id": j1})
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "target_space_insufficient")
+        self.assertIsNone(err["free_bytes"])
+
+        # 3. Batch offload rejected when sum of batch exceeds budget even if one job would fit!
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(floor + 30000)):
+            code, err = self.cli("POST", "/jobs/cleanup/batch", {
+                "action": "offload", "job_ids": [j1, j2], "confirm_count": 2,
+            })
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "target_space_insufficient")
+        self.assertEqual(err["required_bytes"], 40000)
+
+        # 4. GET /jobs/unreferenced-outputs exposes cold_targets space & min_free_bytes.
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(floor + 30000)):
+            self.jobs.dataset_storage.invalidate_space_cache()
+            code, listing = self.cli("GET", "/jobs/unreferenced-outputs")
+        self.assertEqual(code, 200, listing)
+        ct = listing["cold_targets"][0]
+        self.assertEqual(ct["min_free_bytes"], floor)
+        self.assertEqual(ct["space"]["free_bytes"], floor + 30000)
+        self.assertFalse(ct["space"]["below_floor"])
+
+        # 5. Worker-side TOCTOU check: run_offload_worker rejects below floor without touching center files!
+        plan_id = self.jobs.job_discard._write_offload_plan({
+            "schema": job_discard.OFFLOAD_SCHEMA,
+            "mode": "offload-batch", "target_id": "cold-share", "target_name": "冷存储",
+            "actor": "admin", "note": None,
+            "jobs": [{"job_id": j1, "mode": "full", "protected_paths": [], "apparent_bytes": 20000, "reclaimable_bytes": 20000, "files": 1}],
+        })
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(floor + 5000)):
+            with self.assertRaises(job_discard.DiscardError) as ctx:
+                job_discard.run_offload_worker(
+                    "offload-batch", "cold-share", plan_id, str(self.tmp / "off_toctou"),
+                    self.jobs.data_root, self.jobs.dir, str(self.storage_config), "ff1100000001",
+                )
+        self.assertEqual(ctx.exception.code, "target_space_insufficient")
+        self.assertTrue((Path(self.jobs.dir) / j1 / "out" / "a.bin").is_file(), "center output must remain intact")
+        self.assertFalse((self.cold_dir / "job-outputs" / j1).exists(), "nothing written to cold storage")
+
+        # 6. Restore is NOT blocked by cold target min_free_bytes!
+        cfg["targets"][0]["min_free_bytes"] = 0
+        self.storage_config.write_text(json.dumps(cfg), encoding="utf-8")
+        self.jobs.dataset_storage._targets[0]["min_free_bytes"] = 0
+        code, off_ok = self.cli("POST", f"/jobs/{j1}/offload-output", {"confirm_job_id": j1})
+        self.assertEqual(code, 202, off_ok)
+        self.assertEqual(_wait_for_job(self.jobs, off_ok["job"]["id"]).get("outcome"), "succeeded")
+
+        cfg["targets"][0]["min_free_bytes"] = floor
+        self.storage_config.write_text(json.dumps(cfg), encoding="utf-8")
+        self.jobs.dataset_storage._targets[0]["min_free_bytes"] = floor
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(0)):
+            code, rst_ok = self.cli("POST", f"/jobs/{j1}/restore-output", {"confirm_job_id": j1})
+        self.assertEqual(code, 202, rst_ok)
+        self.assertEqual(_wait_for_job(self.jobs, rst_ok["job"]["id"]).get("outcome"), "succeeded")
+        self.assertTrue((Path(self.jobs.dir) / j1 / "out" / "a.bin").is_file())
 
 
 if __name__ == "__main__":
