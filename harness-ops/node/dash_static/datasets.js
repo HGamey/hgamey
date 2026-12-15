@@ -315,9 +315,6 @@
           if (t.status === 'deferred_space') {
             label = `空间不足，未同步 · ${t.name}`;
             tone = 'warn';
-          } else if (t.status === 'deferred_recovery' || t.status === 'recovery_pending') {
-            label = `待恢复重试 · ${t.name}`;
-            tone = 'warn';
           } else if (t.role === 'replica' && t.actor === 'auto') {
             if (t.status === 'running' && t.mode === 'sync') {
               anyAutoRunning = true;
@@ -1503,8 +1500,6 @@
           tone = 'ok'; stateWord = t.status === 'moved' ? '已挪动并核对' : (isAuto ? '已自动同步并核对' : '已同步并核对');
         } else if (t.status === 'deferred_space') {
           tone = 'warn'; stateWord = '空间不足，未同步';
-        } else if (t.status === 'deferred_recovery' || t.status === 'recovery_pending') {
-          tone = 'warn'; stateWord = '待恢复重试';
         } else if (t.status === 'deleted') {
           tone = 'off'; stateWord = '已从目标删除';
         } else if (t.status === 'failed') { tone = 'bad'; stateWord = isAuto ? '自动同步失败' : '上次失败'; }
@@ -1541,7 +1536,7 @@
         if (!t.available && t.unavailable_reason) summaryParts.push(t.unavailable_reason);
         if (summaryParts.length) {
           row.append(el('span', summaryParts.join(' · '),
-            (t.status === 'failed' || t.status === 'deferred_space' || t.status === 'deferred_recovery' || t.status === 'recovery_pending')
+            (t.status === 'failed' || t.status === 'deferred_space')
               ? 'ds-compact-summary task-error' : 'ds-compact-summary'));
         }
 
@@ -1675,8 +1670,6 @@
               : '目标目录已不存在';
           } else if (h.status === 'deferred_space') {
             detailText = `空间不足，未同步：${h.error || '目标剩余空间低于保底'}`;
-          } else if (h.status === 'deferred_recovery' || h.status === 'recovery_pending') {
-            detailText = `待恢复重试：${h.error || '存在未确认远端暂存事务'}`;
           } else if (h.status === 'failed') {
             detailText = `失败：${h.error || '未知错误'}`;
           } else {

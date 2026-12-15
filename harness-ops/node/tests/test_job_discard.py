@@ -1,8 +1,6 @@
 """Tests for discarding unreferenced finished job outputs: reference guards (including superseded
 results and previews.json part jobs), running/lease guards, admin auth & confirmation, audit
 records, unreferenced output listing, and /dash/datasets + /dash/jobs UI."""
-import builtins
-import errno
 import hashlib
 import http.client
 import json
@@ -1157,23 +1155,29 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 "checked_at": time.time(), "error": error,
             }
 
-        # Compute exact allocation-aware required bytes for j1 and j2.
+        # Compute exact plain byte estimate and 10% safety margin for j1 and j2.
         cold_t = self.jobs.dataset_storage._by_id["cold-share"]
-        req1 = job_discard._inventory_offload_entry({"job_id": j1, "mode": "full"}, cold_t, self.jobs.dir)[6]
-        req2 = job_discard._inventory_offload_entry({"job_id": j2, "mode": "full"}, cold_t, self.jobs.dir)[6]
-        self.assertGreaterEqual(req1, 20000)
+        est1 = job_discard._inventory_offload_entry({"job_id": j1, "mode": "full"}, cold_t, self.jobs.dir)[6]
+        est2 = job_discard._inventory_offload_entry({"job_id": j2, "mode": "full"}, cold_t, self.jobs.dir)[6]
+        req1 = dataset_storage.apply_space_margin(est1)
+        req_batch = dataset_storage.apply_space_margin(est1 + est2)
+        self.assertGreaterEqual(est1, 20000)
+        self.assertGreater(req1, est1)
 
-        # 1. Single offload rejected 409 target_space_insufficient when free - required < floor.
-        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(floor + req1 - 1)):
-            code, err = self.cli("POST", f"/jobs/{j1}/offload-output", {"confirm_job_id": j1})
-        self.assertEqual(code, 409, err)
-        self.assertEqual(err["code"], "target_space_insufficient")
-        self.assertEqual(err["free_bytes"], floor + req1 - 1)
-        self.assertEqual(err["required_bytes"], req1)
-        self.assertEqual(err["min_free_bytes"], floor)
-        self.assertIn("剩余", err["error"])
-        self.assertIn("需要", err["error"])
-        self.assertIn("保底", err["error"])
+        # 1. Single offload rejected 409 target_space_insufficient when free - ceil(est * 1.1) < floor
+        #    (even when free - est >= floor, verifying the 10% safety margin!).
+        for tight_free in (floor + est1, floor + req1 - 1):
+            with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(tight_free)):
+                code, err = self.cli("POST", f"/jobs/{j1}/offload-output", {"confirm_job_id": j1})
+            self.assertEqual(code, 409, err)
+            self.assertEqual(err["code"], "target_space_insufficient")
+            self.assertEqual(err["free_bytes"], tight_free)
+            self.assertEqual(err["estimated_bytes"], est1)
+            self.assertEqual(err["required_bytes"], req1)
+            self.assertEqual(err["min_free_bytes"], floor)
+            self.assertIn("剩余", err["error"])
+            self.assertIn("需要", err["error"])
+            self.assertIn("保底", err["error"])
 
         # 2. Fail-closed when statvfs probe fails.
         with mock.patch.object(
@@ -1185,14 +1189,15 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(err["code"], "target_space_insufficient")
         self.assertIsNone(err["free_bytes"])
 
-        # 3. Batch offload rejected when sum of batch exceeds budget even if one job would fit!
-        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(floor + req1 + 1000)):
+        # 3. Batch offload rejected when sum of batch * 1.1 exceeds budget even if one job would fit!
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(floor + req_batch - 1)):
             code, err = self.cli("POST", "/jobs/cleanup/batch", {
                 "action": "offload", "job_ids": [j1, j2], "confirm_count": 2,
             })
         self.assertEqual(code, 409, err)
         self.assertEqual(err["code"], "target_space_insufficient")
-        self.assertEqual(err["required_bytes"], req1 + req2)
+        self.assertEqual(err["estimated_bytes"], est1 + est2)
+        self.assertEqual(err["required_bytes"], req_batch)
 
         # 4. GET /jobs/unreferenced-outputs exposes cold_targets space & min_free_bytes.
         with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(floor + req1 + 1000)):
@@ -1204,15 +1209,14 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(ct["space"]["free_bytes"], floor + req1 + 1000)
         self.assertFalse(ct["space"]["below_floor"])
 
-        # 5. Worker-side TOCTOU check: run_offload_worker rejects below floor without touching center files,
-        #    AND post-write check aborts BEFORE deleting center files if space drops right after copying!
+        # 5. Worker-side pre-start check enforces the same 10% safety margin and leaves center & cold untouched!
         plan_id = self.jobs.job_discard._write_offload_plan({
             "schema": job_discard.OFFLOAD_SCHEMA,
             "mode": "offload-batch", "target_id": "cold-share", "target_name": "冷存储",
             "actor": "admin", "note": None,
             "jobs": [{"job_id": j1, "mode": "full", "protected_paths": [], "apparent_bytes": 20000, "reclaimable_bytes": 20000, "files": 1}],
         })
-        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(floor + 5000)):
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=make_probe(floor + est1)):
             with self.assertRaises(job_discard.DiscardError) as ctx:
                 job_discard.run_offload_worker(
                     "offload-batch", "cold-share", plan_id, str(self.tmp / "off_toctou"),
@@ -1221,26 +1225,6 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "target_space_insufficient")
         self.assertTrue((Path(self.jobs.dir) / j1 / "out" / "a.bin").is_file(), "center output must remain intact")
         self.assertFalse((self.cold_dir / "job-outputs" / j1).exists(), "nothing written to cold storage")
-
-        post_calls = {"n": 0}
-
-        def drop_before_center_delete(target, **kw):
-            post_calls["n"] += 1
-            # Batch pre-check (1), job pre-check (2), file before_write (3) pass; post-write check (4) fails!
-            if post_calls["n"] <= 3:
-                return make_probe(floor + 10_000_000)(target)
-            return make_probe(floor - 4096)(target)
-
-        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=drop_before_center_delete):
-            with self.assertRaises(job_discard.DiscardError) as ctx2:
-                job_discard.run_offload_worker(
-                    "offload-batch", "cold-share", plan_id, str(self.tmp / "off_post_drop"),
-                    self.jobs.data_root, self.jobs.dir, str(self.storage_config), "ff1100000002",
-                )
-        self.assertEqual(ctx2.exception.code, "target_space_insufficient")
-        self.assertTrue((Path(self.jobs.dir) / j1 / "out" / "a.bin").is_file(), "center file must NOT be deleted when post-write check fails")
-        self.assertFalse((Path(self.jobs.dir) / j1 / "output_offloaded.json").exists())
-        self.assertFalse((self.cold_dir / "job-outputs" / j1 / "out" / "a.bin").exists(), "newly staged cold copy must be reclaimed on space abort")
 
         # 6. Restore is NOT blocked by cold target min_free_bytes!
         cfg["targets"][0]["min_free_bytes"] = 0
@@ -1258,75 +1242,6 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(code, 202, rst_ok)
         self.assertEqual(_wait_for_job(self.jobs, rst_ok["job"]["id"]).get("outcome"), "succeeded")
         self.assertTrue((Path(self.jobs.dir) / j1 / "out" / "a.bin").is_file())
-
-        # 7. Cold offload hitting ENOSPC on file #2 after overwriting a pre-existing small file #1 MUST
-        #    convert to target_space_insufficient, restore original small file #1 (reclaiming the 1 MiB
-        #    replacement!), leave zero `.hg-bak.*`/`.tmp.*`, and keep center files intact!
-        j_enospc = "cccc33330003"
-        data_1 = b"M" * (1 << 20)
-        data_2 = b"N" * (1 << 20)
-        self._make_job(j_enospc, {"sub/a.bin": data_1, "sub/b.bin": data_2}, label="冷存储ENOSPC回滚测试")
-        old_cold_a = self.cold_dir / "job-outputs" / j_enospc / "out" / "sub" / "a.bin"
-        old_cold_a.parent.mkdir(parents=True, exist_ok=True)
-        old_cold_bytes = b"old-cold-a"
-        old_cold_a.write_bytes(old_cold_bytes)
-        cfg["targets"][0]["min_free_bytes"] = 0
-        self.storage_config.write_text(json.dumps(cfg), encoding="utf-8")
-        self.jobs.dataset_storage._targets[0]["min_free_bytes"] = 0
-        plan_e = self.jobs.job_discard._write_offload_plan({
-            "schema": job_discard.OFFLOAD_SCHEMA,
-            "mode": "offload-batch", "target_id": "cold-share", "target_name": "冷存储",
-            "actor": "admin", "note": None,
-            "jobs": [{
-                "job_id": j_enospc, "mode": "full", "protected_paths": [],
-                "apparent_bytes": len(data_1) + len(data_2),
-                "reclaimable_bytes": len(data_1) + len(data_2), "files": 2,
-            }],
-        })
-        real_open = builtins.open
-        enospc_hit = {"hit": False}
-
-        class _OffloadEnospcAfter4KiB:
-            def __init__(self, fh):
-                self._fh = fh
-
-            def write(self, data):
-                self._fh.write(data[:4096])
-                enospc_hit["hit"] = True
-                raise OSError(errno.ENOSPC, "No space left on device")
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return self._fh.__exit__(*args)
-
-            def __getattr__(self, name):
-                return getattr(self._fh, name)
-
-        def open_offload_enospc(path, mode="r", *args, **kwargs):
-            fh = real_open(path, mode, *args, **kwargs)
-            if "w" in str(mode) and ".b.bin.tmp." in str(path):
-                return _OffloadEnospcAfter4KiB(fh)
-            return fh
-
-        with mock.patch.object(builtins, "open", side_effect=open_offload_enospc):
-            with self.assertRaises(job_discard.DiscardError) as ctx_e:
-                job_discard.run_offload_worker(
-                    "offload-batch", "cold-share", plan_e, str(self.tmp / "off_enospc"),
-                    self.jobs.data_root, self.jobs.dir, str(self.storage_config), "ff1100000003",
-                )
-        self.assertTrue(enospc_hit["hit"])
-        self.assertEqual(ctx_e.exception.status, 409)
-        self.assertEqual(ctx_e.exception.code, "target_space_insufficient")
-        self.assertEqual(old_cold_a.read_bytes(), old_cold_bytes, "overwritten cold file must be restored to original small bytes")
-        self.assertEqual(
-            [p.name for p in old_cold_a.parent.iterdir()], ["a.bin"],
-            "no .hg-bak.* / .tmp.* / b.bin may remain in cold dir after ENOSPC rollback",
-        )
-        self.assertEqual((Path(self.jobs.dir) / j_enospc / "out" / "sub" / "a.bin").read_bytes(), data_1)
-        self.assertEqual((Path(self.jobs.dir) / j_enospc / "out" / "sub" / "b.bin").read_bytes(), data_2)
-        self.assertFalse((Path(self.jobs.dir) / j_enospc / "output_offloaded.json").exists())
 
 
 if __name__ == "__main__":
