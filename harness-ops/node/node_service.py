@@ -39,7 +39,12 @@ from node_read import NodeRead, artifact_page, image_inventory
 from job_center import JobCenter, REMOTE_UPLOAD
 from node_identity import load_identity
 from node_history import JobHistory, HistoryError, load_history_config
-from job_export_cache import ExportCache, validate_root as validate_export_cache_root
+from job_export_cache import (
+    DEFAULT_MAX_BYTES as DEFAULT_EXPORT_CACHE_MAX_BYTES,
+    ExportCache,
+    validate_max_bytes as validate_export_cache_max_bytes,
+    validate_root as validate_export_cache_root,
+)
 from device_registry import DeviceRegistry, RegistryError, LIMIT as MAX_DEVICE_REGISTRY
 from device_scope import (DeviceScope, SESSION_VALUES, validate_job as validate_device_job,
                           serial_from_argv, binding_argument, same_binding, canonical_resources)
@@ -382,7 +387,7 @@ def read_host_capacity(path):
 
 class Jobs:
     def __init__(self, root, bins, data_dir=None, max_running=2, worker_prefix=None, host_capacity=None,
-                 history_sources=None, export_cache_root=None,
+                 history_sources=None, export_cache_root=None, export_cache_max_bytes=None,
                  require_device_binding=False, experiment_url=None, dataset_archive=None,
                  dataset_storage_config=None, gnirehtet_bin=None, gnirehtet_service=None,
                  gnirehtet_port=None):
@@ -407,9 +412,11 @@ class Jobs:
             self.update_config_dir = os.path.join(os.path.expanduser("~/node"), self.update_config_dir)
         self.dir = os.path.join(self.data_root, "jobs" if data_dir else "_jobs")
         validate_export_cache_root(export_cache_root, self.dir, self.history_sources)
+        export_cache_max_bytes = validate_export_cache_max_bytes(export_cache_max_bytes)
         os.makedirs(self.dir, exist_ok=True)
         self._read_root = SafeRoot(self.dir)
-        self.export_cache = ExportCache(self._read_root, self.dir, export_cache_root, self.history_sources)
+        self.export_cache = ExportCache(self._read_root, self.dir, export_cache_root, self.history_sources,
+                                        max_bytes=export_cache_max_bytes)
         self.require_device_binding = bool(require_device_binding)
         if not isinstance(max_running, int) or not 1 <= max_running <= 64:
             raise ValueError("max_running must be between 1 and 64")
@@ -957,6 +964,7 @@ class Jobs:
                 try:
                     info = describe_file(f, self._sha_cache, self._out_guard)
                     if info["size"] == old.get("size") and info["sha256"] == old.get("info", {}).get("sha256"):
+                        self.export_cache.touch(jid, os.path.basename(cache))
                         return f, {"kind": "tar.gz", "path": os.path.normpath(rel or "."), **info}
                 except BaseException:
                     f.close()
@@ -1029,7 +1037,13 @@ class Jobs:
                                 failure = storage_error(error, "close", failure)
                 if failure is not None:
                     raise failure
-                return f, info
+                # Record LRU access before releasing export_lock so concurrent eviction cannot unlink this brand-new entry.
+                self.export_cache.touch(jid, os.path.basename(cache))
+            try:
+                self.export_cache.evict_if_needed(keep=(jid, os.path.basename(cache)))
+            except Exception:  # noqa: BLE001
+                pass
+            return f, info
         except OSError as error:
             raise storage_error(error, phase) from error
         finally:
@@ -3592,6 +3606,8 @@ def argument_parser():
                          "作业用户读不到本服务的密钥文件、碰不到本进程内存, 也就要不到审批签名")
     ap.add_argument("--history-roots", type=history_path, help="旧作业只读来源的绝对配置路径（hgamey/job-history@1，最多64KiB）")
     ap.add_argument("--export-cache-root", help="当前作业目录导出的独立绝对缓存根；省略保留旧布局，不迁移原件或游戏资源")
+    ap.add_argument("--export-cache-max-bytes", type=bounded_int(0, 1 << 50), default=DEFAULT_EXPORT_CACHE_MAX_BYTES,
+                    help="目录导出缓存总大小上限（字节，默认 4 GiB）；超限时按最近最少使用自动淘汰旧缓存")
     ap.add_argument("--require-device-binding", action="store_true", help="拒绝缺少 device_binding 的设备访问任务（多设备纪律）")
     ap.add_argument("--canonical-host", help="对外正式域名；浏览器访问其它公网域名的 / 与 /dash 页面时 308 跳到这里，API、POST 和带 Authorization 的请求不跳")
     ap.add_argument("--experiments-url", default=os.environ.get("HGAMEY_EXPERIMENTS_URL") or job_experiment.DEFAULT_URL,
@@ -3647,6 +3663,7 @@ def main():
         ap.error("--contained-phonefarm 需要 --worker-prefix(管理员安装的固定 worker)")
     jobs = Jobs(root, bins, data_dir=a.data_dir, max_running=a.max_running, worker_prefix=a.worker_prefix,
                 host_capacity=host_capacity, history_sources=history_sources, export_cache_root=a.export_cache_root,
+                export_cache_max_bytes=a.export_cache_max_bytes,
                 require_device_binding=a.require_device_binding,
                 experiment_url=a.experiments_url, dataset_archive=dataset_archive,
                 dataset_storage_config=a.dataset_storage_config,

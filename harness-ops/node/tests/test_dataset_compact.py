@@ -500,6 +500,11 @@ class DatasetCompactTests(unittest.TestCase):
         self.assertEqual(err_body.get("code"), "admin_required", err_body)
         self.assertIn("保护", err_body.get("error", ""))
 
+        # Seed an export cache on CAPTURE before purge-raw -> purge-raw must clear stale cache automatically!
+        cached_f, _ = self.jobs.out_blob(CAPTURE)
+        cached_f.close()
+        self.assertEqual(self.jobs.export_cache.inspect(CAPTURE)["count"], 2)
+
         # Admin confirmed purge deletes only unshared frame 2 raw files and writes an audit record.
         code, record = self.cli("POST", "/results/ds-raw/purge-raw", {"confirm_result_id": "ds-raw"})
         self.assertEqual(code, 200, record)
@@ -507,6 +512,9 @@ class DatasetCompactTests(unittest.TestCase):
         self.assertEqual(record["deleted_files"], 8)
         self.assertEqual(record["protected_files"], 8)
         self.assertEqual(record["compact_result_id"], "ds-raw-compact")
+        self.assertEqual(record["export_cache_cleared_files"], 2)
+        self.assertGreater(record["export_cache_cleared_bytes"], 0)
+        self.assertEqual(self.jobs.export_cache.inspect(CAPTURE)["count"], 0)
         self.assertTrue(Path(self.jobs.path(CAPTURE, "out", "capture", "f0001_tonemapped_8x4.raw")).is_file())
         self.assertFalse(Path(self.jobs.path(CAPTURE, "out", "capture", "f0002_tonemapped_8x4.raw")).exists())
         code, _, _ = self._raw_get("/results/ds-raw-compact/download",

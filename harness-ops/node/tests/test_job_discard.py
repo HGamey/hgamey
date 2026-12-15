@@ -270,6 +270,11 @@ class JobDiscardTests(unittest.TestCase):
         code, body = self.cli("POST", "/jobs/999999999999/discard-output", {"confirm_job_id": "999999999999"})
         self.assertEqual(code, 404, body)
 
+        # Seed a directory export cache on j_large before discard -> discard MUST clear it automatically!
+        cached_blob, _ = self.jobs.out_blob(j_large)
+        cached_blob.close()
+        self.assertEqual(self.jobs.export_cache.inspect(j_large)["count"], 2)
+
         # 4. Discard j_large via /dash/datasets UI (with note & inline confirmation),
         #    verify files deleted, meta.json & log kept, SQLite + marker written, and /dash/jobs renders cleanly!
         with self._browser_page() as page:
@@ -306,6 +311,8 @@ class JobDiscardTests(unittest.TestCase):
             self.assertTrue((jdir / "output_discarded.json").is_file())
             self.assertTrue((jdir / "out").is_dir())
             self.assertEqual(list((jdir / "out").iterdir()), [])
+            self.assertEqual(self.jobs.export_cache.inspect(j_large)["count"], 0,
+                             "discard must also clear regenerable .outcache files")
 
             # Audit row persisted in SQLite.
             with sqlite3.connect(os.path.join(self.jobs.data_root, "_results", "dataset_ops.sqlite3")) as db:

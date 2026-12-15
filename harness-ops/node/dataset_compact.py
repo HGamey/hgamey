@@ -837,6 +837,17 @@ class DatasetCompact:
                         record["note"],
                     ),
                 )
+            export_cache = getattr(self.jobs, "export_cache", None)
+            cache_jobs = sorted({item["job_id"] for item in deletable} | touched_jobs)
+            if export_cache is not None and cache_jobs:
+                cleared_files = 0
+                cleared_bytes = 0
+                for cjid in cache_jobs:
+                    res = export_cache.clear_job_best_effort(cjid)
+                    cleared_files += res["deleted_files"]
+                    cleared_bytes += res["deleted_bytes"]
+                record["export_cache_cleared_files"] = cleared_files
+                record["export_cache_cleared_bytes"] = cleared_bytes
             return record
 
     def status(self, rid):

@@ -361,6 +361,203 @@ class ExportCacheTests(unittest.TestCase):
             self.assertEqual(legacy_files(job_b), {})
             self.assertEqual(files(destination.glob(".outcache-*")), external_cache)
 
+    def test_clear_all_and_overview_cover_all_jobs_beyond_512_in_legacy_mode(self):
+        with tempfile.TemporaryDirectory(prefix="export-clear-512-") as temporary, ExitStack() as cleanup:
+            root = Path(temporary).resolve()
+            jobs = Jobs(str(root / "node"), {})  # legacy_job_directory mode
+            cleanup.callback(jobs._read_root.close)
+            cleanup.callback(jobs.export_cache.close)
+
+            # Seed 540 job dirs; place export caches ONLY on jobs #520..#539 (beyond old 512 cutoff!).
+            all_jids = [f"{i:012x}" for i in range(540)]
+            cached_jids = all_jids[520:]
+            cacheless_jids = all_jids[:520]
+            for jid in all_jids:
+                job = Path(jobs.path(jid))
+                (job / "out").mkdir(parents=True)
+                jobs._write_meta(jid, {"id": jid, "bin": "fixture", "started": 1, "exit": 0})
+            for jid in cached_jids:
+                (Path(jobs.path(jid)) / "out" / "payload.bin").write_bytes((f"data-{jid}" * 20).encode())
+                opened, _ = jobs.out_blob(jid)
+                opened.read()
+                opened.close()
+
+            with endpoint(jobs) as (_url, request):
+                identity = json.loads(request("/node")[2])
+                read_headers = {"X-Expected-Node-ID": identity["node_id"]}
+                write_headers = {**read_headers, "Content-Type": "application/json",
+                                 "Authorization": "Bearer export-cache-fixture-admin-not-production"}
+
+                # GET /export-caches reports full totals across all 540 jobs and surfaces cached jobs first.
+                code, _, raw = request("/export-caches", read_headers)
+                self.assertEqual(code, 200)
+                ov = json.loads(raw)
+                self.assertEqual(ov["mode"], "legacy_job_directory")
+                self.assertEqual(ov["scanned_jobs"], 540)
+                self.assertTrue(ov["truncated"])
+                self.assertEqual(len(ov["jobs"]), 512)
+                self.assertEqual(ov["totals"]["jobs"], 540)
+                self.assertEqual(ov["totals"]["count"], len(cached_jids) * 2)
+                self.assertGreater(ov["totals"]["bytes"], 0)
+                self.assertTrue(ov["complete"])
+                top_jids = {row["job_id"] for row in ov["jobs"][:len(cached_jids)]}
+                self.assertEqual(top_jids, set(cached_jids))
+
+                # POST /export-caches/clear clears ALL 20 cached jobs past index 512 without locking cacheless jobs!
+                code, _, raw = request("/export-caches/clear", write_headers, method="POST", body=b"{}")
+                self.assertEqual(code, 200)
+                cl = json.loads(raw)
+                self.assertEqual(cl["scanned_jobs"], 540)
+                self.assertEqual(cl["deleted"]["count"], len(cached_jids) * 2)
+                self.assertEqual(cl["deleted"]["bytes"], ov["totals"]["bytes"])
+                self.assertEqual(cl["totals"]["count"], 0)
+                self.assertEqual(cl["totals"]["bytes"], 0)
+                self.assertTrue(cl["complete"])
+                for jid in cached_jids:
+                    self.assertEqual(list(Path(jobs.path(jid)).glob(".outcache-*")), [])
+                    self.assertTrue((Path(jobs.path(jid)) / "out" / "payload.bin").is_file())
+                for jid in cacheless_jids[:20]:
+                    self.assertFalse((Path(jobs.path(jid)) / ".out-export.lock").exists(),
+                                     "clear-all must not create lock files on cacheless jobs")
+
+                code, _, raw = request("/export-caches", read_headers)
+                self.assertEqual(json.loads(raw)["totals"]["count"], 0)
+
+    def test_total_cache_cap_lru_eviction_preserves_open_fd_locks_and_same_job_subpaths(self):
+        for use_external in (False, True):
+            with self.subTest(external=use_external), \
+                 tempfile.TemporaryDirectory(prefix="export-lru-") as temporary, \
+                 ExitStack() as cleanup:
+                root = Path(temporary).resolve()
+                cache_root = str(root / "cache") if use_external else None
+                # Create a preliminary Jobs instance to measure one fixture cache unit size cleanly.
+                probe = Jobs(str(root / "probe"), {}, export_cache_root=cache_root)
+                cleanup.callback(probe._read_root.close)
+                cleanup.callback(probe.export_cache.close)
+                j_probe = "000000000001"
+                (Path(probe.path(j_probe)) / "out").mkdir(parents=True)
+                (Path(probe.path(j_probe)) / "out" / "blob.bin").write_bytes(os.urandom(8192))
+                probe._write_meta(j_probe, {"id": j_probe, "bin": "fixture", "started": 1, "exit": 0})
+                op, _ = probe.out_blob(j_probe)
+                op.close()
+                unit_bytes = probe.export_cache.inspect(j_probe)["bytes"]
+                self.assertGreater(unit_bytes, 8000)
+
+                # Cap fits 2 cache units comfortably, NOT 3!
+                cap = int(unit_bytes * 2.5)
+                jobs = Jobs(str(root / "node"), {}, export_cache_root=cache_root, export_cache_max_bytes=cap)
+                cleanup.callback(jobs._read_root.close)
+                cleanup.callback(jobs.export_cache.close)
+
+                j_a, j_b, j_c, j_d = "aaaaaaaa0001", "aaaaaaaa0002", "aaaaaaaa0003", "aaaaaaaa0004"
+                for idx, jid in enumerate((j_a, j_b, j_c, j_d)):
+                    p = Path(jobs.path(jid))
+                    (p / "out" / "sub1").mkdir(parents=True)
+                    (p / "out" / "sub2").mkdir(parents=True)
+                    # Distinct incompressible payloads so each tar.gz is ~unit_bytes.
+                    (p / "out" / "sub1" / "f.bin").write_bytes(os.urandom(8192))
+                    (p / "out" / "sub2" / "f.bin").write_bytes(os.urandom(8192))
+                    jobs._write_meta(jid, {"id": jid, "bin": "fixture", "started": 1, "exit": 0})
+
+                # Build A/sub1 and B/sub1 (total <= cap).
+                f_a, _ = jobs.out_blob(j_a, "sub1")
+                f_a.close()
+                f_b, _ = jobs.out_blob(j_b, "sub1")
+                cleanup.callback(f_b.close)
+                b_bytes = f_b.read()
+                f_b.seek(0)
+
+                # Add a symlink and a .tmp file in j_b cache dir to confirm eviction never touches them.
+                b_dir = Path(jobs.export_cache.inspect(j_b)["cache_path"])
+                tmp_marker = b_dir / ".outcache-1111111111.tar.gz.tmp"
+                tmp_marker.write_bytes(b"in-flight")
+                sym_marker = b_dir / ".outcache-2222222222.tar.gz"
+                sym_marker.symlink_to(Path(jobs.path(j_b)) / "out" / "sub1" / "f.bin")
+
+                # Cache hit on A/sub1 refreshes A's LRU rank WITHOUT changing its disk mtime!
+                a_dir = Path(jobs.export_cache.inspect(j_a)["cache_path"])
+                a_mtimes_before = {p.name: p.stat().st_mtime_ns for p in a_dir.glob(".outcache-*")}
+                f_a_hit, _ = jobs.out_blob(j_a, "sub1")
+                f_a_hit.close()
+                a_mtimes_after = {p.name: p.stat().st_mtime_ns for p in a_dir.glob(".outcache-*")}
+                self.assertEqual(a_mtimes_after, a_mtimes_before)
+
+                # Build C/sub1 -> total > cap -> MUST evict B/sub1 (LRU!), keeping A/sub1 and C/sub1!
+                f_c, _ = jobs.out_blob(j_c, "sub1")
+                f_c.close()
+                self.assertEqual(jobs.export_cache.inspect(j_b)["count"], 0, "LRU entry j_b must be evicted")
+                self.assertEqual(jobs.export_cache.inspect(j_a)["count"], 2, "recently hit j_a must be kept")
+                self.assertEqual(jobs.export_cache.inspect(j_c)["count"], 2, "newly built j_c must be kept")
+                self.assertLessEqual(jobs.export_cache.overview()["totals"]["bytes"], cap)
+                # Open FD on evicted j_b STILL reads completely to EOF, and .tmp/symlink/originals stay intact!
+                self.assertEqual(f_b.read(), b_bytes)
+                self.assertEqual(tmp_marker.read_bytes(), b"in-flight")
+                self.assertTrue(sym_marker.is_symlink())
+                sym_marker.unlink()
+
+                # Busy job holding export_lock is skipped safely: lock j_a (oldest now), build j_d -> evicts j_c!
+                with artifact_io.export_lock(jobs._read_root, j_a):
+                    f_d, _ = jobs.out_blob(j_d, "sub1")
+                    f_d.close()
+                self.assertEqual(jobs.export_cache.inspect(j_a)["count"], 2, "locked j_a must not be evicted")
+                self.assertEqual(jobs.export_cache.inspect(j_c)["count"], 0, "unlocked j_c evicted instead")
+                self.assertEqual(jobs.export_cache.inspect(j_d)["count"], 2)
+
+                # Exporting another subpath on the SAME job (j_d/sub2) evicts oldest unlocked unit (j_a/sub1),
+                # and building j_d/sub1 + j_d/sub2 with tight cap evicts older subpath on the SAME job!
+                jobs.export_cache.max_bytes = int(unit_bytes * 1.4)
+                f_d2, _ = jobs.out_blob(j_d, "sub2")
+                f_d2.close()
+                self.assertEqual(jobs.export_cache.inspect(j_a)["count"], 0)
+                self.assertEqual(jobs.export_cache.inspect(j_d)["count"], 2, "older subpath on same job evicted")
+                self.assertLessEqual(jobs.export_cache.overview()["totals"]["bytes"], jobs.export_cache.max_bytes)
+
+                # Startup enforcement when reopened with a tighter cap evicts pre-existing oldest-mtime caches.
+                jobs.export_cache.max_bytes = int(unit_bytes * 5)
+                f_a2, _ = jobs.out_blob(j_a, "sub1")
+                f_a2.close()
+                a_cache_dir = Path(jobs.export_cache.inspect(j_a)["cache_path"])
+                d_cache_dir = Path(jobs.export_cache.inspect(j_d)["cache_path"])
+                for p_old in a_cache_dir.glob(".outcache-*"):
+                    os.utime(p_old, (1_700_000_000, 1_700_000_000))
+                for p_new in d_cache_dir.glob(".outcache-*"):
+                    os.utime(p_new, (1_700_000_500, 1_700_000_500))
+                reopened = Jobs(str(root / "node"), {}, export_cache_root=cache_root,
+                                export_cache_max_bytes=int(unit_bytes * 1.4))
+                cleanup.callback(reopened._read_root.close)
+                cleanup.callback(reopened.export_cache.close)
+                self.assertEqual(reopened.export_cache.inspect(j_a)["count"], 0, "older-mtime cache evicted on startup")
+                self.assertEqual(reopened.export_cache.inspect(j_d)["count"], 2, "newer-mtime cache preserved on startup")
+
+                # Single entry exceeding cap (including max_bytes == 0): open FD still reads intact, disk stays <= cap.
+                reopened.export_cache.max_bytes = 0
+                f_zero, info_zero = reopened.out_blob(j_c, "sub1")
+                try:
+                    data_zero = f_zero.read()
+                finally:
+                    f_zero.close()
+                self.assertEqual(len(data_zero), info_zero["size"])
+                self.assertEqual(reopened.export_cache.overview()["totals"]["count"], 0)
+                self.assertEqual(reopened.export_cache.overview()["totals"]["bytes"], 0)
+
+                # External-mode orphan job cache (original job dir removed) must NOT crash clear-all with 500.
+                if use_external:
+                    reopened.export_cache.max_bytes = int(unit_bytes * 5)
+                    f_ok, _ = reopened.out_blob(j_a, "sub1")
+                    f_ok.close()
+                    orphan_dir = Path(cache_root) / reopened.export_cache.namespace / "ffffffffffff"
+                    orphan_dir.mkdir(parents=True, exist_ok=True)
+                    (orphan_dir / ".outcache-1234567890.tar.gz").write_bytes(b"orphan")
+                    cleared = reopened.export_cache.overview(clear=True)
+                    self.assertFalse(cleared["complete"])
+                    self.assertEqual(reopened.export_cache.inspect(j_a)["count"], 0)
+                    self.assertTrue(any(r["job_id"] == "ffffffffffff" and not r["complete"] for r in cleared["jobs"]))
+
+        with self.assertRaises(ValueError):
+            job_export_cache.validate_max_bytes(-1)
+        with self.assertRaises(ValueError):
+            job_export_cache.validate_max_bytes(True)
+
 
 if __name__ == "__main__":
     unittest.main()
