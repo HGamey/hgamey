@@ -568,8 +568,9 @@
     const defaultCold = coldTargets[0] || null;
     const discardBlocked = !!(data.discard_blocked || unknownRefs.length);
     const hasFilter = cleanupFilter.category !== 'all' || !!cleanupFilter.minMb || !!cleanupFilter.endedBefore;
+    const offloadedCount = data.summary?.offloaded_job?.count ?? (data.offloaded_job_items || []).length;
     if (
-      !items.length && !recentDiscards.length && !recentOffloads.length
+      !items.length && !offloadedCount && !recentDiscards.length && !recentOffloads.length
       && !recentArchiveDiscards.length && !unknownRefs.length && !activeOffloads.length
       && !notice && !hasFilter
     ) {
@@ -582,21 +583,26 @@
     const CAT_META = {
       unreferenced_job: ['未引用作业', 'off'],
       purged_capture_leftover: ['采集残留', 'warn'],
+      offloaded_job: ['已迁冷存储', 'warn'],
       legacy_archive: ['遗留归档', 'warn'],
     };
 
     box.replaceChildren();
     const head = el('div', null, 'ds-unreferenced-head');
-    const title = el('h2', '中心空间清理与冷存储迁移（未引用作业 / 已精简采集残留 / 遗留归档目录）');
+    const title = el('h2', '中心空间清理与冷存储迁移（未引用作业 / 已精简采集残留 / 已迁冷存储 / 遗留归档目录）');
     title.id = 'unreferenced-heading';
     const sum = data.summary || {};
     const totSum = sum.total || {count: data.unreferenced_count || 0, apparent_bytes: data.unreferenced_total_bytes || 0, reclaimable_bytes: data.unreferenced_total_bytes || 0};
+    const offSum = sum.offloaded_job || {count: 0, apparent_bytes: 0, reclaimable_bytes: 0};
+    const activeSum = cleanupFilter.category === 'offloaded_job' ? offSum : totSum;
     const sumParts = [
       `筛选命中 ${count(data.cleanup_count ?? items.length)} 项`,
-      `可释放 ${size(totSum.reclaimable_bytes)}`,
+      cleanupFilter.category === 'offloaded_job'
+        ? `可释放冷存储 ${size(activeSum.reclaimable_bytes)}`
+        : `可释放 ${size(activeSum.reclaimable_bytes)}`,
     ];
-    if (totSum.apparent_bytes !== totSum.reclaimable_bytes) {
-      sumParts.push(`表观 ${size(totSum.apparent_bytes)}`);
+    if (activeSum.apparent_bytes !== activeSum.reclaimable_bytes) {
+      sumParts.push(`表观 ${size(activeSum.apparent_bytes)}`);
     }
     const summaryEl = el('span', sumParts.join(' · '), 'note');
     const reloadBtn = el('button', '刷新列表', 'ghost'); reloadBtn.type = 'button';
@@ -611,9 +617,10 @@
     const catSel = document.createElement('select');
     catSel.id = 'cleanup-category';
     for (const [val, lbl] of [
-      ['all', `全部可清理项（${count(totSum.count)}）`],
+      ['all', `全部中心可清理项（${count(totSum.count)}）`],
       ['unreferenced_job', `未引用作业（${count(sum.unreferenced_job?.count ?? data.unreferenced_count ?? 0)}）`],
       ['purged_capture_leftover', `已精简采集残留（${count(sum.purged_capture_leftover?.count ?? 0)}）`],
+      ['offloaded_job', `已迁冷存储（${count(offSum.count)}，${size(offSum.reclaimable_bytes)}）`],
       ['legacy_archive', `遗留归档目录（${count(sum.legacy_archive?.count ?? 0)}）`],
     ]) {
       const opt = document.createElement('option'); opt.value = val; opt.textContent = lbl;
@@ -777,10 +784,31 @@
             + `表观 ${size(appBytes)}，真实可释放 ${size(recBytes)}？`
             + '系统将逐作业拷贝并逐文件核对字节数，通过后才删中心副本，并按作业逐条写入审计记录（采集残留会自动保留受引用来源文件）。'));
         } else {
+          const allColdJobs = jobIds.length > 0 && list.filter(it => it.job_id).every(it => it.category === 'offloaded_job');
+          const batchScope = allColdJobs ? 'cold' : 'center';
+          const anyLingeringCold = !allColdJobs && list.some(it => it.has_cold_copy);
+          cbox.dataset.scope = batchScope;
+          let targetBreakdown = '';
+          if (allColdJobs) {
+            const byTarget = new Map();
+            for (const it of list) {
+              const tkey = it.cold_target_id || '';
+              const tname = it.cold_target_name || tkey || '未知目标';
+              const cur = byTarget.get(tkey) || {name: tname, n: 0, bytes: 0};
+              cur.n += 1;
+              cur.bytes += (it.reclaimable_bytes ?? it.out_bytes ?? 0);
+              byTarget.set(tkey, cur);
+            }
+            targetBreakdown = '目标分布：' + [...byTarget.values()]
+              .map(v => `冷存储「${v.name}」（${count(v.n)} 项，${size(v.bytes)}）`).join('、') + '。';
+          }
           cbox.append(el('p',
-            `确认批量丢弃：共 ${count(list.length)} 项（${count(jobIds.length)} 个未引用作业`
+            `确认批量丢弃：共 ${count(list.length)} 项（${count(jobIds.length)} 个`
+            + (allColdJobs ? '冷存储作业副本（仅删所选目标上的冷存储副本目录，不动其他冷存储或中心目录）' : '中心未引用作业（仅删中心 _jobs/<id>/out）')
             + (archiveTrees.length ? `，${count(archiveTrees.length)} 个遗留归档目录` : '')
             + `），表观 ${size(appBytes)}，真实可释放 ${size(recBytes)}？`
+            + targetBreakdown
+            + (anyLingeringCold ? '其中部分作业在冷存储仍有历史副本，本次仅删除中心目录并保留冷存储副本。' : '')
             + '操作不可恢复，审计按作业/目录逐条记录。'));
         }
         const noteInput = el('input', null, 'ds-discard-note');
@@ -799,11 +827,20 @@
           try {
             const body = {
               action,
-              job_ids: jobIds,
-              archive_trees: archiveTrees,
               confirm_count: list.length,
             };
-            if (action === 'offload' && cold) body.target_id = cold.id;
+            if (action === 'offload') {
+              body.job_ids = jobIds;
+              body.archive_trees = archiveTrees;
+              if (cold) body.target_id = cold.id;
+            } else if (cbox.dataset.scope === 'cold') {
+              body.scope = 'cold';
+              body.cold_copies = list.map(it => ({job_id: it.job_id, target_id: it.cold_target_id}));
+            } else {
+              body.job_ids = jobIds;
+              body.archive_trees = archiveTrees;
+              if (jobIds.length) body.scope = 'center';
+            }
             if (noteInput.value.trim()) body.note = noteInput.value.trim();
             const rec = await postJson('/jobs/cleanup/batch', body);
             cbox.remove();
@@ -811,6 +848,7 @@
               await loadUnreferencedJobs(`已启动批量迁冷存储作业 ${rec.job?.id || ''}（共 ${count(rec.count)} 项，预计释放 ${size(rec.reclaimable_bytes)}）。`);
             } else {
               await loadUnreferencedJobs(`已完成批量丢弃（共 ${count(rec.count)} 项，删除 ${count(rec.deleted_files)} 个文件，表观 ${size(rec.apparent_bytes)}，真实释放 ${size(rec.reclaimable_bytes)}），已逐条记入审计。`);
+              if (rec.cold_deleted_bytes > 0) refreshStaleReplicas(true);
             }
           } catch (err) {
             okBtn.disabled = false;
@@ -842,6 +880,7 @@
         const tr = el('tr');
         const itemId = item.item_id || (item.job_id ? `job:${item.job_id}` : `archive:${item.tree_name}`);
         if (item.job_id) tr.dataset.job = item.job_id;
+        if (item.cold_target_id) tr.dataset.target = item.cold_target_id;
         if (item.tree_name) tr.dataset.archiveTree = item.tree_name;
         tr.dataset.category = item.category || 'unreferenced_job';
 
@@ -880,8 +919,29 @@
               + (item.protected_files ? `；中心自动保留受引用文件 ${count(item.protected_files)} 个` : '') + '）',
               'note');
             descTd.append(note);
-          } else if (item.outcome) {
-            descTd.append(el('div', `结果：${item.outcome}`, 'note'));
+          } else if (item.category === 'offloaded_job') {
+            const availNote = item.cold_available ? '' : '（冷存储当前不可用，暂不可丢弃）';
+            const stateNote = item.cold_state === 'restored_lingering'
+              ? '已取回至中心，冷存储仍留有历史副本：'
+              : item.cold_state === 'historical_copy'
+                ? '历史冷存储副本：'
+                : '已迁至冷存储';
+            const partialNote = item.discard_status === 'partial_failed' || item.discard_status === 'unverified_deleted'
+              ? ` · 上次丢弃未核验完成（已删 ${size(item.discard_deleted_bytes)} / 计划 ${size(item.discard_planned_bytes)}，可重试继续完成）`
+              : '';
+            descTd.append(el('div',
+              `${stateNote}「${item.cold_target_name || item.cold_target_id}」（${item.cold_rel_path || ''}）${availNote}${partialNote}`,
+              'note'));
+          } else {
+            const extra = [];
+            if (item.outcome) extra.push(`结果：${item.outcome}`);
+            if (item.has_cold_copy) {
+              const coldNames = (item.cold_targets && item.cold_targets.length)
+                ? item.cold_targets.map(c => c.target_name || c.target_id).join('、')
+                : (item.cold_target_name || item.cold_target_id);
+              extra.push(`冷存储「${coldNames}」仍有历史副本`);
+            }
+            if (extra.length) descTd.append(el('div', extra.join(' · '), 'note'));
           }
         }
 
@@ -942,24 +1002,38 @@
         }
 
         if (item.can_discard && item.job_id) {
-          const delBtn = el('button', '丢弃', 'ds-button ds-danger'); delBtn.type = 'button';
+          const isCold = item.category === 'offloaded_job';
+          const isResume = isCold && (item.discard_status === 'partial_failed' || item.discard_status === 'unverified_deleted');
+          const delBtn = el('button', isResume ? '继续丢弃冷副本' : (isCold ? '丢弃冷副本' : '丢弃'), 'ds-button ds-danger'); delBtn.type = 'button';
           if (discardBlocked) {
             delBtn.disabled = true;
             delBtn.title = '存在引用未知的已登记结果，暂时不可丢弃';
           }
           delBtn.onclick = () => {
             if (discardBlocked) return;
-            let cbox = confirmHost.querySelector(`.ds-discard-confirm[data-job="${CSS.escape(item.job_id)}"]`);
+            const targetKey = isCold ? (item.cold_target_id || '') : '';
+            let cbox = confirmHost.querySelector(
+              `.ds-discard-confirm[data-job="${CSS.escape(item.job_id)}"][data-target="${CSS.escape(targetKey)}"]`
+            );
             if (cbox) { cbox.remove(); return; }
             confirmHost.replaceChildren();
             cbox = el('div', null, 'ds-purge-confirm ds-discard-confirm');
             cbox.dataset.job = item.job_id;
-            cbox.append(el('p',
-              `确认丢弃未登记作业 ${item.job_id} 的输出目录（${size(item.out_bytes)}，${count(item.out_files)} 个文件）？`
-              + '将删除 _jobs/<id>/out 下的全部文件以释放空间，保留 meta.json 与执行日志，操作不可恢复。'));
+            cbox.dataset.target = targetKey;
+            const coldNames = (item.cold_targets && item.cold_targets.length)
+              ? item.cold_targets.map(c => c.target_name || c.target_id).join('、')
+              : (item.cold_target_name || item.cold_target_id);
+            cbox.append(el('p', isCold
+              ? `确认${isResume ? '继续' : ''}丢弃冷存储「${item.cold_target_name || item.cold_target_id}」中作业 ${item.job_id} 的副本（${item.cold_rel_path || ''}，${size(item.out_bytes)}，${count(item.out_files)} 个文件）？`
+                + (isResume ? `上次删除中途失败（已删 ${size(item.discard_deleted_bytes)} / 计划 ${size(item.discard_planned_bytes)}），继续将接续原审计记录完成剩余清理。` : '')
+                + '将仅永久删除该冷存储目标上的副本目录，不动其他冷存储或中心目录，保留中心 meta.json 与执行日志，操作不可恢复。'
+              : `确认丢弃未登记作业 ${item.job_id} 的中心输出目录（${size(item.out_bytes)}，${count(item.out_files)} 个文件）？`
+                + '将仅删除中心 _jobs/<id>/out 下的全部文件以释放中心空间'
+                + (item.has_cold_copy ? `（冷存储「${coldNames}」上的历史副本将保留，如需清理请切换至「已迁冷存储」类别）` : '')
+                + '，保留 meta.json 与执行日志，操作不可恢复。'));
             const noteInput = el('input', null, 'ds-discard-note');
             noteInput.type = 'text'; noteInput.maxLength = 500;
-            noteInput.placeholder = '说明（可选，例如：采集异常重采）';
+            noteInput.placeholder = isCold ? '说明（可选，例如：用户批准释放冷存储空间）' : '说明（可选，例如：采集异常重采）';
             const actions = el('div', null, 'ds-purge-actions');
             const okBtn = el('button', `确认丢弃 ${item.job_id}`, 'ds-button ds-danger'); okBtn.type = 'button';
             const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
@@ -967,11 +1041,14 @@
             const doDiscard = async () => {
               okBtn.disabled = true; setMsg(`正在丢弃作业 ${item.job_id} 的输出…`);
               try {
-                const body = {confirm_job_id: item.job_id};
+                const body = isCold
+                  ? {confirm_job_id: item.job_id, scope: 'cold', target_id: item.cold_target_id}
+                  : {confirm_job_id: item.job_id, scope: 'center'};
                 if (noteInput.value.trim()) body.note = noteInput.value.trim();
                 const rec = await postJson(`/jobs/${encodeURIComponent(item.job_id)}/discard-output`, body);
                 cbox.remove();
-                await loadUnreferencedJobs(`已丢弃作业 ${rec.job_id} 的输出（释放 ${size(rec.deleted_bytes)}，${count(rec.deleted_files)} 个文件），已写入审计记录。`);
+                await loadUnreferencedJobs(`已丢弃作业 ${rec.job_id} 的${isCold ? '冷存储副本' : '输出'}（释放 ${size(rec.deleted_bytes)}，${count(rec.deleted_files)} 个文件），已写入审计记录。`);
+                if (rec.cold_deleted_bytes > 0) refreshStaleReplicas(true);
               } catch (err) {
                 okBtn.disabled = false;
                 if (err.steer) { setMsg('丢弃作业输出需要管理员操作口令。', true); showDiscardUnlock(doDiscard); }
@@ -1062,7 +1139,17 @@
         const line = el('p', null, 'note mono');
         const link = el('a', h.job_id, 'ds-compact-link');
         link.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(h.job_id)}`);
-        const verb = h.mode === 'restored' ? '取回' : h.mode === 'leftover' ? '迁残留' : '迁冷存储';
+        const verb = h.mode === 'restored'
+          ? '取回'
+          : h.mode === 'discarded'
+            ? '丢弃冷副本'
+            : h.mode === 'discard_failed'
+              ? '丢弃冷副本部分失败'
+              : h.mode === 'discard_unverified'
+                ? '丢弃冷副本待核验'
+                : h.mode === 'discard_pending'
+                  ? '丢弃冷副本中'
+                  : h.mode === 'leftover' ? '迁残留' : '迁冷存储';
         line.append(
           `${fmtTime(h.at)} · ${h.actor} ${verb} `, link,
           ` → ${h.target_name}（${size(h.offloaded_bytes)}，${count(h.offloaded_files)} 文件）`
@@ -1080,9 +1167,19 @@
         const line = el('p', null, 'note mono');
         const link = el('a', h.job_id, 'ds-compact-link');
         link.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(h.job_id)}`);
+        const partial = h.status === 'partial_failed' || h.status === 'unverified_deleted';
+        const verb = h.scope === 'cold'
+          ? (partial ? '丢弃冷副本部分失败' : '丢弃冷副本')
+          : (partial ? '丢弃部分失败' : '丢弃');
+        const sizeText = partial
+          ? `已删 ${size(h.deleted_bytes)} / 计划 ${size(h.planned_bytes)}（${count(h.deleted_files)}/${count(h.planned_files)} 文件`
+          : `释放 ${size(h.deleted_bytes)}（${count(h.deleted_files)} 个文件`;
         line.append(
-          `${fmtTime(h.at)} · ${h.actor} 丢弃 `, link,
-          ` · 释放 ${size(h.deleted_bytes)}（${count(h.deleted_files)} 个文件）`
+          `${fmtTime(h.at)} · ${h.actor} ${verb} `, link,
+          ` · ${sizeText}`
+          + (h.cold_target_name || h.cold_target_id ? `，冷存储 ${h.cold_target_name || h.cold_target_id}` : '')
+          + '）'
+          + (h.error ? ` · 错误：${h.error}` : '')
           + (h.note ? ` · ${h.note}` : ''),
         );
         hbox.append(line);
