@@ -323,6 +323,34 @@ def same_frozen_spec(prior_gl, cur_gl, *, store=None):
     )
 
 
+def verify_prepared_for_launch(jobs, spec, prepared):
+    """Validate frozen gray_layer metadata and prepared binary before spawning a worker.
+
+    Protects queued jobs created before an upgrade: resolves the authoritative registered API on
+    center/standalone nodes, rejects cross-API or unregistered/tampered layers before execution,
+    and confirms the prepared binary matches the frozen digest and size.
+    """
+    raw_gl = spec.get("gray_layer") if isinstance(spec, dict) else None
+    gl_path = prepared.get("gray_layer_path") if isinstance(prepared, dict) else None
+    if raw_gl is None and not gl_path:
+        return None
+    if raw_gl is None:
+        raise ValueError("prepared gray_layer_path has no gray_layer spec")
+    if not isinstance(raw_gl, dict):
+        raise ValueError("spec gray_layer must be a resolved layer object")
+    if not isinstance(gl_path, str) or not gl_path:
+        raise ValueError("spec gray_layer is missing prepared gray_layer_path")
+    store = getattr(jobs, "gray_layers", None)
+    if store is not None:
+        resolved = store.resolve_for_spec(spec, resolve_default=False)
+        frozen = resolved["gray_layer"]
+    else:
+        frozen = validate_frozen_spec(raw_gl, binname=spec.get("bin"), argv=spec.get("argv"))
+    if not _verify_file(gl_path, frozen["sha256"], frozen["size_bytes"]):
+        raise ValueError(f"prepared gray layer binary for {frozen['layer_id']} is missing or corrupted")
+    return frozen
+
+
 def _blob_dir(data_root):
     return os.path.join(data_root, "_gray_layers", "blobs")
 

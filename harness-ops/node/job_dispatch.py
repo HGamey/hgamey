@@ -526,6 +526,7 @@ class JobDispatch:
                 raise ValueError("invalid prepared command")
             self.jobs.programs.require_session(spec, prepared)
             self.jobs.validate_prepared_scope(row, prepared)
+            gl = gray_layers.verify_prepared_for_launch(self.jobs, spec, prepared)
             if policy == "process_group":
                 prepare_receipt_directory(self.jobs._read_root, jid)
             recovery_out = recovery_source_out(self.jobs, row)
@@ -558,8 +559,7 @@ class JobDispatch:
             env["PF_JOB_ACTOR"] = spec["actor_id"]
         if spec.get("research_id"):
             env["PF_JOB_RESEARCH"] = spec["research_id"]
-        if prepared.get("gray_layer_path") and isinstance(spec.get("gray_layer"), dict):
-            gl = spec["gray_layer"]
+        if gl is not None:
             gl_api = gl.get("api") or "vulkan"
             env["PF_GRAY_LAYER_SO"] = prepared["gray_layer_path"]
             env["PF_GRAY_LAYER_API"] = gl_api
@@ -573,9 +573,8 @@ class JobDispatch:
         else:
             # Strip inherited generic PF_GRAY_LAYER_* (typically pointing at a host
             # Vulkan .so) for GLES commands that did not select a registered GLES layer.
-            import gray_layers as _gl
             try:
-                cmd_api = _gl._extract_command_api(spec.get("bin"), spec.get("argv"))
+                cmd_api = gray_layers._extract_command_api(spec.get("bin"), spec.get("argv"))
             except ValueError:
                 cmd_api = None
             if cmd_api == "gles":

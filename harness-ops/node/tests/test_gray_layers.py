@@ -687,7 +687,7 @@ class GrayLayerLocalTests(unittest.TestCase):
         # 6c. Rollback-era 6-field GLES jobs stored in the local queue (before the api field existed)
         # remain idempotent (200 + original job ID) after upgrade across explicit ID, auto-default,
         # and explicit "default", while command/input/layer changes still conflict (409).
-        from job_dispatch import request_fingerprint as _req_fp
+        from job_dispatch import file_lock as _file_lock, request_fingerprint as _req_fp
 
         def _seed_legacy_6field_gles_job(req_id, selection, argv):
             legacy_gl = {
@@ -783,6 +783,108 @@ class GrayLayerLocalTests(unittest.TestCase):
         ):
             code, err_c, _ = self.submit_and_wait(conflict_spec, request_id=req_id, body=conflict_body)
             self.assertEqual(code, 409, (req_id, conflict_spec, conflict_body, err_c))
+
+        # 6d. Queued legacy 6-field jobs (enqueued before upgrade, launched after upgrade):
+        # - --api gles with legacy Vulkan default -> fails unstarted BEFORE spawning subprocess
+        # - --api gles with registered 6-field GLES layer -> runs with GLES binary AND GLES env
+        # - --api vk with registered 6-field Vulkan layer -> runs with Vulkan binary AND Vulkan env
+        def _seed_queued_legacy_job(req_id, argv, legacy_gl):
+            stored_spec = {
+                "bin": "phonefarm",
+                "argv": list(argv),
+                "label": None,
+                "gray_layer": legacy_gl,
+                "resources": ["legacy-device"],
+            }
+            req_key = self.jobs.dispatch.request_key(req_id)
+            with _file_lock(self.jobs.dispatch.intake_path):
+                row, created = self.jobs.dispatch.queue.reserve(
+                    req_key, _req_fp(stored_spec, b""), stored_spec, stored_spec["resources"],
+                )
+                self.assertTrue(created)
+                self.jobs._prepare(row, b"")
+                self.jobs.dispatch.queue.ready(row["job_id"])
+            return row["job_id"]
+
+        def _wait_job_done(jid):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                st_code, st = self.request_json("GET", f"/jobs/{jid}", headers=self.admin_headers)
+                self.assertEqual(st_code, 200)
+                if st.get("state") == "finished" and (st.get("queue") or {}).get("state") == "done":
+                    obs_path = Path(self.jobs.dir) / jid / "out" / "observed.json"
+                    obs = json.loads(obs_path.read_text(encoding="utf-8")) if obs_path.is_file() else None
+                    return st, obs
+                time.sleep(0.05)
+            self.fail(f"queued legacy job {jid} did not finish in time")
+
+        legacy_vk_default = {
+            "layer_id": "1111aaaa",
+            "source_commit": "1111aaaa",
+            "sha256": sha_vk,
+            "size_bytes": len(so_vk),
+            "filename": "libVkLayer_refknobs.so",
+            "selection": "default",
+        }
+        legacy_vk_explicit = {**legacy_vk_default, "selection": "explicit"}
+        legacy_gles_explicit = {
+            "layer_id": "gles-3333cccc",
+            "source_commit": "3333cccc",
+            "sha256": sha_gles,
+            "size_bytes": len(so_gles),
+            "filename": "libGLES_layer_refknobs.so",
+            "selection": "explicit",
+        }
+
+        jid_q_bad_gles = _seed_queued_legacy_job(
+            "req-queued-legacy-gles-with-vk",
+            ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+            legacy_vk_default,
+        )
+        jid_q_ok_gles = _seed_queued_legacy_job(
+            "req-queued-legacy-gles-with-gles",
+            ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+            legacy_gles_explicit,
+        )
+        jid_q_ok_vk = _seed_queued_legacy_job(
+            "req-queued-legacy-vk-with-vk",
+            ["gray-layer", "probe", "com.example.vk", "--api", "vk"],
+            legacy_vk_explicit,
+        )
+        self.jobs.dispatch.start()
+
+        st_q_bad, obs_q_bad = _wait_job_done(jid_q_bad_gles)
+        self.assertEqual(st_q_bad["outcome"], "failed", st_q_bad)
+        self.assertIsNone(st_q_bad["exit"])
+        self.assertIsNone(obs_q_bad)
+        self.assertIn("api=vulkan", st_q_bad.get("note") or "")
+        self.assertIn("api=gles", st_q_bad.get("note") or "")
+
+        st_q_gles, obs_q_gles = _wait_job_done(jid_q_ok_gles)
+        self.assertEqual(st_q_gles["outcome"], "succeeded", st_q_gles)
+        self.assertEqual(st_q_gles["exit"], 0)
+        self.assertIsNotNone(obs_q_gles)
+        self.assertEqual(obs_q_gles["so_sha256"], sha_gles)
+        self.assertEqual(obs_q_gles["pf_gray_layer_api"], "gles")
+        self.assertEqual(obs_q_gles["pf_gles_layer_so"], obs_q_gles["pf_gray_layer_so"])
+
+        st_q_vk, obs_q_vk = _wait_job_done(jid_q_ok_vk)
+        self.assertEqual(st_q_vk["outcome"], "succeeded", st_q_vk)
+        self.assertEqual(st_q_vk["exit"], 0)
+        self.assertIsNotNone(obs_q_vk)
+        self.assertEqual(obs_q_vk["so_sha256"], sha_vk)
+        self.assertEqual(obs_q_vk["pf_gray_layer_api"], "vulkan")
+        self.assertIsNone(obs_q_vk["pf_gles_layer_so"])
+
+        # Worker without registry also refuses queued 6-field layer on --api gles before launch
+        worker_stub = type("WorkerStub", (), {"gray_layers": None})()
+        gles_prepared_path = str(Path(self.jobs.dir) / jid_q_ok_gles / "in" / ".gray-layer" / "libGLES_layer_refknobs.so")
+        with self.assertRaises(ValueError):
+            gray_layers.verify_prepared_for_launch(
+                worker_stub,
+                {"bin": "phonefarm", "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"], "gray_layer": legacy_gles_explicit},
+                {"gray_layer_path": gles_prepared_path},
+            )
 
         # Restore original defaults before remaining steps
         self.assertEqual(self.request_json("POST", "/gray-layers/default", {"layer_id": "1111aaaa"}, headers=self.admin_headers)[0], 200)
