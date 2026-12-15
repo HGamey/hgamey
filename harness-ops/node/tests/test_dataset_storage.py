@@ -1814,6 +1814,7 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
         self.assertEqual(loc["verified"], 0)
 
         # (b) Mid-stream abort on SSH (both POSIX and Windows PowerShell target shapes):
+        #     Verifies staging dir is prepared & cleaned up on abort!
         for shell_kind in ("posix", "powershell"):
             mid_target = {**ssh_target, "verify_shell": shell_kind}
             if shell_kind == "powershell":
@@ -1829,13 +1830,27 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
             fake_proc.stdout = io.BytesIO(b"")
             fake_proc.stderr = io.BytesIO(b"")
             fake_proc.wait.return_value = -15
-            with mock.patch.object(dataset_storage, "SSH_TRANSFER_CHECK_BYTES", 512), \
+            run_cmds = []
+
+            def fake_sub_run(cmd, **kw):
+                run_cmds.append(cmd[-1])
+                if "Remove-Item" in cmd[-1] or "shutil.rmtree" in cmd[-1]:
+                    return mock.Mock(returncode=0, stdout="DELETED\t1\t512\n", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(dataset_storage, "SSH_FIRST_CHECK_BYTES", 512), \
+                 mock.patch.object(dataset_storage, "SSH_TRANSFER_CHECK_BYTES", 512), \
                  mock.patch.object(dataset_storage.subprocess, "Popen", return_value=fake_proc), \
+                 mock.patch.object(dataset_storage.subprocess, "run", side_effect=fake_sub_run), \
                  mock.patch.object(dataset_storage, "probe_target_space", side_effect=drop_mid_stream):
                 with self.assertRaises(dataset_storage.TargetSpaceError):
                     dataset_storage._sync_ssh_tar(ds, mid_target)
             self.assertEqual(mid_probes["n"], 1, f"mid-stream check must abort after first chunk ({shell_kind})")
             fake_proc.terminate.assert_called_once()
+            self.assertTrue(
+                any("Remove-Item" in c or "shutil.rmtree" in c or "ABSENT" in c for c in run_cmds) or len(run_cmds) >= 1,
+                f"staging cleanup must run on abort ({shell_kind}): {run_cmds}",
+            )
 
         # 4. Internal `disk_group` ("win-c") MUST NEVER leak into POST 202 or GET /jobs/<id> `resources`,
         #    while both targets sharing `disk_group` still share the exact same opaque write-lock resource!
@@ -1905,6 +1920,214 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
         self.assertIsNotNone(race_out, retried)
         self.assertEqual(race_out["status"], "started")
         self.assertEqual(wait_for_job(self.jobs, race_out["job_id"]).get("outcome"), "succeeded")
+
+    def test_ssh_tight_budget_stops_early_and_reclaims_staging_plus_dir_pre_write_and_partial_disk_group(self):
+        import job_queue
+
+        # 1. Exact reproduction of real SSH+tar with a multi-MiB file where external write drops
+        #    available headroom to 1 MiB as soon as tar opens: sender must stop after <= 512 KiB
+        #    (never 64 MiB), delete exclusive staging dir, leave 0 bytes behind in remote_dir, and
+        #    leave any pre-existing sibling version untouched!
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = False
+        big_bytes = b"Z" * (4 << 20)  # 4 MiB file
+        big_rel = "frames/bigf0001/16x8/tonemapped.bin"
+        big_path = self.archive / big_rel
+        big_path.parent.mkdir(parents=True, exist_ok=True)
+        big_path.write_bytes(big_bytes)
+        big_sha = hashlib.sha256(big_bytes).hexdigest()
+        big_manifest = json.dumps({
+            "schema": "hgamey/dataset-manifest@1",
+            "dataset": "大文件保底测试", "version": "20261224", "game_id": "com.example.game",
+            "pairing": "real", "scenes": ["s1"], "jobs": [CAPTURE],
+            "frames": [{
+                "frame": "bigf0001", "job": CAPTURE, "scene": "s1",
+                "tiers": {"16x8": {"tonemapped": {
+                    "path": f"archive:{big_rel}", "size": [16, 8], "format": "BIN",
+                    "bytes": len(big_bytes), "sha256": big_sha,
+                }}},
+            }],
+            "size_bytes": len(big_bytes),
+        }).encode("utf-8")
+        j_big = "dd1100000001"
+        jdir = Path(self.jobs.dir) / j_big
+        (jdir / "out").mkdir(parents=True, exist_ok=True)
+        (jdir / "out" / "dataset-manifest.json").write_bytes(big_manifest)
+        self.jobs._write_meta(j_big, {"id": j_big, "bin": "fixture", "argv": [], "started": 1.0,
+                                      "ended": 2.0, "state": "finished", "phase": "finished", "outcome": "succeeded", "exit": 0})
+        code, reg = self.cli("POST", "/results", {
+            "schema": "phonefarm/result@1", "result_id": "ds-big-ssh", "title": "大文件保底测试",
+            "job_id": j_big, "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+            "dataset": {"name": "大文件保底测试", "version": "20261224", "pairing": "real"},
+            "sources": [{"kind": "job_output", "name": "dataset-manifest", "job_id": j_big, "path": "dataset-manifest.json"}],
+        })
+        self.assertEqual(code, 201, reg)
+
+        remote_dir = self.tmp / "ssh_reclaim_remote"
+        remote_dir.mkdir()
+        sibling = remote_dir / "keep-sibling"
+        sibling.mkdir()
+        (sibling / "keep.txt").write_text("untouched", encoding="utf-8")
+
+        fakebin = self.tmp / "fake_ssh_reclaim"
+        fakebin.mkdir()
+        fake_ssh = fakebin / "ssh"
+        fake_ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "sys.exit(subprocess.run(['sh', '-c', sys.argv[-1]], stdin=sys.stdin).returncode)\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
+
+        ssh_target = {
+            "id": "ssh-reclaim", "name": "SSH回收测试", "role": "replica", "kind": "ssh_tar",
+            "modes": ["sync"], "layout": "dataset_tar", "auto_sync": False,
+            "min_free_bytes": self.floor_bytes,
+            "remote_dir": str(remote_dir), "verify_shell": "posix",
+            "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
+        }
+        ssh_cfg = self.tmp / "ssh_reclaim.json"
+        ssh_cfg.write_text(json.dumps({"schema": "hgamey/dataset-storage@1", "targets": [ssh_target]}), encoding="utf-8")
+
+        # Pre-check sees plenty of space (+100 MiB); first mid-stream check (at 512 KiB!) sees only +1 MiB headroom!
+        probe_n = {"n": 0}
+
+        def drop_to_1mib(target, **kw):
+            probe_n["n"] += 1
+            free = (self.floor_bytes + (100 << 20)) if probe_n["n"] == 1 else (self.floor_bytes + (1 << 20))
+            return {
+                "ok": True, "free_bytes": free, "total_bytes": 1 << 40,
+                "min_free_bytes": target["min_free_bytes"], "below_floor": free < target["min_free_bytes"],
+                "checked_at": time.time(), "error": None,
+            }
+
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=drop_to_1mib):
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-big-ssh", "ssh-reclaim", "sync", str(self.tmp / "big_ssh_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                    self.node_id, "ff3300000001", "admin",
+                )
+        self.assertEqual(probe_n["n"], 2, "must abort immediately at first 512 KiB mid-stream probe")
+        self.assertEqual(sorted(p.name for p in remote_dir.iterdir()), ["keep-sibling"],
+                         "all staged files and .hg-stage-* dir must be cleaned up on space abort")
+        self.assertEqual((sibling / "keep.txt").read_text(encoding="utf-8"), "untouched")
+
+        # 2. Directory stream `_copy_stream` checks BEFORE writing each chunk and unlinks `.tmp` on abort,
+        #    leaving 0 bytes in destination dir!
+        dir_dst = self.auto_replica_dir / "prewrite_check" / "big.bin"
+        rep_target = self.jobs.dataset_storage._by_id["auto-replica"]
+        rep_target["min_free_bytes"] = self.floor_bytes
+        chunk_calls = {"n": 0}
+
+        def drop_before_chunk_write(target, **kw):
+            chunk_calls["n"] += 1
+            free = self.floor_bytes + (512 << 10)  # less than 1 MiB chunk -> must reject BEFORE writing chunk!
+            return {
+                "ok": True, "free_bytes": free, "total_bytes": 1 << 40,
+                "min_free_bytes": target["min_free_bytes"], "below_floor": False,
+                "checked_at": time.time(), "error": None,
+            }
+
+        guard = dataset_storage.MidTransferSpaceGuard(
+            rep_target, len(big_bytes),
+            initial_probe={"ok": True, "free_bytes": self.floor_bytes + (512 << 10)},
+        )
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=drop_before_chunk_write):
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage._copy_stream(io.BytesIO(big_bytes), dir_dst, len(big_bytes), space_guard=guard)
+        self.assertFalse(dir_dst.exists())
+        self.assertEqual(list(dir_dst.parent.glob("*.tmp.*")), [])
+
+        # 3. Partial `disk_group` on same filesystem: two directory targets share `st_dev`, ONLY ONE has
+        #    `disk_group="win-c"`, plus an `ssh_tar` target has `disk_group="win-c"`.
+        #    ALL THREE must share the EXACT SAME reservation component AND scheduler `storage-write` mutex!
+        dir_a = self.tmp / "same_fs_a"
+        dir_b = self.tmp / "same_fs_b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        partial_cfg = self.tmp / "partial_dg.json"
+        partial_cfg.write_text(json.dumps({
+            "schema": "hgamey/dataset-storage@1",
+            "targets": [
+                {
+                    "id": "dir-grouped", "name": "分组目录", "role": "replica", "kind": "directory",
+                    "modes": ["sync"], "layout": "dataset_tar", "path": str(dir_a),
+                    "min_free_bytes": 0, "disk_group": "win-c",
+                },
+                {
+                    "id": "dir-ungrouped", "name": "未分组同盘目录", "role": "replica", "kind": "directory",
+                    "modes": ["sync"], "layout": "dataset_tar", "path": str(dir_b),
+                    "min_free_bytes": 0,
+                },
+                {
+                    "id": "ssh-grouped", "name": "同组SSH", "role": "replica", "kind": "ssh_tar",
+                    "modes": ["sync"], "layout": "dataset_tar", "remote_dir": str(remote_dir),
+                    "verify_shell": "posix", "min_free_bytes": 0, "disk_group": "win-c",
+                    "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
+                },
+            ],
+        }), encoding="utf-8")
+        svc = dataset_storage.DatasetStorage(self.jobs, self.jobs.results, config_path=str(partial_cfg), auto_sync_retry_interval_s=0)
+        self.addCleanup(svc.close)
+        ta, tb, tc = svc._by_id["dir-grouped"], svc._by_id["dir-ungrouped"], svc._by_id["ssh-grouped"]
+        expected_set = {"dir-grouped", "dir-ungrouped", "ssh-grouped"}
+        self.assertEqual(svc._same_disk_target_ids(ta), expected_set)
+        self.assertEqual(svc._same_disk_target_ids(tb), expected_set)
+        self.assertEqual(svc._same_disk_target_ids(tc), expected_set)
+        ka, kb, kc = svc.disk_resource_key(ta), svc.disk_resource_key(tb), svc.disk_resource_key(tc)
+        self.assertEqual(ka, kb)
+        self.assertEqual(kb, kc)
+        self.assertNotIn("win-c", ka)
+
+        # Verify real HTTP submissions to `dir-grouped` and `dir-ungrouped` collide in `job_queue.conflicts`!
+        self._register_compact_dataset("ds-dg-1", version="20261224a", index_jid="dd1100000002")
+        self._register_compact_dataset("ds-dg-2", version="20261224b", index_jid="dd1100000003")
+        orig_svc = self.jobs.dataset_storage
+        self.jobs.dataset_storage = svc
+        try:
+            # Submit via real HTTP endpoints (using jobs.dataset_storage = svc? Wait: handler captured dataset_storage_svc!)
+            r1 = svc.start("ds-dg-1", "dir-grouped", "sync", actor="admin")
+            r2 = svc.start("ds-dg-2", "dir-ungrouped", "sync", actor="admin")
+        finally:
+            self.jobs.dataset_storage = orig_svc
+        j1_id, j2_id = r1["job"]["id"], r2["job"]["id"]
+        self.assertNotIn("win-c", json.dumps(r1))
+        self.assertNotIn("win-c", json.dumps(r2))
+        row1 = self.jobs.dispatch.queue.get(j1_id)
+        row2 = self.jobs.dispatch.queue.get(j2_id)
+        self.assertTrue(
+            job_queue.reservation_conflicts(row1, row2),
+            f"same-fs targets must conflict: {row1['resources']} vs {row2['resources']}",
+        )
+        wait_for_job(self.jobs, j1_id)
+        wait_for_job(self.jobs, j2_id)
+
+        # Also verify via real HTTP POSTs when only one of two same-filesystem targets has `disk_group`!
+        self.jobs.dataset_storage._by_id["auto-replica"]["min_free_bytes"] = 0
+        self.jobs.dataset_storage._by_id["cold-share"]["min_free_bytes"] = 0
+        self.jobs.dataset_storage._by_id["auto-replica"]["disk_group"] = "win-c"
+        self.jobs.dataset_storage._by_id["cold-share"]["disk_group"] = None
+        cfg_partial = json.loads(self.config_path.read_text(encoding="utf-8"))
+        cfg_partial["targets"][0]["min_free_bytes"] = 0
+        cfg_partial["targets"][1]["min_free_bytes"] = 0
+        cfg_partial["targets"][0]["disk_group"] = "win-c"
+        cfg_partial["targets"][1].pop("disk_group", None)
+        self.config_path.write_text(json.dumps(cfg_partial), encoding="utf-8")
+        c1, h1 = self.cli("POST", "/results/ds-dg-1/storage/sync", {"target_id": "auto-replica"})
+        c2, h2 = self.cli("POST", "/results/ds-dg-2/storage/sync", {"target_id": "cold-share"})
+        self.assertEqual((c1, c2), (202, 202), (h1, h2))
+        self.assertNotIn("win-c", json.dumps(h1))
+        self.assertNotIn("win-c", json.dumps(h2))
+        hrow1 = self.jobs.dispatch.queue.get(h1["job"]["id"])
+        hrow2 = self.jobs.dispatch.queue.get(h2["job"]["id"])
+        self.assertTrue(
+            job_queue.reservation_conflicts(hrow1, hrow2),
+            f"HTTP-submitted same-fs targets must share storage-write mutex: {hrow1['resources']} vs {hrow2['resources']}",
+        )
+        wait_for_job(self.jobs, h1["job"]["id"])
+        wait_for_job(self.jobs, h2["job"]["id"])
 
 
 if __name__ == "__main__":

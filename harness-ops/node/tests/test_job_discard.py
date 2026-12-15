@@ -1238,6 +1238,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(ctx2.exception.code, "target_space_insufficient")
         self.assertTrue((Path(self.jobs.dir) / j1 / "out" / "a.bin").is_file(), "center file must NOT be deleted when post-write check fails")
         self.assertFalse((Path(self.jobs.dir) / j1 / "output_offloaded.json").exists())
+        self.assertFalse((self.cold_dir / "job-outputs" / j1 / "out" / "a.bin").exists(), "newly staged cold copy must be reclaimed on space abort")
 
         # 6. Restore is NOT blocked by cold target min_free_bytes!
         cfg["targets"][0]["min_free_bytes"] = 0

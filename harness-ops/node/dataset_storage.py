@@ -45,6 +45,7 @@ AUTO_SYNC_RETRY_INTERVAL_S = 180.0
 DEFAULT_ALLOC_BLOCK_BYTES = 4096
 MID_TRANSFER_CHECK_BYTES = 32 << 20
 MID_TRANSFER_CHECK_INTERVAL_S = 2.0
+SSH_FIRST_CHECK_BYTES = 512 << 10
 SSH_TRANSFER_CHECK_BYTES = 64 << 20
 SSH_TRANSFER_CHECK_INTERVAL_S = 10.0
 
@@ -425,42 +426,62 @@ def _count_missing_dirs(base_dir, rel_paths):
 
 
 class MidTransferSpaceGuard:
-    """Fail-closed per-file and mid-file statvfs guard during directory transfers so concurrent
+    """Fail-closed per-file and pre-chunk statvfs guard during directory transfers so concurrent
     external writes or filesystem allocation overhead cannot push a target below `min_free_bytes`."""
 
-    def __init__(self, target, remaining_bytes):
+    def __init__(self, target, remaining_bytes, *, initial_probe=None):
         self.target = target
         self.block_size = _target_block_size(target)
+        self.min_free_bytes = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
         self.remaining_bytes = max(0, int(remaining_bytes))
         self.in_file_written = 0
         self.since_chunk_check = 0
         self.last_check = time.monotonic()
+        self._last_headroom = None
+        if initial_probe and initial_probe.get("ok") and initial_probe.get("free_bytes") is not None:
+            self._last_headroom = max(0, int(initial_probe["free_bytes"]) - self.min_free_bytes)
+
+    def _update_headroom(self, probe):
+        if probe and probe.get("ok") and probe.get("free_bytes") is not None:
+            self._last_headroom = max(0, int(probe["free_bytes"]) - self.min_free_bytes)
 
     def before_write(self, file_bytes):
         if self.target.get("kind") != "directory":
             return
         file_alloc = _allocated_bytes(file_bytes, self.block_size)
-        check_target_space(self.target, max(self.remaining_bytes, file_alloc))
+        probe = check_target_space(self.target, max(self.remaining_bytes, file_alloc))
+        self._update_headroom(probe)
         self.in_file_written = 0
         self.since_chunk_check = 0
         self.last_check = time.monotonic()
 
-    def during_write(self, chunk_bytes):
+    def before_chunk(self, chunk_bytes):
+        """Check BEFORE writing `chunk_bytes` so a large file cannot write past `min_free_bytes`."""
         if self.target.get("kind") != "directory":
             return
         chunk_bytes = max(0, int(chunk_bytes))
-        self.in_file_written += chunk_bytes
-        self.since_chunk_check += chunk_bytes
         now = time.monotonic()
+        budget_window = MID_TRANSFER_CHECK_BYTES
+        if self._last_headroom is not None:
+            budget_window = min(budget_window, max(self.block_size, self._last_headroom // 2))
         if (
-            self.since_chunk_check < MID_TRANSFER_CHECK_BYTES
+            self.since_chunk_check + chunk_bytes <= budget_window
             and (now - self.last_check) < MID_TRANSFER_CHECK_INTERVAL_S
         ):
             return
-        rem = max(0, self.remaining_bytes - self.in_file_written)
-        check_target_space(self.target, rem)
+        chunk_alloc = _allocated_bytes(chunk_bytes, self.block_size)
+        rem = max(chunk_alloc, self.remaining_bytes - self.in_file_written)
+        probe = check_target_space(self.target, rem)
+        self._update_headroom(probe)
         self.since_chunk_check = 0
         self.last_check = now
+
+    def note_chunk_written(self, chunk_bytes):
+        chunk_bytes = max(0, int(chunk_bytes))
+        self.in_file_written += chunk_bytes
+        self.since_chunk_check += chunk_bytes
+        if self._last_headroom is not None:
+            self._last_headroom = max(0, self._last_headroom - chunk_bytes)
 
     def note_written(self, file_bytes):
         file_alloc = _allocated_bytes(file_bytes, self.block_size)
@@ -811,10 +832,12 @@ def _copy_stream(src, dst_path, expected_bytes, *, space_guard=None):
                 chunk = src.read(1 << 20)
                 if not chunk:
                     break
+                if space_guard is not None:
+                    space_guard.before_chunk(len(chunk))
                 out.write(chunk)
                 written += len(chunk)
                 if space_guard is not None:
-                    space_guard.during_write(len(chunk))
+                    space_guard.note_chunk_written(len(chunk))
         if written != expected_bytes:
             raise StorageError(f"{dst_path.name}: 写入 {written} 字节，预期 {expected_bytes} 字节")
         os.replace(tmp, dst_path)
@@ -824,6 +847,35 @@ def _copy_stream(src, dst_path, expected_bytes, *, space_guard=None):
         except OSError:
             pass
         raise
+
+
+def _rollback_created_paths(created_files, created_dirs):
+    """Best-effort cleanup of newly created files and empty directories on space-floor abort."""
+    for p in reversed(created_files):
+        try:
+            Path(p).unlink(missing_ok=True)
+        except OSError:
+            pass
+    for d in reversed(created_dirs):
+        try:
+            Path(d).rmdir()
+        except OSError:
+            pass
+
+
+def _mkdir_tracked(path, created_dirs):
+    p = Path(path)
+    missing = []
+    cur = p
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for d in reversed(missing):
+        d.mkdir(exist_ok=True)
+        created_dirs.append(d)
 
 
 def _expected_dataset_tar_map(ds):
@@ -903,49 +955,70 @@ def _sync_directory_dataset_tar(ds, target, *, space_guard=None):
     """Copy full dataset version into `<target.path>/<rid>/` matching dataset_download layout and verify."""
     expected = _expected_dataset_tar_map(ds)
     dst_root = Path(target["path"]) / ds.rid
-    dst_root.mkdir(parents=True, exist_ok=True)
-    if space_guard is not None:
-        space_guard.before_write(len(ds.manifest))
-    (dst_root / "dataset-manifest.json").write_bytes(ds.manifest)
-    if space_guard is not None:
-        space_guard.note_written(len(ds.manifest))
-    for idx, (name, (entry, files)) in enumerate(ds.frames.items(), 1):
-        folder = dst_root / name
-        folder.mkdir(parents=True, exist_ok=True)
-        listed = json.loads(json.dumps(entry))
-        for f in files:
-            listed["tiers"][f["tier"]][f["channel"]]["file"] = f["file"]
-            dst_file = folder / f["file"]
-            if dst_file.is_file() and not dst_file.is_symlink() and dst_file.stat().st_size == f["bytes"]:
-                continue
-            if space_guard is not None:
-                space_guard.before_write(f["bytes"])
-            with ds.open(f) as stream:
-                _copy_stream(stream, dst_file, f["bytes"], space_guard=space_guard)
-            if space_guard is not None:
-                space_guard.note_written(f["bytes"])
-        fj_text = json.dumps({"dataset": ds.rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n"
-        fj_bytes = fj_text.encode("utf-8")
+    created_files = []
+    created_dirs = []
+    try:
+        _mkdir_tracked(dst_root, created_dirs)
+        dm_path = dst_root / "dataset-manifest.json"
+        dm_existed = dm_path.exists()
         if space_guard is not None:
-            space_guard.before_write(len(fj_bytes))
-        (folder / "frame.json").write_bytes(fj_bytes)
+            space_guard.before_write(len(ds.manifest))
+        dm_path.write_bytes(ds.manifest)
+        if not dm_existed:
+            created_files.append(dm_path)
         if space_guard is not None:
-            space_guard.note_written(len(fj_bytes))
-        if idx % 50 == 0 or idx == len(ds.frames):
-            print(f"[{idx}/{len(ds.frames)}] 已同步 {name}", flush=True)
+            space_guard.note_written(len(ds.manifest))
+        for idx, (name, (entry, files)) in enumerate(ds.frames.items(), 1):
+            folder = dst_root / name
+            _mkdir_tracked(folder, created_dirs)
+            listed = json.loads(json.dumps(entry))
+            for f in files:
+                listed["tiers"][f["tier"]][f["channel"]]["file"] = f["file"]
+                dst_file = folder / f["file"]
+                if dst_file.is_file() and not dst_file.is_symlink() and dst_file.stat().st_size == f["bytes"]:
+                    continue
+                existed = dst_file.exists()
+                _mkdir_tracked(dst_file.parent, created_dirs)
+                if space_guard is not None:
+                    space_guard.before_write(f["bytes"])
+                with ds.open(f) as stream:
+                    _copy_stream(stream, dst_file, f["bytes"], space_guard=space_guard)
+                if not existed:
+                    created_files.append(dst_file)
+                if space_guard is not None:
+                    space_guard.note_written(f["bytes"])
+            fj_text = json.dumps({"dataset": ds.rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n"
+            fj_bytes = fj_text.encode("utf-8")
+            fj_path = folder / "frame.json"
+            fj_existed = fj_path.exists()
+            if space_guard is not None:
+                space_guard.before_write(len(fj_bytes))
+            fj_path.write_bytes(fj_bytes)
+            if not fj_existed:
+                created_files.append(fj_path)
+            if space_guard is not None:
+                space_guard.note_written(len(fj_bytes))
+            if idx % 50 == 0 or idx == len(ds.frames):
+                print(f"[{idx}/{len(ds.frames)}] 已同步 {name}", flush=True)
 
-    # Independent per-file verification pass: match every manifest path & size, record extras without failing.
-    actual = {}
-    for root_dir, _, filenames in os.walk(dst_root):
-        for fn in filenames:
-            p = Path(root_dir) / fn
-            if p.name.startswith(".") and ".tmp." in p.name:
-                continue
-            if p.is_symlink() or not p.is_file():
-                continue
-            rel = p.relative_to(dst_root).as_posix()
-            actual[rel] = p.stat().st_size
-    return _compare_manifest_files(expected, actual)
+        # Independent per-file verification pass: match every manifest path & size, record extras without failing.
+        actual = {}
+        for root_dir, _, filenames in os.walk(dst_root):
+            for fn in filenames:
+                p = Path(root_dir) / fn
+                if p.name.startswith(".") and ".tmp." in p.name:
+                    continue
+                if p.is_symlink() or not p.is_file():
+                    continue
+                rel = p.relative_to(dst_root).as_posix()
+                actual[rel] = p.stat().st_size
+        res = _compare_manifest_files(expected, actual)
+        if space_guard is not None:
+            check_target_space(target, 0)
+        return res
+    except TargetSpaceError:
+        _rollback_created_paths(created_files, created_dirs)
+        raise
 
 
 def _sync_directory_archive_frames(ds, target, archive_root, *, space_guard=None):
@@ -953,94 +1026,118 @@ def _sync_directory_archive_frames(ds, target, archive_root, *, space_guard=None
     counts = _expected_counts(ds)
     dst_base = Path(target["path"])
     dst_frames = dst_base / "frames"
-    dst_frames.mkdir(parents=True, exist_ok=True)
-    for idx, (name, (entry, files)) in enumerate(ds.frames.items(), 1):
-        folder = dst_frames / name
-        folder.mkdir(parents=True, exist_ok=True)
-        listed = json.loads(json.dumps(entry))
-        for f in files:
-            listed["tiers"][f["tier"]][f["channel"]]["file"] = f["file"]
-            dst_file = folder / f["file"]
-            if dst_file.is_file() and not dst_file.is_symlink() and dst_file.stat().st_size == f["bytes"]:
-                continue
-            if space_guard is not None:
-                space_guard.before_write(f["bytes"])
-            with ds.open(f) as stream:
-                _copy_stream(stream, dst_file, f["bytes"], space_guard=space_guard)
-            if space_guard is not None:
-                space_guard.note_written(f["bytes"])
-        # Preserve original archive frame.json if present; if already moved off center, keep valid destination frame.json.
-        src_fj = Path(archive_root) / "frames" / name / "frame.json" if archive_root else None
-        dst_fj = folder / "frame.json"
-        if src_fj is not None and src_fj.is_file():
-            fj_sz = src_fj.stat().st_size
-            if space_guard is not None:
-                space_guard.before_write(fj_sz)
-            shutil.copyfile(src_fj, dst_fj)
-            if space_guard is not None:
-                space_guard.note_written(fj_sz)
-        elif not (dst_fj.is_file() and not dst_fj.is_symlink() and dst_fj.stat().st_size > 0):
-            fj_bytes = (
-                json.dumps({"dataset": ds.rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n"
-            ).encode("utf-8")
-            if space_guard is not None:
-                space_guard.before_write(len(fj_bytes))
-            dst_fj.write_bytes(fj_bytes)
-            if space_guard is not None:
-                space_guard.note_written(len(fj_bytes))
-        if idx % 50 == 0 or idx == len(ds.frames):
-            print(f"[{idx}/{len(ds.frames)}] 已写入 {name}", flush=True)
+    created_files = []
+    created_dirs = []
+    try:
+        _mkdir_tracked(dst_frames, created_dirs)
+        for idx, (name, (entry, files)) in enumerate(ds.frames.items(), 1):
+            folder = dst_frames / name
+            _mkdir_tracked(folder, created_dirs)
+            listed = json.loads(json.dumps(entry))
+            for f in files:
+                listed["tiers"][f["tier"]][f["channel"]]["file"] = f["file"]
+                dst_file = folder / f["file"]
+                if dst_file.is_file() and not dst_file.is_symlink() and dst_file.stat().st_size == f["bytes"]:
+                    continue
+                existed = dst_file.exists()
+                _mkdir_tracked(dst_file.parent, created_dirs)
+                if space_guard is not None:
+                    space_guard.before_write(f["bytes"])
+                with ds.open(f) as stream:
+                    _copy_stream(stream, dst_file, f["bytes"], space_guard=space_guard)
+                if not existed:
+                    created_files.append(dst_file)
+                if space_guard is not None:
+                    space_guard.note_written(f["bytes"])
+            # Preserve original archive frame.json if present; if already moved off center, keep valid destination frame.json.
+            src_fj = Path(archive_root) / "frames" / name / "frame.json" if archive_root else None
+            dst_fj = folder / "frame.json"
+            if src_fj is not None and src_fj.is_file():
+                fj_sz = src_fj.stat().st_size
+                fj_existed = dst_fj.exists()
+                if space_guard is not None:
+                    space_guard.before_write(fj_sz)
+                shutil.copyfile(src_fj, dst_fj)
+                if not fj_existed:
+                    created_files.append(dst_fj)
+                if space_guard is not None:
+                    space_guard.note_written(fj_sz)
+            elif not (dst_fj.is_file() and not dst_fj.is_symlink() and dst_fj.stat().st_size > 0):
+                fj_bytes = (
+                    json.dumps({"dataset": ds.rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n"
+                ).encode("utf-8")
+                fj_existed = dst_fj.exists()
+                if space_guard is not None:
+                    space_guard.before_write(len(fj_bytes))
+                dst_fj.write_bytes(fj_bytes)
+                if not fj_existed:
+                    created_files.append(dst_fj)
+                if space_guard is not None:
+                    space_guard.note_written(len(fj_bytes))
+            if idx % 50 == 0 or idx == len(ds.frames):
+                print(f"[{idx}/{len(ds.frames)}] 已写入 {name}", flush=True)
 
-    ds_dir = dst_base / "datasets" / ds.rid
-    ds_dir.mkdir(parents=True, exist_ok=True)
-    ftxt_bytes = ("\n".join(ds.frames.keys()) + "\n").encode("utf-8")
-    if space_guard is not None:
-        space_guard.before_write(len(ftxt_bytes))
-    (ds_dir / "frames.txt").write_bytes(ftxt_bytes)
-    if space_guard is not None:
-        space_guard.note_written(len(ftxt_bytes))
-    if archive_root:
-        src_readme = Path(archive_root) / "frames" / "README.md"
-        if src_readme.is_file() and not (dst_base / "README.md").exists():
-            if space_guard is not None:
-                space_guard.before_write(src_readme.stat().st_size)
-            shutil.copyfile(src_readme, dst_base / "README.md")
-            if space_guard is not None:
-                space_guard.note_written(src_readme.stat().st_size)
+        ds_dir = dst_base / "datasets" / ds.rid
+        _mkdir_tracked(ds_dir, created_dirs)
+        ftxt_path = ds_dir / "frames.txt"
+        ftxt_existed = ftxt_path.exists()
+        ftxt_bytes = ("\n".join(ds.frames.keys()) + "\n").encode("utf-8")
+        if space_guard is not None:
+            space_guard.before_write(len(ftxt_bytes))
+        ftxt_path.write_bytes(ftxt_bytes)
+        if not ftxt_existed:
+            created_files.append(ftxt_path)
+        if space_guard is not None:
+            space_guard.note_written(len(ftxt_bytes))
+        if archive_root:
+            src_readme = Path(archive_root) / "frames" / "README.md"
+            dst_readme = dst_base / "README.md"
+            if src_readme.is_file() and not dst_readme.exists():
+                if space_guard is not None:
+                    space_guard.before_write(src_readme.stat().st_size)
+                shutil.copyfile(src_readme, dst_readme)
+                created_files.append(dst_readme)
+                if space_guard is not None:
+                    space_guard.note_written(src_readme.stat().st_size)
 
-    # Independent verification pass: check every expected frame & file under dst_frames.
-    actual_files = 0
-    actual_bytes = 0
-    all_match = True
-    for name, (_, files) in ds.frames.items():
-        folder = dst_frames / name
-        fj = folder / "frame.json"
-        if fj.is_file():
-            actual_files += 1
-        else:
-            all_match = False
-        for f in files:
-            p = folder / f["file"]
-            if p.is_file() and not p.is_symlink():
-                sz = p.stat().st_size
+        # Independent verification pass: check every expected frame & file under dst_frames.
+        actual_files = 0
+        actual_bytes = 0
+        all_match = True
+        for name, (_, files) in ds.frames.items():
+            folder = dst_frames / name
+            fj = folder / "frame.json"
+            if fj.is_file():
                 actual_files += 1
-                actual_bytes += sz
-                if sz != f["bytes"]:
-                    all_match = False
             else:
                 all_match = False
-    verified = (
-        all_match
-        and actual_files == counts["archive_frame_files"]
-        and actual_bytes == counts["data_bytes"]
-    )
-    return {
-        "expected_files": counts["archive_frame_files"],
-        "actual_files": actual_files,
-        "expected_bytes": counts["data_bytes"],
-        "actual_bytes": actual_bytes,
-        "verified": verified,
-    }
+            for f in files:
+                p = folder / f["file"]
+                if p.is_file() and not p.is_symlink():
+                    sz = p.stat().st_size
+                    actual_files += 1
+                    actual_bytes += sz
+                    if sz != f["bytes"]:
+                        all_match = False
+                else:
+                    all_match = False
+        verified = (
+            all_match
+            and actual_files == counts["archive_frame_files"]
+            and actual_bytes == counts["data_bytes"]
+        )
+        if space_guard is not None:
+            check_target_space(target, 0)
+        return {
+            "expected_files": counts["archive_frame_files"],
+            "actual_files": actual_files,
+            "expected_bytes": counts["data_bytes"],
+            "actual_bytes": actual_bytes,
+            "verified": verified,
+        }
+    except TargetSpaceError:
+        _rollback_created_paths(created_files, created_dirs)
+        raise
 
 
 def _ssh_base_cmd(target):
@@ -1092,86 +1189,229 @@ def _format_stdio_tail(err_bytes, out_bytes=b"", limit=600):
     return text
 
 
-def _sync_ssh_tar(ds, target):
-    """Stream dataset tar over SSH into `remote_dir`, enforcing mid-stream & post-write target
-    free-space floor (both Windows PowerShell and POSIX), and verify exact manifest files remotely."""
-    archive = dataset_download.Archive(ds, None)
-    archive.check()
-    total_alloc = _estimate_required_bytes(ds, target)
+def _cleanup_ssh_staging_dir(staging_name, target):
+    """Best-effort removal of an exclusive remote staging directory after an aborted/failed transfer.
+    Retries briefly so remote `tar` has time to release file handles (especially on Windows)."""
+    for attempt in range(3):
+        try:
+            _delete_ssh_tar(staging_name, target)
+            return
+        except (StorageError, OSError, ValueError):
+            if attempt < 2:
+                time.sleep(0.3)
+
+
+def _prepare_ssh_staging_dir(staging_name, target):
+    """Create `<remote_dir>/<staging_name>` on Windows PowerShell targets before streaming tar."""
+    clean_stg = _safe_version_dirname(staging_name)
+    ssh_cmd = _ssh_base_cmd(target)
+    remote_dir = target["remote_dir"]
+    win_base = remote_dir.replace("/", "\\").rstrip("\\")
+    if re.fullmatch(r"[A-Za-z]:", win_base):
+        win_base += "\\"
+    win_base = win_base.replace("'", "''")
+    ps_stg = clean_stg.replace("'", "''")
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        f"$base = (Resolve-Path -LiteralPath '{win_base}').ProviderPath.TrimEnd('\\'); "
+        f"$stg = Join-Path $base '{ps_stg}'; "
+        "New-Item -ItemType Directory -Path $stg -Force | Out-Null"
+    )
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    mk_cmd = f"powershell -NoProfile -EncodedCommand {encoded}"
+    proc = subprocess.run([*ssh_cmd, mk_cmd], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if proc.returncode != 0:
+        tail = _format_stdio_tail((proc.stderr or "").encode(), (proc.stdout or "").encode())
+        detail = f"退出码 {proc.returncode}" + (f"；stderr：{tail}" if tail else "")
+        raise StorageError(f"远端创建暂存目录失败（{detail}）")
+
+
+def _promote_ssh_staging_dir(staging_name, rid, target):
+    """Move verified staged files from `<remote_dir>/<staging_name>/<rid>` into `<remote_dir>/<rid>`,
+    preserving any pre-existing extra files (e.g. README.md), and delete `<staging_name>`."""
+    clean_stg = _safe_version_dirname(staging_name)
+    clean_rid = _safe_version_dirname(rid)
     ssh_cmd = _ssh_base_cmd(target)
     remote_dir = target["remote_dir"]
     if target["verify_shell"] == "powershell":
-        # Windows OpenSSH tar accepts forward slashes in -C path.
-        unpack_cmd = f'tar -xf - -C "{remote_dir}"'
+        win_base = remote_dir.replace("/", "\\").rstrip("\\")
+        if re.fullmatch(r"[A-Za-z]:", win_base):
+            win_base += "\\"
+        win_base = win_base.replace("'", "''")
+        ps_stg = clean_stg.replace("'", "''")
+        ps_rid = clean_rid.replace("'", "''")
+        ps_script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"$base = (Resolve-Path -LiteralPath '{win_base}').ProviderPath.TrimEnd('\\'); "
+            f"$stg = Join-Path $base '{ps_stg}'; "
+            f"$src = Join-Path $stg '{ps_rid}'; "
+            f"$dst = Join-Path $base '{ps_rid}'; "
+            "if (-not (Test-Path -LiteralPath $src -PathType Container)) { throw 'staged version dir missing' } "
+            "if (-not (Test-Path -LiteralPath $dst)) { "
+            "  Move-Item -LiteralPath $src -Destination $dst "
+            "} else { "
+            "  $di = Get-Item -LiteralPath $dst -Force; "
+            "  if ($di.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'refusing reparse point destination' } "
+            "  if (-not $di.PSIsContainer) { throw 'destination is not a directory' } "
+            "  $srcFull = (Resolve-Path -LiteralPath $src).ProviderPath.TrimEnd('\\'); "
+            "  Get-ChildItem -LiteralPath $srcFull -Recurse -File -Force | ForEach-Object { "
+            "    $rel = $_.FullName.Substring($srcFull.Length + 1); "
+            "    $out = Join-Path $dst $rel; "
+            "    $parent = Split-Path -Path $out -Parent; "
+            "    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null } "
+            "    Move-Item -LiteralPath $_.FullName -Destination $out -Force "
+            "  } "
+            "} "
+            "Remove-Item -LiteralPath $stg -Recurse -Force"
+        )
+        encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+        promote_cmd = f"powershell -NoProfile -EncodedCommand {encoded}"
     else:
-        unpack_cmd = f"mkdir -p {shlex.quote(remote_dir)} && tar -xf - -C {shlex.quote(remote_dir)}"
-    proc = subprocess.Popen(
-        [*ssh_cmd, unpack_cmd],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    out_buf, err_buf = [], []
-    t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, out_buf), daemon=True)
-    t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, err_buf), daemon=True)
-    t_out.start()
-    t_err.start()
-    write_err = None
-    space_err = None
+        py_promote = (
+            "import os, shutil, stat, sys\n"
+            "base = os.path.realpath(sys.argv[1])\n"
+            "stg_name, rid = sys.argv[2], sys.argv[3]\n"
+            "stg = os.path.join(base, stg_name)\n"
+            "src = os.path.join(stg, rid)\n"
+            "dst = os.path.join(base, rid)\n"
+            "if not os.path.isdir(src) or os.path.islink(src):\n"
+            "    sys.exit('staged version dir missing')\n"
+            "if not os.path.lexists(dst):\n"
+            "    os.replace(src, dst)\n"
+            "else:\n"
+            "    st = os.lstat(dst)\n"
+            "    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):\n"
+            "        sys.exit('destination version path is not a directory')\n"
+            "    if os.path.dirname(os.path.realpath(dst)) != base:\n"
+            "        sys.exit('destination escapes remote_dir')\n"
+            "    for r, _, files in os.walk(src):\n"
+            "        rel_r = os.path.relpath(r, src)\n"
+            "        dst_r = dst if rel_r == '.' else os.path.join(dst, rel_r)\n"
+            "        os.makedirs(dst_r, exist_ok=True)\n"
+            "        for f in files:\n"
+            "            os.replace(os.path.join(r, f), os.path.join(dst_r, f))\n"
+            "shutil.rmtree(stg)\n"
+        )
+        promote_cmd = (
+            f"python3 -c {shlex.quote(py_promote)} "
+            f"{shlex.quote(remote_dir)} {shlex.quote(clean_stg)} {shlex.quote(clean_rid)}"
+        )
+    proc = subprocess.run([*ssh_cmd, promote_cmd], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if proc.returncode != 0:
+        tail = _format_stdio_tail((proc.stderr or "").encode(), (proc.stdout or "").encode())
+        detail = f"退出码 {proc.returncode}" + (f"；stderr：{tail}" if tail else "")
+        raise StorageError(f"远端提交暂存目录失败（{detail}）")
+
+
+def _sync_ssh_tar(ds, target, *, initial_probe=None):
+    """Stream dataset tar over SSH into an exclusive staging directory under `remote_dir`,
+    enforcing budget-capped mid-stream & post-unpack target free-space floor (Windows PowerShell
+    and POSIX), reclaiming staged files on any space breach, then promoting and verifying."""
+    archive = dataset_download.Archive(ds, None)
+    archive.check()
+    total_alloc = _estimate_required_bytes(ds, target)
+    min_free = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
+    ssh_cmd = _ssh_base_cmd(target)
+    remote_dir = target["remote_dir"]
+    staging_name = _safe_version_dirname(f".hg-stage-{secrets.token_hex(8)}")
+    staged_dir_posix = remote_dir.rstrip("/") + "/" + staging_name
+
+    if target["verify_shell"] == "powershell":
+        _prepare_ssh_staging_dir(staging_name, target)
+        # Windows OpenSSH tar accepts forward slashes in -C path.
+        unpack_cmd = f'tar -xf - -C "{staged_dir_posix}"'
+    else:
+        unpack_cmd = f"mkdir -p {shlex.quote(staged_dir_posix)} && tar -xf - -C {shlex.quote(staged_dir_posix)}"
+
+    promoted = False
     try:
-        sent = 0
-        since_check = 0
-        last_check = time.monotonic()
-        check_bytes = max(1, int(SSH_TRANSFER_CHECK_BYTES))
-        while sent < archive.size:
-            step = min(1 << 20, max(1, check_bytes - since_check), archive.size - sent)
-            end = sent + step
-            archive.write(proc.stdin, sent, end)
-            sent = end
-            since_check += step
-            if sent < archive.size and (
-                since_check >= check_bytes or (time.monotonic() - last_check) >= SSH_TRANSFER_CHECK_INTERVAL_S
-            ):
-                proc.stdin.flush()
-                rem_ratio = (archive.size - sent) / archive.size if archive.size > 0 else 0.0
-                rem_est = max(archive.size - sent, int(total_alloc * rem_ratio))
-                check_target_space(target, rem_est)
-                since_check = 0
-                last_check = time.monotonic()
-    except TargetSpaceError as exc:
-        space_err = exc
-    except (BrokenPipeError, OSError) as exc:
-        write_err = exc
-    finally:
+        proc = subprocess.Popen(
+            [*ssh_cmd, unpack_cmd],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        out_buf, err_buf = [], []
+        t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, out_buf), daemon=True)
+        t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, err_buf), daemon=True)
+        t_out.start()
+        t_err.start()
+        write_err = None
+        space_err = None
         try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except OSError:
-            pass
-    if space_err is not None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=2)
-        except Exception:  # noqa: BLE001
+            sent = 0
+            since_check = 0
+            last_check = time.monotonic()
+            max_check = max(1, int(SSH_TRANSFER_CHECK_BYTES))
+            next_check_bytes = min(max_check, max(1, int(SSH_FIRST_CHECK_BYTES)))
+            if initial_probe and initial_probe.get("ok") and initial_probe.get("free_bytes") is not None:
+                init_budget = max(0, int(initial_probe["free_bytes"]) - min_free)
+                next_check_bytes = min(next_check_bytes, max(65536, init_budget // 2))
+            while sent < archive.size:
+                step = min(1 << 20, max(1, next_check_bytes - since_check), archive.size - sent)
+                end = sent + step
+                archive.write(proc.stdin, sent, end)
+                sent = end
+                since_check += step
+                if sent < archive.size and (
+                    since_check >= next_check_bytes
+                    or (time.monotonic() - last_check) >= SSH_TRANSFER_CHECK_INTERVAL_S
+                ):
+                    proc.stdin.flush()
+                    rem_ratio = (archive.size - sent) / archive.size if archive.size > 0 else 0.0
+                    rem_est = max(archive.size - sent, int(total_alloc * rem_ratio))
+                    probe = check_target_space(target, rem_est)
+                    avail_budget = max(0, int(probe["free_bytes"]) - min_free)
+                    next_check_bytes = min(max_check, max(65536, avail_budget // 2))
+                    since_check = 0
+                    last_check = time.monotonic()
+        except TargetSpaceError as exc:
+            space_err = exc
+        except (BrokenPipeError, OSError) as exc:
+            write_err = exc
+        finally:
             try:
-                proc.kill()
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
+        if space_err is not None:
+            try:
+                proc.terminate()
                 proc.wait(timeout=2)
             except Exception:  # noqa: BLE001
-                pass
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:  # noqa: BLE001
+                    pass
+            t_out.join(timeout=5)
+            t_err.join(timeout=5)
+            raise space_err
+        proc.wait()
         t_out.join(timeout=5)
         t_err.join(timeout=5)
-        raise space_err
-    proc.wait()
-    t_out.join(timeout=5)
-    t_err.join(timeout=5)
-    err_tail = _format_stdio_tail(err_buf[0] if err_buf else b"", out_buf[0] if out_buf else b"")
-    if proc.returncode != 0 or write_err is not None:
-        detail = f"退出码 {proc.returncode}"
-        if write_err is not None and proc.returncode == 0:
-            detail += f"（写入中断：{write_err}）"
-        if err_tail:
-            detail += f"；stderr：{err_tail}"
-        raise StorageError(f"远端解包失败（{detail}）")
+        err_tail = _format_stdio_tail(err_buf[0] if err_buf else b"", out_buf[0] if out_buf else b"")
+        if proc.returncode != 0 or write_err is not None:
+            detail = f"退出码 {proc.returncode}"
+            if write_err is not None and proc.returncode == 0:
+                detail += f"（写入中断：{write_err}）"
+            if err_tail:
+                detail += f"；stderr：{err_tail}"
+            raise StorageError(f"远端解包失败（{detail}）")
+
+        # Post-unpack space check BEFORE promoting staging dir into final `<remote_dir>/<rid>`.
+        # If the volume dropped below floor, the except handler deletes `<staging_name>` so no
+        # over-floor files remain on the remote disk.
+        check_target_space(target, 0)
+        _promote_ssh_staging_dir(staging_name, ds.rid, target)
+        promoted = True
+    except BaseException:
+        if not promoted:
+            _cleanup_ssh_staging_dir(staging_name, target)
+        raise
 
     # Independent remote verification: list every file (size<TAB>rel_path) under <remote_dir>/<rid>
     # and match every path & size in this version's manifest. Extra files are recorded, not failed.
@@ -1206,7 +1446,7 @@ def _sync_ssh_tar(ds, target):
         raise StorageError(f"远端核对失败（{detail}）")
     actual = _parse_remote_inventory(check.stdout)
     result = _compare_manifest_files(expected, actual)
-    # Post-write space floor verification: refuse to report synced if remote volume dropped below floor.
+    # Final space floor check before returning verified synced status.
     check_target_space(target, 0)
     return result
 
@@ -1623,8 +1863,8 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
 
         ds = dataset_download.Dataset(results, rid)
         required_bytes = _estimate_required_bytes(ds, target, archive_root)
-        check_target_space(target, required_bytes)
-        space_guard = MidTransferSpaceGuard(target, required_bytes)
+        initial_probe = check_target_space(target, required_bytes)
+        space_guard = MidTransferSpaceGuard(target, required_bytes, initial_probe=initial_probe)
         print(
             f"存储任务 {job_id}: {mode} {rid} -> {target['name']} ({target_id}, {target['kind']}/{target['layout']}) "
             f"| {len(ds.frames)} 帧 | 预计写入 {_human_bytes(required_bytes)}",
@@ -1636,7 +1876,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
             else:
                 res = _sync_directory_dataset_tar(ds, target, space_guard=space_guard)
         elif target["kind"] == "ssh_tar":
-            res = _sync_ssh_tar(ds, target)
+            res = _sync_ssh_tar(ds, target, initial_probe=initial_probe)
         else:
             raise StorageError(f"不支持的目标类型 {target['kind']}")
 
@@ -1669,10 +1909,6 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
         if res.get("extra_files_count"):
             sample = ", ".join(f"{e['path']}({e['bytes']}B)" for e in res["extra_files"][:10])
             print(f"目标目录存在 {res['extra_files_count']} 个额外文件（已记入报告，不计为失败）：{sample}", flush=True)
-
-        # Post-write space floor check before removing center sources or recording synced/moved.
-        if target["kind"] == "directory":
-            check_target_space(target, 0)
 
         if mode == "move":
             removed_files, removed_bytes, protected_files = _remove_moved_sources(
@@ -1842,42 +2078,55 @@ class DatasetStorage:
             ).fetchone()
         return row["value"]
 
+    def _disk_component_for(self, target):
+        """Return the sorted list of configured target IDs sharing the same physical disk as `target`
+        via transitive closure of identical `disk_group` and identical directory `st_dev`.
+        Used identically by BOTH in-flight space reservations and scheduler mutual-exclusion locks."""
+        all_targets = list(self._targets)
+        by_id = {t["id"]: t for t in all_targets}
+        if target["id"] not in by_id:
+            by_id[target["id"]] = target
+            all_targets.append(target)
+
+        dev_by_id = {}
+        for t in all_targets:
+            if t["kind"] == "directory":
+                try:
+                    dev_by_id[t["id"]] = os.stat(t["path"]).st_dev
+                except OSError:
+                    dev_by_id[t["id"]] = None
+            else:
+                dev_by_id[t["id"]] = None
+
+        visited = {target["id"]}
+        frontier = [target["id"]]
+        while frontier:
+            cur_id = frontier.pop()
+            cur = by_id[cur_id]
+            cur_dg = cur.get("disk_group")
+            cur_dev = dev_by_id.get(cur_id)
+            for other in all_targets:
+                oid = other["id"]
+                if oid in visited:
+                    continue
+                same_dg = bool(cur_dg and other.get("disk_group") == cur_dg)
+                same_dev = (cur_dev is not None and dev_by_id.get(oid) == cur_dev)
+                if same_dg or same_dev:
+                    visited.add(oid)
+                    frontier.append(oid)
+        return sorted(visited)
+
     def disk_resource_key(self, target):
         """Opaque, stable scheduling key for mutual exclusion across targets sharing a disk.
-        Never exposes raw `disk_group` names or host filesystem `st_dev` numbers."""
-        if target.get("disk_group"):
-            raw_key = f"group:{target['disk_group']}"
-        elif target["kind"] == "directory":
-            try:
-                raw_key = f"dev:{os.stat(target['path']).st_dev}"
-            except OSError:
-                raw_key = f"target:{target['id']}"
-        else:
-            raw_key = f"target:{target['id']}"
+        Derived from `_disk_component_for(target)` so scheduling locks and space reservations
+        always merge identical volumes and never expose raw `disk_group` names or `st_dev`."""
+        members = self._disk_component_for(target)
+        raw_key = "component:" + ",".join(members)
         digest = hashlib.sha256(f"{self._disk_salt}:{raw_key}".encode("utf-8")).hexdigest()[:16]
         return f"disk-{digest}"
 
     def _same_disk_target_ids(self, target):
-        ids = {target["id"]}
-        dg = target.get("disk_group")
-        target_dev = None
-        if target["kind"] == "directory":
-            try:
-                target_dev = os.stat(target["path"]).st_dev
-            except OSError:
-                target_dev = None
-        for other in self._targets:
-            oid = other["id"]
-            if dg and other.get("disk_group") == dg:
-                ids.add(oid)
-                continue
-            if target_dev is not None and other["kind"] == "directory":
-                try:
-                    if os.stat(other["path"]).st_dev == target_dev:
-                        ids.add(oid)
-                except OSError:
-                    pass
-        return ids
+        return set(self._disk_component_for(target))
 
     def record_space_reservation(self, job_id, target_id, required_bytes):
         with self._db(write=True) as db:
