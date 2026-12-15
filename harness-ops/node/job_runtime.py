@@ -1,6 +1,7 @@
 """Persistent job worker. Only this process signals the child it actually spawned."""
 from contextlib import contextmanager
 import argparse
+import errno
 import fcntl
 import os
 import signal
@@ -9,11 +10,16 @@ import subprocess
 import sys
 import time
 import traceback
+import uuid
 
 from artifact_io import SafeRoot
 from job_policy import require_policy, requested_policy
 from job_budget import RunBudget, RunDiskGuard, normalize as normalize_budget, normalize_disk_guard
 from runtime_identity import read_program_report, runtime_snapshot
+
+
+class AlreadyLaunchedError(ValueError):
+    """Raised when a job already has a live worker or an existing launch.json record."""
 
 
 def _open_file(store, rel, flags):
@@ -41,6 +47,61 @@ SHARED_ENV = ("PF_APPROVAL_PUBKEY", "PF_APPROVAL_DECISION_DIR", "PF_APPROVAL_POL
               "DEVLOCK_DIR", "PHONEFARM_STATE_DIR", "PF_OCR_DEPS",
               "PF_GRAY_LAYER_SO", "PF_GRAY_LAYER_ID", "PF_GRAY_LAYER_COMMIT", "PF_GRAY_LAYER_SHA256")
 
+def _acquire_runner_lock(store, jid, *, create_atomic=False, retry_seconds=0.05):
+    """Acquire exclusive worker ownership of jid/runner.lock.
+
+    When creating a fresh lock for launch(), acquire LOCK_EX on a private temp
+    file before hard-linking it to runner.lock so concurrent runner_alive()
+    probes never see an unlocked runner.lock. When runner.lock already exists,
+    retry briefly over transient LOCK_SH status probes while still failing fast
+    against a real live worker.
+    """
+    if create_atomic:
+        parent, name = store._parent(jid + "/runner.lock")
+        tmp = f".runner.lock.{uuid.uuid4().hex}.tmp"
+        fd = None
+        linked = False
+        try:
+            fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=parent)
+            if store.json_owner is not None and os.fstat(fd).st_uid != store.json_owner[0]:
+                raise ValueError("job runtime record belongs to another identity")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                os.link(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+                linked = True
+            except FileExistsError:
+                pass
+            except OSError as error:
+                if error.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+                    raise
+            if linked:
+                result, fd = fd, None
+                return result
+        finally:
+            if fd is not None:
+                os.close(fd)
+            try:
+                os.unlink(tmp, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+            os.close(parent)
+    lock_fd = _open_file(store, jid + "/runner.lock", os.O_RDWR | os.O_CREAT)
+    deadline = time.monotonic() + max(0.0, retry_seconds)
+    try:
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lock_fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise AlreadyLaunchedError("job already has a live worker") from None
+                time.sleep(0.002)
+    except BaseException:
+        os.close(lock_fd)
+        raise
+
+
 def launch(store, jid, job_dir, command, cwd, env, execution_policy=None, contained_config=None,
            privileged_entry=None, service_at_launch=None, time_budget=None, disk_guard=None, app_snapshot=None):
     """Hand an already-held flock to a detached worker; never unlock its shared fd."""
@@ -56,12 +117,8 @@ def launch(store, jid, job_dir, command, cwd, env, execution_policy=None, contai
         if privileged_entry is not None:
             from worker_config import require_capability
             require_capability(privileged_entry, "jobs.disk-guard-v1")
-    lock_fd = _open_file(store, jid + "/runner.lock", os.O_RDWR | os.O_CREAT)
+    lock_fd = _acquire_runner_lock(store, jid, create_atomic=True)
     try:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("job already has a live worker") from None
         launch_spec = {"command": command, "cwd": os.fspath(cwd)}
         # 独立用户(contained)的固定环境只放行这几项: 审批签发(公钥、决定目录、策略)、共享设备锁与状态目录、
         # 认字引擎目录。都不是秘密。
@@ -79,7 +136,7 @@ def launch(store, jid, job_dir, command, cwd, env, execution_policy=None, contai
         if disk_guard is not None:
             launch_spec["disk_guard"] = disk_guard
         if not store.publish_json_once(jid + "/launch.json", launch_spec):
-            raise ValueError("job was already launched; create a new job instead of replaying it")
+            raise AlreadyLaunchedError("job was already launched; create a new job instead of replaying it")
         log_fd = _open_file(store, jid + "/log", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
         os.close(log_fd)  # Make the raw log readable before the worker starts.
         diag_fd = _open_file(store, jid + "/runner.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
@@ -104,12 +161,8 @@ def launch(store, jid, job_dir, command, cwd, env, execution_policy=None, contai
 def launch_reconcile(store, jid, privileged_entry, force=False):
     """Hand the original job lock to a fixed helper, without replaying launch.json."""
     from job_privileged import worker_command
-    lock_fd = _open_file(store, jid + "/runner.lock", os.O_RDWR | os.O_CREAT)
+    lock_fd = _acquire_runner_lock(store, jid, create_atomic=False)
     try:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("job already has a live worker") from None
         meta = store.read_json(jid + "/meta.json")
         if meta.get("phase") not in {"finished", "interrupted"}:
             meta.update(state="finished", phase="interrupted", outcome="interrupted", exit=-1, lost=True,
@@ -162,7 +215,9 @@ def runner_alive(store, jid):
         return False
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Shared probe: conflicts with a live worker/finalizer LOCK_EX without
+            # colliding with other concurrent status readers.
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
         return False

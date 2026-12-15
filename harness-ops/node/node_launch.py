@@ -15,7 +15,9 @@ import time
 
 CONFIG_LIMIT = 64 << 10
 TOKEN_LIMIT = 4096
-STOP_SECONDS = 30
+# Coordinated with node_service.SHUTDOWN_BUDGET_S (31s): covers accept-loop stop,
+# intake drain (<=25s), in-flight HTTP response flush (<=5s), and teardown margin.
+STOP_SECONDS = 36
 
 
 class LaunchError(ValueError):

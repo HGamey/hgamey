@@ -114,6 +114,46 @@ OUT_CHUNK_MAX = 16 << 20   # 分块下载单块上限
 MAX_UPLOAD = 512 << 20
 
 
+# Coordinated with node_launch.STOP_SECONDS (36s): all graceful shutdown stages
+# share a single deadline anchored at SIGTERM receipt so accept-loop stop, intake
+# drain, response flush, and teardown complete cleanly before SIGKILL.
+SHUTDOWN_BUDGET_S = 31.0
+INTAKE_DRAIN_CAP_S = 25.0
+RESPONSE_FLUSH_CAP_S = 5.0
+SERVE_POLL_INTERVAL_S = 0.1
+
+
+class GracefulThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that tracks actively executing HTTP requests so graceful shutdown
+    waits for in-flight responses to finish flushing without blocking on idle keep-alive sockets."""
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self._active_lock = threading.Condition()
+        self._active_requests = 0
+        self.shutting_down = threading.Event()
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def begin_request(self):
+        with self._active_lock:
+            self._active_requests += 1
+
+    def end_request(self):
+        with self._active_lock:
+            self._active_requests = max(0, self._active_requests - 1)
+            if self._active_requests == 0:
+                self._active_lock.notify_all()
+
+    def drain_active_requests(self, timeout=5.0):
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._active_lock:
+            while self._active_requests > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._active_lock.wait(timeout=remaining)
+            return True
+
+
 class UploadError(ValueError):
     def __init__(self, status, code, message):
         super().__init__(message)
@@ -1267,6 +1307,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
         protocol_version = "HTTP/1.1"
 
         def handle_one_request(self):
+            self._active_tracked = False
             try:
                 super().handle_one_request()
             finally:
@@ -1274,17 +1315,29 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     body, self.rfile = self.rfile, self.rfile.stream
                     if body.unread():
                         self.close_connection = True
+                if self._active_tracked:
+                    self._active_tracked = False
+                    end_request = getattr(self.server, "end_request", None)
+                    if end_request is not None:
+                        end_request()
 
         def end_headers(self):
             # A connection that ends after this response says so, or the client sends its next request into it. It
             # ends when the request body was not read to its end, or when the route chose to end it.
             unread = isinstance(self.rfile, RequestBody) and self.rfile.unread()
+            shutting_down = getattr(self.server, "shutting_down", None)
+            if shutting_down is not None and shutting_down.is_set():
+                self.close_connection = True
             if ((unread or self.close_connection)
                     and not any(line.lower().startswith(b"connection:") for line in getattr(self, "_headers_buffer", []))):
                 self.send_header("Connection", "close")
             super().end_headers()
 
         def parse_request(self):
+            begin_request = getattr(self.server, "begin_request", None)
+            if begin_request is not None and not getattr(self, "_active_tracked", False):
+                begin_request()
+                self._active_tracked = True
             self._target_continue = False
             if not super().parse_request():
                 return False
@@ -3604,8 +3657,8 @@ def main():
                 backend=owner_backend)
         except Exception as e:  # noqa: BLE001
             log(f"node_remote 起不来，/remote 不可用: {e!r}")
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(McpChild(root), jobs, token, board, fleet=fleet,
-                                                                  remote=remote, canonical_host=a.canonical_host))
+    srv = GracefulThreadingHTTPServer((a.host, a.port), make_handler(McpChild(root), jobs, token, board, fleet=fleet,
+                                                                     remote=remote, canonical_host=a.canonical_host))
     connector = None
     if jobs.connection:
         from node_connector import NodeConnector, LocalHTTP, just_joined
@@ -3615,23 +3668,60 @@ def main():
     log(f"节点服务 {a.host}:{srv.server_port}  /mcp({len(MCP_ALLOW)} 工具)  /jobs({', '.join(sorted(bins))})"
         f"  entry={os.path.abspath(__file__)}  phonefarm={root}"
         f"  data_root={jobs.data_root}  jobs_root={jobs.dir}  node_id={jobs.node_id}")
-    shutting_down = threading.Event()
+
+    shutdown_started_at = [None]
 
     def handle_shutdown(signum, _frame):
-        if shutting_down.is_set():
+        if srv.shutting_down.is_set():
             return
-        shutting_down.set()
+        shutdown_started_at[0] = time.monotonic()
+        srv.shutting_down.set()
         log(f"收到信号 {signum}，停止接收新请求并等待准备中任务落盘…")
         threading.Thread(target=srv.shutdown, daemon=True, name="http-shutdown").start()
 
     old_sigterm = signal.signal(signal.SIGTERM, handle_shutdown)
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=SERVE_POLL_INTERVAL_S)
     finally:
         signal.signal(signal.SIGTERM, old_sigterm)
-        if not jobs.dispatch.drain_intake(timeout=25.0):
-            log("警告：停机等待准备中任务超时（25s），继续退出")
-        jobs.dispatch.close()
+        srv.shutting_down.set()
+        started = shutdown_started_at[0] if shutdown_started_at[0] is not None else time.monotonic()
+        shutdown_deadline = started + SHUTDOWN_BUDGET_S
+        intake_timeout = min(
+            INTAKE_DRAIN_CAP_S,
+            max(0.0, (shutdown_deadline - RESPONSE_FLUSH_CAP_S - 0.5) - time.monotonic()),
+        )
+        drained_intake = jobs.dispatch.drain_intake(timeout=intake_timeout)
+        if not drained_intake:
+            # Atomically prevent any new launch handoff from starting while checking
+            # whether the dispatcher is already mid-handoff (holding intake.lock).
+            if jobs.dispatch.begin_close():
+                launch_timeout = max(1.0, (shutdown_deadline + 2.0) - time.monotonic())
+                if not jobs.dispatch.close(timeout=launch_timeout):
+                    log(f"警告：停机等待在途启动交接超时（{launch_timeout:.1f}s），继续退出")
+                else:
+                    post_launch_intake = max(0.0, (shutdown_deadline - 1.0) - time.monotonic())
+                    drained_intake = jobs.dispatch.drain_intake(timeout=post_launch_intake)
+                    if drained_intake:
+                        response_timeout = min(RESPONSE_FLUSH_CAP_S, max(0.0, (shutdown_deadline + 2.0) - time.monotonic()))
+                        if not srv.drain_active_requests(timeout=response_timeout):
+                            log(f"警告：停机等待在途 HTTP 响应超时（{response_timeout:.1f}s），继续退出")
+                    else:
+                        log(f"警告：停机等待准备中任务超时（{post_launch_intake:.1f}s），继续退出")
+            else:
+                log(f"警告：停机等待准备中任务超时（{intake_timeout:.1f}s），继续退出")
+                if not jobs.dispatch.close(timeout=0.5):
+                    log("警告：停机等待调度线程结束超时（0.5s），继续退出")
+        else:
+            response_timeout = min(RESPONSE_FLUSH_CAP_S, max(0.0, shutdown_deadline - time.monotonic()))
+            if not srv.drain_active_requests(timeout=response_timeout):
+                log(f"警告：停机等待在途 HTTP 响应超时（{response_timeout:.1f}s），继续退出")
+            # Intake is drained (no stuck prepare holding intake.lock); prevent new
+            # launches and give any already-started handoff the remaining budget.
+            jobs.dispatch.begin_close()
+            dispatch_timeout = max(1.0, (shutdown_deadline + 2.0) - time.monotonic())
+            if not jobs.dispatch.close(timeout=dispatch_timeout):
+                log(f"警告：停机等待调度线程结束超时（{dispatch_timeout:.1f}s），继续退出")
         if connector:
             connector.close()
         if remote:

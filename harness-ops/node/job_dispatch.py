@@ -85,8 +85,19 @@ class JobDispatch:
         self._intake_cond = threading.Condition()
         self._intake_active = 0
         self._draining = False
+        self._launching = False
         self.thread = None
         self._closed = threading.Event()
+
+    def is_launching(self):
+        with self.guard:
+            return self._launching
+
+    def begin_close(self):
+        """Atomically stop starting new launch handoffs and report whether one is already active."""
+        with self.guard:
+            self._closed.set()
+            return self._launching
 
     def drain_intake(self, timeout=25.0):
         """Stop accepting new local submissions and wait for in-flight `_prepare` calls to commit."""
@@ -354,32 +365,39 @@ class JobDispatch:
             self.thread = threading.Thread(target=self._run, daemon=True)
             self.thread.start()
 
-    def close(self):
+    def close(self, timeout=None):
         """Stop dispatching and finish the current tick before closing storage."""
         with self.guard:
             self._closed.set()
             thread = self.thread
         if thread:
-            thread.join()
+            thread.join(timeout=timeout)
+        return thread is None or not thread.is_alive()
 
     def _run(self):
         try:
             while not self._closed.is_set():
-                with file_lock(self.dispatch_path, blocking=False) as acquired:
-                    if acquired:
-                        while not self._closed.is_set() and self._pending():
-                            self.tick()
-                            self.last_error = None
-                            self._closed.wait(0.2)
-                # Release the flock before publishing an idle thread. A submit
-                # racing this check either keeps this loop alive or starts a new one.
-                with self.guard:
-                    if self._closed.is_set() or not self._pending():
-                        self.thread = None
-                        return
-                self._closed.wait(0.2)
-        except Exception as error:
-            self.last_error = f"{type(error).__name__}: {error}"
+                try:
+                    with file_lock(self.dispatch_path, blocking=False) as acquired:
+                        if acquired:
+                            while not self._closed.is_set() and self._pending():
+                                self.tick()
+                                self.last_error = None
+                                self._closed.wait(0.2)
+                    # Release the flock before publishing an idle thread. A submit
+                    # racing this check either keeps this loop alive or starts a new one.
+                    with self.guard:
+                        if self._closed.is_set() or not self._pending():
+                            self.thread = None
+                            return
+                    self._closed.wait(0.2)
+                except Exception as error:
+                    self.last_error = f"{type(error).__name__}: {error}"
+                    self._closed.wait(1.0)
+        finally:
+            with self.guard:
+                if self.thread is threading.current_thread():
+                    self.thread = None
 
     def tick(self):
         groups = {}
@@ -389,6 +407,8 @@ class JobDispatch:
                 for row in self.queue.rows(("preparing",)):
                     self.finish_unstarted(row, "failed", "input preparation was interrupted; submit a new request")
         for row in self.queue.rows(("claimed",)):
+            if self._closed.is_set():
+                return
             jid = row["job_id"]
             with file_lock(self.intake_path):
                 try:
@@ -400,7 +420,8 @@ class JobDispatch:
                     self.block_storage(row, "launch-record", error)
                     continue
                 if not launched:
-                    self._launch(row)
+                    if self._launch(row) is False:
+                        return
                 current = self.queue.get(jid)
                 if current["state"] == "claimed":
                     if not self.finalize(current, groups):
@@ -408,7 +429,7 @@ class JobDispatch:
         lease = self.jobs.leases.snapshot(refresh=True) if any(
             device_access(r["spec"]) == "write" or "device_binding" in r["spec"]
             for r in self.queue.rows(("queued",))) else {}
-        while True:
+        while not self._closed.is_set():
             row = self.queue.claim_next(self.max_running, lease_snapshot=lease, admit=lambda r:
                 lease_problem(r["spec"], lease, mode="recovery" if device_access(r["spec"]) == "recovery" else "start") is None)
             if row is None:
@@ -428,7 +449,8 @@ class JobDispatch:
     def launch(self, row):
         with file_lock(self.intake_path):
             launched = self._launch(row)
-            self.observe_running(row["job_id"])
+            if launched is not False:
+                self.observe_running(row["job_id"])
             return launched
 
     def observe_running(self, jid):
@@ -445,6 +467,32 @@ class JobDispatch:
             self.queue.observe(jid, observation)
 
     def _launch(self, row):
+        with self.guard:
+            if self._closed.is_set():
+                abort = True
+            else:
+                self._launching = True
+                abort = False
+        if abort:
+            current = self.queue.get(row["job_id"])
+            if current and current["state"] == "claimed":
+                try:
+                    with self.jobs._read_root.open_file(row["job_id"] + "/launch.json"):
+                        has_launch = True
+                except FileNotFoundError:
+                    has_launch = False
+                except (OSError, ValueError):
+                    has_launch = True
+                if not has_launch:
+                    self.queue.set_state(row["job_id"], "queued")
+            return False
+        try:
+            return self._launch_locked(row)
+        finally:
+            with self.guard:
+                self._launching = False
+
+    def _launch_locked(self, row):
         row = self.queue.get(row["job_id"])
         if row["state"] != "claimed":
             return
@@ -571,8 +619,11 @@ class JobDispatch:
                                       **({"time_budget": spec["time_budget"]} if "time_budget" in spec else {}),
                                       **({"disk_guard": spec["disk_guard"]} if "disk_guard" in spec else {}),
                                       service_at_launch=getattr(self.jobs, "service_at_launch", None))
-        except OSError as error:
-            self.finish_unstarted(row, "failed", f"worker could not start: {error}")
+        except job_runtime.AlreadyLaunchedError:
+            return
+        except (OSError, ValueError) as error:
+            if not job_runtime.runner_alive(self.jobs._read_root, jid):
+                self.finish_unstarted(row, "failed", f"worker could not start: {error}")
             return
         threading.Thread(target=proc.wait, daemon=True).start()
 
