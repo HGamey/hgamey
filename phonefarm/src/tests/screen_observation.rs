@@ -7,14 +7,22 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("screen-observe-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir_all(root.join("bin")).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "screen-observe-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
         let python = Command::new("python3").args(["-c", "import sys;print(sys.executable)"]).output().unwrap();
         std::os::unix::fs::symlink(String::from_utf8(python.stdout).unwrap().trim(), root.join("bin/python3")).unwrap();
         let hdc = root.join("bin/hdc");

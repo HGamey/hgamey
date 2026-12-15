@@ -9,20 +9,25 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
-            "pf-hdc-server-{}-{}",
+            "pf-hdc-server-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
         fs::create_dir(root.join("tmp")).unwrap();
         let python = Command::new("python3")
             .args(["-c", "import sys;print(sys.executable)"])

@@ -5,17 +5,22 @@ use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 struct Farm(PathBuf);
 impl Farm {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
-            "pf-devlock-scope-{}-{}",
+            "pf-devlock-scope-{}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(root.join("locks")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("locks")).unwrap();
         let farm = Self(root);
         for (revision, id) in ["a", "b", "c"].into_iter().enumerate() {
             let request = farm.0.join("register.json");
