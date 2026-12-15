@@ -1899,6 +1899,190 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(drows_end, [(first_did, "completed", planned_bytes, planned_bytes, planned_bytes, None)])
         self.assertEqual(orows_end[1], ("discarded", planned_files, planned_bytes))
 
+    def test_cold_discard_inventory_eio_retry_lstat_eio_and_pending_reoffload_guard(self):
+        import errno
+        cold_b = self.tmp / "cold-storage-b2"
+        cold_b.mkdir(parents=True)
+        cfg = {
+            "schema": "hgamey/dataset-storage@1",
+            "targets": [
+                {
+                    "id": "cold-a", "name": "冷库A", "role": "cold", "kind": "directory",
+                    "modes": ["sync", "move"], "layout": "archive_frames", "path": str(self.cold_dir),
+                    "min_free_bytes": 0,
+                },
+                {
+                    "id": "cold-b", "name": "冷库B", "role": "cold", "kind": "directory",
+                    "modes": ["sync", "move"], "layout": "archive_frames", "path": str(cold_b),
+                    "min_free_bytes": 0,
+                },
+            ],
+        }
+        self.storage_config.write_text(json.dumps(cfg), encoding="utf-8")
+        self.jobs.dataset_storage._targets = tuple(cfg["targets"])
+
+        # 1. Inventory scandir EIO BEFORE deletion MUST fail closed 503 without deleting any file or writing 0-byte audit!
+        j_inv = "dddd77770001"
+        self._make_job(j_inv, {"a.bin": b"A" * 20000, "b.bin": b"B" * 12000}, label="盘点EIO拒删测试")
+        code, o_inv = self.cli("POST", f"/jobs/{j_inv}/offload-output", {
+            "confirm_job_id": j_inv, "target_id": "cold-a",
+        })
+        self.assertEqual(code, 202, o_inv)
+        self.assertEqual(_wait_for_job(self.jobs, o_inv["job"]["id"]).get("outcome"), "succeeded")
+
+        cold_inv_dir = self.cold_dir / "job-outputs" / j_inv
+        real_scandir = job_discard.os.scandir
+
+        def eio_on_cold_scandir(p, *a, **kw):
+            if Path(p) == cold_inv_dir:
+                raise OSError(errno.EIO, "Input/output error during inventory")
+            return real_scandir(p, *a, **kw)
+
+        with mock.patch.object(job_discard.os, "scandir", side_effect=eio_on_cold_scandir):
+            code, err = self.cli("POST", f"/jobs/{j_inv}/discard-output", {
+                "confirm_job_id": j_inv, "scope": "cold", "target_id": "cold-a",
+            })
+        self.assertEqual(code, 503, err)
+        self.assertEqual(err["code"], "discard_storage_error")
+        self.assertTrue((cold_inv_dir / "out" / "a.bin").is_file(), "cold files must remain intact on inventory EIO")
+        self.assertTrue((cold_inv_dir / "out" / "b.bin").is_file())
+        self.assertTrue((Path(self.jobs.dir) / j_inv / "output_offloaded.json").is_file())
+        with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM job_output_discards WHERE job_id=?", (j_inv,)).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM job_output_offloads WHERE job_id=? AND mode LIKE 'discard%'",
+                    (j_inv,),
+                ).fetchone()[0],
+                0,
+            )
+
+        # 2. Retry lstat EIO on job-outputs/<jid> after partial_failed MUST return 503 and preserve
+        #    partial_failed audit, output_offloaded.json, and remaining b.bin (NEVER mark completed!).
+        planned_bytes, planned_files = job_discard._dir_size_and_files(str(cold_inv_dir))
+        real_rmtree = job_discard.shutil.rmtree
+
+        def partial_eio_rmtree(path, *a, **kw):
+            if Path(path) == cold_inv_dir:
+                (cold_inv_dir / "out" / "a.bin").unlink()
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rmtree(path, *a, **kw)
+
+        with mock.patch.object(job_discard.shutil, "rmtree", side_effect=partial_eio_rmtree):
+            code, p_err = self.cli("POST", f"/jobs/{j_inv}/discard-output", {
+                "confirm_job_id": j_inv, "scope": "cold", "target_id": "cold-a",
+            })
+        self.assertEqual(code, 503, p_err)
+        first_did = p_err["discard_id"]
+        self.assertEqual(p_err["deleted_bytes"], 20000)
+
+        real_lstat = job_discard.os.lstat
+
+        def eio_on_cold_lstat(p, *a, **kw):
+            if Path(p) == cold_inv_dir:
+                raise OSError(errno.EIO, "Input/output error on lstat")
+            return real_lstat(p, *a, **kw)
+
+        with mock.patch.object(job_discard.os, "lstat", side_effect=eio_on_cold_lstat):
+            code, l_err = self.cli("POST", f"/jobs/{j_inv}/discard-output", {
+                "confirm_job_id": j_inv, "scope": "cold", "target_id": "cold-a",
+            })
+        self.assertEqual(code, 503, l_err)
+        self.assertEqual(l_err["code"], "discard_storage_error")
+        self.assertEqual((cold_inv_dir / "out" / "b.bin").read_bytes(), b"B" * 12000)
+        self.assertTrue((Path(self.jobs.dir) / j_inv / "output_offloaded.json").is_file())
+        with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+            drow = db.execute(
+                "SELECT discard_id, status, deleted_bytes, planned_bytes FROM job_output_discards WHERE job_id=?",
+                (j_inv,),
+            ).fetchone()
+            omode = db.execute(
+                "SELECT mode FROM job_output_offloads WHERE job_id=? ORDER BY rowid DESC LIMIT 1",
+                (j_inv,),
+            ).fetchone()[0]
+        self.assertEqual(drow, (first_did, "partial_failed", 20000, planned_bytes))
+        self.assertEqual(omode, "discard_failed")
+
+        # After IO recovers, retry completes cleanly with full planned_bytes!
+        code, fin_ok = self.cli("POST", f"/jobs/{j_inv}/discard-output", {
+            "confirm_job_id": j_inv, "scope": "cold", "target_id": "cold-a",
+        })
+        self.assertEqual(code, 200, fin_ok)
+        self.assertEqual(fin_ok["discard_id"], first_did)
+        self.assertEqual(fin_ok["deleted_bytes"], planned_bytes)
+        self.assertEqual(fin_ok["deleted_files"], planned_files)
+        self.assertFalse(cold_inv_dir.exists())
+
+        # 3. Re-offloading into the SAME cold target while a partial_failed cold discard exists MUST
+        #    be rejected 409 cold_discard_pending (single, batch, and worker), while offloading to
+        #    another cold target (cold-b) remains allowed and untouched by completing cold-a's discard!
+        j_reoff = "dddd77770002"
+        self._make_job(j_reoff, {"a.bin": b"X" * 16000, "b.bin": b"Y" * 8000}, label="部分删除防重迁测试")
+        code, o1 = self.cli("POST", f"/jobs/{j_reoff}/offload-output", {
+            "confirm_job_id": j_reoff, "target_id": "cold-a",
+        })
+        self.assertEqual(code, 202, o1)
+        self.assertEqual(_wait_for_job(self.jobs, o1["job"]["id"]).get("outcome"), "succeeded")
+        code, r1 = self.cli("POST", f"/jobs/{j_reoff}/restore-output", {"confirm_job_id": j_reoff})
+        self.assertEqual(code, 202, r1)
+        self.assertEqual(_wait_for_job(self.jobs, r1["job"]["id"]).get("outcome"), "succeeded")
+
+        cold_reoff_a = self.cold_dir / "job-outputs" / j_reoff
+
+        def partial_eio_reoff(path, *a, **kw):
+            if Path(path) == cold_reoff_a:
+                (cold_reoff_a / "out" / "a.bin").unlink()
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rmtree(path, *a, **kw)
+
+        with mock.patch.object(job_discard.shutil, "rmtree", side_effect=partial_eio_reoff):
+            code, p_re = self.cli("POST", f"/jobs/{j_reoff}/discard-output", {
+                "confirm_job_id": j_reoff, "scope": "cold", "target_id": "cold-a",
+            })
+        self.assertEqual(code, 503, p_re)
+
+        # Single offload, batch offload, and worker offload to cold-a are all blocked 409 cold_discard_pending!
+        code, err_s = self.cli("POST", f"/jobs/{j_reoff}/offload-output", {
+            "confirm_job_id": j_reoff, "target_id": "cold-a",
+        })
+        self.assertEqual(code, 409, err_s)
+        self.assertEqual(err_s["code"], "cold_discard_pending")
+        code, err_b = self.cli("POST", "/jobs/cleanup/batch", {
+            "action": "offload", "job_ids": [j_reoff], "target_id": "cold-a", "confirm_count": 1,
+        })
+        self.assertEqual(code, 409, err_b)
+        self.assertEqual(err_b["code"], "cold_discard_pending")
+        with self.assertRaises(job_discard.DiscardError) as w_ctx:
+            job_discard._offload_one_job(
+                {"job_id": j_reoff, "mode": "full", "protected_paths": []},
+                cfg["targets"][0], self.jobs.dir, self.jobs.job_discard.db_path, "admin", None, "ff0000000099",
+            )
+        self.assertEqual(w_ctx.exception.code, "cold_discard_pending")
+        self.assertTrue((Path(self.jobs.dir) / j_reoff / "out" / "a.bin").is_file(), "center files untouched")
+
+        # Offloading to a DIFFERENT cold target (cold-b) is STILL allowed!
+        code, o_b = self.cli("POST", f"/jobs/{j_reoff}/offload-output", {
+            "confirm_job_id": j_reoff, "target_id": "cold-b",
+        })
+        self.assertEqual(code, 202, o_b)
+        self.assertEqual(_wait_for_job(self.jobs, o_b["job"]["id"]).get("outcome"), "succeeded")
+        self.assertTrue((cold_b / "job-outputs" / j_reoff / "out" / "a.bin").is_file())
+
+        # Completing the pending discard on cold-a cleans ONLY cold-a and leaves cold-b & output_offloaded.json intact!
+        code, fin_a = self.cli("POST", f"/jobs/{j_reoff}/discard-output", {
+            "confirm_job_id": j_reoff, "scope": "cold", "target_id": "cold-a",
+        })
+        self.assertEqual(code, 200, fin_a)
+        self.assertFalse(cold_reoff_a.exists())
+        self.assertTrue((cold_b / "job-outputs" / j_reoff / "out" / "a.bin").is_file())
+        self.assertTrue((Path(self.jobs.dir) / j_reoff / "output_offloaded.json").is_file())
+        code, st_b = self.cli("GET", f"/jobs/{j_reoff}")
+        self.assertEqual(st_b["output_offload"]["target_id"], "cold-b")
+        self.assertTrue(st_b["output_offload"]["can_restore"])
+
 
 if __name__ == "__main__":
     unittest.main()

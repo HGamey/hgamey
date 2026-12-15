@@ -81,18 +81,28 @@ def _validate_note(note):
     return cleaned or None
 
 
+def _lstat_or_none(path):
+    """Return `os.lstat(path)` if present, `None` ONLY on explicit `FileNotFoundError`,
+    and re-raise all other `OSError` (e.g. EIO, EACCES, ESTALE) so IO faults are never mistaken for absence."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
 def _dir_size_and_files(path):
     """Fast non-symlink-following walk returning `(total_bytes, file_count)` under `path`."""
-    total_bytes, file_count, _ = _measure_dir_strict(path)
+    total_bytes, file_count, _, _ = _measure_dir_strict(path)
     return total_bytes, file_count
 
 
 def _measure_dir_strict(path):
-    """Non-symlink-following walk returning `(total_bytes, file_count, exact)`.
+    """Non-symlink-following walk returning `(total_bytes, file_count, exact, first_error)`.
     `exact` is False if any directory listing or stat encountered an OSError."""
     total_bytes = 0
     file_count = 0
     exact = True
+    first_error = None
     stack = [str(path)]
     while stack:
         cur = stack.pop()
@@ -101,8 +111,10 @@ def _measure_dir_strict(path):
                 for entry in it:
                     try:
                         st = entry.stat(follow_symlinks=False)
-                    except OSError:
+                    except OSError as exc:
                         exact = False
+                        if first_error is None:
+                            first_error = str(exc)
                         continue
                     mode = st.st_mode
                     if stat.S_ISREG(mode):
@@ -110,9 +122,11 @@ def _measure_dir_strict(path):
                         total_bytes += st.st_size
                     elif stat.S_ISDIR(mode):
                         stack.append(entry.path)
-        except OSError:
+        except OSError as exc:
             exact = False
-    return total_bytes, file_count, exact
+            if first_error is None:
+                first_error = str(exc)
+    return total_bytes, file_count, exact, first_error
 
 
 def _extract_text_job_ids(text):
@@ -1289,7 +1303,8 @@ class JobDiscard:
 
     def _find_incomplete_cold_discard(self, jid, tid):
         """Return `(discard_record, offload_record_or_None)` for an in-progress or partially-failed
-        cold discard of `(jid, tid)`, so a retry continues the exact same audit record and planned totals."""
+        cold discard of `(jid, tid)` that has NOT been superseded by a newer offload, so a retry
+        continues the exact same audit record and planned totals (and never silently deletes a newer copy)."""
         with self._db() as db:
             disc_row = db.execute(
                 """SELECT * FROM job_output_discards
@@ -1300,22 +1315,59 @@ class JobDiscard:
             if disc_row is None:
                 return None
             off_row = db.execute(
-                """SELECT * FROM job_output_offloads
+                """SELECT rowid AS _rowid, * FROM job_output_offloads
                    WHERE job_id=? AND target_id=? AND worker_job_id=? AND mode IN ('discard_pending', 'discard_failed')
-                   ORDER BY at DESC LIMIT 1""",
+                   ORDER BY rowid DESC LIMIT 1""",
                 (jid, tid, disc_row["discard_id"]),
             ).fetchone()
             if off_row is None:
                 off_row = db.execute(
-                    """SELECT * FROM job_output_offloads
+                    """SELECT rowid AS _rowid, * FROM job_output_offloads
                        WHERE job_id=? AND target_id=? AND mode IN ('discard_pending', 'discard_failed')
-                       ORDER BY at DESC LIMIT 1""",
+                       ORDER BY rowid DESC LIMIT 1""",
                     (jid, tid),
                 ).fetchone()
+            if off_row is not None:
+                newer = db.execute(
+                    """SELECT 1 FROM job_output_offloads
+                       WHERE job_id=? AND target_id=? AND mode IN ('full', 'leftover') AND rowid > ?
+                       LIMIT 1""",
+                    (jid, tid, off_row["_rowid"]),
+                ).fetchone()
+            else:
+                newer = db.execute(
+                    """SELECT 1 FROM job_output_offloads
+                       WHERE job_id=? AND target_id=? AND mode IN ('full', 'leftover') AND at > ?
+                       LIMIT 1""",
+                    (jid, tid, disc_row["at"]),
+                ).fetchone()
+            if newer is not None:
+                raise DiscardError(
+                    409, "cold_discard_superseded",
+                    f"作业 {jid} 在冷存储 {tid} 的未完成删除记录（{disc_row['discard_id']}）之后又发生了新的迁入，拒绝跨版本继续删除",
+                )
         return (
             self._row_to_record(disc_row),
             self._offload_row_to_record(off_row) if off_row is not None else None,
         )
+
+    def _require_no_pending_cold_discard(self, jid, target):
+        """Fail closed if `(jid, target['id'])` has an unfinished cold discard so a re-offload
+        cannot overwrite/mix with a partially-deleted copy on the same target (other cold targets stay unblocked)."""
+        with self._db() as db:
+            row = db.execute(
+                """SELECT discard_id, status FROM job_output_discards
+                   WHERE job_id=? AND cold_target_id=? AND status IN ('in_progress', 'partial_failed')
+                   ORDER BY at DESC LIMIT 1""",
+                (jid, target["id"]),
+            ).fetchone()
+        if row is not None:
+            raise DiscardError(
+                409, "cold_discard_pending",
+                f"作业 {jid} 在冷存储「{target['name']}」存在未完成的冷副本删除记录（{row['discard_id']}，状态 {row['status']}），"
+                "请先完成该目标的冷副本清理，或改迁至其他冷存储目标",
+                extra={"discard_id": row["discard_id"], "cold_target_id": target["id"]},
+            )
 
     def _find_incomplete_center_discard(self, jid):
         with self._db() as db:
@@ -1380,12 +1432,12 @@ class JobDiscard:
             target = self._resolve_cold_target(tid)
             cold_base = Path(target["_path"]).resolve()
             cold_jobs_root = Path(target["_path"]) / "job-outputs"
-            if not os.path.lexists(cold_jobs_root):
+            st_root = _lstat_or_none(cold_jobs_root)
+            if st_root is None:
                 raise DiscardError(
                     409, "cold_copy_missing",
                     f"冷存储 {target['name']} 上未找到 job-outputs 目录（冷存储可能未挂载），拒绝标记为已丢弃，已保留原迁移与取回记录",
                 )
-            st_root = os.lstat(cold_jobs_root)
             if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
                 raise DiscardError(
                     409, "invalid_cold_dir",
@@ -1398,8 +1450,8 @@ class JobDiscard:
                 )
             incomplete = self._find_incomplete_cold_discard(jid, tid)
             cold_job_dir = cold_jobs_root / jid
-            if os.path.lexists(cold_job_dir):
-                st_dir = os.lstat(cold_job_dir)
+            st_dir = _lstat_or_none(cold_job_dir)
+            if st_dir is not None:
                 if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
                     raise DiscardError(
                         409, "invalid_cold_dir",
@@ -1412,8 +1464,8 @@ class JobDiscard:
                     )
                 cold_out = cold_job_dir / "out"
                 cold_meta = cold_job_dir / "offload-meta.json"
-                if os.path.lexists(cold_out):
-                    st_out = os.lstat(cold_out)
+                st_out = _lstat_or_none(cold_out)
+                if st_out is not None:
                     if stat.S_ISLNK(st_out.st_mode) or not stat.S_ISDIR(st_out.st_mode):
                         raise DiscardError(
                             409, "invalid_cold_dir",
@@ -1424,7 +1476,7 @@ class JobDiscard:
                             409, "invalid_cold_dir",
                             f"冷存储 {target['name']} 副本路径 {jid}/out 越界，拒绝删除",
                         )
-                elif not os.path.lexists(cold_meta) and incomplete is None:
+                elif _lstat_or_none(cold_meta) is None and incomplete is None:
                     raise DiscardError(
                         409, "cold_copy_missing",
                         f"冷存储 {target['name']} 副本目录 job-outputs/{jid} 不完整（缺少 out 与 offload-meta.json），拒绝标记为已丢弃",
@@ -1506,11 +1558,11 @@ class JobDiscard:
             out_dir = job_dir / "out"
             already = self.latest_discard(jid)
             incomplete_center = self._find_incomplete_center_discard(jid)
-            out_exists = out_dir.exists() or os.path.lexists(out_dir)
+            out_st = _lstat_or_none(out_dir)
+            out_exists = out_st is not None
             center_entries = []
             if out_exists:
-                st = os.lstat(out_dir)
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                if stat.S_ISLNK(out_st.st_mode) or not stat.S_ISDIR(out_st.st_mode):
                     if want_center:
                         raise DiscardError(409, "invalid_out_dir", "作业输出路径不是普通目录，拒绝删除")
                 elif out_dir.resolve().parent != job_dir.resolve():
@@ -1606,7 +1658,12 @@ class JobDiscard:
                                 ),
                             )
                 else:
-                    c_planned_bytes, c_planned_files, _ = _measure_dir_strict(cold_job_dir)
+                    c_planned_bytes, c_planned_files, inv_exact, inv_err = _measure_dir_strict(cold_job_dir)
+                    if not inv_exact:
+                        raise DiscardError(
+                            503, "discard_storage_error",
+                            f"删除前盘点冷存储「{target['name']}」副本目录失败，拒绝删除并保留原迁移记录：{inv_err}",
+                        )
                     prev_gone_files, prev_gone_bytes = 0, 0
                     eff_note = cleaned_note
                     cold_did = "jd-" + secrets.token_hex(6)
@@ -1638,23 +1695,30 @@ class JobDiscard:
                     self._offload_cache = None
 
                 try:
-                    if os.path.lexists(cold_job_dir):
+                    if _lstat_or_none(cold_job_dir) is not None:
                         shutil.rmtree(cold_job_dir)
-                    if os.path.lexists(cold_job_dir):
+                    if _lstat_or_none(cold_job_dir) is not None:
                         raise OSError(f"删除后冷存储 {target['name']} 副本目录 {jid} 仍然存在")
                 except OSError as exc:
                     fail_now = time.time()
-                    if os.path.lexists(cold_job_dir):
-                        rem_bytes, rem_files, exact = _measure_dir_strict(cold_job_dir)
+                    try:
+                        still_st = _lstat_or_none(cold_job_dir)
+                    except OSError:
+                        still_st = "unknown"
+                    if still_st is None:
+                        gone_bytes = c_planned_bytes
+                        gone_files = c_planned_files
+                    elif still_st == "unknown":
+                        gone_bytes = prev_gone_bytes
+                        gone_files = prev_gone_files
+                    else:
+                        rem_bytes, rem_files, exact, _ = _measure_dir_strict(cold_job_dir)
                         if exact:
                             gone_bytes = max(prev_gone_bytes, min(c_planned_bytes, c_planned_bytes - rem_bytes))
                             gone_files = max(prev_gone_files, min(c_planned_files, c_planned_files - rem_files))
                         else:
                             gone_bytes = prev_gone_bytes
                             gone_files = prev_gone_files
-                    else:
-                        gone_bytes = c_planned_bytes
-                        gone_files = c_planned_files
                     err_msg = str(exc)
                     off_fail_note = (f"{eff_note} | " if eff_note else "") + f"partial_failed: {err_msg}"
                     with self._db(True) as db:
@@ -1762,7 +1826,12 @@ class JobDiscard:
                             )
                     else:
                         if out_exists:
-                            center_planned_bytes, center_planned_files, _ = _measure_dir_strict(out_dir)
+                            center_planned_bytes, center_planned_files, c_exact, c_inv_err = _measure_dir_strict(out_dir)
+                            if not c_exact:
+                                raise DiscardError(
+                                    503, "discard_storage_error",
+                                    f"删除前盘点中心输出目录失败，拒绝删除：{c_inv_err}",
+                                )
                         else:
                             center_planned_bytes, center_planned_files = 0, 0
                         c_prev_files, c_prev_bytes = 0, 0
@@ -1792,7 +1861,7 @@ class JobDiscard:
                     except OSError as exc:
                         c_fail = time.time()
                         if out_exists:
-                            rem_b, rem_f, exact = _measure_dir_strict(out_dir)
+                            rem_b, rem_f, exact, _ = _measure_dir_strict(out_dir)
                             if exact:
                                 c_gone_b = max(c_prev_bytes, min(center_planned_bytes, center_planned_bytes - rem_b))
                                 c_gone_f = max(c_prev_files, min(center_planned_files, center_planned_files - rem_f))
@@ -2194,6 +2263,7 @@ class JobDiscard:
             with self._op_lock:
                 if jid in self._in_flight_discards:
                     raise DiscardError(409, "discard_in_progress", f"作业 {jid} 正在丢弃输出，不能迁移")
+                self._require_no_pending_cold_discard(jid, target)
                 _, busy_jids = self._active_offload_jobs()
                 entry = self._prepare_job_for_offload(jid, refs_map, detail, busy_jids)
                 _, _, _, _, _, _, estimated_bytes = _inventory_offload_entry(entry, target["_target"], self.jobs.dir)
@@ -2329,7 +2399,7 @@ class JobDiscard:
             raise DiscardError(409, "archive_tree_unavailable", f"归档目录 {tree_name} 当前不可丢弃")
 
         shutil.rmtree(target)
-        if os.path.lexists(target):
+        if _lstat_or_none(target) is not None:
             raise DiscardError(500, "archive_tree_delete_failed", f"删除后归档目录 {tree_name} 仍然存在")
 
         now = time.time()
@@ -2442,6 +2512,7 @@ class JobDiscard:
                     for jid in jids:
                         if jid in self._in_flight_discards:
                             raise DiscardError(409, "discard_in_progress", f"作业 {jid} 正在丢弃输出，不能迁移")
+                        self._require_no_pending_cold_discard(jid, target)
                     _, busy_jids = self._active_offload_jobs()
                     entries = [self._prepare_job_for_offload(jid, refs_map, detail, busy_jids) for jid in jids]
                     total_apparent = sum(e["apparent_bytes"] for e in entries)
@@ -2519,8 +2590,8 @@ class JobDiscard:
             want_center = eff_scope in ("center", "all")
             out_dir = Path(self.jobs.dir) / jid / "out"
             has_center_files = False
-            if os.path.lexists(out_dir):
-                ost = os.lstat(out_dir)
+            ost = _lstat_or_none(out_dir)
+            if ost is not None:
                 if stat.S_ISLNK(ost.st_mode) or not stat.S_ISDIR(ost.st_mode):
                     if want_center:
                         raise DiscardError(409, "invalid_out_dir", f"作业 {jid} 输出路径不是普通目录，拒绝删除")
@@ -3110,6 +3181,23 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
     )
     if not to_copy:
         raise DiscardError(409, "nothing_to_offload", f"作业 {jid} 没有可迁移的文件")
+
+    # Guard against TOCTOU re-offload into a target that has an unfinished cold discard.
+    chk_db = sqlite3.connect(db_path, timeout=10)
+    try:
+        pending_row = chk_db.execute(
+            """SELECT discard_id, status FROM job_output_discards
+               WHERE job_id=? AND cold_target_id=? AND status IN ('in_progress', 'partial_failed')
+               ORDER BY at DESC LIMIT 1""",
+            (jid, target["id"]),
+        ).fetchone()
+    finally:
+        chk_db.close()
+    if pending_row is not None:
+        raise DiscardError(
+            409, "cold_discard_pending",
+            f"作业 {jid} 在冷存储「{target['name']}」存在未完成的冷副本删除记录（{pending_row[0]}），拒绝迁入",
+        )
 
     try:
         dataset_storage.check_target_space(target, estimated_bytes)
