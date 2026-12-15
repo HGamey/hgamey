@@ -2336,6 +2336,15 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
         if exc.code == "target_space_insufficient":
             dataset_storage._rollback_created_paths(created_files, created_dirs)
         raise
+    except dataset_storage.TargetSpaceError as exc:
+        dataset_storage._rollback_created_paths(created_files, created_dirs)
+        raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
+    except OSError as exc:
+        if dataset_storage._is_space_oserror(exc):
+            dataset_storage._rollback_created_paths(created_files, created_dirs)
+            tse = dataset_storage._target_space_error_from_oserror(target, exc, remaining_bytes)
+            raise DiscardError(409, "target_space_insufficient", str(tse), extra=tse.details) from exc
+        raise
 
     # 4. Verification passed -> now remove ONLY the verified files from center `_jobs/<jid>/out/`.
     for rel, full_path, expected_bytes in to_copy:

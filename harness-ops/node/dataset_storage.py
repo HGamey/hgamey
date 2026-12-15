@@ -8,7 +8,9 @@ repository, echoed in public API responses, or placed in job argv.
 from contextlib import contextmanager
 import argparse
 import base64
+import errno
 import hashlib
+import io
 import json
 import os
 import re
@@ -59,6 +61,82 @@ class TargetSpaceError(StorageError):
         super().__init__(message)
         self.code = "target_space_insufficient"
         self.details = dict(details or {})
+
+
+_REMOTE_SPACE_ERROR_MARKERS = (
+    "no space left on device",
+    "not enough space",
+    "disk quota exceeded",
+    "disk full",
+    "insufficient disk space",
+    "enospc",
+)
+
+
+def _is_space_oserror(exc):
+    if not isinstance(exc, OSError):
+        return False
+    err_no = getattr(exc, "errno", None)
+    if err_no in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
+        return True
+    winerr = getattr(exc, "winerror", None)
+    if winerr in (39, 112):
+        return True
+    return False
+
+
+def _is_remote_space_error_text(text):
+    low = (text or "").lower()
+    return any(marker in low for marker in _REMOTE_SPACE_ERROR_MARKERS)
+
+
+def _target_space_error_from_oserror(target, exc, required_bytes=0):
+    """Convert a target-write ENOSPC/EDQUOT OSError into TargetSpaceError with live probe details."""
+    min_free = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
+    probe = probe_target_space(target)
+    free_b = probe.get("free_bytes") if probe.get("ok") else None
+    details = {
+        "target_id": target["id"],
+        "target_name": target["name"],
+        "free_bytes": free_b,
+        "required_bytes": int(max(0, required_bytes)),
+        "min_free_bytes": min_free,
+        "probe_ok": bool(probe.get("ok")),
+        "errno": getattr(exc, "errno", None),
+    }
+    if free_b is not None:
+        msg = (
+            f"目标 {target['name']} 写入时空间不足："
+            f"剩余 {_human_bytes(free_b)}，需要 {_human_bytes(required_bytes)}，保底 {_human_bytes(min_free)}"
+        )
+    else:
+        reason = getattr(exc, "strerror", None) or "No space left on device"
+        msg = f"目标 {target['name']} 写入时磁盘空间不足（保底 {_human_bytes(min_free)}）：{reason}"
+    return TargetSpaceError(msg, details=details)
+
+
+def _target_space_error_from_remote_text(target, detail_text, required_bytes=0):
+    """Convert a remote tar/promote out-of-space failure into TargetSpaceError with live probe details."""
+    min_free = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
+    probe = probe_target_space(target)
+    free_b = probe.get("free_bytes") if probe.get("ok") else None
+    details = {
+        "target_id": target["id"],
+        "target_name": target["name"],
+        "free_bytes": free_b,
+        "required_bytes": int(max(0, required_bytes)),
+        "min_free_bytes": min_free,
+        "probe_ok": bool(probe.get("ok")),
+    }
+    if free_b is not None:
+        msg = (
+            f"目标 {target['name']} 远端写入时空间不足："
+            f"剩余 {_human_bytes(free_b)}，需要 {_human_bytes(required_bytes)}，保底 {_human_bytes(min_free)}"
+        )
+    else:
+        tail = (detail_text or "No space left on device").strip()[:200]
+        msg = f"目标 {target['name']} 远端写入时磁盘空间不足（保底 {_human_bytes(min_free)}）：{tail}"
+    return TargetSpaceError(msg, details=details)
 
 
 def load_storage_config(path):
@@ -841,12 +919,22 @@ def _copy_stream(src, dst_path, expected_bytes, *, space_guard=None):
         if written != expected_bytes:
             raise StorageError(f"{dst_path.name}: 写入 {written} 字节，预期 {expected_bytes} 字节")
         os.replace(tmp, dst_path)
-    except Exception:
+    except BaseException:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
         raise
+
+
+def _write_bytes_atomic(dst_path, data, *, space_guard=None):
+    _copy_stream(io.BytesIO(data), Path(dst_path), len(data), space_guard=space_guard)
+
+
+def _copy_file_atomic_simple(src_path, dst_path, *, space_guard=None):
+    sz = Path(src_path).stat().st_size
+    with open(src_path, "rb") as src:
+        _copy_stream(src, Path(dst_path), sz, space_guard=space_guard)
 
 
 def _rollback_created_paths(created_files, created_dirs):
@@ -963,7 +1051,7 @@ def _sync_directory_dataset_tar(ds, target, *, space_guard=None):
         dm_existed = dm_path.exists()
         if space_guard is not None:
             space_guard.before_write(len(ds.manifest))
-        dm_path.write_bytes(ds.manifest)
+        _write_bytes_atomic(dm_path, ds.manifest, space_guard=space_guard)
         if not dm_existed:
             created_files.append(dm_path)
         if space_guard is not None:
@@ -993,7 +1081,7 @@ def _sync_directory_dataset_tar(ds, target, *, space_guard=None):
             fj_existed = fj_path.exists()
             if space_guard is not None:
                 space_guard.before_write(len(fj_bytes))
-            fj_path.write_bytes(fj_bytes)
+            _write_bytes_atomic(fj_path, fj_bytes, space_guard=space_guard)
             if not fj_existed:
                 created_files.append(fj_path)
             if space_guard is not None:
@@ -1018,6 +1106,12 @@ def _sync_directory_dataset_tar(ds, target, *, space_guard=None):
         return res
     except TargetSpaceError:
         _rollback_created_paths(created_files, created_dirs)
+        raise
+    except OSError as exc:
+        if _is_space_oserror(exc):
+            _rollback_created_paths(created_files, created_dirs)
+            rem = space_guard.remaining_bytes if space_guard is not None else 0
+            raise _target_space_error_from_oserror(target, exc, rem) from exc
         raise
 
 
@@ -1057,7 +1151,7 @@ def _sync_directory_archive_frames(ds, target, archive_root, *, space_guard=None
                 fj_existed = dst_fj.exists()
                 if space_guard is not None:
                     space_guard.before_write(fj_sz)
-                shutil.copyfile(src_fj, dst_fj)
+                _copy_file_atomic_simple(src_fj, dst_fj, space_guard=space_guard)
                 if not fj_existed:
                     created_files.append(dst_fj)
                 if space_guard is not None:
@@ -1069,7 +1163,7 @@ def _sync_directory_archive_frames(ds, target, archive_root, *, space_guard=None
                 fj_existed = dst_fj.exists()
                 if space_guard is not None:
                     space_guard.before_write(len(fj_bytes))
-                dst_fj.write_bytes(fj_bytes)
+                _write_bytes_atomic(dst_fj, fj_bytes, space_guard=space_guard)
                 if not fj_existed:
                     created_files.append(dst_fj)
                 if space_guard is not None:
@@ -1084,7 +1178,7 @@ def _sync_directory_archive_frames(ds, target, archive_root, *, space_guard=None
         ftxt_bytes = ("\n".join(ds.frames.keys()) + "\n").encode("utf-8")
         if space_guard is not None:
             space_guard.before_write(len(ftxt_bytes))
-        ftxt_path.write_bytes(ftxt_bytes)
+        _write_bytes_atomic(ftxt_path, ftxt_bytes, space_guard=space_guard)
         if not ftxt_existed:
             created_files.append(ftxt_path)
         if space_guard is not None:
@@ -1095,7 +1189,7 @@ def _sync_directory_archive_frames(ds, target, archive_root, *, space_guard=None
             if src_readme.is_file() and not dst_readme.exists():
                 if space_guard is not None:
                     space_guard.before_write(src_readme.stat().st_size)
-                shutil.copyfile(src_readme, dst_readme)
+                _copy_file_atomic_simple(src_readme, dst_readme, space_guard=space_guard)
                 created_files.append(dst_readme)
                 if space_guard is not None:
                     space_guard.note_written(src_readme.stat().st_size)
@@ -1137,6 +1231,12 @@ def _sync_directory_archive_frames(ds, target, archive_root, *, space_guard=None
         }
     except TargetSpaceError:
         _rollback_created_paths(created_files, created_dirs)
+        raise
+    except OSError as exc:
+        if _is_space_oserror(exc):
+            _rollback_created_paths(created_files, created_dirs)
+            rem = space_guard.remaining_bytes if space_guard is not None else 0
+            raise _target_space_error_from_oserror(target, exc, rem) from exc
         raise
 
 
@@ -1227,9 +1327,211 @@ def _prepare_ssh_staging_dir(staging_name, target):
         raise StorageError(f"远端创建暂存目录失败（{detail}）")
 
 
-def _promote_ssh_staging_dir(staging_name, rid, target):
+def _safe_rel_path(rel):
+    """Validate a clean POSIX relative path inside a version directory (no traversal/separators/control chars)."""
+    if not isinstance(rel, str) or not rel or "\\" in rel or "\x00" in rel or "\r" in rel or "\n" in rel:
+        return None
+    if rel.startswith("/") or rel.endswith("/"):
+        return None
+    parts = rel.split("/")
+    for seg in parts:
+        if not seg or seg in (".", "..") or ":" in seg:
+            return None
+    return rel
+
+
+def _parse_promote_info(stdout):
+    """Extract `HG_PROMOTE_JSON:{...}` emitted by `_promote_ssh_staging_dir`."""
+    prefix = "HG_PROMOTE_JSON:"
+    for line in reversed((stdout or "").splitlines()):
+        text = line.strip()
+        if text.startswith(prefix):
+            try:
+                doc = json.loads(text[len(prefix):])
+            except ValueError:
+                return None
+            if not isinstance(doc, dict):
+                return None
+            raw_files = doc.get("created_files")
+            raw_dirs = doc.get("created_dirs")
+            if isinstance(raw_files, str):
+                raw_files = [raw_files]
+            if isinstance(raw_dirs, str):
+                raw_dirs = [raw_dirs]
+            files = [p for p in (raw_files or []) if _safe_rel_path(p)]
+            dirs = [p for p in (raw_dirs or []) if _safe_rel_path(p)]
+            return {
+                "created_root": bool(doc.get("created_root")),
+                "created_files": files,
+                "created_dirs": dirs,
+            }
+    return None
+
+
+def _list_ssh_dir_inventory(remote_dir, sub_segments, target):
+    """List every regular file (size<TAB>rel_path) under `<remote_dir>/<sub_segments...>` over SSH."""
+    clean_segs = [_safe_version_dirname(seg) for seg in sub_segments]
+    ssh_cmd = _ssh_base_cmd(target)
+    if target["verify_shell"] == "powershell":
+        win_base = remote_dir.replace("/", "\\").rstrip("\\")
+        if re.fullmatch(r"[A-Za-z]:", win_base):
+            win_base += "\\"
+        win_dir = (win_base.rstrip("\\") + "\\" + "\\".join(clean_segs)).replace("'", "''")
+        ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"$r = (Resolve-Path -LiteralPath '{win_dir}').Path.TrimEnd('\\'); "
+            "Get-ChildItem -LiteralPath $r -Recurse -File | ForEach-Object { "
+            "$rel = $_.FullName.Substring($r.Length + 1).Replace('\\', '/'); "
+            "[Console]::Out.WriteLine(\"$($_.Length)`t$rel\") }"
+        )
+        encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+        verify_cmd = f"powershell -NoProfile -EncodedCommand {encoded}"
+    else:
+        remote_target = remote_dir.rstrip("/") + "/" + "/".join(clean_segs)
+        py_verify = (
+            "import os, sys; root=sys.argv[1]\n"
+            "for r,_,fs in os.walk(root):\n"
+            " for f in fs:\n"
+            "  p=os.path.join(r,f)\n"
+            "  if os.path.islink(p) or not os.path.isfile(p): continue\n"
+            "  rel=os.path.relpath(p,root).replace(os.sep,'/')\n"
+            "  print(f'{os.path.getsize(p)}\\t{rel}')\n"
+        )
+        verify_cmd = f"python3 -c {shlex.quote(py_verify)} {shlex.quote(remote_target)}"
+    check = subprocess.run([*ssh_cmd, verify_cmd], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if check.returncode != 0:
+        tail = _format_stdio_tail((check.stderr or "").encode(), (check.stdout or "").encode())
+        detail = f"退出码 {check.returncode}" + (f"；stderr：{tail}" if tail else "")
+        raise StorageError(f"远端核对失败（{detail}）")
+    return _parse_remote_inventory(check.stdout)
+
+
+def _rollback_ssh_promoted_files(rid, promoted_info, target):
+    """Best-effort rollback of files/dirs newly promoted into `<remote_dir>/<rid>` by this run,
+    preserving any pre-existing files (e.g. README.md) when `<rid>` already existed."""
+    if not promoted_info:
+        return
+    clean_rid = _safe_version_dirname(rid)
+    if promoted_info.get("created_root"):
+        for attempt in range(3):
+            try:
+                _delete_ssh_tar(clean_rid, target)
+                return
+            except (StorageError, OSError, ValueError):
+                if attempt < 2:
+                    time.sleep(0.3)
+        return
+
+    created_files = [p for p in (promoted_info.get("created_files") or []) if _safe_rel_path(p)]
+    created_dirs = [p for p in (promoted_info.get("created_dirs") or []) if _safe_rel_path(p)]
+    if not created_files and not created_dirs:
+        return
+    payload_json = json.dumps(
+        {"created_files": created_files, "created_dirs": created_dirs},
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    ssh_cmd = _ssh_base_cmd(target)
+    remote_dir = target["remote_dir"]
+    if target["verify_shell"] == "powershell":
+        win_base = remote_dir.replace("/", "\\").rstrip("\\")
+        if re.fullmatch(r"[A-Za-z]:", win_base):
+            win_base += "\\"
+        win_base = win_base.replace("'", "''")
+        ps_rid = clean_rid.replace("'", "''")
+        ps_script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"$base = (Resolve-Path -LiteralPath '{win_base}').ProviderPath.TrimEnd('\\'); "
+            f"$dst = Join-Path $base '{ps_rid}'; "
+            "if (-not (Test-Path -LiteralPath $dst)) { exit 0 } "
+            "$di = Get-Item -LiteralPath $dst -Force; "
+            "if (($di.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (-not $di.PSIsContainer)) { exit 1 } "
+            "$dstFull = (Resolve-Path -LiteralPath $dst).ProviderPath.TrimEnd('\\'); "
+            "$raw = [Console]::In.ReadToEnd(); "
+            "if ([string]::IsNullOrWhiteSpace($raw)) { exit 0 } "
+            "$doc = $raw | ConvertFrom-Json; "
+            "$files = @($doc.created_files); "
+            "for ($i = $files.Count - 1; $i -ge 0; $i--) { "
+            "  $rel = [string]$files[$i]; if (-not $rel) { continue } "
+            "  $fp = Join-Path $dstFull ($rel.Replace('/', '\\')); "
+            "  if (Test-Path -LiteralPath $fp -PathType Leaf) { "
+            "    $fi = Get-Item -LiteralPath $fp -Force; "
+            "    if (-not ($fi.Attributes -band [IO.FileAttributes]::ReparsePoint)) { "
+            "      try { Remove-Item -LiteralPath $fp -Force } catch {} "
+            "    } "
+            "  } "
+            "} "
+            "$dirs = @($doc.created_dirs); "
+            "for ($i = $dirs.Count - 1; $i -ge 0; $i--) { "
+            "  $rel = [string]$dirs[$i]; if (-not $rel) { continue } "
+            "  $dp = Join-Path $dstFull ($rel.Replace('/', '\\')); "
+            "  if (Test-Path -LiteralPath $dp -PathType Container) { "
+            "    $dd = Get-Item -LiteralPath $dp -Force; "
+            "    if (-not ($dd.Attributes -band [IO.FileAttributes]::ReparsePoint)) { "
+            "      if (@(Get-ChildItem -LiteralPath $dp -Force).Count -eq 0) { "
+            "        try { Remove-Item -LiteralPath $dp -Force } catch {} "
+            "      } "
+            "    } "
+            "  } "
+            "}"
+        )
+        encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+        rb_cmd = f"powershell -NoProfile -EncodedCommand {encoded}"
+    else:
+        py_rollback = (
+            "import json, os, stat, sys\n"
+            "base = os.path.realpath(sys.argv[1])\n"
+            "dst = os.path.join(base, sys.argv[2])\n"
+            "if not os.path.lexists(dst): sys.exit(0)\n"
+            "st = os.lstat(dst)\n"
+            "if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode): sys.exit(1)\n"
+            "dst_real = os.path.realpath(dst)\n"
+            "if os.path.dirname(dst_real) != base: sys.exit(1)\n"
+            "doc = json.load(sys.stdin)\n"
+            "def safe_join(rel):\n"
+            "    parts = rel.split('/')\n"
+            "    if not parts or any(p in ('', '.', '..') or '\\\\' in p for p in parts): return None\n"
+            "    p = os.path.join(dst_real, *parts)\n"
+            "    parent = os.path.realpath(os.path.dirname(p))\n"
+            "    if parent != dst_real and not parent.startswith(dst_real + os.sep): return None\n"
+            "    return p\n"
+            "for rel in reversed(doc.get('created_files') or []):\n"
+            "    p = safe_join(rel)\n"
+            "    if not p: continue\n"
+            "    try:\n"
+            "        fst = os.lstat(p)\n"
+            "        if stat.S_ISREG(fst.st_mode) and not stat.S_ISLNK(fst.st_mode):\n"
+            "            os.unlink(p)\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "for rel in reversed(doc.get('created_dirs') or []):\n"
+            "    p = safe_join(rel)\n"
+            "    if not p: continue\n"
+            "    try:\n"
+            "        dst_st = os.lstat(p)\n"
+            "        if stat.S_ISDIR(dst_st.st_mode) and not stat.S_ISLNK(dst_st.st_mode):\n"
+            "            os.rmdir(p)\n"
+            "    except OSError:\n"
+            "        pass\n"
+        )
+        rb_cmd = f"python3 -c {shlex.quote(py_rollback)} {shlex.quote(remote_dir)} {shlex.quote(clean_rid)}"
+    for attempt in range(3):
+        try:
+            proc = subprocess.run([*ssh_cmd, rb_cmd], input=payload_json, capture_output=True, text=True)
+            if proc.returncode == 0:
+                return
+        except OSError:
+            pass
+        if attempt < 2:
+            time.sleep(0.3)
+
+
+def _promote_ssh_staging_dir(staging_name, rid, target, *, required_bytes=0):
     """Move verified staged files from `<remote_dir>/<staging_name>/<rid>` into `<remote_dir>/<rid>`,
-    preserving any pre-existing extra files (e.g. README.md), and delete `<staging_name>`."""
+    preserving any pre-existing extra files (e.g. README.md), rolling back partial creates inside
+    `<rid>` if promotion itself fails, and returning `(promoted_info, error)`."""
     clean_stg = _safe_version_dirname(staging_name)
     clean_rid = _safe_version_dirname(rid)
     ssh_cmd = _ssh_base_cmd(target)
@@ -1249,28 +1551,63 @@ def _promote_ssh_staging_dir(staging_name, rid, target):
             f"$src = Join-Path $stg '{ps_rid}'; "
             f"$dst = Join-Path $base '{ps_rid}'; "
             "if (-not (Test-Path -LiteralPath $src -PathType Container)) { throw 'staged version dir missing' } "
-            "if (-not (Test-Path -LiteralPath $dst)) { "
-            "  Move-Item -LiteralPath $src -Destination $dst "
-            "} else { "
-            "  $di = Get-Item -LiteralPath $dst -Force; "
-            "  if ($di.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'refusing reparse point destination' } "
-            "  if (-not $di.PSIsContainer) { throw 'destination is not a directory' } "
-            "  $srcFull = (Resolve-Path -LiteralPath $src).ProviderPath.TrimEnd('\\'); "
-            "  Get-ChildItem -LiteralPath $srcFull -Recurse -File -Force | ForEach-Object { "
-            "    $rel = $_.FullName.Substring($srcFull.Length + 1); "
-            "    $out = Join-Path $dst $rel; "
-            "    $parent = Split-Path -Path $out -Parent; "
-            "    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null } "
-            "    Move-Item -LiteralPath $_.FullName -Destination $out -Force "
+            "$createdRoot = $false; "
+            "$createdFiles = New-Object System.Collections.Generic.List[string]; "
+            "$createdDirs = New-Object System.Collections.Generic.List[string]; "
+            "try { "
+            "  if (-not (Test-Path -LiteralPath $dst)) { "
+            "    Move-Item -LiteralPath $src -Destination $dst; "
+            "    $createdRoot = $true "
+            "  } else { "
+            "    $di = Get-Item -LiteralPath $dst -Force; "
+            "    if ($di.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'refusing reparse point destination' } "
+            "    if (-not $di.PSIsContainer) { throw 'destination is not a directory' } "
+            "    $dstFull = (Resolve-Path -LiteralPath $dst).ProviderPath.TrimEnd('\\'); "
+            "    $srcFull = (Resolve-Path -LiteralPath $src).ProviderPath.TrimEnd('\\'); "
+            "    Get-ChildItem -LiteralPath $srcFull -Recurse -File -Force | ForEach-Object { "
+            "      $relWin = $_.FullName.Substring($srcFull.Length + 1); "
+            "      $relPosix = $relWin.Replace('\\', '/'); "
+            "      $out = Join-Path $dstFull $relWin; "
+            "      $parent = Split-Path -Path $out -Parent; "
+            "      $missingDirs = New-Object System.Collections.Generic.List[string]; "
+            "      $cur = $parent; "
+            "      while ($cur.Length -gt $dstFull.Length -and -not (Test-Path -LiteralPath $cur)) { "
+            "        $missingDirs.Add($cur); $cur = Split-Path -Path $cur -Parent "
+            "      } "
+            "      for ($i = $missingDirs.Count - 1; $i -ge 0; $i--) { "
+            "        $d = $missingDirs[$i]; "
+            "        New-Item -ItemType Directory -Path $d -Force | Out-Null; "
+            "        $createdDirs.Add($d.Substring($dstFull.Length + 1).Replace('\\', '/')) "
+            "      } "
+            "      $existed = Test-Path -LiteralPath $out; "
+            "      Move-Item -LiteralPath $_.FullName -Destination $out -Force; "
+            "      if (-not $existed) { $createdFiles.Add($relPosix) } "
+            "    } "
             "  } "
+            "  Remove-Item -LiteralPath $stg -Recurse -Force "
+            "} catch { "
+            "  if ($createdRoot -and (Test-Path -LiteralPath $dst)) { "
+            "    try { Remove-Item -LiteralPath $dst -Recurse -Force } catch {} "
+            "  } else { "
+            "    for ($i = $createdFiles.Count - 1; $i -ge 0; $i--) { "
+            "      $fp = Join-Path $dst ($createdFiles[$i].Replace('/', '\\')); "
+            "      try { if (Test-Path -LiteralPath $fp -PathType Leaf) { Remove-Item -LiteralPath $fp -Force } } catch {} "
+            "    } "
+            "    for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) { "
+            "      $dp = Join-Path $dst ($createdDirs[$i].Replace('/', '\\')); "
+            "      try { if ((Test-Path -LiteralPath $dp -PathType Container) -and @(Get-ChildItem -LiteralPath $dp -Force).Count -eq 0) { Remove-Item -LiteralPath $dp -Force } } catch {} "
+            "    } "
+            "  } "
+            "  throw "
             "} "
-            "Remove-Item -LiteralPath $stg -Recurse -Force"
+            "$payload = @{ created_root = $createdRoot; created_files = $createdFiles.ToArray(); created_dirs = $createdDirs.ToArray() } | ConvertTo-Json -Compress -Depth 4; "
+            "[Console]::Out.WriteLine('HG_PROMOTE_JSON:' + $payload)"
         )
         encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
         promote_cmd = f"powershell -NoProfile -EncodedCommand {encoded}"
     else:
         py_promote = (
-            "import os, shutil, stat, sys\n"
+            "import json, os, shutil, stat, sys\n"
             "base = os.path.realpath(sys.argv[1])\n"
             "stg_name, rid = sys.argv[2], sys.argv[3]\n"
             "stg = os.path.join(base, stg_name)\n"
@@ -1278,39 +1615,86 @@ def _promote_ssh_staging_dir(staging_name, rid, target):
             "dst = os.path.join(base, rid)\n"
             "if not os.path.isdir(src) or os.path.islink(src):\n"
             "    sys.exit('staged version dir missing')\n"
-            "if not os.path.lexists(dst):\n"
-            "    os.replace(src, dst)\n"
-            "else:\n"
-            "    st = os.lstat(dst)\n"
-            "    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):\n"
-            "        sys.exit('destination version path is not a directory')\n"
-            "    if os.path.dirname(os.path.realpath(dst)) != base:\n"
-            "        sys.exit('destination escapes remote_dir')\n"
-            "    for r, _, files in os.walk(src):\n"
-            "        rel_r = os.path.relpath(r, src)\n"
-            "        dst_r = dst if rel_r == '.' else os.path.join(dst, rel_r)\n"
-            "        os.makedirs(dst_r, exist_ok=True)\n"
-            "        for f in files:\n"
-            "            os.replace(os.path.join(r, f), os.path.join(dst_r, f))\n"
-            "shutil.rmtree(stg)\n"
+            "created_root = False\n"
+            "created_files = []\n"
+            "created_dirs = []\n"
+            "try:\n"
+            "    if not os.path.lexists(dst):\n"
+            "        os.replace(src, dst)\n"
+            "        created_root = True\n"
+            "    else:\n"
+            "        st = os.lstat(dst)\n"
+            "        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):\n"
+            "            sys.exit('destination version path is not a directory')\n"
+            "        if os.path.dirname(os.path.realpath(dst)) != base:\n"
+            "            sys.exit('destination escapes remote_dir')\n"
+            "        for r, _, files in os.walk(src):\n"
+            "            rel_r = os.path.relpath(r, src)\n"
+            "            dst_r = dst if rel_r == '.' else os.path.join(dst, rel_r)\n"
+            "            missing = []\n"
+            "            cur = dst_r\n"
+            "            while cur != dst and not os.path.lexists(cur):\n"
+            "                missing.append(cur)\n"
+            "                parent = os.path.dirname(cur)\n"
+            "                if parent == cur:\n"
+            "                    break\n"
+            "                cur = parent\n"
+            "            for d in reversed(missing):\n"
+            "                os.mkdir(d)\n"
+            "                created_dirs.append(os.path.relpath(d, dst).replace(os.sep, '/'))\n"
+            "            for f in files:\n"
+            "                dst_f = os.path.join(dst_r, f)\n"
+            "                existed = os.path.lexists(dst_f)\n"
+            "                os.replace(os.path.join(r, f), dst_f)\n"
+            "                if not existed:\n"
+            "                    created_files.append(os.path.relpath(dst_f, dst).replace(os.sep, '/'))\n"
+            "    shutil.rmtree(stg)\n"
+            "except BaseException:\n"
+            "    if created_root and os.path.isdir(dst) and not os.path.islink(dst):\n"
+            "        shutil.rmtree(dst, ignore_errors=True)\n"
+            "    else:\n"
+            "        for rel in reversed(created_files):\n"
+            "            try:\n"
+            "                os.unlink(os.path.join(dst, *rel.split('/')))\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "        for rel in reversed(created_dirs):\n"
+            "            try:\n"
+            "                os.rmdir(os.path.join(dst, *rel.split('/')))\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "    raise\n"
+            "print('HG_PROMOTE_JSON:' + json.dumps({\n"
+            "    'created_root': created_root,\n"
+            "    'created_files': created_files,\n"
+            "    'created_dirs': created_dirs,\n"
+            "}, separators=(',', ':')), flush=True)\n"
         )
         promote_cmd = (
             f"python3 -c {shlex.quote(py_promote)} "
             f"{shlex.quote(remote_dir)} {shlex.quote(clean_stg)} {shlex.quote(clean_rid)}"
         )
     proc = subprocess.run([*ssh_cmd, promote_cmd], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    promoted_info = _parse_promote_info(proc.stdout)
     if proc.returncode != 0:
         tail = _format_stdio_tail((proc.stderr or "").encode(), (proc.stdout or "").encode())
+        if _is_remote_space_error_text(tail):
+            return promoted_info, _target_space_error_from_remote_text(target, tail, required_bytes)
         detail = f"退出码 {proc.returncode}" + (f"；stderr：{tail}" if tail else "")
-        raise StorageError(f"远端提交暂存目录失败（{detail}）")
+        return promoted_info, StorageError(f"远端提交暂存目录失败（{detail}）")
+    if promoted_info is None:
+        return None, StorageError("远端提交暂存目录成功但未返回回滚清单")
+    return promoted_info, None
 
 
 def _sync_ssh_tar(ds, target, *, initial_probe=None):
     """Stream dataset tar over SSH into an exclusive staging directory under `remote_dir`,
-    enforcing budget-capped mid-stream & post-unpack target free-space floor (Windows PowerShell
-    and POSIX), reclaiming staged files on any space breach, then promoting and verifying."""
+    verify manifest & target free-space floor inside staging before promoting, and roll back
+    this run's newly promoted files if post-promote verification or final space check fails
+    while preserving any pre-existing files (e.g. README.md)."""
     archive = dataset_download.Archive(ds, None)
     archive.check()
+    expected = _expected_dataset_tar_map(ds)
     total_alloc = _estimate_required_bytes(ds, target)
     min_free = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
     ssh_cmd = _ssh_base_cmd(target)
@@ -1325,7 +1709,8 @@ def _sync_ssh_tar(ds, target, *, initial_probe=None):
     else:
         unpack_cmd = f"mkdir -p {shlex.quote(staged_dir_posix)} && tar -xf - -C {shlex.quote(staged_dir_posix)}"
 
-    promoted = False
+    promoted_info = None
+    staging_cleaned = False
     try:
         proc = subprocess.Popen(
             [*ssh_cmd, unpack_cmd],
@@ -1395,6 +1780,10 @@ def _sync_ssh_tar(ds, target, *, initial_probe=None):
         t_err.join(timeout=5)
         err_tail = _format_stdio_tail(err_buf[0] if err_buf else b"", out_buf[0] if out_buf else b"")
         if proc.returncode != 0 or write_err is not None:
+            if _is_space_oserror(write_err) or _is_remote_space_error_text(err_tail):
+                _cleanup_ssh_staging_dir(staging_name, target)
+                staging_cleaned = True
+                raise _target_space_error_from_remote_text(target, err_tail or str(write_err), total_alloc)
             detail = f"退出码 {proc.returncode}"
             if write_err is not None and proc.returncode == 0:
                 detail += f"（写入中断：{write_err}）"
@@ -1402,53 +1791,42 @@ def _sync_ssh_tar(ds, target, *, initial_probe=None):
                 detail += f"；stderr：{err_tail}"
             raise StorageError(f"远端解包失败（{detail}）")
 
-        # Post-unpack space check BEFORE promoting staging dir into final `<remote_dir>/<rid>`.
-        # If the volume dropped below floor, the except handler deletes `<staging_name>` so no
-        # over-floor files remain on the remote disk.
+        # 1. Verify every manifest file inside staging BEFORE modifying `<remote_dir>/<rid>`.
+        staged_actual = _list_ssh_dir_inventory(remote_dir, [staging_name, ds.rid], target)
+        staged_res = _compare_manifest_files(expected, staged_actual)
+        if not staged_res["verified"]:
+            _cleanup_ssh_staging_dir(staging_name, target)
+            staging_cleaned = True
+            return staged_res
+
+        # 2. Post-unpack space check while still in staging so a breach never touches `<rid>`.
         check_target_space(target, 0)
-        _promote_ssh_staging_dir(staging_name, ds.rid, target)
-        promoted = True
+
+        # 3. Promote staging into `<remote_dir>/<rid>` and record exact paths newly added by this run.
+        promoted_info, promote_err = _promote_ssh_staging_dir(
+            staging_name, ds.rid, target, required_bytes=total_alloc
+        )
+        if promote_err is not None:
+            raise promote_err
+        staging_cleaned = True
+
+        # 4. Independent verification of `<remote_dir>/<rid>` (also captures any pre-existing extra files).
+        actual = _list_ssh_dir_inventory(remote_dir, [ds.rid], target)
+        result = _compare_manifest_files(expected, actual)
+        if not result["verified"]:
+            _rollback_ssh_promoted_files(ds.rid, promoted_info, target)
+            promoted_info = None
+            return result
+
+        # 5. Final space floor check inside the rollback boundary before reporting verified sync.
+        check_target_space(target, 0)
+        return result
     except BaseException:
-        if not promoted:
+        if promoted_info is not None:
+            _rollback_ssh_promoted_files(ds.rid, promoted_info, target)
+        if not staging_cleaned:
             _cleanup_ssh_staging_dir(staging_name, target)
         raise
-
-    # Independent remote verification: list every file (size<TAB>rel_path) under <remote_dir>/<rid>
-    # and match every path & size in this version's manifest. Extra files are recorded, not failed.
-    expected = _expected_dataset_tar_map(ds)
-    if target["verify_shell"] == "powershell":
-        win_dir = (remote_dir.replace("/", "\\").rstrip("\\") + "\\" + ds.rid).replace("'", "''")
-        ps_script = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            f"$r = (Resolve-Path -LiteralPath '{win_dir}').Path.TrimEnd('\\'); "
-            "Get-ChildItem -LiteralPath $r -Recurse -File | ForEach-Object { "
-            "$rel = $_.FullName.Substring($r.Length + 1).Replace('\\', '/'); "
-            "[Console]::Out.WriteLine(\"$($_.Length)`t$rel\") }"
-        )
-        encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
-        verify_cmd = f"powershell -NoProfile -EncodedCommand {encoded}"
-    else:
-        remote_target = remote_dir.rstrip("/") + "/" + ds.rid
-        py_verify = (
-            "import os, sys; root=sys.argv[1]\n"
-            "for r,_,fs in os.walk(root):\n"
-            " for f in fs:\n"
-            "  p=os.path.join(r,f)\n"
-            "  if os.path.islink(p) or not os.path.isfile(p): continue\n"
-            "  rel=os.path.relpath(p,root).replace(os.sep,'/')\n"
-            "  print(f'{os.path.getsize(p)}\\t{rel}')\n"
-        )
-        verify_cmd = f"python3 -c {shlex.quote(py_verify)} {shlex.quote(remote_target)}"
-    check = subprocess.run([*ssh_cmd, verify_cmd], capture_output=True, text=True)
-    if check.returncode != 0:
-        tail = _format_stdio_tail((check.stderr or "").encode(), (check.stdout or "").encode())
-        detail = f"退出码 {check.returncode}" + (f"；stderr：{tail}" if tail else "")
-        raise StorageError(f"远端核对失败（{detail}）")
-    actual = _parse_remote_inventory(check.stdout)
-    result = _compare_manifest_files(expected, actual)
-    # Final space floor check before returning verified synced status.
-    check_target_space(target, 0)
-    return result
 
 
 def _safe_version_dirname(rid):

@@ -1,6 +1,8 @@
 """Tests for discarding unreferenced finished job outputs: reference guards (including superseded
 results and previews.json part jobs), running/lease guards, admin auth & confirmation, audit
 records, unreferenced output listing, and /dash/datasets + /dash/jobs UI."""
+import builtins
+import errno
 import hashlib
 import http.client
 import json
@@ -1256,6 +1258,66 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(code, 202, rst_ok)
         self.assertEqual(_wait_for_job(self.jobs, rst_ok["job"]["id"]).get("outcome"), "succeeded")
         self.assertTrue((Path(self.jobs.dir) / j1 / "out" / "a.bin").is_file())
+
+        # 7. Cold offload hitting ENOSPC on file #2 after file #1 was already copied MUST convert to
+        #    target_space_insufficient, roll back file #1 & new cold dirs, and keep center files intact!
+        j_enospc = "cccc33330003"
+        data_1 = b"M" * (1 << 20)
+        data_2 = b"N" * (1 << 20)
+        self._make_job(j_enospc, {"sub/a.bin": data_1, "sub/b.bin": data_2}, label="冷存储ENOSPC回滚测试")
+        cfg["targets"][0]["min_free_bytes"] = 0
+        self.storage_config.write_text(json.dumps(cfg), encoding="utf-8")
+        self.jobs.dataset_storage._targets[0]["min_free_bytes"] = 0
+        plan_e = self.jobs.job_discard._write_offload_plan({
+            "schema": job_discard.OFFLOAD_SCHEMA,
+            "mode": "offload-batch", "target_id": "cold-share", "target_name": "冷存储",
+            "actor": "admin", "note": None,
+            "jobs": [{
+                "job_id": j_enospc, "mode": "full", "protected_paths": [],
+                "apparent_bytes": len(data_1) + len(data_2),
+                "reclaimable_bytes": len(data_1) + len(data_2), "files": 2,
+            }],
+        })
+        real_open = builtins.open
+        enospc_hit = {"hit": False}
+
+        class _OffloadEnospcAfter4KiB:
+            def __init__(self, fh):
+                self._fh = fh
+
+            def write(self, data):
+                self._fh.write(data[:4096])
+                enospc_hit["hit"] = True
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return self._fh.__exit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self._fh, name)
+
+        def open_offload_enospc(path, mode="r", *args, **kwargs):
+            fh = real_open(path, mode, *args, **kwargs)
+            if "w" in str(mode) and ".b.bin.tmp." in str(path):
+                return _OffloadEnospcAfter4KiB(fh)
+            return fh
+
+        with mock.patch.object(builtins, "open", side_effect=open_offload_enospc):
+            with self.assertRaises(job_discard.DiscardError) as ctx_e:
+                job_discard.run_offload_worker(
+                    "offload-batch", "cold-share", plan_e, str(self.tmp / "off_enospc"),
+                    self.jobs.data_root, self.jobs.dir, str(self.storage_config), "ff1100000003",
+                )
+        self.assertTrue(enospc_hit["hit"])
+        self.assertEqual(ctx_e.exception.status, 409)
+        self.assertEqual(ctx_e.exception.code, "target_space_insufficient")
+        self.assertFalse((self.cold_dir / "job-outputs" / j_enospc).exists(), "all cold files/dirs for j_enospc must be rolled back")
+        self.assertEqual((Path(self.jobs.dir) / j_enospc / "out" / "sub" / "a.bin").read_bytes(), data_1)
+        self.assertEqual((Path(self.jobs.dir) / j_enospc / "out" / "sub" / "b.bin").read_bytes(), data_2)
+        self.assertFalse((Path(self.jobs.dir) / j_enospc / "output_offloaded.json").exists())
 
 
 if __name__ == "__main__":

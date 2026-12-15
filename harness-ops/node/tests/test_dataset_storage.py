@@ -1,5 +1,8 @@
 """End-to-end tests for extra dataset storage targets (LAN replica sync, cold storage move,
 file/byte verification, shared-frame protection, secret/path redaction, and /dash/datasets UI)."""
+import base64
+import builtins
+import errno
 import hashlib
 import http.client
 import io
@@ -2128,6 +2131,298 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
         )
         wait_for_job(self.jobs, h1["job"]["id"])
         wait_for_job(self.jobs, h2["job"]["id"])
+
+    def test_ssh_final_check_rollback_preserves_existing_and_dir_enospc_rolls_back_and_retries(self):
+        # 1. SSH final post-promote check failure MUST roll back every newly promoted file/dir of this run,
+        #    preserving pre-existing README.md, recording deferred_space, and letting a retry succeed once
+        #    external space frees up!
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = False
+        f1_bytes = b"A" * (2 << 20)  # 2 MiB
+        f2_bytes = b"B" * (2 << 20)  # 2 MiB
+        f1_rel = "frames/ef0001/16x8/a.bin"
+        f2_rel = "frames/ef0002/16x8/b.bin"
+        for rel, data in ((f1_rel, f1_bytes), (f2_rel, f2_bytes)):
+            p = self.archive / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+
+        def register_two_file_ds(rid, ver, jid):
+            manifest = json.dumps({
+                "schema": "hgamey/dataset-manifest@1",
+                "dataset": f"两件空间测试-{rid}", "version": ver, "game_id": "com.example.game",
+                "pairing": "real", "scenes": ["s1"], "jobs": [CAPTURE],
+                "frames": [
+                    {
+                        "frame": "ef0001", "job": CAPTURE, "scene": "s1",
+                        "tiers": {"16x8": {"a": {
+                            "path": f"archive:{f1_rel}", "size": [16, 8], "format": "BIN",
+                            "bytes": len(f1_bytes), "sha256": hashlib.sha256(f1_bytes).hexdigest(),
+                        }}},
+                    },
+                    {
+                        "frame": "ef0002", "job": CAPTURE, "scene": "s1",
+                        "tiers": {"16x8": {"b": {
+                            "path": f"archive:{f2_rel}", "size": [16, 8], "format": "BIN",
+                            "bytes": len(f2_bytes), "sha256": hashlib.sha256(f2_bytes).hexdigest(),
+                        }}},
+                    },
+                ],
+                "size_bytes": len(f1_bytes) + len(f2_bytes),
+            }).encode("utf-8")
+            jdir = Path(self.jobs.dir) / jid
+            (jdir / "out").mkdir(parents=True, exist_ok=True)
+            (jdir / "out" / "dataset-manifest.json").write_bytes(manifest)
+            self.jobs._write_meta(jid, {
+                "id": jid, "bin": "fixture", "argv": [], "started": 1.0, "ended": 2.0,
+                "state": "finished", "phase": "finished", "outcome": "succeeded", "exit": 0,
+            })
+            code, reg = self.cli("POST", "/results", {
+                "schema": "phonefarm/result@1", "result_id": rid, "title": f"两件空间测试-{rid}",
+                "job_id": jid, "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+                "dataset": {"name": f"两件空间测试-{rid}", "version": ver, "pairing": "real"},
+                "sources": [{"kind": "job_output", "name": "dataset-manifest", "job_id": jid, "path": "dataset-manifest.json"}],
+            })
+            self.assertEqual(code, 201, reg)
+
+        register_two_file_ds("ds-ssh-final", "20261225a", "ee1100000001")
+        remote_dir = self.tmp / "ssh_final_remote"
+        remote_dir.mkdir()
+        # Pre-existing README.md inside <remote_dir>/ds-ssh-final MUST survive rollback & retry!
+        pre_dir = remote_dir / "ds-ssh-final"
+        pre_dir.mkdir()
+        readme_bytes = b"pre-existing-readme\n"
+        (pre_dir / "README.md").write_bytes(readme_bytes)
+
+        fakebin = self.tmp / "fake_ssh_final"
+        fakebin.mkdir()
+        fake_ssh = fakebin / "ssh"
+        fake_ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "sys.exit(subprocess.run(['sh', '-c', sys.argv[-1]], stdin=sys.stdin).returncode)\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
+
+        ssh_target = {
+            "id": "ssh-final", "name": "SSH终检回滚", "role": "replica", "kind": "ssh_tar",
+            "modes": ["sync"], "layout": "dataset_tar", "auto_sync": True,
+            "min_free_bytes": self.floor_bytes,
+            "remote_dir": str(remote_dir), "verify_shell": "posix",
+            "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
+        }
+        ssh_cfg = self.tmp / "ssh_final.json"
+        ssh_cfg.write_text(json.dumps({"schema": "hgamey/dataset-storage@1", "targets": [ssh_target]}), encoding="utf-8")
+
+        # Virtual free space tracks actual bytes stored in remote_dir + simulated external_used!
+        # Baseline headroom is 5 MiB (enough for 4 MiB dataset), so if the 4 MiB is NOT rolled back,
+        # retry after releasing external_used would only see ~1 MiB and STILL fail!
+        budget_state = {"external_used": 0, "inject_final_spike": True}
+        orig_list_inv = dataset_storage._list_ssh_dir_inventory
+
+        def remote_used_bytes():
+            total = 0
+            for root_d, _, fns in os.walk(remote_dir):
+                for fn in fns:
+                    total += (Path(root_d) / fn).stat().st_size
+            return total
+
+        def dynamic_remote_probe(target, **kw):
+            free = max(0, self.floor_bytes + (5 << 20) - budget_state["external_used"] - remote_used_bytes())
+            return {
+                "ok": True, "free_bytes": free, "total_bytes": 1 << 40,
+                "min_free_bytes": target["min_free_bytes"], "below_floor": free < target["min_free_bytes"],
+                "checked_at": time.time(), "error": None,
+            }
+
+        def spike_during_final_inventory(rdir, sub_segs, tgt):
+            # Trigger external consumption ONLY on the post-promote inventory (`sub_segs == ['ds-ssh-final']`).
+            if budget_state["inject_final_spike"] and sub_segs == ["ds-ssh-final"]:
+                budget_state["external_used"] = 4 << 20  # pushes free below floor AFTER promote!
+                budget_state["inject_final_spike"] = False
+            return orig_list_inv(rdir, sub_segs, tgt)
+
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_remote_probe), \
+             mock.patch.object(dataset_storage, "_list_ssh_dir_inventory", side_effect=spike_during_final_inventory):
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-ssh-final", "ssh-final", "sync", str(self.tmp / "ssh_final_out1"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                    self.node_id, "ff4400000001", "auto",
+                )
+
+        # ALL 4 MiB of promoted files & subdirs MUST be rolled back; README.md MUST survive; no staging left!
+        self.assertEqual(sorted(p.name for p in remote_dir.iterdir()), ["ds-ssh-final"])
+        self.assertEqual(sorted(p.name for p in pre_dir.iterdir()), ["README.md"])
+        self.assertEqual((pre_dir / "README.md").read_bytes(), readme_bytes)
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
+            loc = db.execute(
+                "SELECT status FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
+                ("ds-ssh-final", "ssh-final"),
+            ).fetchone()
+            as_row = db.execute(
+                "SELECT status FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                ("ds-ssh-final", "ssh-final"),
+            ).fetchone()
+        self.assertEqual(loc["status"], "deferred_space")
+        self.assertEqual(as_row["status"], "deferred_space")
+
+        # Release external pressure back to 0: because rollback reclaimed all 4 MiB, retry sees full 5 MiB & succeeds!
+        budget_state["external_used"] = 0
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_remote_probe):
+            rep_ok = dataset_storage.run_storage_job(
+                "ds-ssh-final", "ssh-final", "sync", str(self.tmp / "ssh_final_out2"),
+                self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                self.node_id, "ff4400000002", "auto",
+            )
+        self.assertTrue(rep_ok["verified"], rep_ok)
+        self.assertEqual(rep_ok["extra_files_count"], 1)
+        self.assertEqual((pre_dir / "README.md").read_bytes(), readme_bytes)
+        self.assertTrue((pre_dir / f"{CAPTURE[:8]}-ef0001" / "16x8" / "a.bin").is_file())
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
+            as_ok = db.execute(
+                "SELECT status FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                ("ds-ssh-final", "ssh-final"),
+            ).fetchone()
+        self.assertEqual(as_ok["status"], "synced")
+
+        # Also verify `created_root=True` SSH rollback removes the entire newly created `<rid>` directory.
+        register_two_file_ds("ds-ssh-newroot", "20261225b", "ee1100000002")
+        budget_state["external_used"] = 0
+        budget_state["inject_final_spike"] = True
+
+        def spike_newroot(rdir, sub_segs, tgt):
+            if budget_state["inject_final_spike"] and sub_segs == ["ds-ssh-newroot"]:
+                budget_state["external_used"] = 4 << 20
+                budget_state["inject_final_spike"] = False
+            return orig_list_inv(rdir, sub_segs, tgt)
+
+        # Clean ds-ssh-final from remote_dir so virtual headroom matches fresh 5 MiB budget.
+        shutil.rmtree(pre_dir)
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_remote_probe), \
+             mock.patch.object(dataset_storage, "_list_ssh_dir_inventory", side_effect=spike_newroot):
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-ssh-newroot", "ssh-final", "sync", str(self.tmp / "ssh_newroot_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                    self.node_id, "ff4400000003", "auto",
+                )
+        self.assertEqual(list(remote_dir.iterdir()), [], "newly created <rid> dir must be completely removed on rollback")
+
+        # Verify PowerShell rollback passes JSON payload over stdin (not CLI args) and guards ReparsePoint.
+        ps_target = {**ssh_target, "remote_dir": "C:/Datasets/HGamey", "verify_shell": "powershell"}
+        ps_calls = []
+
+        def fake_ps_rb(cmd, **kw):
+            ps_calls.append((cmd, kw))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(dataset_storage.subprocess, "run", side_effect=fake_ps_rb):
+            dataset_storage._rollback_ssh_promoted_files(
+                "ds-ssh-final",
+                {"created_root": False, "created_files": ["dataset-manifest.json", "ef0001/16x8/a.bin"], "created_dirs": ["ef0001", "ef0001/16x8"]},
+                ps_target,
+            )
+        self.assertEqual(len(ps_calls), 1)
+        rb_payload = json.loads(ps_calls[0][1]["input"])
+        self.assertEqual(rb_payload["created_files"], ["dataset-manifest.json", "ef0001/16x8/a.bin"])
+        ps_code = base64.b64decode(ps_calls[0][0][-1].split("-EncodedCommand ", 1)[1]).decode("utf-16-le")
+        self.assertIn("ConvertFrom-Json", ps_code)
+        self.assertIn("ReparsePoint", ps_code)
+
+        # 2. Directory sync hitting real ENOSPC while writing file #2 (after file #1 + manifest succeeded):
+        #    MUST roll back manifest + file #1 + new dirs, preserve pre-existing README.md, record
+        #    deferred_space (NOT failed / stuck started), and automatically succeed when retried!
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = False
+        self.jobs.dataset_storage._targets[0]["min_free_bytes"] = 0
+        cfg_zero = json.loads(self.config_path.read_text(encoding="utf-8"))
+        cfg_zero["targets"][0]["auto_sync"] = True
+        cfg_zero["targets"][0]["min_free_bytes"] = 0
+        self.config_path.write_text(json.dumps(cfg_zero), encoding="utf-8")
+
+        register_two_file_ds("ds-dir-enospc", "20261225c", "ee1100000003")
+        dir_ds_root = self.auto_replica_dir / "ds-dir-enospc"
+        dir_ds_root.mkdir(parents=True, exist_ok=True)
+        (dir_ds_root / "README.md").write_bytes(readme_bytes)
+
+        # Seed auto_sync row as `started` (exact state when a real auto-sync worker starts running).
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path, write=True) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO dataset_storage_auto_sync (result_id, target_id, at, status, job_id, error, attempts) "
+                "VALUES (?, ?, ?, 'started', ?, NULL, 1)",
+                ("ds-dir-enospc", "auto-replica", time.time(), "ff4400000004"),
+            )
+
+        real_open = builtins.open
+        enospc_injected = {"hit": False}
+
+        class _EnospcAfter4KiB:
+            def __init__(self, fh):
+                self._fh = fh
+                self._written = 0
+
+            def write(self, data):
+                if self._written >= 4096:
+                    enospc_injected["hit"] = True
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                part = data[:4096]
+                n = self._fh.write(part)
+                self._written += n
+                enospc_injected["hit"] = True
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return self._fh.__exit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self._fh, name)
+
+        def open_with_enospc_on_second_file(path, mode="r", *args, **kwargs):
+            fh = real_open(path, mode, *args, **kwargs)
+            if "w" in str(mode) and ".b.bin.tmp." in str(path):
+                return _EnospcAfter4KiB(fh)
+            return fh
+
+        with mock.patch.object(builtins, "open", side_effect=open_with_enospc_on_second_file):
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-dir-enospc", "auto-replica", "sync", str(self.tmp / "dir_enospc_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "ff4400000004", "auto",
+                )
+        self.assertTrue(enospc_injected["hit"], "ENOSPC fault must have been exercised on file #2")
+        # Manifest, file #1, frame.json, temp file, and new subdirs MUST all be rolled back; README.md stays!
+        self.assertEqual(sorted(p.name for p in dir_ds_root.iterdir()), ["README.md"])
+        self.assertEqual((dir_ds_root / "README.md").read_bytes(), readme_bytes)
+
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
+            loc_e = db.execute(
+                "SELECT status FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
+                ("ds-dir-enospc", "auto-replica"),
+            ).fetchone()
+            as_e = db.execute(
+                "SELECT status FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                ("ds-dir-enospc", "auto-replica"),
+            ).fetchone()
+        self.assertEqual(loc_e["status"], "deferred_space")
+        self.assertEqual(as_e["status"], "deferred_space")
+
+        # Once disk space recovers, retry_deferred_auto_sync MUST pick up ds-dir-enospc and succeed!
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = True
+        retried = self.jobs.dataset_storage.retry_deferred_auto_sync()
+        enospc_out = next((o for o in retried if o["result_id"] == "ds-dir-enospc"), None)
+        self.assertIsNotNone(enospc_out, retried)
+        self.assertEqual(enospc_out["status"], "started")
+        self.assertEqual(wait_for_job(self.jobs, enospc_out["job_id"]).get("outcome"), "succeeded")
+        self.assertTrue((dir_ds_root / f"{CAPTURE[:8]}-ef0001" / "16x8" / "a.bin").is_file())
+        self.assertTrue((dir_ds_root / f"{CAPTURE[:8]}-ef0002" / "16x8" / "b.bin").is_file())
+        self.assertEqual((dir_ds_root / "README.md").read_bytes(), readme_bytes)
 
 
 if __name__ == "__main__":
