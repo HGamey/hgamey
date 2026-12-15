@@ -58,7 +58,120 @@ pub(crate) const LAYER_PROPERTIES: [&str; 13] = [
     FA_PROP, FA_TS_PROP, FA_GO_PROP, STOREOP_PROP, STOREOP_LIVE_PROP, STOREOP_ON_PROP, TARGET_PROP,
 ];
 
-pub(crate) const USAGE: &str = "用法: phonefarm gray-layer {status|off [pkg] [--json]} [--serial S]\n挂层使用: phonefarm gray-layer session --mode MODE --package PKG --serial S --out DIR --max-seconds N\n旧 probe/loadop/passdump/frameaudit/frameaudit-ts/target 已退役；旧 --keep-prop 的仅安装不启动语义不再提供，新 session 始终启动目标。\ncopyprobe/upop 当前不支持执行（包括自定义 SO）；工件与历史证据仍可离线分析。\nnpuop 挂层同样退役 (尚未接入持久 Session)；旧 eval npuop 中断留下的挂载用: phonefarm gray-layer npuop-restore <run 目录> [pkg] [--serial S]";
+pub(crate) const GLES_SO: &str = "libGLES_layer_refknobs.so";
+pub(crate) const GLES_STATE: &str = "/data/local/tmp/gles_layer_state";
+pub(crate) const GLES_TARGET_PROP: &str = "debug.knobs.gles_target";
+pub(crate) const GLES_AUDIT_GO_PROP: &str = "debug.knobs.gles_audit_go";
+pub(crate) const GLES_LAYER_PROPERTIES: [&str; 14] = [
+    "debug.gles.layers",
+    GLES_TARGET_PROP,
+    "debug.knobs.gles_audit",
+    "debug.knobs.gles_audit_go",
+    "debug.knobs.gles_audit_n",
+    "debug.knobs.gles_replay",
+    "debug.knobs.gles_replay_go",
+    "debug.knobs.gles_replay_base",
+    "debug.knobs.gles_replay_dir",
+    "debug.knobs.gles_replay_heights",
+    "debug.knobs.gles_replay_compare",
+    "debug.knobs.gles_replay_fmt",
+    "debug.knobs.gles_replay_trace",
+    "debug.knobs.gles_replay_ext_msaa",
+];
+
+/// Graphics API targeted by a gray-layer session.
+///
+/// Android's EGL/GLES layer loader (AOSP `egl_layers.cpp`) discovers layers inside
+/// the target app's `nativeLibraryDir` via `debug.gles.layers=<so_filename>`, analogous
+/// to Vulkan's `debug.vulkan.layers=<layer_name>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LayerApi {
+    #[default]
+    Vulkan,
+    Gles,
+}
+
+impl LayerApi {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "vulkan" | "vk" => Ok(Self::Vulkan),
+            "gles" | "opengles" | "egl" => Ok(Self::Gles),
+            other => Err(format!("unsupported --api {other:?}; expected vulkan or gles")),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Vulkan => "vulkan",
+            Self::Gles => "gles",
+        }
+    }
+
+    pub(crate) fn so_name(self) -> &'static str {
+        match self {
+            Self::Vulkan => SO,
+            Self::Gles => GLES_SO,
+        }
+    }
+
+    pub(crate) fn global_prop(self) -> &'static str {
+        match self {
+            Self::Vulkan => "debug.vulkan.layers",
+            Self::Gles => "debug.gles.layers",
+        }
+    }
+
+    pub(crate) fn global_value(self) -> &'static str {
+        match self {
+            Self::Vulkan => LAYER_NAME,
+            Self::Gles => GLES_SO,
+        }
+    }
+
+    pub(crate) fn target_prop(self) -> &'static str {
+        match self {
+            Self::Vulkan => TARGET_PROP,
+            Self::Gles => GLES_TARGET_PROP,
+        }
+    }
+
+    pub(crate) fn state_path(self) -> &'static str {
+        match self {
+            Self::Vulkan => STATE,
+            Self::Gles => GLES_STATE,
+        }
+    }
+
+    pub(crate) fn state_filename(self) -> &'static str {
+        match self {
+            Self::Vulkan => "knobs_layer_state",
+            Self::Gles => "gles_layer_state",
+        }
+    }
+
+    pub(crate) fn layer_properties(self) -> &'static [&'static str] {
+        match self {
+            Self::Vulkan => &LAYER_PROPERTIES,
+            Self::Gles => &GLES_LAYER_PROPERTIES,
+        }
+    }
+
+    pub(crate) fn output_stems(self) -> &'static [&'static str] {
+        match self {
+            Self::Vulkan => &["knobs_layer_out", "knobs_frameaudit"],
+            Self::Gles => &["gles_layer_out", "gles_audit"],
+        }
+    }
+
+    pub(crate) fn default_so_path(self) -> String {
+        match self {
+            Self::Vulkan => layer_so_path(),
+            Self::Gles => gles_layer_so_path(),
+        }
+    }
+}
+
+pub(crate) const USAGE: &str = "用法: phonefarm gray-layer {status|off [pkg] [--api vulkan|gles] [--json]} [--serial S]\n挂层使用: phonefarm gray-layer session --mode MODE [--api vulkan|gles] --package PKG --serial S --out DIR --max-seconds N\n旧 probe/loadop/passdump/frameaudit/frameaudit-ts/target 已退役；旧 --keep-prop 的仅安装不启动语义不再提供，新 session 始终启动目标。\ncopyprobe/upop 当前不支持执行（包括自定义 SO）；工件与历史证据仍可离线分析。\nnpuop 挂层同样退役 (尚未接入持久 Session)；旧 eval npuop 中断留下的挂载用: phonefarm gray-layer npuop-restore <run 目录> [pkg] [--serial S]";
 
 /// Only the old install-and-exit commands are retired. The same mode names
 /// remain available to the persistent control Session.
@@ -322,9 +435,39 @@ impl GrayLayer {
         if st.is_empty() {
             l.push("state = <无>  (未施加)".into());
         } else {
-            let dir = st.split_once('|').map(|x| x.1).unwrap_or("");
             l.push(format!("state = {st}  (处于施加态)"));
-            l.push(self.ashell(&format!("su -c 'ls -laZ \"{dir}/{SO}\" 2>&1'"), 15));
+            match parse_layer_state(&st) {
+                Ok((_, dir)) => {
+                    let target = format!("{dir}/{SO}");
+                    l.push(self.ashell(&root_command(&format!("ls -laZ {}", shell_quote(&target))), 15));
+                }
+                Err(e) => {
+                    l.push(format!("state_check = <无效> ({e})"));
+                }
+            }
+        }
+        l.push(format!(
+            "debug.gles.layers = [{}]",
+            self.getprop("debug.gles.layers")
+        ));
+        let gst = Self::adb_stdout(
+            &self.ashell(&format!("su -c 'cat {GLES_STATE} 2>/dev/null'"), 15),
+        )
+        .trim()
+        .to_string();
+        if gst.is_empty() {
+            l.push("gles_state = <无>  (未施加)".into());
+        } else {
+            l.push(format!("gles_state = {gst}  (处于施加态)"));
+            match parse_layer_state(&gst) {
+                Ok((_, dir)) => {
+                    let target = format!("{dir}/{GLES_SO}");
+                    l.push(self.ashell(&root_command(&format!("ls -laZ {}", shell_quote(&target))), 15));
+                }
+                Err(e) => {
+                    l.push(format!("gles_state_check = <无效> ({e})"));
+                }
+            }
         }
         l.join("\n")
     }
@@ -332,7 +475,11 @@ impl GrayLayer {
     /// Stop only the validated target and deactivate our properties. This is
     /// deliberately narrower than restoring a game or completing a job lease.
     pub fn off(&self, expected_pkg: Option<&str>) -> Result<DeactivationEvidence, DeactivationFailure> {
-        deactivate(&self.serial, expected_pkg, |command| self.ashell(command, 30))
+        self.off_api(expected_pkg, LayerApi::Vulkan)
+    }
+
+    pub(crate) fn off_api(&self, expected_pkg: Option<&str>, api: LayerApi) -> Result<DeactivationEvidence, DeactivationFailure> {
+        deactivate_api(&self.serial, expected_pkg, api, |command| self.ashell(command, 30))
     }
 
 }
@@ -370,13 +517,29 @@ fn parse_layer_state(text: &str) -> Result<(String, String), String> {
 
 /// The injected shell keeps the same bounded transport as the existing layer
 /// calls; one command journal records both preflight and each checked mutation.
+#[cfg(test)]
 fn deactivate(
     serial: &str,
     expected_pkg: Option<&str>,
+    shell: impl FnMut(&str) -> String,
+) -> Result<DeactivationEvidence, DeactivationFailure> {
+    deactivate_api(serial, expected_pkg, LayerApi::Vulkan, shell)
+}
+
+fn deactivate_api(
+    serial: &str,
+    expected_pkg: Option<&str>,
+    api: LayerApi,
     mut shell: impl FnMut(&str) -> String,
 ) -> Result<DeactivationEvidence, DeactivationFailure> {
     let mut commands = Vec::new();
     let mut package = expected_pkg.map(str::to_owned);
+    let so = api.so_name();
+    let state_path = api.state_path();
+    let state_filename = api.state_filename();
+    let global_prop = api.global_prop();
+    let global_val = api.global_value();
+    let props = api.layer_properties();
     let result: Result<Option<String>, String> = (|| {
         if expected_pkg.is_some_and(|p| !valid_package(p)) {
             return Err("invalid explicit target package".into());
@@ -391,8 +554,8 @@ fn deactivate(
         // Missing state must be proved by a successful parent listing. A failed
         // cat/test cannot distinguish absence from transport or permission loss.
         let listing = run(root_command("ls -1A -- /data/local/tmp"))?;
-        let state = if listing.lines().any(|name| name == "knobs_layer_state") {
-            Some(parse_layer_state(&run(root_command(&format!("cat {}", shell_quote(STATE))))?)?)
+        let state = if listing.lines().any(|name| name == state_filename) {
+            Some(parse_layer_state(&run(root_command(&format!("cat {}", shell_quote(state_path))))?)?)
         } else { None };
         if let Some((recorded_package, _)) = &state {
             if expected_pkg.is_some_and(|p| p != recorded_package) {
@@ -401,9 +564,9 @@ fn deactivate(
             package = Some(recorded_package.clone());
         }
         let target = package.as_deref().ok_or("no layer state or explicit target; cannot verify a target process stopped")?;
-        let layer = run("getprop debug.vulkan.layers 2>&1".into())?;
-        if !matches!(layer.trim(), "" | LAYER_NAME) {
-            return Err("debug.vulkan.layers contains a foreign layer; no cleanup performed".into());
+        let layer = run(format!("getprop {global_prop} 2>&1"))?;
+        if layer.trim() != "" && layer.trim() != global_val {
+            return Err(format!("{global_prop} contains a foreign layer; no cleanup performed"));
         }
         let installation = if let Some((_, dir)) = &state {
             let dump = run(format!("dumpsys package {} 2>&1", shell_quote(target)))?;
@@ -414,7 +577,7 @@ fn deactivate(
                 return Err("recorded installation differs from the current target native library directory; preserved".into());
             }
             run(root_command(&format!("ls -1A -- {}", shell_quote(dir))))?;
-            Some(format!("{dir}/{SO}"))
+            Some(format!("{dir}/{so}"))
         } else { None };
 
         // All target/path/global-layer checks precede the first device write.
@@ -427,9 +590,14 @@ fn deactivate(
         if names.any(|name| name == target || name.starts_with(&format!("{target}:"))) {
             return Err("target process remains after force-stop".into());
         }
-        for property in LAYER_PROPERTIES {
-            let value = if property == "debug.vulkan.layers" { "" } else { "0" };
-            run(root_command(&format!("setprop {property} {}", shell_quote(value))))?;
+        for &property in props {
+            let value = if property == global_prop || api == LayerApi::Gles { "" } else { "0" };
+            let cmd = if property.starts_with("debug.") && api == LayerApi::Gles {
+                format!("setprop {property} {} 2>&1", shell_quote(value))
+            } else {
+                root_command(&format!("setprop {property} {}", shell_quote(value)))
+            };
+            run(cmd)?;
             if run(format!("getprop {property} 2>&1"))?.trim() != value {
                 return Err(format!("property readback differs after deactivation: {property}"));
             }
@@ -438,14 +606,14 @@ fn deactivate(
             run(root_command(&format!("rm -f -- {}", shell_quote(path))))?;
             let dir = &state.as_ref().unwrap().1;
             let listing = run(root_command(&format!("ls -1A -- {}", shell_quote(dir))))?;
-            if listing.lines().any(|name| name == SO) {
+            if listing.lines().any(|name| name == so) {
                 return Err("recorded layer installation remains after deletion".into());
             }
             // Preserve the only installation record until earlier checks pass.
-            run(root_command(&format!("rm -f -- {}", shell_quote(STATE))))?;
+            run(root_command(&format!("rm -f -- {}", shell_quote(state_path))))?;
         }
         let listing = run(root_command("ls -1A -- /data/local/tmp"))?;
-        if listing.lines().any(|name| name == "knobs_layer_state") {
+        if listing.lines().any(|name| name == state_filename) {
             return Err("layer state still exists or appeared during deactivation".into());
         }
         Ok(installation)
@@ -482,6 +650,27 @@ fn layer_so_path_with(env_override: Option<&str>) -> String {
     }
 }
 
+pub(crate) fn gles_layer_so_path() -> String {
+    let job_override = std::env::var("PF_GRAY_LAYER_SO").ok();
+    let gles_override = std::env::var("PF_GLES_LAYER_SO").ok();
+    gles_layer_so_path_with(job_override.as_deref(), gles_override.as_deref())
+}
+
+fn gles_layer_so_path_with(job_override: Option<&str>, gles_override: Option<&str>) -> String {
+    // Job-pinned PF_GRAY_LAYER_SO always takes precedence over host-level PF_GLES_LAYER_SO
+    // so recorded job artifact digests match the binary pushed to the device.
+    if let Some(p) = job_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return p.to_string();
+    }
+    if let Some(p) = gles_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return p.to_string();
+    }
+    match resolve_path("knobs/gray/gles_build/out/libGLES_layer_refknobs.so") {
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => "knobs/gray/gles_build/out/libGLES_layer_refknobs.so".into(),
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum GrayCliAdmission { Proceed, Help, Reject(Value) }
 
@@ -490,6 +679,7 @@ struct LayerArgs {
     positional: Vec<String>,
     serial: Option<String>,
     so: Option<String>,
+    api: LayerApi,
     json: bool,
     help: bool,
 }
@@ -499,9 +689,11 @@ fn layer_args(args: &[String]) -> Result<LayerArgs, String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--serial" | "--so" => {
+            "--serial" | "--so" | "--api" => {
                 let value = it.next().ok_or_else(|| format!("{a} requires a value"))?.clone();
-                if a == "--serial" { parsed.serial = Some(value); } else { parsed.so = Some(value); }
+                if a == "--serial" { parsed.serial = Some(value); }
+                else if a == "--so" { parsed.so = Some(value); }
+                else { parsed.api = LayerApi::parse(&value)?; }
             }
             "--keep-prop" => {}, // Accepted only to explain the retired entry point.
             "--json" => parsed.json = true,
@@ -578,7 +770,7 @@ pub fn run_gray_layer(args: &[String]) -> i32 {
         Err(error) => { eprintln!("{error}\n{USAGE}"); return 2; }
     };
     if parsed.help { println!("{USAGE}"); return 0; }
-    let LayerArgs { positional, serial, so, json: json_output, .. } = parsed;
+    let LayerArgs { positional, serial, so, api, json: json_output, .. } = parsed;
     let mode = positional[0].clone();
     if let Some(rejection) = mode_admission_rejection(&mode, so.is_some()).or_else(|| legacy_mount_rejection(&mode)) {
         println!("{rejection}");
@@ -604,7 +796,7 @@ pub fn run_gray_layer(args: &[String]) -> i32 {
             0
         }
         "off" => {
-            let result = gl.off(positional.get(1).map(String::as_str));
+            let result = gl.off_api(positional.get(1).map(String::as_str), api);
             if json_output {
                 println!("{}", serde_json::to_string_pretty(&deactivation_json(&result)).unwrap());
             } else {
@@ -861,5 +1053,41 @@ mod npuop_props_tests {
         let fallback_none = layer_so_path_with(None);
         assert!(fallback_none.ends_with("knobs/gray/build/out/libVkLayer_refknobs.so"));
         assert_eq!(layer_so_path_with(Some("   ")), fallback_none);
+    }
+
+    #[test]
+    fn gles_layer_api_contract_and_so_path() {
+        use super::{gles_layer_so_path_with, parse_layer_state, LayerApi, GLES_SO, GLES_STATE};
+        assert_eq!(LayerApi::parse("vulkan").unwrap(), LayerApi::Vulkan);
+        assert_eq!(LayerApi::parse("gles").unwrap(), LayerApi::Gles);
+        assert_eq!(LayerApi::parse("egl").unwrap(), LayerApi::Gles);
+        assert!(LayerApi::parse("metal").is_err());
+
+        let gles = LayerApi::Gles;
+        assert_eq!(gles.so_name(), GLES_SO);
+        assert_eq!(gles.global_prop(), "debug.gles.layers");
+        assert_eq!(gles.global_value(), GLES_SO);
+        assert_eq!(gles.target_prop(), "debug.knobs.gles_target");
+        assert_eq!(gles.state_path(), GLES_STATE);
+        assert!(gles.layer_properties().contains(&"debug.gles.layers"));
+        assert!(gles.layer_properties().contains(&"debug.knobs.gles_replay"));
+        // Job-pinned PF_GRAY_LAYER_SO wins over host PF_GLES_LAYER_SO; PF_GLES_LAYER_SO wins over fallback.
+        assert_eq!(
+            gles_layer_so_path_with(Some(" /tmp/job/selected.so "), Some("/tmp/host/libGLES_layer_refknobs.so")),
+            "/tmp/job/selected.so"
+        );
+        assert_eq!(
+            gles_layer_so_path_with(None, Some(" /tmp/host/libGLES_layer_refknobs.so ")),
+            "/tmp/host/libGLES_layer_refknobs.so"
+        );
+        assert_eq!(
+            gles_layer_so_path_with(Some("   "), Some("/tmp/host/libGLES_layer_refknobs.so")),
+            "/tmp/host/libGLES_layer_refknobs.so"
+        );
+        assert!(gles_layer_so_path_with(None, None).ends_with("knobs/gray/gles_build/out/libGLES_layer_refknobs.so"));
+        assert!(parse_layer_state("com.example.app|/data/app/x/lib/arm64").is_ok());
+        assert!(parse_layer_state("com.example.app|../escape").is_err());
+        assert!(parse_layer_state("com.example.app|/data/app/../escape").is_err());
+        assert!(parse_layer_state("bad pkg|/data/app/x").is_err());
     }
 }

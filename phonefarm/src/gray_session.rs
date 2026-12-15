@@ -2,7 +2,7 @@
 use crate::{
     confirmation_transport::{bounded, journal, new_file, quote as q},
     devlease::{durable_replace, Lease},
-    graylayer::{self, LAYER_NAME, LAYER_PROPERTIES, SO, STATE},
+    graylayer::{self, LayerApi, LAYER_NAME, LAYER_PROPERTIES, SO, STATE},
 };
 use serde_json::{json, Map, Value};
 use std::{cell::RefCell, collections::{BTreeMap, HashSet}, fs, path::{Path, PathBuf}, time::{Duration, Instant}};
@@ -170,6 +170,19 @@ impl Session {
     fn require_eval(&self) -> Result<(), String> { require_parent(&self.state.borrow()) }
     fn package(&self) -> String { self.state.borrow()["package"].as_str().unwrap().into() }
     fn remote(&self) -> String { self.state.borrow()["remote"].as_str().unwrap().into() }
+    pub(crate) fn api(&self) -> LayerApi { session_api(&self.state.borrow()).unwrap_or(LayerApi::Vulkan) }
+
+    pub fn configure_api(&self, api: LayerApi) -> Result<(), String> {
+        self.ready()?;
+        if self.state.borrow()["stage"] != "new" {
+            return Err("layer API must be configured before prepare".into());
+        }
+        if api == LayerApi::Gles {
+            self.state.borrow_mut()["api"] = json!("gles");
+            self.save()?;
+        }
+        Ok(())
+    }
     fn ready(&self) -> Result<(), String> {
         pending_clear(&self.state.borrow())?;
         if let Some(error) = &*self.stopped.borrow() { return Err(error.clone()); }
@@ -408,16 +421,24 @@ impl Session {
         if self.state.borrow()["stage"] != "new" {
             return Err("session knobs must be configured before prepare".into());
         }
+        let api = self.api();
         let mut effective = BTreeMap::new();
         let replay_dir = if mode == "replay" {
             let package = self.package();
             let token = self.state.borrow()["token"].as_str().unwrap_or("").to_owned();
             let dir = managed_replay_dir(&package, &token)?;
-            effective.insert("debug.knobs.framedump".into(), "1".into());
-            effective.insert("debug.knobs.framedump_dir".into(), dir.clone());
-            effective.insert("debug.knobs.framedump_go".into(), String::new());
-            effective.insert("debug.knobs.framedump_stop".into(), String::new());
-            effective.insert("debug.knobs.framedump_n".into(), "16".into());
+            if api == LayerApi::Gles {
+                effective.insert("debug.knobs.gles_replay".into(), "1".into());
+                effective.insert("debug.knobs.gles_replay_base".into(), dir.clone());
+                effective.insert("debug.knobs.gles_replay_go".into(), String::new());
+                effective.insert("debug.knobs.gles_replay_fmt".into(), "platform".into());
+            } else {
+                effective.insert("debug.knobs.framedump".into(), "1".into());
+                effective.insert("debug.knobs.framedump_dir".into(), dir.clone());
+                effective.insert("debug.knobs.framedump_go".into(), String::new());
+                effective.insert("debug.knobs.framedump_stop".into(), String::new());
+                effective.insert("debug.knobs.framedump_n".into(), "16".into());
+            }
             Some(dir)
         } else {
             None
@@ -425,8 +446,11 @@ impl Session {
         for (raw_name, value) in knobs {
             let prop = normalize_knob_name(raw_name)?;
             validate_knob_value(value)?;
-            if replay_dir.is_some() && prop == "debug.knobs.framedump_dir" {
-                return Err("debug.knobs.framedump_dir is managed by replay mode".into());
+            if replay_dir.is_some()
+                && ((api == LayerApi::Vulkan && prop == "debug.knobs.framedump_dir")
+                    || (api == LayerApi::Gles && prop == "debug.knobs.gles_replay_base"))
+            {
+                return Err(format!("{prop} is managed by replay mode"));
             }
             effective.insert(prop, value.clone());
         }
@@ -446,26 +470,32 @@ impl Session {
         if boot.is_empty() || !boot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             return self.stop("invalid device boot identity".into());
         }
+        let api = self.api();
         let native = self.native_dir()?;
-        let mut check_absent = vec![STATE.to_string(), format!("{native}/{SO}"), self.remote()];
+        let mut check_absent = vec![
+            api.state_path().to_string(),
+            format!("{native}/{}", api.so_name()),
+            self.remote(),
+        ];
         if let Some(dir) = self.state.borrow().get("replay_dir").and_then(Value::as_str) {
             check_absent.push(dir.to_owned());
         }
         for path in check_absent {
             if self.present(&path)? { return self.stop(format!("pre-existing installation/session path; refusing overwrite: {path}")); }
         }
+        let api_props = api.layer_properties();
         let mut properties = Map::new();
-        for property in LAYER_PROPERTIES {
+        for &property in api_props {
             properties.insert(property.into(), json!(self.property(property)?));
         }
-        if properties["debug.vulkan.layers"] != "" {
-            return self.stop("global Vulkan layer is already enabled; reconcile it before capture".into());
+        if properties[api.global_prop()] != "" {
+            return self.stop(format!("global {} layer is already enabled; reconcile it before capture", api.as_str()));
         }
         let extra_keys: Vec<String> = self
             .startup_knobs
             .borrow()
             .keys()
-            .filter(|k| !LAYER_PROPERTIES.contains(&k.as_str()))
+            .filter(|k| !api_props.contains(&k.as_str()))
             .cloned()
             .collect();
         let mut extra_properties = Map::new();
@@ -536,14 +566,16 @@ impl Session {
         if let Some(rejection) = graylayer::mode_admission_rejection(mode, so.is_some()) {
             return Err(rejection.to_string());
         }
-        let properties = control_properties(mode)?;
+        let api = self.api();
+        let properties = control_properties_for(api, mode)?;
         self.install_mode(so, false, None, None, false, Some(properties))
     }
 
-    fn install_mode(&self, so: Option<&str>, ts: bool, extras: Option<&str>, storeop: Option<&str>, frameaudit: bool, control: Option<[&str; 13]>) -> Result<(), String> {
+    fn install_mode(&self, so: Option<&str>, ts: bool, extras: Option<&str>, storeop: Option<&str>, frameaudit: bool, control: Option<Vec<&'static str>>) -> Result<(), String> {
         self.ready()?;
         if self.state.borrow()["stage"] != "prepared" { return Err("gray capture must be prepared before install".into()); }
-        let local = so.map(str::to_owned).unwrap_or_else(graylayer::layer_so_path);
+        let api = self.api();
+        let local = so.map(str::to_owned).unwrap_or_else(|| api.default_so_path());
         let local = crate::eval::resolve_path(&local).ok_or("layer SO not found")?;
         let metadata = fs::metadata(&local).map_err(|e| e.to_string())?;
         if !metadata.is_file() || metadata.len() == 0 { return Err("layer SO must be a nonempty regular file".into()); }
@@ -553,8 +585,9 @@ impl Session {
         self.install_owned_layer(&local)?;
         let package = self.package();
         let startup_knobs = self.startup_knobs.borrow().clone();
-        for (index, property) in LAYER_PROPERTIES.into_iter().enumerate().filter(|(_, p)| *p != "debug.vulkan.layers") {
-            let value = if property == graylayer::TARGET_PROP {
+        let api_props = api.layer_properties();
+        for (index, &property) in api_props.iter().enumerate().filter(|(_, p)| **p != api.global_prop()) {
+            let value = if property == api.target_prop() {
                 package.as_str()
             } else if let Some(override_val) = startup_knobs.get(property) {
                 override_val.as_str()
@@ -573,11 +606,11 @@ impl Session {
             self.set_property(property, value)?;
         }
         for (property, value) in &startup_knobs {
-            if !LAYER_PROPERTIES.contains(&property.as_str()) {
+            if !api_props.contains(&property.as_str()) {
                 self.set_property(property, value)?;
             }
         }
-        self.set_property("debug.vulkan.layers", LAYER_NAME)?;
+        self.set_property(api.global_prop(), api.global_value())?;
         self.launch_target(&component, &extras)
     }
 
@@ -639,12 +672,15 @@ impl Session {
             return Err("layer installation requires active outputs and no existing owned installation".into());
         }
         drop(state);
+        let api = self.api();
+        let so = api.so_name();
+        let state_path = api.state_path();
         let remote = self.remote();
         // adb push runs as shell; a root-owned 0755 directory would reject it.
         self.write_update("create_staging", &["shell".into(), format!("mkdir -- {}", q(&remote))], |s| s["staging_created"] = json!(true))?;
-        self.write_update("push_layer", &["push".into(), local.to_string_lossy().into(), format!("{remote}/{SO}")], |_| {})?;
-        let installed = format!("{}/{SO}", self.state.borrow()["native_dir"].as_str().unwrap());
-        self.root_update("install_layer", &format!("cp -- {} {}", q(&format!("{remote}/{SO}")), q(&installed)), |s| s["installation_owned"] = json!(true))?;
+        self.write_update("push_layer", &["push".into(), local.to_string_lossy().into(), format!("{remote}/{so}")], |_| {})?;
+        let installed = format!("{}/{so}", self.state.borrow()["native_dir"].as_str().unwrap());
+        self.root_update("install_layer", &format!("cp -- {} {}", q(&format!("{remote}/{so}")), q(&installed)), |s| s["installation_owned"] = json!(true))?;
         self.root_write("layer_mode", &format!("chmod 755 {}", q(&installed)))?;
         self.root_write("layer_owner", &format!("chown system:system {}", q(&installed)))?;
         self.root_write("layer_context", &format!("chcon u:object_r:apk_data_file:s0 {}", q(&installed)))?;
@@ -655,8 +691,8 @@ impl Session {
             return self.stop("installed layer mode/owner/context readback differs".into());
         }
         let registration = format!("{}|{}", self.package(), self.state.borrow()["native_dir"].as_str().unwrap());
-        self.root_update("register_layer", &format!("printf '%s\\n' {} > {}", q(&registration), q(STATE)), |s| s["state_owned"] = json!(true))?;
-        if self.root_read("registration_readback", &format!("cat {}", q(STATE)))?.trim_end_matches('\n') != registration {
+        self.root_update("register_layer", &format!("printf '%s\\n' {} > {}", q(&registration), q(state_path)), |s| s["state_owned"] = json!(true))?;
+        if self.root_read("registration_readback", &format!("cat {}", q(state_path)))?.trim_end_matches('\n') != registration {
             return self.stop("layer registration readback differs".into());
         }
         Ok(())
@@ -869,9 +905,96 @@ impl Session {
         }
     }
 
-    pub fn narrow(&self) -> Result<(), String> { self.set_property("debug.vulkan.layers", "") }
+    pub fn narrow(&self) -> Result<(), String> { self.set_property(self.api().global_prop(), "") }
     pub fn set_storeop(&self, on: bool) -> Result<(), String> { self.set_property(graylayer::STOREOP_ON_PROP, if on { "1" } else { "0" }) }
-    pub fn trigger(&self, go: u32) -> Result<(), String> { self.set_property(graylayer::FA_GO_PROP, &go.to_string()) }
+    pub fn trigger(&self, go: u32) -> Result<(), String> {
+        let api = self.api();
+        if api == LayerApi::Gles {
+            self.acquire_gles_audit_tag(go)?;
+            return self.set_property(graylayer::GLES_AUDIT_GO_PROP, &go.to_string());
+        }
+        self.set_property(graylayer::FA_GO_PROP, &go.to_string())
+    }
+
+    fn acquire_gles_audit_tag(&self, tag: u32) -> Result<(), String> {
+        self.ready()?;
+        if self.state.borrow()["stage"] != "active" {
+            return Err("GLES audit trigger requires an active session".into());
+        }
+        let already = self
+            .state
+            .borrow()
+            .get("gles_audit_tags")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_u64() == Some(u64::from(tag))));
+        if already {
+            return Ok(());
+        }
+        let pkg = self.package();
+        let token = self.state.borrow()["token"].as_str().unwrap_or("").to_owned();
+        let candidates = gles_audit_tag_paths(&pkg, tag);
+        gles_audit_tag_fits(&self.state.borrow(), &self.dir, tag, &candidates)?;
+        let mut new_entries = Vec::with_capacity(candidates.len());
+        for path in &candidates {
+            let (parent, name) = split_path(path)?;
+            let backup = format!("{parent}/.phonefarm-gray-{token}-{name}.bak");
+            if self.present(&backup)? {
+                return Err(format!("GLES audit backup already exists: {backup}"));
+            }
+            let orig_present = self.present(path)?;
+            new_entries.push(json!({
+                "path": path,
+                "backup": backup,
+                "original_present": orig_present,
+                "acquired": false,
+                "backup_done": false,
+                "restored": false,
+                "archive": null,
+            }));
+        }
+        let start_idx;
+        {
+            let mut state = self.state.borrow_mut();
+            if state.get("gles_audit_tags").and_then(Value::as_array).is_none() {
+                state["gles_audit_tags"] = json!([]);
+            }
+            state["gles_audit_tags"].as_array_mut().unwrap().push(json!(tag));
+            let files = state["files"].as_array_mut().ok_or("missing gray session files")?;
+            start_idx = files.len();
+            files.extend(new_entries);
+        }
+        self.save()?;
+        for offset in 0..candidates.len() {
+            let index = start_idx + offset;
+            let (path, backup, orig_present) = {
+                let state = self.state.borrow();
+                let f = &state["files"][index];
+                (
+                    f["path"].as_str().unwrap().to_owned(),
+                    f["backup"].as_str().unwrap().to_owned(),
+                    f["original_present"] == true,
+                )
+            };
+            self.expect_presence(&path, orig_present)?;
+            self.expect_presence(&backup, false)?;
+            if orig_present {
+                self.root_update(
+                    "backup_history",
+                    &format!("mv -- {} {}", q(&path), q(&backup)),
+                    |state| {
+                        state["files"][index]["backup_done"] = json!(true);
+                        state["files"][index]["acquired"] = json!(true);
+                    },
+                )?;
+                self.expect_presence(&path, false)?;
+                self.expect_presence(&backup, true)?;
+            } else {
+                self.state.borrow_mut()["files"][index]["acquired"] = json!(true);
+                self.save()?;
+            }
+        }
+        Ok(())
+    }
     pub fn tap(&self, x: u32, y: u32) -> Result<(), String> { self.write("tap", &format!("input tap {x} {y}")) }
     pub fn swipe(&self, x1: u32, y1: u32, x2: u32, y2: u32, duration_ms: u32) -> Result<(), String> {
         if !(1..=10_000).contains(&duration_ms) { return Err("swipe duration must be 1..10000 ms".into()); }
@@ -885,20 +1008,43 @@ impl Session {
 
 
     fn json_output(&self, audit: bool, go: Option<u32>) -> Result<Option<Value>, String> {
-        for path in output_paths(&self.package()).into_iter().filter(|p| p.contains("knobs_frameaudit") == audit) {
+        let api = self.api();
+        let pkg = self.package();
+        let audit_stem = api.output_stems()[1];
+        let mut candidates: Vec<String> = Vec::new();
+        if audit && api == LayerApi::Gles {
+            if let Some(expected) = go {
+                candidates.push(format!("/storage/emulated/0/Android/data/{pkg}/files/gles_audit_{expected}.json"));
+                candidates.push(format!("/data/data/{pkg}/gles_audit_{expected}.json"));
+                candidates.push(format!("/data/local/tmp/gles_audit_{expected}.json"));
+            }
+        }
+        candidates.extend(
+            output_paths_for(&pkg, api)
+                .into_iter()
+                .filter(|p| p.contains(audit_stem) == audit),
+        );
+        for path in candidates {
             if !self.present(&path)? { continue; }
             let text = self.root_read("capture_json", &format!("cat {}", q(&path)))?;
             let value: Value = serde_json::from_str(&text).map_err(|e| format!("invalid capture JSON at {path}: {e}"))?;
-            if go.is_none_or(|expected| value["go"].as_u64() == Some(expected.into())) { return Ok(Some(value)); }
+            if go.is_none_or(|expected| {
+                value["go"].as_u64() == Some(expected.into())
+                    || (api == LayerApi::Gles && value["tag"].as_str() == Some(expected.to_string().as_str()))
+            }) {
+                return Ok(Some(value));
+            }
         }
         Ok(None)
     }
     pub fn marker(&self) -> Result<Option<Value>, String> { self.json_output(false, None) }
     /// Like `marker()`, but treats a transient JSON parse error (e.g. while the layer
-    /// is rewriting `knobs_layer_out.json` in place) as `Ok(None)` while still failing on
-    /// any transport or device error.
+    /// is rewriting `knobs_layer_out.json` / `gles_layer_out.json` in place) as `Ok(None)`
+    /// while still failing on any transport or device error.
     pub fn marker_if_valid(&self) -> Result<Option<Value>, String> {
-        for path in output_paths(&self.package()).into_iter().filter(|p| !p.contains("knobs_frameaudit")) {
+        let api = self.api();
+        let audit_stem = api.output_stems()[1];
+        for path in output_paths_for(&self.package(), api).into_iter().filter(|p| !p.contains(audit_stem)) {
             if !self.present(&path)? { continue; }
             let text = self.root_read("capture_json", &format!("cat {}", q(&path)))?;
             if let Ok(value) = serde_json::from_str::<Value>(&text) {
@@ -914,14 +1060,16 @@ impl Session {
     /// always restores it.
     pub fn set_knob_property(&self, raw_name: &str, value: &str) -> Result<(), String> {
         self.ready()?;
+        let api = self.api();
         let prop = normalize_knob_name(raw_name)?;
         validate_knob_value(value)?;
         if self.state.borrow().get("replay_dir").and_then(Value::as_str).is_some()
-            && prop == "debug.knobs.framedump_dir"
+            && ((api == LayerApi::Vulkan && prop == "debug.knobs.framedump_dir")
+                || (api == LayerApi::Gles && prop == "debug.knobs.gles_replay_base"))
         {
-            return Err("debug.knobs.framedump_dir is managed by replay mode".into());
+            return Err(format!("{prop} is managed by replay mode"));
         }
-        let tracked = LAYER_PROPERTIES.contains(&prop.as_str())
+        let tracked = api.layer_properties().contains(&prop.as_str())
             || self
                 .state
                 .borrow()
@@ -1165,12 +1313,15 @@ impl Session {
         if self.state.borrow()["boot_id"].as_str() != Some(boot.trim()) { return self.stop("device boot changed; original values cannot be applied automatically".into()); }
         let expected_native = self.state.borrow()["native_dir"].as_str().ok_or("missing native directory")?.to_owned();
         if expected_native != self.native_dir()? { return self.stop("target installation directory changed; recovery refused".into()); }
+        let api = self.api();
+        let so = api.so_name();
+        let state_path = api.state_path();
         let uninstalled_refbench = completion_owner(&self.state.borrow())? == REFBENCH_OWNER && self.state.borrow()["installation_owned"] == false;
         if uninstalled_refbench {
-            self.expect_presence(&format!("{expected_native}/{SO}"), false)?;
+            self.expect_presence(&format!("{expected_native}/{so}"), false)?;
         }
         let state_owned = self.state.borrow()["state_owned"] == true;
-        if self.present(STATE)? {
+        if self.present(state_path)? {
             if !state_owned { return self.stop("unowned layer registration appeared; recovery refused".into()); }
             self.check_registration()?;
         }
@@ -1186,19 +1337,19 @@ impl Session {
                 local_errors.push(error);
             }
         }
-        let installed = format!("{}/{SO}", self.state.borrow()["native_dir"].as_str().unwrap());
+        let installed = format!("{}/{so}", self.state.borrow()["native_dir"].as_str().unwrap());
         if self.state.borrow()["installation_owned"] == true {
             self.root_write("remove_layer", &format!("rm -f -- {}", q(&installed)))?;
             self.expect_presence(&installed, false)?;
         }
-        if state_owned && self.present(STATE)? {
+        if state_owned && self.present(state_path)? {
             self.check_registration()?;
-            self.root_write("remove_registration", &format!("rm -f -- {}", q(STATE)))?;
+            self.root_write("remove_registration", &format!("rm -f -- {}", q(state_path)))?;
         }
-        self.expect_presence(STATE, false)?;
+        self.expect_presence(state_path, false)?;
         let staging_created = self.state.borrow()["staging_created"] == true;
         if staging_created && self.present(&self.remote())? {
-            self.root_write("remove_staging_layer", &format!("rm -f -- {}", q(&format!("{}/{SO}", self.remote()))))?;
+            self.root_write("remove_staging_layer", &format!("rm -f -- {}", q(&format!("{}/{so}", self.remote()))))?;
             let entries = self.entries(&self.remote())?.ok_or("staging directory disappeared during recovery")?;
             if !entries.is_empty() { return self.stop("unexpected staging files; directory preserved".into()); }
             self.root_write("remove_staging_directory", &format!("rmdir -- {}", q(&self.remote())))?;
@@ -1217,7 +1368,7 @@ impl Session {
             self.expect_presence(&dir, false)?;
         }
         let originals = self.state.borrow()["properties"].clone();
-        for property in LAYER_PROPERTIES { self.set_property(property, originals[property].as_str().ok_or("missing original property")?)?; }
+        for &property in api.layer_properties() { self.set_property(property, originals[property].as_str().ok_or("missing original property")?)?; }
         let extra_originals: Vec<(String, String)> = self
             .state
             .borrow()
@@ -1270,7 +1421,7 @@ impl Session {
     }
 
     fn check_registration(&self) -> Result<(), String> {
-        let registration = self.root_read("recovery_registration", &format!("cat {}", q(STATE)))?;
+        let registration = self.root_read("recovery_registration", &format!("cat {}", q(self.api().state_path())))?;
         let expected = format!("{}|{}", self.package(), self.state.borrow()["native_dir"].as_str().unwrap());
         if registration.trim_end_matches('\n') != expected {
             return self.stop("layer registration no longer matches this session".into());
@@ -1408,8 +1559,8 @@ pub(crate) fn normalize_knob_name(raw: &str) -> Result<String, String> {
         return Err(format!("invalid knob name {raw:?}"));
     }
     let full = format!("debug.knobs.{suffix}");
-    if full == graylayer::TARGET_PROP {
-        return Err("debug.knobs.target is managed by --package".into());
+    if full == graylayer::TARGET_PROP || full == graylayer::GLES_TARGET_PROP {
+        return Err(format!("{full} is managed by --package"));
     }
     Ok(full)
 }
@@ -1467,32 +1618,136 @@ fn managed_replay_dir(package: &str, token: &str) -> Result<String, String> {
     Err("target package name is too long for managed replay directory property".into())
 }
 
+fn session_api(state: &Value) -> Result<LayerApi, String> {
+    match state.get("api") {
+        None | Some(Value::Null) => Ok(LayerApi::Vulkan),
+        Some(v) => match v.as_str() {
+            Some("vulkan") => Ok(LayerApi::Vulkan),
+            Some("gles") => Ok(LayerApi::Gles),
+            _ => Err("invalid gray session api".into()),
+        },
+    }
+}
+
 fn output_paths(package: &str) -> Vec<String> {
-    ["knobs_layer_out", "knobs_frameaudit"].into_iter().flat_map(|name| [
+    output_paths_for(package, LayerApi::Vulkan)
+}
+
+fn gles_audit_tag_paths(package: &str, tag: u32) -> [String; 3] {
+    [
+        format!("/storage/emulated/0/Android/data/{package}/files/gles_audit_{tag}.json"),
+        format!("/data/data/{package}/gles_audit_{tag}.json"),
+        format!("/data/local/tmp/gles_audit_{tag}.json"),
+    ]
+}
+
+fn output_paths_for(package: &str, api: LayerApi) -> Vec<String> {
+    api.output_stems().iter().flat_map(|name| [
         format!("/storage/emulated/0/Android/data/{package}/files/{name}.json"),
         format!("/data/data/{package}/{name}.json"),
         format!("/data/local/tmp/{name}.{package}.json"),
     ]).collect()
 }
+/// Dedicated bounded read limit for `{session}/session.json` shared between
+/// `gray_control::descriptor` and GLES audit tag admission budgeting.
+pub(crate) const CONTROL_SESSION_JSON_LIMIT: usize = 256 * 1024;
+const GLES_AUDIT_TAG_LIMIT: usize = 32;
+/// Reserve headroom below `CONTROL_SESSION_JSON_LIMIT` for non-file recovery/stage
+/// fields while `gles_audit_tag_fits` explicitly projects worst-case archive paths
+/// for every tracked file entry.
+const GLES_AUDIT_STATE_BUDGET: usize = CONTROL_SESSION_JSON_LIMIT - 32 * 1024;
+
+fn gles_audit_tag_fits(state: &Value, session_dir: &Path, tag: u32, candidates: &[String]) -> Result<(), String> {
+    let existing = state
+        .get("gles_audit_tags")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if existing >= GLES_AUDIT_TAG_LIMIT {
+        return Err(format!(
+            "GLES audit tag limit ({GLES_AUDIT_TAG_LIMIT}) reached for session"
+        ));
+    }
+    let token = state["token"].as_str().unwrap_or("");
+    let mut simulated = state.clone();
+    if simulated.get("gles_audit_tags").and_then(Value::as_array).is_none() {
+        simulated["gles_audit_tags"] = json!([]);
+    }
+    simulated["gles_audit_tags"].as_array_mut().unwrap().push(json!(tag));
+    let files = simulated["files"].as_array_mut().ok_or("missing gray session files")?;
+    for path in candidates {
+        let (parent, name) = split_path(path)?;
+        let backup = format!("{parent}/.phonefarm-gray-{token}-{name}.bak");
+        files.push(json!({
+            "path": path,
+            "backup": backup,
+            "original_present": true,
+            "acquired": true,
+            "backup_done": true,
+            "restored": true,
+            "archive": null,
+        }));
+    }
+    // Account for worst-case absolute archive paths that stop()/recover() may write
+    // into every tracked file entry (matches `archive()` filename pattern).
+    for (idx, entry) in files.iter_mut().enumerate() {
+        if let Some(obj) = entry.as_object_mut() {
+            if obj.get("archive").is_none_or(Value::is_null) {
+                let archive_path = session_dir.join(format!(
+                    "output-g999999-{idx}-9999999-99999999999999999999.raw"
+                ));
+                obj.insert("archive".into(), json!(archive_path));
+            }
+            obj.insert("original_present".into(), json!(true));
+            obj.insert("acquired".into(), json!(true));
+            obj.insert("backup_done".into(), json!(true));
+            obj.insert("restored".into(), json!(true));
+        }
+    }
+    let projected = serde_json::to_vec_pretty(&simulated).map_err(|e| e.to_string())?.len();
+    if projected > GLES_AUDIT_STATE_BUDGET {
+        return Err(format!(
+            "GLES audit session state budget exceeded ({projected} > {GLES_AUDIT_STATE_BUDGET} bytes; read limit {CONTROL_SESSION_JSON_LIMIT})"
+        ));
+    }
+    Ok(())
+}
+
 fn valid_label(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 fn valid_marker(name: &str) -> bool {
-    valid_label(name) && name.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        && !matches!(name, "knobs_layer_out.json" | "knobs_frameaudit.json")
+    valid_marker_for_api(name, LayerApi::Vulkan)
+}
+fn valid_marker_for_api(name: &str, api: LayerApi) -> bool {
+    let reserved = match api {
+        LayerApi::Vulkan => matches!(name, "knobs_layer_out.json" | "knobs_frameaudit.json"),
+        LayerApi::Gles => matches!(name, "gles_layer_out.json" | "gles_audit.json"),
+    };
+    valid_label(name) && name.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') && !reserved
 }
 fn launch_marker_path(package: &str, marker: &str) -> String {
     format!("/storage/emulated/0/Android/data/{package}/files/{marker}")
 }
 fn session_output_paths(state: &Value) -> Result<Vec<String>, String> {
     let package = state["package"].as_str().ok_or("missing gray package")?;
-    let mut paths = output_paths(package);
+    let api = session_api(state)?;
+    let mut paths = output_paths_for(package, api);
     if let Some(marker) = state["launch_marker"].as_str() {
-        if !valid_marker(marker) { return Err("invalid gray launch marker filename".into()); }
+        if !valid_marker_for_api(marker, api) { return Err("invalid gray launch marker filename".into()); }
         paths.push(launch_marker_path(package, marker));
     }
     if completion_owner(state)? == REFBENCH_OWNER {
         paths.extend(["refbench_out.json", "refbench_started"].map(|name| launch_marker_path(package, name)));
+    }
+    if api == LayerApi::Gles {
+        if let Some(tags) = state.get("gles_audit_tags") {
+            let arr = tags.as_array().ok_or("invalid gles_audit_tags")?;
+            for item in arr {
+                let tag = item.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("invalid gles_audit_tags entry")?;
+                paths.extend(gles_audit_tag_paths(package, tag));
+            }
+        }
     }
     Ok(paths)
 }
@@ -1591,8 +1846,10 @@ fn valid_session_directory(dir: &Path, owner: &str, token: &str) -> bool {
 
 // Sessions saved before debug.knobs.target joined LAYER_PROPERTIES never set it; it had no other writer.
 fn with_target_original(state: &mut Value) {
-    if let Some(properties) = state.get_mut("properties").and_then(Value::as_object_mut).filter(|m| !m.is_empty()) {
-        properties.entry(graylayer::TARGET_PROP).or_insert_with(|| json!(""));
+    if session_api(state).unwrap_or(LayerApi::Vulkan) == LayerApi::Vulkan {
+        if let Some(properties) = state.get_mut("properties").and_then(Value::as_object_mut).filter(|m| !m.is_empty()) {
+            properties.entry(graylayer::TARGET_PROP).or_insert_with(|| json!(""));
+        }
     }
 }
 
@@ -1608,6 +1865,27 @@ fn control_properties(mode: &str) -> Result<[&'static str; 13], String> {
         "debug.knobs.frameaudit_ts" if mode == "frameaudit-ts" => "1",
         _ => "0",
     }))
+}
+
+fn control_properties_for(api: LayerApi, mode: &str) -> Result<Vec<&'static str>, String> {
+    match api {
+        LayerApi::Vulkan => Ok(control_properties(mode)?.to_vec()),
+        LayerApi::Gles => {
+            if !matches!(mode, "probe" | "frameaudit" | "replay") {
+                return Err(format!("unsupported GLES gray control mode: {mode}; expected probe, frameaudit, or replay"));
+            }
+            Ok(api
+                .layer_properties()
+                .iter()
+                .map(|&property| match property {
+                    "debug.gles.layers" => api.global_value(),
+                    "debug.knobs.gles_audit" if mode == "frameaudit" => "1",
+                    "debug.knobs.gles_replay" if mode == "replay" => "1",
+                    _ => "",
+                })
+                .collect())
+        }
+    }
 }
 
 /// The display rotation `dumpsys input` reports: its touch mappers' `SurfaceOrientation: N`, or where there is none
@@ -1745,7 +2023,8 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
         }
     }
     if state["schema"] == SCHEMA || state["schema"] == CONTROL_RESOURCE_SCHEMA {
-        if state.get("launch_marker").is_none_or(|v| !v.is_null() && v.as_str().is_none_or(|s| !valid_marker(s)))
+        let api = session_api(state)?;
+        if state.get("launch_marker").is_none_or(|v| !v.is_null() && v.as_str().is_none_or(|s| !valid_marker_for_api(s, api)))
             || state["generation"].as_u64().is_none()
             || state.get("round_label").is_none_or(|v| !v.is_null() && v.as_str().is_none_or(|s| !valid_label(s)))
             || state.get("base_recovery").is_none_or(|v| !v.is_null() && v.as_str().is_none_or(|p| Path::new(p).parent() != Some(dir)))
@@ -1780,13 +2059,32 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
             return Err("invalid gray session managed replay directory".into());
         }
     }
+    let api = session_api(state)?;
+    if let Some(tags) = state.get("gles_audit_tags") {
+        let Some(arr) = tags.as_array() else {
+            return Err("invalid gles_audit_tags".into());
+        };
+        if api != LayerApi::Gles || arr.len() > GLES_AUDIT_TAG_LIMIT {
+            return Err("invalid gles_audit_tags for session API".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for item in arr {
+            let Some(tag) = item.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+                return Err("invalid gles_audit_tags entry".into());
+            };
+            if !seen.insert(tag) {
+                return Err("duplicate gles_audit_tags entry".into());
+            }
+        }
+    }
+    let api_props = api.layer_properties();
     if let Some(extra) = state.get("extra_properties") {
         let Some(obj) = extra.as_object() else {
             return Err("invalid gray session extra properties".into());
         };
         for (prop, val) in obj {
             let normalized = normalize_knob_name(prop)?;
-            if normalized != *prop || LAYER_PROPERTIES.contains(&prop.as_str()) {
+            if normalized != *prop || api_props.contains(&prop.as_str()) {
                 return Err("invalid gray session extra property name".into());
             }
             let Some(s) = val.as_str() else {
@@ -1803,9 +2101,9 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
     if state["stage"] != "new" {
         if state["boot_id"].as_str().is_none_or(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
             || state["native_dir"].as_str().is_none_or(|s| !graylayer::valid_install_dir(s))
-            || state["properties"].as_object().is_none_or(|m| m.len() != LAYER_PROPERTIES.len())
-            || LAYER_PROPERTIES.iter().any(|p| state["properties"][*p].as_str().is_none_or(|s| s.len() > graylayer::PROP_VALUE_MAX || s.contains(['\n', '\r', '\0'])))
-            || state["properties"]["debug.vulkan.layers"] != "" {
+            || state["properties"].as_object().is_none_or(|m| m.len() != api_props.len())
+            || api_props.iter().any(|p| state["properties"][*p].as_str().is_none_or(|s| s.len() > graylayer::PROP_VALUE_MAX || s.contains(['\n', '\r', '\0'])))
+            || state["properties"][api.global_prop()] != "" {
             return Err("invalid gray session original values".into());
         }
         let files = state["files"].as_array().ok_or("missing gray session files")?;
@@ -2178,5 +2476,172 @@ mod tests {
         ] {
             assert!(!valid_managed_replay_dir("com.example.fixture", bad), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn gles_session_api_properties_and_marker_contract() {
+        assert_eq!(session_api(&json!({})).unwrap(), LayerApi::Vulkan);
+        assert_eq!(session_api(&json!({"api": "gles"})).unwrap(), LayerApi::Gles);
+        assert!(session_api(&json!({"api": "dx12"})).is_err());
+
+        let props = control_properties_for(LayerApi::Gles, "replay").unwrap();
+        assert_eq!(props.len(), LayerApi::Gles.layer_properties().len());
+        assert_eq!(props[0], LayerApi::Gles.global_value());
+        assert!(control_properties_for(LayerApi::Gles, "probe").is_ok());
+        assert!(control_properties_for(LayerApi::Gles, "frameaudit").is_ok());
+        assert!(control_properties_for(LayerApi::Gles, "loadop").is_err());
+
+        assert!(normalize_knob_name("gles_target").is_err());
+        assert_eq!(normalize_knob_name("gles_replay_heights").unwrap(), "debug.knobs.gles_replay_heights");
+
+        let pkg = "com.example.glesapp";
+        let paths = output_paths_for(pkg, LayerApi::Gles);
+        assert!(paths.iter().any(|p| p.ends_with("/gles_layer_out.json")));
+        assert!(paths.iter().any(|p| p.ends_with("/gles_audit.json")));
+        assert!(!valid_marker_for_api("gles_layer_out.json", LayerApi::Gles));
+        assert!(!valid_marker_for_api("gles_audit.json", LayerApi::Gles));
+        // Legacy Vulkan records (with api omitted -> Vulkan) must still allow GLES filenames as custom launch_marker.
+        assert!(valid_marker_for_api("gles_layer_out.json", LayerApi::Vulkan));
+        assert!(valid_marker_for_api("gles_audit.json", LayerApi::Vulkan));
+        assert!(!valid_marker_for_api("knobs_layer_out.json", LayerApi::Vulkan));
+        assert!(valid_marker_for_api("knobs_layer_out.json", LayerApi::Gles));
+        let legacy_vk_state = json!({"schema": SCHEMA, "completion_owner": EVAL_OWNER, "package": pkg, "launch_marker": "gles_layer_out.json"});
+        let legacy_paths = session_output_paths(&legacy_vk_state).unwrap();
+        assert!(legacy_paths.iter().any(|p| p.ends_with("/gles_layer_out.json")));
+        let gles_conflict_state = json!({"schema": SCHEMA, "completion_owner": EVAL_OWNER, "package": pkg, "api": "gles", "launch_marker": "gles_layer_out.json"});
+        assert!(session_output_paths(&gles_conflict_state).is_err());
+        let gles_audit_state = json!({"schema": SCHEMA, "completion_owner": CONTROL_OWNER, "package": pkg, "api": "gles", "gles_audit_tags": [17]});
+        let gles_audit_paths = session_output_paths(&gles_audit_state).unwrap();
+        assert!(gles_audit_paths.iter().any(|p| p.ends_with("/files/gles_audit_17.json")));
+        assert!(gles_audit_paths.iter().any(|p| p.ends_with("/gles_audit_17.json")));
+        assert_eq!(
+            marker_rendered_frames(&json!({"layer_loaded": true, "pkg": pkg, "frames": 30}), pkg),
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn gles_audit_tag_budget_stays_within_control_session_read_limit() {
+        let pkg = "com.example.very.long.android.game.package.name.for.budget.test";
+        let token = "1234567890abcdef1234567890abcdef";
+        // Simulate a deeply nested 1,100-byte --out session directory (like CI / long job paths)
+        let nested_out = PathBuf::from("/tmp").join(
+            (0..22).map(|i| format!("nested_session_output_segment_{i:02}_xxxxxxxxxxxxxxxx")).collect::<PathBuf>(),
+        ).join("gray-session-123456");
+        assert!(nested_out.to_string_lossy().len() > 1050);
+
+        let mut state = json!({
+            "schema": CONTROL_RESOURCE_SCHEMA,
+            "serial": "SER123456",
+            "token": token,
+            "package": pkg,
+            "api": "gles",
+            "completion_owner": CONTROL_OWNER,
+            "control_session_id": "gray-session-123456",
+            "control_resources": {"path": "eval-session.json", "schema": CONTROL_PARENT_SCHEMA},
+            "launch_marker": "launch_marker_test.json",
+            "generation": 1,
+            "round_label": null,
+            "base_recovery": null,
+            "stage": "active",
+            "boot_id": "boot-12345678-1234-1234-1234-1234567890ab",
+            "native_dir": format!("/data/app/~~hash==/{pkg}-hash==/lib/arm64"),
+            "properties": {
+                "debug.gles.layers": "",
+                "debug.knobs.gles_target": "",
+                "debug.knobs.gles_audit": "",
+                "debug.knobs.gles_audit_tag": "",
+                "debug.knobs.gles_replay": "",
+            },
+            "files": [],
+            "remote": format!("/data/local/tmp/phonefarm-gray-{token}"),
+            "staging_created": true,
+            "installation_owned": true,
+            "state_owned": true,
+            "write_pending": null,
+            "transport_uncertain": false,
+            "evidence_origin": "device",
+            "created_at": "2026-12-15T00:00:00Z",
+        });
+        for tag in 1..=(GLES_AUDIT_TAG_LIMIT as u32) {
+            let candidates = gles_audit_tag_paths(pkg, tag);
+            gles_audit_tag_fits(&state, &nested_out, tag, &candidates)
+                .unwrap_or_else(|e| panic!("tag {tag} should fit within budget even on 1.1KiB nested out dir: {e}"));
+            if state.get("gles_audit_tags").and_then(Value::as_array).is_none() {
+                state["gles_audit_tags"] = json!([]);
+            }
+            state["gles_audit_tags"].as_array_mut().unwrap().push(json!(tag));
+            let files = state["files"].as_array_mut().unwrap();
+            for path in &candidates {
+                let (parent, name) = split_path(path).unwrap();
+                files.push(json!({
+                    "path": path,
+                    "backup": format!("{parent}/.phonefarm-gray-{token}-{name}.bak"),
+                    "original_present": true,
+                    "acquired": true,
+                    "backup_done": true,
+                    "restored": false,
+                    "archive": null,
+                }));
+            }
+        }
+        // Populate EVERY tracked file with a real nested archive path (simulating full stop/archive)
+        let mut archived_state = state.clone();
+        for (idx, f) in archived_state["files"].as_array_mut().unwrap().iter_mut().enumerate() {
+            f["archive"] = json!(nested_out.join(format!("output-g1-{idx}-99999-1797321920000000000.raw")));
+            f["restored"] = json!(true);
+        }
+        let archived_len = serde_json::to_vec_pretty(&archived_state).unwrap().len();
+        assert!(
+            archived_len <= GLES_AUDIT_STATE_BUDGET,
+            "32 archived tags on 1.1KiB nested path serialized to {archived_len} > budget {GLES_AUDIT_STATE_BUDGET}"
+        );
+        assert!(
+            archived_len < CONTROL_SESSION_JSON_LIMIT,
+            "32 archived tags serialized to {archived_len} >= control read limit {CONTROL_SESSION_JSON_LIMIT}"
+        );
+
+        // 33rd tag is rejected before mutating state or device
+        let over_candidates = gles_audit_tag_paths(pkg, (GLES_AUDIT_TAG_LIMIT as u32) + 1);
+        let err = gles_audit_tag_fits(&state, &nested_out, (GLES_AUDIT_TAG_LIMIT as u32) + 1, &over_candidates)
+            .unwrap_err();
+        assert!(err.contains("limit"), "unexpected error: {err}");
+
+        // Extremely deep session_dir (~3.2 KiB) hits the archive-inclusive byte budget
+        // BEFORE ever exceeding CONTROL_SESSION_JSON_LIMIT during archiving!
+        let extreme_out = PathBuf::from("/tmp").join(
+            (0..64).map(|i| format!("extremely_deep_nested_segment_{i:02}_xxxxxxxxxxxxxxxxxxxx")).collect::<PathBuf>(),
+        ).join("gray-session-123456");
+        let mut deep_state = state.clone();
+        deep_state["gles_audit_tags"] = json!([]);
+        deep_state["files"] = json!([]);
+        let mut admitted = 0u32;
+        for tag in 1..=(GLES_AUDIT_TAG_LIMIT as u32) {
+            let candidates = gles_audit_tag_paths(pkg, tag);
+            if gles_audit_tag_fits(&deep_state, &extreme_out, tag, &candidates).is_err() {
+                break;
+            }
+            admitted = tag;
+            deep_state["gles_audit_tags"].as_array_mut().unwrap().push(json!(tag));
+            let files = deep_state["files"].as_array_mut().unwrap();
+            for path in &candidates {
+                let (parent, name) = split_path(path).unwrap();
+                files.push(json!({
+                    "path": path,
+                    "backup": format!("{parent}/.phonefarm-gray-{token}-{name}.bak"),
+                    "original_present": true,
+                    "acquired": true,
+                    "backup_done": true,
+                    "restored": true,
+                    "archive": extreme_out.join(format!("output-g1-{}-99999-1797321920000000000.raw", files.len())),
+                }));
+            }
+        }
+        assert!(admitted > 0 && admitted < GLES_AUDIT_TAG_LIMIT as u32, "expected byte budget cap before 32 tags on 3.2KiB path, got admitted={admitted}");
+        let deep_archived_len = serde_json::to_vec_pretty(&deep_state).unwrap().len();
+        assert!(
+            deep_archived_len < CONTROL_SESSION_JSON_LIMIT,
+            "deep archived state {deep_archived_len} must remain readable under {CONTROL_SESSION_JSON_LIMIT}"
+        );
     }
 }

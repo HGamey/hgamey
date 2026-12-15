@@ -1,7 +1,7 @@
 //! One live gray-layer owner; host-only clients publish bounded, immutable actions.
 use crate::gray_eval_session::Parent;
 use crate::gray_session::Session;
-use crate::graylayer::GrayCliAdmission;
+use crate::graylayer::{GrayCliAdmission, LayerApi};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
@@ -355,6 +355,7 @@ struct Args {
     binding: Option<crate::device_registry::DeviceBinding>,
     package: Option<String>,
     mode: String,
+    api: LayerApi,
     so: Option<String>,
     actor: String,
     origin: String,
@@ -413,6 +414,7 @@ fn parse(args: &[String]) -> Result<Args> {
                     | "--serial"
                     | "--package"
                     | "--mode"
+                    | "--api"
                     | "--so"
                     | "--actor-id"
                     | "--evidence-origin"
@@ -446,6 +448,9 @@ fn parse(args: &[String]) -> Result<Args> {
             }
             "--package" => a.package = Some(value.clone()),
             "--mode" => a.mode = value.clone(),
+            "--api" => {
+                a.api = LayerApi::parse(value).map_err(|e| err("invalid_request", e))?;
+            }
             "--so" => a.so = Some(value.clone()),
             "--actor-id" => a.actor = value.clone(),
             "--evidence-origin" => a.origin = value.clone(),
@@ -537,10 +542,19 @@ fn parse(args: &[String]) -> Result<Args> {
                 "an explicit supported --mode is required",
             ));
         }
-        if a.mode == "replay" && a.knobs.contains_key("debug.knobs.framedump_dir") {
+        if a.api == LayerApi::Gles && !matches!(a.mode.as_str(), "probe" | "frameaudit" | "replay") {
             return Err(err(
                 "invalid_request",
-                "debug.knobs.framedump_dir is managed by replay mode",
+                "GLES session supports --mode probe, frameaudit, or replay",
+            ));
+        }
+        if a.mode == "replay"
+            && ((a.api == LayerApi::Vulkan && a.knobs.contains_key("debug.knobs.framedump_dir"))
+                || (a.api == LayerApi::Gles && a.knobs.contains_key("debug.knobs.gles_replay_base")))
+        {
+            return Err(err(
+                "invalid_request",
+                "replay directory knob is managed by replay mode",
             ));
         }
     }
@@ -630,7 +644,10 @@ fn descriptor(store: &Store) -> Result<Value> {
     if !safe_id(sid) || !sid.starts_with("gray-session-") || sid != rel {
         return Err(err("invalid_request", "invalid session identity/path"));
     }
-    let m = store.read(&format!("{rel}/session.json"))?;
+    let m = store.read_limit(
+        &format!("{rel}/session.json"),
+        crate::gray_session::CONTROL_SESSION_JSON_LIMIT,
+    )?;
     if !matches!(
         m["schema"].as_str(),
         Some("phonefarm/gray-capture-session@2" | "phonefarm/gray-capture-session@3")
@@ -825,7 +842,7 @@ fn validate_request(r: &Value) -> Result<()> {
             }
         }
         "replay" => {
-            parse_replay_params(p, string(r, "request_id")?)?;
+            parse_replay_params(p, string(r, "request_id")?, LayerApi::Vulkan)?;
         }
         "take_control" => {
             exact(p, &["kind", "ttl_seconds"])?;
@@ -913,7 +930,7 @@ struct ReplayParams {
     knobs: BTreeMap<String, String>,
 }
 
-fn parse_replay_params(p: &Value, default_label: &str) -> Result<ReplayParams> {
+fn parse_replay_params(p: &Value, default_label: &str, api: LayerApi) -> Result<ReplayParams> {
     let obj = p
         .as_object()
         .ok_or_else(|| err("invalid_request", "replay params must be an object"))?;
@@ -966,10 +983,16 @@ fn parse_replay_params(p: &Value, default_label: &str) -> Result<ReplayParams> {
         let n = v
             .as_u64()
             .ok_or_else(|| err("invalid_request", "frames must be an integer"))?;
-        if !(1..=36000).contains(&n) {
-            return Err(err("invalid_request", "frames must be 1..=36000"));
+        if api == LayerApi::Gles {
+            if n != 1 {
+                return Err(err("invalid_request", "GLES replay captures 1 frame per action; trigger separate labels for multiple frames"));
+            }
+        } else {
+            if !(1..=36000).contains(&n) {
+                return Err(err("invalid_request", "frames must be 1..=36000"));
+            }
+            knobs.insert("debug.knobs.framedump_n".into(), n.to_string());
         }
-        knobs.insert("debug.knobs.framedump_n".into(), n.to_string());
     }
     if let Some(v) = obj.get("heights").or_else(|| obj.get("tiers")) {
         let arr = v
@@ -991,9 +1014,16 @@ fn parse_replay_params(p: &Value, default_label: &str) -> Result<ReplayParams> {
         let joined = parts.join(",");
         crate::gray_session::validate_knob_value(&joined)
             .map_err(|e| err("invalid_request", e))?;
-        knobs.insert("debug.knobs.framedump_replay_heights".into(), joined);
+        let prop = match api {
+            LayerApi::Vulkan => "debug.knobs.framedump_replay_heights",
+            LayerApi::Gles => "debug.knobs.gles_replay_heights",
+        };
+        knobs.insert(prop.into(), joined);
     }
     if let Some(v) = obj.get("atts") {
+        if api == LayerApi::Gles {
+            return Err(err("invalid_request", "atts is only supported for Vulkan replay"));
+        }
         let arr = v
             .as_array()
             .ok_or_else(|| err("invalid_request", "atts must be an array of integers"))?;
@@ -1016,6 +1046,9 @@ fn parse_replay_params(p: &Value, default_label: &str) -> Result<ReplayParams> {
         knobs.insert("debug.knobs.framedump_replay_atts".into(), joined);
     }
     if let Some(v) = obj.get("channels") {
+        if api == LayerApi::Gles {
+            return Err(err("invalid_request", "channels is only supported for Vulkan replay"));
+        }
         let arr = v
             .as_array()
             .ok_or_else(|| err("invalid_request", "channels must be an array of strings"))?;
@@ -1041,6 +1074,9 @@ fn parse_replay_params(p: &Value, default_label: &str) -> Result<ReplayParams> {
         knobs.insert("debug.knobs.framedump_beauty_read".into(), joined);
     }
     if let Some(v) = obj.get("sig") {
+        if api == LayerApi::Gles {
+            return Err(err("invalid_request", "sig is only supported for Vulkan replay"));
+        }
         let s = v
             .as_str()
             .ok_or_else(|| err("invalid_request", "sig must be a string"))?;
@@ -1053,6 +1089,9 @@ fn parse_replay_params(p: &Value, default_label: &str) -> Result<ReplayParams> {
         knobs.insert("debug.knobs.framedump_replay".into(), s.to_owned());
     }
     if let Some(v) = obj.get("probe") {
+        if api == LayerApi::Gles {
+            return Err(err("invalid_request", "probe is only supported for Vulkan replay"));
+        }
         let b = v
             .as_bool()
             .ok_or_else(|| err("invalid_request", "probe must be a boolean"))?;
@@ -1071,12 +1110,21 @@ fn parse_replay_params(p: &Value, default_label: &str) -> Result<ReplayParams> {
         for (raw_name, raw_val) in map {
             let prop = crate::gray_session::normalize_knob_name(raw_name)
                 .map_err(|e| err("invalid_request", e))?;
-            if matches!(
-                prop.as_str(),
-                "debug.knobs.framedump_dir"
-                    | "debug.knobs.framedump_go"
-                    | "debug.knobs.framedump_stop"
-            ) {
+            let managed = match api {
+                LayerApi::Vulkan => matches!(
+                    prop.as_str(),
+                    "debug.knobs.framedump_dir"
+                        | "debug.knobs.framedump_go"
+                        | "debug.knobs.framedump_stop"
+                ),
+                LayerApi::Gles => matches!(
+                    prop.as_str(),
+                    "debug.knobs.gles_replay_base"
+                        | "debug.knobs.gles_replay_dir"
+                        | "debug.knobs.gles_replay_go"
+                ),
+            };
+            if managed {
                 return Err(err(
                     "invalid_request",
                     format!("{prop} is managed by the replay action"),
@@ -1416,6 +1464,9 @@ fn start(a: &Args) -> Result<(Value, i32)> {
         d["device_binding"] = json!(binding);
         d["lease_scope"] = json!("device");
     }
+    if a.api == LayerApi::Gles {
+        d["api"] = json!("gles");
+    }
     if a.wm_size.is_some() || a.wm_density.is_some() {
         d["display_override"] = json!({"wm_size": a.wm_size, "wm_density": a.wm_density});
     }
@@ -1425,6 +1476,7 @@ fn start(a: &Args) -> Result<(Value, i32)> {
     store.write(DESCRIPTOR, &d, false)?;
     let package = a.package.as_deref().unwrap().to_owned();
     let preparation = (|| -> Result<DeferredNarrow> {
+        base.configure_api(a.api).map_err(device)?;
         base.configure_display(a.wm_size.as_deref(), a.wm_density).map_err(device)?;
         if let Some(replay_dir) = base.configure_knobs(&a.mode, &a.knobs).map_err(device)? {
             d["replay_dir"] = json!(replay_dir);
@@ -1438,7 +1490,7 @@ fn start(a: &Args) -> Result<(Value, i32)> {
         let mut deferred = DeferredNarrow::inactive();
         if !a.keep {
             let until = (Instant::now() + Duration::from_secs(80)).min(deadline);
-            if base.declares_renderer().map_err(device)? {
+            if a.api == LayerApi::Vulkan && base.declares_renderer().map_err(device)? {
                 let stopped = || STOP.load(Ordering::SeqCst) || Instant::now() >= deadline;
                 let proof = base.wait_for_renderer(until, stopped).map_err(|message| {
                     if stopped() { err("stopped", message) } else { device(message) }
@@ -1949,7 +2001,8 @@ fn execute_replay(
     deadline: Instant,
 ) -> Result<Value> {
     let id = string(r, "request_id")?;
-    let params = parse_replay_params(&r["params"], id)?;
+    let api = base.api();
+    let params = parse_replay_params(&r["params"], id, api)?;
     if used_replay_labels.contains(&params.label) {
         return Err(err(
             "conflict",
@@ -1962,7 +2015,15 @@ fn execute_replay(
         base.set_knob_property(prop, val).map_err(device)?;
     }
     used_replay_labels.insert(params.label.clone());
-    base.set_knob_property("debug.knobs.framedump_go", &params.label)
+    let go_prop = match api {
+        LayerApi::Vulkan => "debug.knobs.framedump_go",
+        LayerApi::Gles => "debug.knobs.gles_replay_go",
+    };
+    let summary_name = match api {
+        LayerApi::Vulkan => "summary.json",
+        LayerApi::Gles => "replay_summary.json",
+    };
+    base.set_knob_property(go_prop, &params.label)
         .map_err(device)?;
 
     let seg_dir = format!("{replay_dir}/{}", params.label);
@@ -1975,11 +2036,25 @@ fn execute_replay(
             refused = true;
             break;
         }
-        if names.iter().any(|name| name == "summary.json") {
+        let done = match api {
+            LayerApi::Vulkan => names.iter().any(|name| name == summary_name),
+            LayerApi::Gles => {
+                names.iter().any(|name| name == summary_name)
+                    && names.iter().any(|name| name == "replay.json")
+            }
+        };
+        if done {
             break;
         }
         if STOP.load(Ordering::SeqCst) || Instant::now() >= wait_deadline {
-            let _ = base.set_knob_property("debug.knobs.framedump_stop", &params.label);
+            match api {
+                LayerApi::Vulkan => {
+                    let _ = base.set_knob_property("debug.knobs.framedump_stop", &params.label);
+                }
+                LayerApi::Gles => {
+                    let _ = base.set_knob_property("debug.knobs.gles_replay_go", "");
+                }
+            }
             let stopped = STOP.load(Ordering::SeqCst);
             return Err(err(
                 if stopped { "stopped" } else { "timeout" },
@@ -1987,7 +2062,7 @@ fn execute_replay(
                     "stopped while waiting for replay output".into()
                 } else {
                     format!(
-                        "timed out waiting for replay summary.json after {}s",
+                        "timed out waiting for replay {summary_name} after {}s",
                         params.timeout_seconds
                     )
                 },
@@ -2001,7 +2076,14 @@ fn execute_replay(
                     refused = true;
                     break;
                 }
-                if final_names.iter().any(|name| name == "summary.json") {
+                let final_done = match api {
+                    LayerApi::Vulkan => final_names.iter().any(|name| name == summary_name),
+                    LayerApi::Gles => {
+                        final_names.iter().any(|name| name == summary_name)
+                            && final_names.iter().any(|name| name == "replay.json")
+                    }
+                };
+                if final_done {
                     break;
                 }
                 return Err(err(
@@ -2094,7 +2176,7 @@ fn execute_replay(
         let written = base
             .pull_remote_file(&remote_path, &local_path, size, REPLAY_MAX_FILE_BYTES, timeout_ms)
             .map_err(device)?;
-        if name == "summary.json" {
+        if name == summary_name {
             summary_path = Some(rel_file.clone());
         } else if name == "replay.json" {
             replay_manifest_path = Some(rel_file.clone());
@@ -2247,7 +2329,7 @@ fn execute_quality(store: &Store, base: &Session, d: &mut Value, r: &Value) -> R
             manifest["active_attempt"]["marker"] =
                 json!({"path":marker_path,"observed_at":now(),"kind":"marker"});
             save_quality(store, d, &manifest, true)?;
-            crate::gray_quality::validate_marker(&marker, string(d, "package")?)
+            crate::gray_quality::validate_marker_for_api(&marker, string(d, "package")?, base.api())
                 .map_err(|e| err("invalid_evidence", e))?;
         }
         Ok(())
@@ -2836,7 +2918,7 @@ mod tests {
         req["action"] = json!("replay");
         req["params"] = json!({});
         validate_request(&req).unwrap();
-        let default_p = parse_replay_params(&req["params"], "rep-1").unwrap();
+        let default_p = parse_replay_params(&req["params"], "rep-1", LayerApi::Vulkan).unwrap();
         assert_eq!(default_p.label, "rep-1");
         assert_eq!(default_p.timeout_seconds, REPLAY_DEFAULT_TIMEOUT_SECONDS);
         assert!(default_p.knobs.is_empty());
@@ -2857,7 +2939,7 @@ mod tests {
             }
         });
         validate_request(&req).unwrap();
-        let full_p = parse_replay_params(&req["params"], "rep-1").unwrap();
+        let full_p = parse_replay_params(&req["params"], "rep-1", LayerApi::Vulkan).unwrap();
         assert_eq!(full_p.label, "seg_city_1");
         assert_eq!(full_p.timeout_seconds, 120);
         // Explicit knobs override convenience fields cleanly.
@@ -2900,5 +2982,95 @@ mod tests {
         assert_eq!(DeferredNarrow::poll_interval(Duration::from_secs(0)), Duration::from_secs(1));
         assert_eq!(DeferredNarrow::poll_interval(Duration::from_secs(30)), Duration::from_secs(2));
         assert_eq!(DeferredNarrow::poll_interval(Duration::from_secs(90)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn gles_session_cli_api_validation() {
+        let base = |mode: &str, extra: &[&str]| {
+            let mut v: Vec<String> = vec![
+                "session", "--api", "gles", "--mode", mode, "--package", "com.example.glesapp",
+                "--serial", "S", "--out", "/tmp/unused",
+            ].into_iter().map(str::to_owned).collect();
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+        let p = parse(&base("replay", &["--knob", "gles_replay_heights=540,720,1080,1440"])).unwrap();
+        assert_eq!(p.api, LayerApi::Gles);
+        assert_eq!(p.mode, "replay");
+        assert!(parse(&base("probe", &[])).is_ok());
+        assert!(parse(&base("frameaudit", &[])).is_ok());
+        assert!(parse(&base("loadop", &[])).is_err());
+        assert!(parse(&base("passdump", &[])).is_err());
+        assert!(parse(&base("replay", &["--knob", "gles_replay_base=/tmp/x"])).is_err());
+        assert!(parse(&base("replay", &["--knob", "gles_target=com.other.pkg"])).is_err());
+
+        // GLES replay params dispatch to debug.knobs.gles_* and reject Vulkan-only fields.
+        let gles_p = parse_replay_params(
+            &json!({"label": "gseg_1", "heights": [540, 720, 1080, 1440], "frames": 1, "knobs": {"gles_replay_compare": 1}}),
+            "rep-g",
+            LayerApi::Gles,
+        ).unwrap();
+        assert_eq!(gles_p.label, "gseg_1");
+        assert_eq!(gles_p.knobs.get("debug.knobs.gles_replay_heights").map(String::as_str), Some("540,720,1080,1440"));
+        assert_eq!(gles_p.knobs.get("debug.knobs.gles_replay_compare").map(String::as_str), Some("1"));
+        assert!(!gles_p.knobs.contains_key("debug.knobs.framedump_replay_heights"));
+        for bad in [
+            json!({"frames": 2}),
+            json!({"atts": [0]}),
+            json!({"channels": ["depth"]}),
+            json!({"sig": "deadbeef"}),
+            json!({"probe": true}),
+            json!({"knobs": {"gles_replay_go": "x"}}),
+            json!({"knobs": {"gles_replay_base": "/tmp/x"}}),
+        ] {
+            assert!(parse_replay_params(&bad, "rep-g", LayerApi::Gles).is_err(), "accepted {bad}");
+        }
+
+        // Quality marker validation dispatches by API.
+        assert!(crate::gray_quality::validate_marker_for_api(
+            &json!({"layer_loaded": true, "pkg": "com.example.glesapp", "frames": 100, "draws": 5000}),
+            "com.example.glesapp",
+            LayerApi::Gles,
+        ).is_ok());
+        assert!(crate::gray_quality::validate_marker_for_api(
+            &json!({"layer_loaded": true, "pkg": "com.example.glesapp", "frames": 100}),
+            "com.example.glesapp",
+            LayerApi::Gles,
+        ).is_err());
+    }
+
+    #[test]
+    fn descriptor_reads_archived_gles_session_json_above_64kib() {
+        let (_temp, store, _d) = fixture();
+        let nested_prefix = "/tmp/".to_owned() + &"nested_dir_segment_xxxxxxxx/".repeat(40);
+        assert!(nested_prefix.len() > 1050);
+        let mut files = Vec::new();
+        for idx in 0..96 {
+            files.push(json!({
+                "path": format!("/storage/emulated/0/Android/data/com.example.fixture/files/gles_audit_{idx}.json"),
+                "backup": format!("/storage/emulated/0/Android/data/com.example.fixture/files/.phonefarm-gray-tok-gles_audit_{idx}.json.bak"),
+                "original_present": true,
+                "acquired": true,
+                "backup_done": true,
+                "restored": true,
+                "archive": format!("{nested_prefix}gray-session-test/output-g1-{idx}-99999-1797321920000000000.raw"),
+            }));
+        }
+        let manifest = json!({
+            "schema": "phonefarm/gray-capture-session@2",
+            "control_session_id": "gray-session-test",
+            "completion_owner": "gray_layer_control",
+            "serial": "fake",
+            "package": "com.example.fixture",
+            "api": "gles",
+            "gles_audit_tags": (1..=32).collect::<Vec<u32>>(),
+            "files": files,
+        });
+        let raw = serde_json::to_vec_pretty(&manifest).unwrap();
+        assert!(raw.len() > LIMIT, "fixture should exceed generic 64KiB LIMIT (got {})", raw.len());
+        assert!(raw.len() < crate::gray_session::CONTROL_SESSION_JSON_LIMIT);
+        store.write("gray-session-test/session.json", &manifest, true).unwrap();
+        let desc = descriptor(&store).expect("descriptor should read archived session.json up to 256KiB");
+        assert_eq!(desc["session_id"], "gray-session-test");
     }
 }

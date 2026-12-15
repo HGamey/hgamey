@@ -144,14 +144,35 @@ pub(crate) fn read_png<R: BufRead + Seek>(source: R) -> Result<image::DynamicIma
 }
 
 pub(crate) fn validate_marker(marker: &Value, package: &str) -> Result<(), String> {
-    if marker["layer_loaded"] != true
-        || marker["pkg"] != package
-        || marker["readonly_stats"]["frames"].as_u64().is_none()
-        || marker["readonly_stats"]["render_pass_begins"]
-            .as_u64()
-            .is_none()
-    {
-        return Err("quality finish marker does not identify the loaded target layer with valid frame/render-pass counters".into());
+    validate_marker_for_api(marker, package, crate::graylayer::LayerApi::Vulkan)
+}
+
+pub(crate) fn validate_marker_for_api(
+    marker: &Value,
+    package: &str,
+    api: crate::graylayer::LayerApi,
+) -> Result<(), String> {
+    match api {
+        crate::graylayer::LayerApi::Vulkan => {
+            if marker["layer_loaded"] != true
+                || marker["pkg"] != package
+                || marker["readonly_stats"]["frames"].as_u64().is_none()
+                || marker["readonly_stats"]["render_pass_begins"]
+                    .as_u64()
+                    .is_none()
+            {
+                return Err("quality finish marker does not identify the loaded target layer with valid frame/render-pass counters".into());
+            }
+        }
+        crate::graylayer::LayerApi::Gles => {
+            if marker["layer_loaded"] != true
+                || marker["pkg"] != package
+                || marker["frames"].as_u64().is_none()
+                || marker["draws"].as_u64().is_none()
+            {
+                return Err("quality finish marker does not identify the loaded GLES target layer with valid frame/draw counters".into());
+            }
+        }
     }
     Ok(())
 }
