@@ -933,6 +933,7 @@ impl Session {
         let pkg = self.package();
         let token = self.state.borrow()["token"].as_str().unwrap_or("").to_owned();
         let candidates = gles_audit_tag_paths(&pkg, tag);
+        gles_audit_tag_fits(&self.state.borrow(), tag, &candidates)?;
         let mut new_entries = Vec::with_capacity(candidates.len());
         for path in &candidates {
             let (parent, name) = split_path(path)?;
@@ -1647,6 +1648,52 @@ fn output_paths_for(package: &str, api: LayerApi) -> Vec<String> {
         format!("/data/local/tmp/{name}.{package}.json"),
     ]).collect()
 }
+pub(crate) const CONTROL_SESSION_JSON_LIMIT: usize = 64 * 1024;
+const GLES_AUDIT_TAG_LIMIT: usize = 32;
+/// Reserve headroom below `CONTROL_SESSION_JSON_LIMIT` so subsequent backup,
+/// stop, and recovery writes never push `session.json` past the control reader cap.
+const GLES_AUDIT_STATE_BUDGET: usize = 52 * 1024;
+
+fn gles_audit_tag_fits(state: &Value, tag: u32, candidates: &[String]) -> Result<(), String> {
+    let existing = state
+        .get("gles_audit_tags")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if existing >= GLES_AUDIT_TAG_LIMIT {
+        return Err(format!(
+            "GLES audit tag limit ({GLES_AUDIT_TAG_LIMIT}) reached for session"
+        ));
+    }
+    let token = state["token"].as_str().unwrap_or("");
+    let mut simulated = state.clone();
+    if simulated.get("gles_audit_tags").and_then(Value::as_array).is_none() {
+        simulated["gles_audit_tags"] = json!([]);
+    }
+    simulated["gles_audit_tags"].as_array_mut().unwrap().push(json!(tag));
+    let files = simulated["files"].as_array_mut().ok_or("missing gray session files")?;
+    for path in candidates {
+        let (parent, name) = split_path(path)?;
+        let backup = format!("{parent}/.phonefarm-gray-{token}-{name}.bak");
+        files.push(json!({
+            "path": path,
+            "backup": backup,
+            "original_present": true,
+            "acquired": true,
+            "backup_done": true,
+            "restored": true,
+            "archive": null,
+        }));
+    }
+    let projected = serde_json::to_vec_pretty(&simulated).map_err(|e| e.to_string())?.len();
+    if projected > GLES_AUDIT_STATE_BUDGET {
+        return Err(format!(
+            "GLES audit session state budget exceeded ({projected} > {GLES_AUDIT_STATE_BUDGET} bytes; read limit {CONTROL_SESSION_JSON_LIMIT})"
+        ));
+    }
+    Ok(())
+}
+
 fn valid_label(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
@@ -1998,7 +2045,7 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
         let Some(arr) = tags.as_array() else {
             return Err("invalid gles_audit_tags".into());
         };
-        if api != LayerApi::Gles || arr.len() > 256 {
+        if api != LayerApi::Gles || arr.len() > GLES_AUDIT_TAG_LIMIT {
             return Err("invalid gles_audit_tags for session API".into());
         }
         let mut seen = std::collections::HashSet::new();
@@ -2452,5 +2499,92 @@ mod tests {
             marker_rendered_frames(&json!({"layer_loaded": true, "pkg": pkg, "frames": 30}), pkg),
             Some(30)
         );
+    }
+
+    #[test]
+    fn gles_audit_tag_budget_stays_within_control_session_read_limit() {
+        let pkg = "com.example.very.long.android.game.package.name.for.budget.test";
+        let token = "1234567890abcdef1234567890abcdef";
+        let mut state = json!({
+            "schema": CONTROL_RESOURCE_SCHEMA,
+            "serial": "SER123456",
+            "token": token,
+            "package": pkg,
+            "api": "gles",
+            "completion_owner": CONTROL_OWNER,
+            "control_session_id": "gray-session-123456",
+            "control_resources": {"path": "eval-session.json", "schema": CONTROL_PARENT_SCHEMA},
+            "launch_marker": "launch_marker_test.json",
+            "generation": 1,
+            "round_label": null,
+            "base_recovery": null,
+            "stage": "active",
+            "boot_id": "boot-12345678-1234-1234-1234-1234567890ab",
+            "native_dir": format!("/data/app/~~hash==/{pkg}-hash==/lib/arm64"),
+            "properties": {
+                "debug.gles.layers": "",
+                "debug.knobs.gles_target": "",
+                "debug.knobs.gles_audit": "",
+                "debug.knobs.gles_audit_tag": "",
+                "debug.knobs.gles_replay": "",
+            },
+            "files": [],
+            "remote": format!("/data/local/tmp/phonefarm-gray-{token}"),
+            "staging_created": true,
+            "installation_owned": true,
+            "state_owned": true,
+            "write_pending": null,
+            "transport_uncertain": false,
+            "evidence_origin": "device",
+            "created_at": "2026-12-15T00:00:00Z",
+        });
+        for tag in 1..=(GLES_AUDIT_TAG_LIMIT as u32) {
+            let candidates = gles_audit_tag_paths(pkg, tag);
+            gles_audit_tag_fits(&state, tag, &candidates)
+                .unwrap_or_else(|e| panic!("tag {tag} should fit within budget: {e}"));
+            if state.get("gles_audit_tags").and_then(Value::as_array).is_none() {
+                state["gles_audit_tags"] = json!([]);
+            }
+            state["gles_audit_tags"].as_array_mut().unwrap().push(json!(tag));
+            let files = state["files"].as_array_mut().unwrap();
+            for path in &candidates {
+                let (parent, name) = split_path(path).unwrap();
+                files.push(json!({
+                    "path": path,
+                    "backup": format!("{parent}/.phonefarm-gray-{token}-{name}.bak"),
+                    "original_present": true,
+                    "acquired": true,
+                    "backup_done": true,
+                    "restored": false,
+                    "archive": null,
+                }));
+            }
+        }
+        let serialized_len = serde_json::to_vec_pretty(&state).unwrap().len();
+        assert!(
+            serialized_len <= GLES_AUDIT_STATE_BUDGET,
+            "32 tags serialized to {serialized_len} > budget {GLES_AUDIT_STATE_BUDGET}"
+        );
+        assert!(
+            serialized_len < CONTROL_SESSION_JSON_LIMIT,
+            "32 tags serialized to {serialized_len} >= control read limit {CONTROL_SESSION_JSON_LIMIT}"
+        );
+        // 33rd tag is rejected before mutating state or device
+        let over_candidates = gles_audit_tag_paths(pkg, (GLES_AUDIT_TAG_LIMIT as u32) + 1);
+        let err = gles_audit_tag_fits(&state, (GLES_AUDIT_TAG_LIMIT as u32) + 1, &over_candidates)
+            .unwrap_err();
+        assert!(err.contains("limit"), "unexpected error: {err}");
+
+        // Byte-budget guard also rejects before hitting CONTROL_SESSION_JSON_LIMIT even below tag count cap
+        let mut bloated = json!({
+            "token": token,
+            "gles_audit_tags": [1],
+            "files": [],
+            "padding": "x".repeat(GLES_AUDIT_STATE_BUDGET - 512),
+        });
+        let err_bytes = gles_audit_tag_fits(&bloated, 2, &gles_audit_tag_paths(pkg, 2)).unwrap_err();
+        assert!(err_bytes.contains("budget exceeded"), "unexpected error: {err_bytes}");
+        bloated["padding"] = json!("");
+        assert!(gles_audit_tag_fits(&bloated, 2, &gles_audit_tag_paths(pkg, 2)).is_ok());
     }
 }

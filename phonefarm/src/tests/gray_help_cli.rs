@@ -30,6 +30,7 @@ fn gray_layer_help_uses_focused_stdout() {
     let stdout = help_stdout("gray-layer");
     assert!(stdout.starts_with("用法: phonefarm gray-layer "), "{stdout}");
     assert!(stdout.contains("phonefarm gray-layer session --mode MODE"), "{stdout}");
+    assert!(stdout.contains("[--api vulkan|gles]"), "{stdout}");
     assert_not_global_usage(&stdout);
 }
 
