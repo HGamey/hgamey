@@ -3686,32 +3686,33 @@ def main():
             max(0.0, (shutdown_deadline - RESPONSE_FLUSH_CAP_S - 0.5) - time.monotonic()),
         )
         drained_intake = jobs.dispatch.drain_intake(timeout=intake_timeout)
-        if not drained_intake and jobs.dispatch.is_launching():
-            # A queued submit is waiting behind the dispatcher's own worker launch
-            # handoff (holding intake.lock), not stuck in _prepare(). Give the launch
-            # handoff the remaining shutdown budget, then re-drain the unblocked submit.
-            launch_timeout = max(1.0, (shutdown_deadline + 2.0) - time.monotonic())
-            if not jobs.dispatch.close(timeout=launch_timeout):
-                log(f"警告：停机等待在途启动交接超时（{launch_timeout:.1f}s），继续退出")
-            else:
-                post_launch_intake = max(0.0, (shutdown_deadline - 1.0) - time.monotonic())
-                drained_intake = jobs.dispatch.drain_intake(timeout=post_launch_intake)
-                if drained_intake:
-                    response_timeout = min(RESPONSE_FLUSH_CAP_S, max(0.0, (shutdown_deadline + 2.0) - time.monotonic()))
-                    if not srv.drain_active_requests(timeout=response_timeout):
-                        log(f"警告：停机等待在途 HTTP 响应超时（{response_timeout:.1f}s），继续退出")
+        if not drained_intake:
+            # Atomically prevent any new launch handoff from starting while checking
+            # whether the dispatcher is already mid-handoff (holding intake.lock).
+            if jobs.dispatch.begin_close():
+                launch_timeout = max(1.0, (shutdown_deadline + 2.0) - time.monotonic())
+                if not jobs.dispatch.close(timeout=launch_timeout):
+                    log(f"警告：停机等待在途启动交接超时（{launch_timeout:.1f}s），继续退出")
                 else:
-                    log(f"警告：停机等待准备中任务超时（{post_launch_intake:.1f}s），继续退出")
-        elif not drained_intake:
-            log(f"警告：停机等待准备中任务超时（{intake_timeout:.1f}s），继续退出")
-            if not jobs.dispatch.close(timeout=0.5):
-                log("警告：停机等待调度线程结束超时（0.5s），继续退出")
+                    post_launch_intake = max(0.0, (shutdown_deadline - 1.0) - time.monotonic())
+                    drained_intake = jobs.dispatch.drain_intake(timeout=post_launch_intake)
+                    if drained_intake:
+                        response_timeout = min(RESPONSE_FLUSH_CAP_S, max(0.0, (shutdown_deadline + 2.0) - time.monotonic()))
+                        if not srv.drain_active_requests(timeout=response_timeout):
+                            log(f"警告：停机等待在途 HTTP 响应超时（{response_timeout:.1f}s），继续退出")
+                    else:
+                        log(f"警告：停机等待准备中任务超时（{post_launch_intake:.1f}s），继续退出")
+            else:
+                log(f"警告：停机等待准备中任务超时（{intake_timeout:.1f}s），继续退出")
+                if not jobs.dispatch.close(timeout=0.5):
+                    log("警告：停机等待调度线程结束超时（0.5s），继续退出")
         else:
             response_timeout = min(RESPONSE_FLUSH_CAP_S, max(0.0, shutdown_deadline - time.monotonic()))
             if not srv.drain_active_requests(timeout=response_timeout):
                 log(f"警告：停机等待在途 HTTP 响应超时（{response_timeout:.1f}s），继续退出")
-            # Intake is drained (no stuck prepare holding intake.lock), so give any in-flight
-            # worker launch handoff (launch.json -> Popen) the remaining shutdown budget.
+            # Intake is drained (no stuck prepare holding intake.lock); prevent new
+            # launches and give any already-started handoff the remaining budget.
+            jobs.dispatch.begin_close()
             dispatch_timeout = max(1.0, (shutdown_deadline + 2.0) - time.monotonic())
             if not jobs.dispatch.close(timeout=dispatch_timeout):
                 log(f"警告：停机等待调度线程结束超时（{dispatch_timeout:.1f}s），继续退出")

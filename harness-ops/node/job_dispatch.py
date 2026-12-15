@@ -85,12 +85,19 @@ class JobDispatch:
         self._intake_cond = threading.Condition()
         self._intake_active = 0
         self._draining = False
-        self._launching = threading.Event()
+        self._launching = False
         self.thread = None
         self._closed = threading.Event()
 
     def is_launching(self):
-        return self._launching.is_set()
+        with self.guard:
+            return self._launching
+
+    def begin_close(self):
+        """Atomically stop starting new launch handoffs and report whether one is already active."""
+        with self.guard:
+            self._closed.set()
+            return self._launching
 
     def drain_intake(self, timeout=25.0):
         """Stop accepting new local submissions and wait for in-flight `_prepare` calls to commit."""
@@ -400,6 +407,8 @@ class JobDispatch:
                 for row in self.queue.rows(("preparing",)):
                     self.finish_unstarted(row, "failed", "input preparation was interrupted; submit a new request")
         for row in self.queue.rows(("claimed",)):
+            if self._closed.is_set():
+                return
             jid = row["job_id"]
             with file_lock(self.intake_path):
                 try:
@@ -411,7 +420,8 @@ class JobDispatch:
                     self.block_storage(row, "launch-record", error)
                     continue
                 if not launched:
-                    self._launch(row)
+                    if self._launch(row) is False:
+                        return
                 current = self.queue.get(jid)
                 if current["state"] == "claimed":
                     if not self.finalize(current, groups):
@@ -419,7 +429,7 @@ class JobDispatch:
         lease = self.jobs.leases.snapshot(refresh=True) if any(
             device_access(r["spec"]) == "write" or "device_binding" in r["spec"]
             for r in self.queue.rows(("queued",))) else {}
-        while True:
+        while not self._closed.is_set():
             row = self.queue.claim_next(self.max_running, lease_snapshot=lease, admit=lambda r:
                 lease_problem(r["spec"], lease, mode="recovery" if device_access(r["spec"]) == "recovery" else "start") is None)
             if row is None:
@@ -439,7 +449,8 @@ class JobDispatch:
     def launch(self, row):
         with file_lock(self.intake_path):
             launched = self._launch(row)
-            self.observe_running(row["job_id"])
+            if launched is not False:
+                self.observe_running(row["job_id"])
             return launched
 
     def observe_running(self, jid):
@@ -456,11 +467,30 @@ class JobDispatch:
             self.queue.observe(jid, observation)
 
     def _launch(self, row):
-        self._launching.set()
+        with self.guard:
+            if self._closed.is_set():
+                abort = True
+            else:
+                self._launching = True
+                abort = False
+        if abort:
+            current = self.queue.get(row["job_id"])
+            if current and current["state"] == "claimed":
+                try:
+                    with self.jobs._read_root.open_file(row["job_id"] + "/launch.json"):
+                        has_launch = True
+                except FileNotFoundError:
+                    has_launch = False
+                except (OSError, ValueError):
+                    has_launch = True
+                if not has_launch:
+                    self.queue.set_state(row["job_id"], "queued")
+            return False
         try:
             return self._launch_locked(row)
         finally:
-            self._launching.clear()
+            with self.guard:
+                self._launching = False
 
     def _launch_locked(self, row):
         row = self.queue.get(row["job_id"])

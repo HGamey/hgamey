@@ -867,6 +867,146 @@ class EndToEndRestartSurvivalTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(out_b.decode("utf-8"), "prepared-then-ran\n")
 
+    def test_sigterm_dispatcher_waiting_for_prepare_does_not_start_launch_after_close(self):
+        rev1 = "8" * 40
+        r1 = self.root / "releases/rev-close-race"
+        node_dir = self._copy_release(r1, rev1)
+        prep_b_entered = self.root / "close-race-prep-b.flag"
+        dispatch_waiting_lock = self.root / "close-race-dispatch-waiting.flag"
+        a_launch_attempted = self.root / "close-race-a-launch.flag"
+
+        nl_file = node_dir / "node_launch.py"
+        nl_file.write_text(
+            nl_file.read_text(encoding="utf-8").replace("STOP_SECONDS = 36", "STOP_SECONDS = 5.0", 1),
+            encoding="utf-8",
+        )
+        ns_file = node_dir / "node_service.py"
+        ns_src = ns_file.read_text(encoding="utf-8")
+        ns_src = ns_src.replace("SHUTDOWN_BUDGET_S = 31.0", "SHUTDOWN_BUDGET_S = 2.5", 1)
+        ns_src = ns_src.replace("INTAKE_DRAIN_CAP_S = 25.0", "INTAKE_DRAIN_CAP_S = 1.0", 1)
+        ns_src = ns_src.replace("RESPONSE_FLUSH_CAP_S = 5.0", "RESPONSE_FLUSH_CAP_S = 0.5", 1)
+        ns_file.write_text(ns_src, encoding="utf-8")
+
+        # Hold intake.lock in job B's prepare for 1.2s (just past INTAKE_DRAIN_CAP_S=1.0s)
+        # so B releases intake.lock right AFTER begin_close() sets _closed.
+        prep_file = node_dir / "job_preparation.py"
+        prep_file.write_text(
+            prep_file.read_text(encoding="utf-8")
+            + f"\n_orig_prepare = prepare\n"
+            + f"def prepare(*args, **kwargs):\n"
+            + f"    import pathlib, time\n"
+            + f"    jobs_obj, jid = args[0], args[1]\n"
+            + f"    row = jobs_obj.dispatch.queue.get(jid)\n"
+            + f"    if isinstance(row, dict) and (row.get('spec') or {{}}).get('label') == 'slow-b':\n"
+            + f"        pathlib.Path({str(prep_b_entered)!r}).write_text('b-in-prep')\n"
+            + f"        time.sleep(1.2)\n"
+            + f"    return _orig_prepare(*args, **kwargs)\n",
+            encoding="utf-8",
+        )
+
+        # Make job A's launch() block on intake.lock only once job B is in prepare,
+        # and signal right before launch(A) enters file_lock(self.intake_path).
+        jd_file = node_dir / "job_dispatch.py"
+        jd_src = jd_file.read_text(encoding="utf-8")
+        jd_needle = "    def launch(self, row):\n        with file_lock(self.intake_path):"
+        self.assertIn(jd_needle, jd_src)
+        jd_file.write_text(
+            jd_src.replace(
+                jd_needle,
+                f"    def launch(self, row):\n"
+                f"        import pathlib as _p\n"
+                f"        if (row.get('spec') or {{}}).get('label') == 'queued-a' and not _p.Path({str(dispatch_waiting_lock)!r}).exists():\n"
+                f"            _dl = time.monotonic() + 10\n"
+                f"            while not _p.Path({str(prep_b_entered)!r}).exists() and time.monotonic() < _dl:\n"
+                f"                time.sleep(0.01)\n"
+                f"            _p.Path({str(dispatch_waiting_lock)!r}).write_text(row['job_id'])\n"
+                f"        with file_lock(self.intake_path):",
+                1,
+            ),
+            encoding="utf-8",
+        )
+
+        # If job A erroneously entered job_runtime.launch() during shutdown, delay 1.5s
+        # between launch.json and Popen (which would strand it on exit) and record a flag.
+        jr_file = node_dir / "job_runtime.py"
+        jr_src = jr_file.read_text(encoding="utf-8")
+        jr_needle = 'log_fd = _open_file(store, jid + "/log", os.O_WRONLY | os.O_CREAT | os.O_APPEND)'
+        self.assertIn(jr_needle, jr_src)
+        jr_file.write_text(
+            jr_src.replace(
+                jr_needle,
+                f"import pathlib as _p\n"
+                f"        if _p.Path({str(prep_b_entered)!r}).exists() and not _p.Path({str(a_launch_attempted)!r}).exists():\n"
+                f"            _p.Path({str(a_launch_attempted)!r}).write_text(jid)\n"
+                f"            time.sleep(1.5)\n"
+                f"        " + jr_needle,
+                1,
+            ),
+            encoding="utf-8",
+        )
+
+        cursor = self.root / "harness-ops-close-race"
+        cursor.symlink_to(r1)
+
+        proc1, log1 = self._start_launcher(cursor, "closerace1")
+        node1 = self._wait_ready(proc1, log1, expected_revision=rev1)
+        nid = node1["node_id"]
+
+        # Submit job A (accepted, dispatcher claims it and waits for B to hold intake.lock).
+        spec_a = {"bin": "phonefarm", "argv": ["count"], "label": "queued-a", "device_access": "none"}
+        st, raw = self._call("POST", "/jobs", b"", {"X-Job": json.dumps(spec_a), "X-Expected-Node-ID": nid}, timeout=15)
+        self.assertEqual(st, 200, raw)
+        jid_a = json.loads(raw)["id"]
+
+        # Submit job B so B enters prepare (holding intake.lock for 1.2s) and dispatcher blocks on intake.lock.
+        def submit_b():
+            try:
+                spec_b = {"bin": "phonefarm", "argv": ["quick"], "label": "slow-b", "device_access": "none"}
+                self._call("POST", "/jobs", b"", {"X-Job": json.dumps(spec_b), "X-Expected-Node-ID": nid}, timeout=15)
+            except Exception:
+                pass
+
+        tb = threading.Thread(target=submit_b, daemon=True)
+        tb.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not dispatch_waiting_lock.exists():
+            time.sleep(0.02)
+        self.assertTrue(dispatch_waiting_lock.exists(), "dispatcher did not block on intake.lock behind B")
+        time.sleep(0.05)
+
+        # Send SIGTERM: drain_intake times out at 1.0s -> begin_close() sets _closed ->
+        # at 1.2s B releases intake.lock -> dispatcher must NOT start launch(A) after _closed!
+        proc1.terminate()
+        self.assertEqual(proc1.wait(timeout=15), 128 + signal.SIGTERM)
+        self._assert_service_exited_cleanly(log1)
+        self.assertFalse(
+            (self.data / "jobs" / jid_a / "launch.json").exists(),
+            "job A wrote launch.json after dispatcher close was already signaled",
+        )
+        self.assertFalse(a_launch_attempted.exists(), "job A entered job_runtime.launch() after close")
+
+        # Clean up prep_b_entered so restart launches job A normally without injected delay.
+        prep_b_entered.unlink(missing_ok=True)
+        proc2, log2 = self._start_launcher(cursor, "closerace2")
+        self._wait_ready(proc2, log2, expected_revision=rev1)
+
+        deadline = time.monotonic() + 15
+        final = None
+        while time.monotonic() < deadline:
+            st, raw = self._call("GET", f"/jobs/{jid_a}", headers={"X-Expected-Node-ID": nid})
+            final = json.loads(raw)
+            if final["state"] == "finished" and (final.get("queue") or {}).get("state") == "done":
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(final)
+        self.assertEqual(final["outcome"], "succeeded", final)
+        self.assertEqual(final["exit"], 0, final)
+        self.assertFalse(final.get("lost"), final)
+        st, out_a = self._call("GET", f"/jobs/{jid_a}/out?path=runs.log", headers={"X-Expected-Node-ID": nid})
+        self.assertEqual(st, 200)
+        lines_a = [line for line in out_a.decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(lines_a), 1, f"expected job A to execute exactly once, got: {lines_a!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
