@@ -1809,7 +1809,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         real_rmtree = job_discard.shutil.rmtree
 
         def partial_eio_rmtree(path, *a, **kw):
-            if Path(path) == cold_job_dir:
+            if str(path) == j_part and kw.get("dir_fd") is not None:
                 (cold_job_dir / "out" / "a.bin").unlink()
                 raise OSError(errno.EIO, "Input/output error")
             return real_rmtree(path, *a, **kw)
@@ -1940,10 +1940,18 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(_wait_for_job(self.jobs, o_inv["job"]["id"]).get("outcome"), "succeeded")
 
         cold_inv_dir = self.cold_dir / "job-outputs" / j_inv
+        cold_inv_ino = cold_inv_dir.stat().st_ino
         real_scandir = job_discard.os.scandir
 
         def eio_on_cold_scandir(p, *a, **kw):
-            if Path(p) == cold_inv_dir:
+            if isinstance(p, int):
+                try:
+                    if os.fstat(p).st_ino == cold_inv_ino:
+                        raise OSError(errno.EIO, "Input/output error during inventory")
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        raise
+            elif Path(p) == cold_inv_dir:
                 raise OSError(errno.EIO, "Input/output error during inventory")
             return real_scandir(p, *a, **kw)
 
@@ -1975,7 +1983,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         real_rmtree = job_discard.shutil.rmtree
 
         def partial_eio_rmtree(path, *a, **kw):
-            if Path(path) == cold_inv_dir:
+            if str(path) == j_inv and kw.get("dir_fd") is not None:
                 (cold_inv_dir / "out" / "a.bin").unlink()
                 raise OSError(errno.EIO, "Input/output error")
             return real_rmtree(path, *a, **kw)
@@ -1991,7 +1999,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         real_lstat = job_discard.os.lstat
 
         def eio_on_cold_lstat(p, *a, **kw):
-            if Path(p) == cold_inv_dir:
+            if str(p) == j_inv and kw.get("dir_fd") is not None:
                 raise OSError(errno.EIO, "Input/output error on lstat")
             return real_lstat(p, *a, **kw)
 
@@ -2092,7 +2100,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         cold_reoff_a = self.cold_dir / "job-outputs" / j_reoff
 
         def partial_eio_reoff(path, *a, **kw):
-            if Path(path) == cold_reoff_a:
+            if str(path) == j_reoff and kw.get("dir_fd") is not None:
                 (cold_reoff_a / "out" / "a.bin").unlink()
                 raise OSError(errno.EIO, "Input/output error")
             return real_rmtree(path, *a, **kw)
@@ -2196,7 +2204,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         cold_sub_a = self.cold_dir / "job-outputs" / j_sub
 
         def partial_eio_sub(path, *a, **kw):
-            if Path(path) == cold_sub_a:
+            if str(path) == j_sub and kw.get("dir_fd") is not None:
                 (cold_sub_a / "out" / "a.bin").unlink()
                 raise OSError(errno.EIO, "Input/output error")
             return real_rmtree(path, *a, **kw)
@@ -2252,7 +2260,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
             try:
                 return real_lstat(p, *a, **kw)
             except FileNotFoundError:
-                if Path(p) == cold_post_dir:
+                if str(p) == j_post and kw.get("dir_fd") is not None:
                     raise OSError(errno.EIO, "Transient EIO on post-delete lstat")
                 raise
 
@@ -2347,10 +2355,10 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         #     normal retry finalizes `post_did` cleanly and unblocks re-offload!
         import inspect
         probe_counts = {"precheck": 0, "confirm": 0}
-        real_lstat_or_none = job_discard._lstat_or_none
+        real_lstat_at_or_none = job_discard._lstat_at_or_none
 
-        def eio_on_confirm_lstat(p):
-            if Path(p) == cold_post_dir:
+        def eio_on_confirm_lstat(name, dir_fd):
+            if str(name) == j_post:
                 frame = inspect.currentframe().f_back
                 caller = ""
                 while frame is not None:
@@ -2363,9 +2371,9 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 elif caller == "discard":
                     probe_counts["confirm"] += 1
                     raise OSError(errno.EIO, "Transient EIO on confirmation lstat")
-            return real_lstat_or_none(p)
+            return real_lstat_at_or_none(name, dir_fd)
 
-        with mock.patch.object(job_discard, "_lstat_or_none", side_effect=eio_on_confirm_lstat):
+        with mock.patch.object(job_discard, "_lstat_at_or_none", side_effect=eio_on_confirm_lstat):
             code, v2_err = self.cli("POST", f"/jobs/{j_post}/discard-output", {
                 "confirm_job_id": j_post, "scope": "cold", "target_id": "cold-a",
             })
@@ -2407,6 +2415,93 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         })
         self.assertEqual(code, 202, re_ok)
         self.assertEqual(_wait_for_job(self.jobs, re_ok["job"]["id"]).get("outcome"), "succeeded")
+
+        # 7. Mid-request volume swap AFTER `job-outputs` identity verification & DB audit update and
+        #    RIGHT BEFORE `shutil.rmtree`: because deletion is bound to the open `job-outputs` dir_fd,
+        #    ONLY the original verified volume's copy is removed and the swapped volume's complete
+        #    backup at the mount path remains 100% untouched!
+        j_race = "dddd77770006"
+        self._make_job(j_race, {"a.bin": b"R" * 24000, "b.bin": b"S" * 8000}, label="删前换卷dir_fd绑定测试")
+        code, or1 = self.cli("POST", f"/jobs/{j_race}/offload-output", {
+            "confirm_job_id": j_race, "target_id": "cold-a",
+        })
+        self.assertEqual(code, 202, or1)
+        self.assertEqual(_wait_for_job(self.jobs, or1["job"]["id"]).get("outcome"), "succeeded")
+
+        cold_race_dir = self.cold_dir / "job-outputs" / j_race
+        race_planned_bytes, race_planned_files = job_discard._dir_size_and_files(str(cold_race_dir))
+
+        def partial_eio_race(path, *a, **kw):
+            if str(path) == j_race and kw.get("dir_fd") is not None:
+                (cold_race_dir / "out" / "a.bin").unlink()
+                raise OSError(errno.EIO, "Input/output error")
+            return real_rmtree(path, *a, **kw)
+
+        with mock.patch.object(job_discard.shutil, "rmtree", side_effect=partial_eio_race):
+            code, race_mid = self.cli("POST", f"/jobs/{j_race}/discard-output", {
+                "confirm_job_id": j_race, "scope": "cold", "target_id": "cold-a",
+            })
+        self.assertEqual(code, 503, race_mid)
+        race_did = race_mid["discard_id"]
+        self.assertEqual(race_mid["status"], "partial_failed")
+        self.assertTrue((cold_race_dir / "out" / "b.bin").is_file())
+
+        # Prepare replacement volume B holding a complete independent backup of `j_race`.
+        race_vol_a_moved = self.tmp / "cold-race-vol-a-moved"
+        race_vol_b = self.tmp / "cold-race-vol-b"
+        vol_b_backup_file = race_vol_b / "job-outputs" / j_race / "out" / "only_backup.bin"
+        vol_b_backup_file.parent.mkdir(parents=True)
+        vol_b_backup_payload = b"SWAPPED-VOL-B-BACKUP" * 1024
+        vol_b_backup_file.write_bytes(vol_b_backup_payload)
+        (race_vol_b / "job-outputs" / j_race / "offload-meta.json").write_text('{"vol":"B"}', encoding="utf-8")
+
+        swapped_state = {"done": False}
+
+        def swap_mount_right_before_rmtree(name, dir_fd):
+            if str(name) == j_race and not swapped_state["done"]:
+                frame = inspect.currentframe().f_back
+                caller = ""
+                while frame is not None:
+                    if frame.f_code.co_filename.endswith("job_discard.py"):
+                        caller = frame.f_code.co_name
+                        break
+                    frame = frame.f_back
+                if caller == "discard":
+                    # Trigger swap AFTER identity check & DB `in_progress` write, right before `rmtree`!
+                    swapped_state["done"] = True
+                    self.cold_dir.rename(race_vol_a_moved)
+                    race_vol_b.rename(self.cold_dir)
+            return real_lstat_at_or_none(name, dir_fd)
+
+        try:
+            with mock.patch.object(job_discard, "_lstat_at_or_none", side_effect=swap_mount_right_before_rmtree):
+                code, race_ok = self.cli("POST", f"/jobs/{j_race}/discard-output", {
+                    "confirm_job_id": j_race, "scope": "cold", "target_id": "cold-a",
+                })
+            self.assertTrue(swapped_state["done"], "mount swap hook must have fired right before rmtree")
+            self.assertEqual(code, 200, race_ok)
+            self.assertEqual(race_ok["discard_id"], race_did)
+            self.assertEqual(race_ok["status"], "completed")
+            self.assertEqual(race_ok["deleted_bytes"], race_planned_bytes)
+            self.assertEqual(race_ok["deleted_files"], race_planned_files)
+            # Original Volume A's job directory was genuinely deleted via its open root_fd!
+            self.assertFalse((race_vol_a_moved / "job-outputs" / j_race).exists())
+            # Swapped Volume B's complete backup at `self.cold_dir` MUST remain 100% untouched!
+            self.assertEqual(
+                (self.cold_dir / "job-outputs" / j_race / "out" / "only_backup.bin").read_bytes(),
+                vol_b_backup_payload,
+            )
+            self.assertEqual(
+                (self.cold_dir / "job-outputs" / j_race / "offload-meta.json").read_text(encoding="utf-8"),
+                '{"vol":"B"}',
+            )
+        finally:
+            if race_vol_a_moved.exists():
+                if self.cold_dir.exists():
+                    shutil.rmtree(self.cold_dir)
+                race_vol_a_moved.rename(self.cold_dir)
+            if race_vol_b.exists():
+                shutil.rmtree(race_vol_b)
 
 
 if __name__ == "__main__":
