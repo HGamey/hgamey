@@ -219,7 +219,7 @@ class GrayLayerLocalTests(unittest.TestCase):
         self.assertEqual(listed["default_layer_id"], "1111aaaa")
         self.assertEqual(len(listed["items"]), 2)
 
-        # Agent register succeeds and records actor=tester-agent without changing default
+        # Agent register succeeds and records actor=agent:<name> without changing default
         so_agent = make_elf(b"agent-reg", 4096)
         code, reg_agent = self.register_binary(
             so_agent,
@@ -229,8 +229,28 @@ class GrayLayerLocalTests(unittest.TestCase):
         self.assertEqual(code, 201, reg_agent)
         self.assertTrue(reg_agent["created"])
         self.assertEqual(reg_agent["layer"]["layer_id"], "deadbeef")
-        self.assertEqual(reg_agent["layer"]["registered_by"], "tester-agent")
+        self.assertEqual(reg_agent["layer"]["registered_by"], "agent:tester-agent")
         self.assertFalse(reg_agent["layer"]["is_default"])
+
+        # An agent named "admin" (allowed by node_agents) must still be distinguishable
+        # from the system admin identity in both registered_by and audit.actor, and still
+        # cannot set_default.
+        self.jobs.agents.create({"name": "admin", "note": "shadow-name-test"})
+        shadow_tok = self.jobs.agents.issue_token("admin")["token"]
+        shadow_headers = {
+            "Authorization": f"Bearer {shadow_tok}",
+            "X-Expected-Node-ID": self.node_id,
+        }
+        code, reg_shadow = self.register_binary(
+            make_elf(b"agent-named-admin", 4096),
+            {"source_commit": "9999eeee", "note": "同名 agent 区分来源"},
+            headers=shadow_headers,
+        )
+        self.assertEqual(code, 201, reg_shadow)
+        self.assertEqual(reg_shadow["layer"]["registered_by"], "agent:admin")
+        code, err = self.request_json("POST", "/gray-layers/default", {"layer_id": "9999eeee"}, headers=shadow_headers)
+        self.assertEqual(code, 403, err)
+        self.assertEqual(err["code"], "admin_required")
 
         # Agent register with set_default=True is refused (403 admin_required) and does not register
         code, err = self.register_binary(
@@ -259,7 +279,7 @@ class GrayLayerLocalTests(unittest.TestCase):
             "so_base64": base64.b64encode(so_agent_json).decode("ascii"),
         }, headers=agent_headers)
         self.assertEqual(code, 201, reg_json)
-        self.assertEqual(reg_json["layer"]["registered_by"], "tester-agent")
+        self.assertEqual(reg_json["layer"]["registered_by"], "agent:tester-agent")
         self.assertFalse(reg_json["layer"]["is_default"])
 
         code, err = self.request_json("POST", "/gray-layers", {
@@ -294,12 +314,13 @@ class GrayLayerLocalTests(unittest.TestCase):
         self.assertIsNone(final_list["default_layer_id"])
         actions = [(a["action"], a["actor"]) for a in final_list["audit"]]
         self.assertEqual(
-            actions[:6],
+            actions[:7],
             [
                 ("clear_default", "admin"),
                 ("set_default", "admin"),
-                ("register", "tester-agent"),
-                ("register", "tester-agent"),
+                ("register", "agent:tester-agent"),
+                ("register", "agent:admin"),
+                ("register", "agent:tester-agent"),
                 ("register", "admin"),
                 ("set_default", "admin"),
             ],

@@ -2466,7 +2466,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             is_agent = bool(not dashboard and self.agent)
             if jobs.gray_layers is None:
                 return self._send(404, {"code": "not_found", "error": "gray layers live on the center"})
-            actor = self.agent if is_agent else ("dashboard" if dashboard else "admin")
+            actor = f"agent:{self.agent}" if is_agent else ("dashboard" if dashboard else "admin")
             try:
                 if parts == ["gray-layers"]:
                     max_body = gray_layers.MAX_SO_BYTES + (24 << 20)
