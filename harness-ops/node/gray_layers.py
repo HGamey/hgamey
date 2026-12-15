@@ -290,6 +290,39 @@ def validate_frozen_spec(value, *, binname=None, argv=None):
     return out
 
 
+def same_frozen_spec(prior_gl, cur_gl, *, store=None):
+    """Return True when cur_gl represents the same registered layer as prior_gl on idempotent retry.
+
+    Only bridges a legacy 6-field GLES record (saved before the api field existed) and its upgraded
+    7-field representation, verifying the immutable registry record's api, version, and digest.
+    """
+    if not isinstance(prior_gl, dict) or not isinstance(cur_gl, dict):
+        return False
+    if prior_gl == cur_gl:
+        return True
+    if store is None:
+        return False
+    legacy_keys = {"layer_id", "source_commit", "sha256", "size_bytes", "filename", "selection"}
+    if set(prior_gl) != legacy_keys or set(cur_gl) != (legacy_keys | {"api"}):
+        return False
+    api = cur_gl.get("api")
+    if api not in SUPPORTED_APIS or api == DEFAULT_API:
+        return False
+    if any(prior_gl[k] != cur_gl[k] for k in legacy_keys):
+        return False
+    try:
+        rec = store.get(cur_gl["layer_id"])
+    except GrayLayerError:
+        return False
+    return (
+        rec.get("api") == api
+        and rec.get("sha256") == cur_gl["sha256"]
+        and rec.get("size_bytes") == cur_gl["size_bytes"]
+        and rec.get("source_commit") == cur_gl["source_commit"]
+        and rec.get("filename") == cur_gl["filename"]
+    )
+
+
 def _blob_dir(data_root):
     return os.path.join(data_root, "_gray_layers", "blobs")
 
@@ -874,30 +907,48 @@ class GrayLayers:
             return {**spec, "gray_layer": self._freeze(rec, "default")}
 
         if isinstance(raw, dict):
+            if explicit_custom_so:
+                raise ValueError("gray_layer cannot be combined with an explicit --so path (use --so @layer or omit --so)")
             frozen = validate_frozen_spec(raw)
             frozen_api = frozen.get("api", DEFAULT_API)
             try:
                 registered = self.get(frozen["layer_id"])
-            except GrayLayerError:
-                registered = None
-            if registered is not None:
-                reg_api = registered.get("api", DEFAULT_API)
-                if registered["sha256"] != frozen["sha256"]:
-                    raise ValueError(
-                        f"gray layer {frozen['layer_id']} sha256 does not match registered version"
-                    )
-                if "api" in raw and frozen_api != reg_api:
-                    raise ValueError(
-                        f"gray layer {frozen['layer_id']} is registered for api={reg_api}, not api={frozen_api}"
-                    )
-                frozen_api = reg_api
-                if reg_api != DEFAULT_API:
-                    frozen = {**frozen, "api": reg_api}
+            except GrayLayerError as error:
+                raise ValueError(
+                    f"gray layer {frozen['layer_id']} is not registered on this center: {error.message}"
+                ) from None
+            reg_api = registered.get("api", DEFAULT_API)
+            if registered["sha256"] != frozen["sha256"]:
+                raise ValueError(
+                    f"gray layer {frozen['layer_id']} sha256 does not match registered version"
+                )
+            if registered["size_bytes"] != frozen["size_bytes"]:
+                raise ValueError(
+                    f"gray layer {frozen['layer_id']} size_bytes does not match registered version"
+                )
+            if registered["source_commit"] != frozen["source_commit"]:
+                raise ValueError(
+                    f"gray layer {frozen['layer_id']} source_commit does not match registered version"
+                )
+            if registered["filename"] != frozen["filename"]:
+                raise ValueError(
+                    f"gray layer {frozen['layer_id']} filename does not match registered version"
+                )
+            if "api" in raw and frozen_api != reg_api:
+                raise ValueError(
+                    f"gray layer {frozen['layer_id']} is registered for api={reg_api}, not api={frozen_api}"
+                )
+            frozen_api = reg_api
+            if reg_api != DEFAULT_API:
+                frozen = {**frozen, "api": reg_api}
             if command_api is not None and frozen_api != command_api:
                 raise ValueError(
                     f"gray layer {frozen['layer_id']} is registered for api={frozen_api}, "
                     f"but command targets api={command_api}"
                 )
+            if not _verify_file(_blob_path(self.data_root, registered["sha256"]),
+                                registered["sha256"], registered["size_bytes"]):
+                raise ValueError(f"gray layer {frozen['layer_id']} binary is missing or corrupted on center")
             return {**spec, "gray_layer": frozen}
 
         if not isinstance(raw, str) or not raw.strip():

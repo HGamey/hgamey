@@ -127,14 +127,14 @@ class GrayLayerLocalTests(unittest.TestCase):
         status, _, raw = self.request_raw("POST", "/gray-layers", data, hdrs)
         return status, json.loads(raw)
 
-    def submit_and_wait(self, spec, request_id=None, headers=None):
+    def submit_and_wait(self, spec, request_id=None, headers=None, body=b""):
         hdrs = {
             **(self.admin_headers if headers is None else headers),
             "X-Job": json.dumps(spec),
         }
         if request_id:
             hdrs["X-Request-ID"] = request_id
-        status, _, raw = self.request_raw("POST", "/jobs", b"", hdrs)
+        status, _, raw = self.request_raw("POST", "/jobs", body, hdrs)
         data = json.loads(raw)
         if status != 200:
             return status, data, None
@@ -583,6 +583,11 @@ class GrayLayerLocalTests(unittest.TestCase):
         # 6-key dict (missing "api") produced during a rollback for a registered GLES version.
         rollback_6key_gles = {k: v for k, v in st_gles["gray_layer"].items() if k != "api"}
         tampered_vk_dict = {**st_vk["gray_layer"], "sha256": "0" * 64}
+        tampered_vk_size = {**st_vk["gray_layer"], "size_bytes": st_vk["gray_layer"]["size_bytes"] + 1}
+        tampered_vk_commit = {**st_vk["gray_layer"], "source_commit": "deadbeef"}
+        # Unregistered layer_id whose sha256 blob IS already cached on this center (registered under gles-3333cccc)
+        unregistered_cached_gles_6key = {**rollback_6key_gles, "layer_id": "gles-from-other-center"}
+        unregistered_cached_gles_7key = {**st_gles["gray_layer"], "layer_id": "gles-from-other-center"}
         for argv_cross, lid_cross in (
             (["gray-layer", "probe", "com.example.gles", "--api", "gles"], "1111aaaa"),
             (["gray-layer", "probe", "com.example.gles", "--api", "egl"], "1111aaaa"),
@@ -591,7 +596,11 @@ class GrayLayerLocalTests(unittest.TestCase):
             (["gray-layer", "probe", "com.example.vk", "--api", "vk"], "gles-3333cccc"),
             (["gray-layer", "probe", "com.example.vk"], st_gles["gray_layer"]),
             (["gray-layer", "probe", "com.example.vk"], rollback_6key_gles),
+            (["gray-layer", "probe", "com.example.vk"], unregistered_cached_gles_6key),
+            (["gray-layer", "probe", "com.example.gles", "--api", "gles"], unregistered_cached_gles_7key),
             (["gray-layer", "probe", "com.example.vk"], tampered_vk_dict),
+            (["gray-layer", "probe", "com.example.vk"], tampered_vk_size),
+            (["gray-layer", "probe", "com.example.vk"], tampered_vk_commit),
         ):
             code, err_cross, _ = self.submit_and_wait({
                 "bin": "phonefarm",
@@ -674,6 +683,106 @@ class GrayLayerLocalTests(unittest.TestCase):
             "gray_layer": "default",
         }, request_id="req-explicit-default-vk")
         self.assertEqual(code, 409, err_conflict)
+
+        # 6c. Rollback-era 6-field GLES jobs stored in the local queue (before the api field existed)
+        # remain idempotent (200 + original job ID) after upgrade across explicit ID, auto-default,
+        # and explicit "default", while command/input/layer changes still conflict (409).
+        from job_dispatch import request_fingerprint as _req_fp
+
+        def _seed_legacy_6field_gles_job(req_id, selection, argv):
+            legacy_gl = {
+                "layer_id": "gles-3333cccc",
+                "source_commit": "3333cccc",
+                "sha256": sha_gles,
+                "size_bytes": len(so_gles),
+                "filename": "libGLES_layer_refknobs.so",
+                "selection": selection,
+            }
+            stored_spec = {
+                "bin": "phonefarm",
+                "argv": list(argv),
+                "label": None,
+                "gray_layer": legacy_gl,
+                "resources": ["legacy-device"],
+            }
+            req_key = self.jobs.dispatch.request_key(req_id)
+            row, created = self.jobs.dispatch.queue.reserve(
+                req_key, _req_fp(stored_spec, b""), stored_spec, stored_spec["resources"],
+            )
+            self.assertTrue(created)
+            jid = row["job_id"]
+            self.jobs._read_root.mkdir(jid)
+            self.jobs._read_root.mkdir(jid + "/in")
+            self.jobs._read_root.mkdir(jid + "/out")
+            obs = {
+                **self.jobs.dispatch.base_meta(row),
+                "state": "finished",
+                "phase": "finished",
+                "outcome": "succeeded",
+                "exit": 0,
+                "ended": time.time(),
+            }
+            self.jobs._write_meta(jid, obs)
+            self.jobs.dispatch.queue.set_state(
+                jid, "done", None,
+                host_capacity_release={"at": time.time(), "basis": "not_started"},
+                observation=obs,
+            )
+            return jid
+
+        gles_argv = ["gray-layer", "probe", "com.example.gles", "--api", "gles"]
+        jid_legacy_exp = _seed_legacy_6field_gles_job("req-legacy-gles-explicit", "explicit", gles_argv)
+        jid_legacy_auto = _seed_legacy_6field_gles_job("req-legacy-gles-auto", "default", gles_argv)
+        jid_legacy_def = _seed_legacy_6field_gles_job("req-legacy-gles-default", "default", gles_argv)
+
+        # Even while defaults are switched to gles-6666ffff, all three unchanged retries return 200 + original ID
+        code, st_r1, _ = self.submit_and_wait({
+            "bin": "phonefarm", "argv": gles_argv, "gray_layer": "gles-3333cccc",
+        }, request_id="req-legacy-gles-explicit")
+        self.assertEqual(code, 200, st_r1)
+        self.assertEqual(st_r1["id"], jid_legacy_exp)
+
+        code, st_r2, _ = self.submit_and_wait({
+            "bin": "phonefarm", "argv": gles_argv,
+        }, request_id="req-legacy-gles-auto")
+        self.assertEqual(code, 200, st_r2)
+        self.assertEqual(st_r2["id"], jid_legacy_auto)
+
+        code, st_r3, _ = self.submit_and_wait({
+            "bin": "phonefarm", "argv": gles_argv, "gray_layer": "default",
+        }, request_id="req-legacy-gles-default")
+        self.assertEqual(code, 200, st_r3)
+        self.assertEqual(st_r3["id"], jid_legacy_def)
+
+        # Conflict checks still trigger 409 when command, API, input body, or layer selection changes
+        for req_id, conflict_spec, conflict_body in (
+            ("req-legacy-gles-explicit",
+             {"bin": "phonefarm", "argv": ["gray-layer", "probe", "com.example.other", "--api", "gles"], "gray_layer": "gles-3333cccc"},
+             b""),
+            ("req-legacy-gles-explicit",
+             {"bin": "phonefarm", "argv": gles_argv, "gray_layer": "gles-6666ffff"},
+             b""),
+            ("req-legacy-gles-explicit",
+             {"bin": "phonefarm", "argv": gles_argv},
+             b""),
+            ("req-legacy-gles-explicit",
+             {"bin": "phonefarm", "argv": gles_argv, "gray_layer": "gles-3333cccc"},
+             b"changed-input-bytes"),
+            ("req-legacy-gles-auto",
+             {"bin": "phonefarm", "argv": ["gray-layer", "probe", "com.example.vk"]},
+             b""),
+            ("req-legacy-gles-auto",
+             {"bin": "phonefarm", "argv": gles_argv},
+             b"changed-input-bytes"),
+            ("req-legacy-gles-default",
+             {"bin": "phonefarm", "argv": ["gray-layer", "probe", "com.example.vk"], "gray_layer": "default"},
+             b""),
+            ("req-legacy-gles-default",
+             {"bin": "phonefarm", "argv": gles_argv, "gray_layer": "default"},
+             b"changed-input-bytes"),
+        ):
+            code, err_c, _ = self.submit_and_wait(conflict_spec, request_id=req_id, body=conflict_body)
+            self.assertEqual(code, 409, (req_id, conflict_spec, conflict_body, err_c))
 
         # Restore original defaults before remaining steps
         self.assertEqual(self.request_json("POST", "/gray-layers/default", {"layer_id": "1111aaaa"}, headers=self.admin_headers)[0], 200)

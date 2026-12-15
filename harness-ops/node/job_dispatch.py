@@ -19,6 +19,7 @@ from device_scope import scope, lease_problem, lease_holders, same_binding, cano
 from job_policy import require_policy, request_facts
 from node_lease import device_access, prepare_receipt_directory
 from node_session import recovery_source_out, SessionError
+import gray_layers
 import job_runtime
 import job_apps
 import job_budget
@@ -161,6 +162,13 @@ class JobDispatch:
                     if canonical_resources(resources, saved) == prior["resources"]:
                         resources = prior["spec"]["resources"]
                     spec = {**spec, "device_binding": saved, "resources": resources}
+                if prior and gray_layers.same_frozen_spec(
+                        prior["spec"].get("gray_layer"),
+                        spec.get("gray_layer"),
+                        store=getattr(self.jobs, "gray_layers", None)):
+                    # Replay hashes the original metadata; a legacy 6-field GLES record
+                    # stored before the api field existed must still match on retry.
+                    spec = {**spec, "gray_layer": prior["spec"]["gray_layer"]}
                 fingerprint = request_fingerprint(spec, body)
                 if admit is not None and not prior:
                     admit()

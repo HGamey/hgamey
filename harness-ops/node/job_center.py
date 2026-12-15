@@ -68,7 +68,8 @@ class JobCenter:
             spec = layers.resolve_for_spec(spec, resolve_default=resolve_default_layer)
         elif 'gray_layer' in spec:
             import gray_layers
-            spec['gray_layer'] = gray_layers.validate_frozen_spec(spec['gray_layer'])
+            spec['gray_layer'] = gray_layers.validate_frozen_spec(
+                spec['gray_layer'], binname=spec.get('bin'), argv=spec.get('argv'))
         return {'spec': spec, 'research_devices': list(research_devices)}
 
     def select_request(self, spec, *, infer_access=True, resolve_default_layer=True):
@@ -94,14 +95,18 @@ class JobCenter:
         effective_spec = spec
         resolve_default_layer = True
         if prior_local is not None:
+            same_command = (
+                spec.get('bin') == prior_local['spec'].get('bin')
+                and (spec.get('argv') or []) == (prior_local['spec'].get('argv') or [])
+            )
             raw_gl = spec.get('gray_layer')
             prior_gl = prior_local['spec'].get('gray_layer')
-            if 'gray_layer' not in spec:
-                if prior_gl is not None:
+            if same_command and 'gray_layer' not in spec:
+                if isinstance(prior_gl, dict) and prior_gl.get('selection') == 'default':
                     effective_spec = {**spec, 'gray_layer': prior_gl}
-                else:
+                elif prior_gl is None:
                     resolve_default_layer = False
-            elif isinstance(raw_gl, str) and raw_gl.strip().lower() == 'default':
+            elif same_command and isinstance(raw_gl, str) and raw_gl.strip().lower() == 'default':
                 if isinstance(prior_gl, dict) and prior_gl.get('selection') == 'default':
                     effective_spec = {**spec, 'gray_layer': prior_gl}
         node_id, request, phone = selection or self.select_request(
