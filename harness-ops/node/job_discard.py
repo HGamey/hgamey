@@ -48,6 +48,7 @@ MANIFEST_READ_LIMIT = 128 << 20
 ATTACHMENT_READ_LIMIT = 16 << 20
 ACTIVE_QUEUE_STATES = {"preparing", "queued", "claimed", "blocked"}
 VALID_CLEANUP_CATEGORIES = {"all", "unreferenced_job", "purged_capture_leftover", "offloaded_job", "legacy_archive"}
+VALID_DISCARD_SCOPES = {"center", "cold", "all"}
 VALID_OFFLOAD_MODES = {"offload-batch", "restore"}
 MAX_BATCH_ITEMS = 500
 
@@ -1212,7 +1213,8 @@ class JobDiscard:
 
     def _validate_cold_copies_for_discard(self, jid):
         """Resolve and strictly validate every cold-storage copy belonging to `jid` BEFORE any deletion.
-        Fails closed if any target is unconfigured/unmounted or if any path is a symlink or escapes root."""
+        Fails closed if any target is unconfigured/unmounted, if the expected cold copy directory is
+        missing (including an unmounted empty mountpoint directory), or if any path is a symlink or escapes root."""
         expected_rel = f"job-outputs/{jid}/out"
         plan = []
         for tid, rel_path, active in self._cold_copies_to_discard(jid):
@@ -1224,50 +1226,83 @@ class JobDiscard:
             target = self._resolve_cold_target(tid)
             cold_base = Path(target["_path"]).resolve()
             cold_jobs_root = Path(target["_path"]) / "job-outputs"
-            if os.path.lexists(cold_jobs_root):
-                st_root = os.lstat(cold_jobs_root)
-                if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
-                    raise DiscardError(
-                        409, "invalid_cold_dir",
-                        f"冷存储 {target['name']} 的 job-outputs 不是普通目录，拒绝删除",
-                    )
-                if cold_jobs_root.resolve().parent != cold_base:
-                    raise DiscardError(
-                        409, "invalid_cold_dir",
-                        f"冷存储 {target['name']} 的 job-outputs 目录越界，拒绝删除",
-                    )
+            if not os.path.lexists(cold_jobs_root):
+                raise DiscardError(
+                    409, "cold_copy_missing",
+                    f"冷存储 {target['name']} 上未找到 job-outputs 目录（冷存储可能未挂载），拒绝标记为已丢弃，已保留原迁移与取回记录",
+                )
+            st_root = os.lstat(cold_jobs_root)
+            if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+                raise DiscardError(
+                    409, "invalid_cold_dir",
+                    f"冷存储 {target['name']} 的 job-outputs 不是普通目录，拒绝删除",
+                )
+            if cold_jobs_root.resolve().parent != cold_base:
+                raise DiscardError(
+                    409, "invalid_cold_dir",
+                    f"冷存储 {target['name']} 的 job-outputs 目录越界，拒绝删除",
+                )
             cold_job_dir = cold_jobs_root / jid
-            if os.path.lexists(cold_job_dir):
-                st_dir = os.lstat(cold_job_dir)
-                if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+            if not os.path.lexists(cold_job_dir):
+                raise DiscardError(
+                    409, "cold_copy_missing",
+                    f"冷存储 {target['name']} 上未找到副本目录 job-outputs/{jid}（冷存储可能未挂载或副本已缺失），拒绝标记为已丢弃，已保留原迁移与取回记录",
+                )
+            st_dir = os.lstat(cold_job_dir)
+            if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+                raise DiscardError(
+                    409, "invalid_cold_dir",
+                    f"冷存储 {target['name']} 副本目录 {jid} 是符号链接或非目录，拒绝删除",
+                )
+            if cold_job_dir.resolve().parent != cold_jobs_root.resolve():
+                raise DiscardError(
+                    409, "invalid_cold_dir",
+                    f"冷存储 {target['name']} 副本目录 {jid} 越界，拒绝删除",
+                )
+            cold_out = cold_job_dir / "out"
+            cold_meta = cold_job_dir / "offload-meta.json"
+            if os.path.lexists(cold_out):
+                st_out = os.lstat(cold_out)
+                if stat.S_ISLNK(st_out.st_mode) or not stat.S_ISDIR(st_out.st_mode):
                     raise DiscardError(
                         409, "invalid_cold_dir",
-                        f"冷存储 {target['name']} 副本目录 {jid} 是符号链接或非目录，拒绝删除",
+                        f"冷存储 {target['name']} 副本路径 {jid}/out 是符号链接或非目录，拒绝删除",
                     )
-                if cold_job_dir.resolve().parent != cold_jobs_root.resolve():
+                if cold_out.resolve().parent != cold_job_dir.resolve():
                     raise DiscardError(
                         409, "invalid_cold_dir",
-                        f"冷存储 {target['name']} 副本目录 {jid} 越界，拒绝删除",
+                        f"冷存储 {target['name']} 副本路径 {jid}/out 越界，拒绝删除",
                     )
-                cold_out = cold_job_dir / "out"
-                if os.path.lexists(cold_out):
-                    st_out = os.lstat(cold_out)
-                    if stat.S_ISLNK(st_out.st_mode) or not stat.S_ISDIR(st_out.st_mode):
-                        raise DiscardError(
-                            409, "invalid_cold_dir",
-                            f"冷存储 {target['name']} 副本路径 {jid}/out 是符号链接或非目录，拒绝删除",
-                        )
-                    if cold_out.resolve().parent != cold_job_dir.resolve():
-                        raise DiscardError(
-                            409, "invalid_cold_dir",
-                            f"冷存储 {target['name']} 副本路径 {jid}/out 越界，拒绝删除",
-                        )
+            elif not os.path.lexists(cold_meta):
+                raise DiscardError(
+                    409, "cold_copy_missing",
+                    f"冷存储 {target['name']} 副本目录 job-outputs/{jid} 不完整（缺少 out 与 offload-meta.json），拒绝标记为已丢弃",
+                )
             plan.append((target, rel_path, cold_job_dir, active))
         return plan
 
-    def discard(self, jid, confirm_job_id, *, note=None, actor="admin"):
+    def _resolve_discard_scope(self, jid, scope):
+        if scope is not None:
+            if not isinstance(scope, str) or scope not in VALID_DISCARD_SCOPES:
+                raise ValueError("scope must be 'center', 'cold', or 'all'")
+            return scope
+        # Default when omitted: an actively offloaded job discards its cold copy; a non-offloaded or
+        # restored job discards ONLY its center output so lingering cold copies are never silently destroyed.
+        return "cold" if self.latest_offload(jid) is not None else "center"
+
+    def _had_discarded_cold_copy(self, jid):
+        with self._db() as db:
+            row = db.execute(
+                "SELECT 1 FROM job_output_offloads WHERE job_id=? AND mode='discarded' LIMIT 1",
+                (jid,),
+            ).fetchone()
+        return row is not None
+
+    def discard(self, jid, confirm_job_id, *, note=None, actor="admin", scope=None):
         jid = _validate_job_id(jid)
         cleaned_note = _validate_note(note)
+        if scope is not None and (not isinstance(scope, str) or scope not in VALID_DISCARD_SCOPES):
+            raise ValueError("scope must be 'center', 'cold', or 'all'")
         if confirm_job_id != jid:
             raise DiscardError(
                 400, "confirmation_required",
@@ -1289,6 +1324,8 @@ class JobDiscard:
                 raise DiscardError(409, "offload_in_progress", f"作业 {jid} 正在执行冷存储迁移或取回，不能丢弃")
             self._in_flight_discards.add(jid)
 
+        cold_deleted_files = 0
+        cold_deleted_bytes = 0
         try:
             # 1. Refuse if running, queued, blocked, syncing, or holding any lease.
             self._check_active_or_leased(jid)
@@ -1306,8 +1343,12 @@ class JobDiscard:
                 )
             self._raise_if_unknown_refs(unknown_refs, f"丢弃作业 {jid}")
 
-            # 3. Pre-validate any cold-storage copies AND center `out/` BEFORE deleting anything.
-            cold_plan = self._validate_cold_copies_for_discard(jid)
+            # 3. Resolve explicit deletion scope and pre-validate targets BEFORE deleting anything.
+            active_offload = self.latest_offload(jid)
+            eff_scope = self._resolve_discard_scope(jid, scope)
+            want_cold = eff_scope in ("cold", "all")
+            want_center = eff_scope in ("center", "all")
+
             out_dir = job_dir / "out"
             already = self.latest_discard(jid)
             out_exists = out_dir.exists() or os.path.lexists(out_dir)
@@ -1315,74 +1356,140 @@ class JobDiscard:
             if out_exists:
                 st = os.lstat(out_dir)
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                    raise DiscardError(409, "invalid_out_dir", "作业输出路径不是普通目录，拒绝删除")
-                if out_dir.resolve().parent != job_dir.resolve():
-                    raise DiscardError(409, "invalid_out_dir", "作业输出目录越界，拒绝删除")
-                center_entries = list(os.scandir(out_dir))
-                if not center_entries and not cold_plan and already is not None:
-                    raise DiscardError(409, "already_discarded", "该作业的输出已经丢弃")
-            elif not cold_plan and already is not None:
+                    if want_center:
+                        raise DiscardError(409, "invalid_out_dir", "作业输出路径不是普通目录，拒绝删除")
+                elif out_dir.resolve().parent != job_dir.resolve():
+                    if want_center:
+                        raise DiscardError(409, "invalid_out_dir", "作业输出目录越界，拒绝删除")
+                else:
+                    center_entries = list(os.scandir(out_dir))
+
+            if eff_scope == "center" and active_offload is not None and not center_entries:
+                raise DiscardError(
+                    409, "output_offloaded",
+                    f"作业 {jid} 的输出已迁至冷存储「{active_offload['target_name']}」，中心目录为空；"
+                    "如需删除冷存储副本请明确确认 scope='cold'",
+                )
+
+            cold_plan = self._validate_cold_copies_for_discard(jid) if want_cold else []
+            if eff_scope == "cold" and not cold_plan:
+                if self._had_discarded_cold_copy(jid):
+                    raise DiscardError(409, "already_discarded", "该作业的冷存储副本已经丢弃")
+                raise DiscardError(409, "not_offloaded", f"作业 {jid} 当前没有冷存储副本可丢弃")
+            if eff_scope == "center" and not center_entries and already is not None:
+                raise DiscardError(409, "already_discarded", "该作业的中心输出已经丢弃")
+            if eff_scope == "all" and not center_entries and not cold_plan and already is not None:
                 raise DiscardError(409, "already_discarded", "该作业的输出已经丢弃")
 
-            # 4. Delete validated cold-storage copies FIRST so any storage/mount failure leaves
-            #    center state and offload audit records intact for retry.
-            cleaned_cold = []
-            cold_deleted_files = 0
-            cold_deleted_bytes = 0
-            cold_already_absent = False
+            actor_name = actor or "admin"
             primary_cold_id = None
             primary_cold_name = None
+            cold_discard_ids = []
+
+            # 4. Delete validated cold-storage copies FIRST, persisting each cold deletion to BOTH
+            #    audit tables IMMEDIATELY so a later center failure can never leave an unaudited deletion.
             for target, rel_path, cold_job_dir, active in cold_plan:
+                c_bytes, c_files = _dir_size_and_files(str(cold_job_dir))
+                shutil.rmtree(cold_job_dir)
                 if os.path.lexists(cold_job_dir):
-                    c_bytes, c_files = _dir_size_and_files(str(cold_job_dir))
-                    shutil.rmtree(cold_job_dir)
-                    if os.path.lexists(cold_job_dir):
-                        raise DiscardError(
-                            500, "cold_discard_failed",
-                            f"删除后冷存储 {target['name']} 副本目录 {jid} 仍然存在",
-                        )
-                    absent = False
-                else:
-                    c_bytes, c_files = 0, 0
-                    absent = True
+                    raise DiscardError(
+                        500, "cold_discard_failed",
+                        f"删除后冷存储 {target['name']} 副本目录 {jid} 仍然存在",
+                    )
+                cold_now = time.time()
+                cold_did = "jd-" + secrets.token_hex(6)
+                with self._db(True) as db:
+                    db.execute(
+                        """INSERT INTO job_output_discards
+                           (discard_id, job_id, at, actor, deleted_files, deleted_bytes, note,
+                            cold_target_id, cold_target_name, cold_deleted_files, cold_deleted_bytes)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            cold_did, jid, cold_now, actor_name, c_files, c_bytes, cleaned_note,
+                            target["id"], target["name"], c_files, c_bytes,
+                        ),
+                    )
+                    db.execute(
+                        """INSERT INTO job_output_offloads
+                           (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
+                            offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, 'discarded', ?, ?, 0, NULL, ?)""",
+                        (
+                            "jd-" + secrets.token_hex(6), jid, cold_now, actor_name,
+                            target["id"], target["name"], rel_path, c_files, c_bytes, cleaned_note,
+                        ),
+                    )
+                if active is not None:
+                    try:
+                        os.unlink(job_dir / "output_offloaded.json")
+                    except FileNotFoundError:
+                        pass
                 cold_deleted_files += c_files
                 cold_deleted_bytes += c_bytes
-                cold_already_absent = cold_already_absent or absent
+                cold_discard_ids.append((cold_did, cold_now))
                 if active is not None or primary_cold_id is None:
                     primary_cold_id = target["id"]
                     primary_cold_name = target["name"]
-                cleaned_cold.append((target, rel_path, c_files, c_bytes))
+                with self._guard:
+                    self._offload_cache = None
+                    self._discarded_by_id[jid] = {
+                        "discard_id": cold_did,
+                        "job_id": jid,
+                        "at": cold_now,
+                        "actor": actor_name,
+                        "deleted_files": c_files,
+                        "deleted_bytes": c_bytes,
+                        "note": cleaned_note,
+                        "cold_target_id": target["id"],
+                        "cold_target_name": target["name"],
+                        "cold_deleted_files": c_files,
+                        "cold_deleted_bytes": c_bytes,
+                    }
 
-            # 5. Wipe contents of `_jobs/<jid>/out/` (keep `out/` as an empty dir, keep meta.json & logs).
-            if out_exists:
-                center_deleted_bytes, center_deleted_files = _dir_size_and_files(str(out_dir))
-                for entry in center_entries:
-                    p = Path(entry.path)
-                    est = os.lstat(p)
-                    if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
-                        shutil.rmtree(p)
-                    else:
-                        os.unlink(p)
+            # 5. Wipe center `_jobs/<jid>/out/` ONLY when scope includes center (`center` or `all`),
+            #    keeping `out/` as an empty dir and preserving meta.json & logs.
+            center_deleted_files = 0
+            center_deleted_bytes = 0
+            if want_center:
+                if out_exists:
+                    center_deleted_bytes, center_deleted_files = _dir_size_and_files(str(out_dir))
+                    for entry in center_entries:
+                        p = Path(entry.path)
+                        est = os.lstat(p)
+                        if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                            shutil.rmtree(p)
+                        else:
+                            os.unlink(p)
+                else:
+                    out_dir.mkdir(mode=0o700, exist_ok=True)
+                if center_deleted_files > 0 or not cold_discard_ids:
+                    center_now = time.time()
+                    center_did = "jd-" + secrets.token_hex(6)
+                    with self._db(True) as db:
+                        db.execute(
+                            """INSERT INTO job_output_discards
+                               (discard_id, job_id, at, actor, deleted_files, deleted_bytes, note,
+                                cold_target_id, cold_target_name, cold_deleted_files, cold_deleted_bytes)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0)""",
+                            (
+                                center_did, jid, center_now, actor_name,
+                                center_deleted_files, center_deleted_bytes, cleaned_note,
+                            ),
+                        )
+                    last_did, last_at = center_did, center_now
+                else:
+                    last_did, last_at = cold_discard_ids[-1]
             else:
-                center_deleted_bytes, center_deleted_files = 0, 0
-                out_dir.mkdir(mode=0o700, exist_ok=True)
-
-            offload_marker = job_dir / "output_offloaded.json"
-            try:
-                os.unlink(offload_marker)
-            except FileNotFoundError:
-                pass
+                last_did, last_at = cold_discard_ids[-1]
 
             deleted_files = center_deleted_files + cold_deleted_files
             deleted_bytes = center_deleted_bytes + cold_deleted_bytes
-            now = time.time()
-            discard_id = "jd-" + secrets.token_hex(6)
-            actor_name = actor or "admin"
             record = {
                 "schema": DISCARD_SCHEMA,
-                "discard_id": discard_id,
+                "discard_id": last_did,
                 "job_id": jid,
-                "at": now,
+                "scope": eff_scope,
+                "at": last_at,
                 "actor": actor_name,
                 "deleted_files": deleted_files,
                 "deleted_bytes": deleted_bytes,
@@ -1392,64 +1499,48 @@ class JobDiscard:
                 "cold_target_name": primary_cold_name,
                 "cold_deleted_files": cold_deleted_files,
                 "cold_deleted_bytes": cold_deleted_bytes,
-                "cold_already_absent": cold_already_absent,
                 "note": cleaned_note,
             }
 
-            with self._db(True) as db:
-                db.execute(
-                    """INSERT INTO job_output_discards
-                       (discard_id, job_id, at, actor, deleted_files, deleted_bytes, note,
-                        cold_target_id, cold_target_name, cold_deleted_files, cold_deleted_bytes)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        discard_id, jid, now, actor_name, deleted_files, deleted_bytes, cleaned_note,
-                        primary_cold_id, primary_cold_name, cold_deleted_files, cold_deleted_bytes,
-                    ),
-                )
-                for target, rel_path, c_files, c_bytes in cleaned_cold:
-                    db.execute(
-                        """INSERT INTO job_output_offloads
-                           (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
-                            offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, 'discarded', ?, ?, 0, NULL, ?)""",
-                        (
-                            "jd-" + secrets.token_hex(6), jid, now, actor_name,
-                            target["id"], target["name"], rel_path, c_files, c_bytes, cleaned_note,
-                        ),
-                    )
-
-            # Write small marker file next to meta.json so the job directory itself documents why out/ is empty.
-            marker = job_dir / "output_discarded.json"
-            _write_json_atomic(marker, record)
+            # Write marker next to meta.json only when center `out/` has no remaining files
+            # (so `scope="cold"` on a restored job does not falsely claim center `out/` is discarded).
+            remaining_center = False
+            if not want_center and out_exists:
+                try:
+                    with os.scandir(out_dir) as it:
+                        remaining_center = next(it, None) is not None
+                except OSError:
+                    remaining_center = False
+            if not remaining_center:
+                _write_json_atomic(job_dir / "output_discarded.json", record)
 
             with self._guard:
-                self._discarded_by_id[jid] = {
-                    k: v for k, v in record.items()
-                    if k in (
-                        "discard_id", "job_id", "at", "actor", "deleted_files", "deleted_bytes",
-                        "note", "cold_target_id", "cold_target_name", "cold_deleted_files", "cold_deleted_bytes",
-                    )
-                }
+                if not remaining_center:
+                    self._discarded_by_id[jid] = {
+                        k: v for k, v in record.items()
+                        if k in (
+                            "discard_id", "job_id", "at", "actor", "deleted_files", "deleted_bytes",
+                            "note", "cold_target_id", "cold_target_name", "cold_deleted_files", "cold_deleted_bytes",
+                        )
+                    }
                 self._offload_cache = None
                 for k in [k for k in self._size_cache if k[0] == jid]:
                     self._size_cache.pop(k, None)
         finally:
             with self._op_lock:
                 self._in_flight_discards.discard(jid)
+            if cold_deleted_bytes > 0:
+                storage = getattr(self.jobs, "dataset_storage", None)
+                if storage is not None:
+                    storage.invalidate_space_cache()
 
-        if cold_deleted_bytes > 0:
-            storage = getattr(self.jobs, "dataset_storage", None)
-            if storage is not None:
-                storage.invalidate_space_cache()
+                    def _catch_up():
+                        try:
+                            storage.retry_deferred_auto_sync()
+                        except Exception:  # noqa: BLE001
+                            pass
 
-                def _catch_up():
-                    try:
-                        storage.retry_deferred_auto_sync()
-                    except Exception:  # noqa: BLE001
-                        pass
-
-                threading.Thread(target=_catch_up, daemon=True, name="cold-discard-autosync").start()
+                    threading.Thread(target=_catch_up, daemon=True, name="cold-discard-autosync").start()
 
         return {
             "schema_version": 1,
@@ -1906,11 +1997,17 @@ class JobDiscard:
         target_id=None,
         confirm_count=None,
         note=None,
+        scope=None,
         actor="admin",
         request_id=None,
     ):
         if action not in ("offload", "discard"):
             raise ValueError("action must be 'offload' or 'discard'")
+        if scope is not None:
+            if action != "discard":
+                raise ValueError("scope is only supported when action='discard'")
+            if not isinstance(scope, str) or scope not in VALID_DISCARD_SCOPES:
+                raise ValueError("scope must be 'center', 'cold', or 'all'")
         cleaned_note = _validate_note(note)
         jids = []
         for j in (job_ids or []):
@@ -2015,16 +2112,33 @@ class JobDiscard:
                     f"作业 {jid} 仍被平台记录引用，不能丢弃（若为已精简采集残留，请改用「迁到冷存储」）：{sample}",
                     extra={"job_id": jid, "references": refs[:20]},
                 )
-            cold_plan = self._validate_cold_copies_for_discard(jid)
+            eff_scope = self._resolve_discard_scope(jid, scope)
+            want_cold = eff_scope in ("cold", "all")
+            want_center = eff_scope in ("center", "all")
             out_dir = Path(self.jobs.dir) / jid / "out"
             has_center_files = False
             if os.path.lexists(out_dir):
                 ost = os.lstat(out_dir)
                 if stat.S_ISLNK(ost.st_mode) or not stat.S_ISDIR(ost.st_mode):
-                    raise DiscardError(409, "invalid_out_dir", f"作业 {jid} 输出路径不是普通目录，拒绝删除")
-                with os.scandir(out_dir) as it:
-                    has_center_files = next(it, None) is not None
-            if not has_center_files and not cold_plan and self.latest_discard(jid) is not None:
+                    if want_center:
+                        raise DiscardError(409, "invalid_out_dir", f"作业 {jid} 输出路径不是普通目录，拒绝删除")
+                else:
+                    with os.scandir(out_dir) as it:
+                        has_center_files = next(it, None) is not None
+            active_off = self.latest_offload(jid)
+            if eff_scope == "center" and active_off is not None and not has_center_files:
+                raise DiscardError(
+                    409, "output_offloaded",
+                    f"作业 {jid} 输出已迁至冷存储「{active_off['target_name']}」，中心目录为空；请明确使用 scope='cold'",
+                )
+            cold_plan = self._validate_cold_copies_for_discard(jid) if want_cold else []
+            if eff_scope == "cold" and not cold_plan:
+                if self._had_discarded_cold_copy(jid):
+                    raise DiscardError(409, "already_discarded", f"作业 {jid} 的冷存储副本已经丢弃")
+                raise DiscardError(409, "not_offloaded", f"作业 {jid} 当前没有冷存储副本可丢弃")
+            if eff_scope == "center" and not has_center_files and self.latest_discard(jid) is not None:
+                raise DiscardError(409, "already_discarded", f"作业 {jid} 的中心输出已经丢弃")
+            if eff_scope == "all" and not has_center_files and not cold_plan and self.latest_discard(jid) is not None:
                 raise DiscardError(409, "already_discarded", f"作业 {jid} 的输出已经丢弃")
         for tree in trees:
             if tree in detail["archive_top_refs"]:
@@ -2036,7 +2150,7 @@ class JobDiscard:
         job_records = []
         tree_records = []
         for jid in jids:
-            job_records.append(self.discard(jid, jid, note=cleaned_note, actor=actor))
+            job_records.append(self.discard(jid, jid, note=cleaned_note, actor=actor, scope=scope))
         for tree in trees:
             tree_records.append(self.discard_archive_tree(tree, tree, note=cleaned_note, actor=actor))
 
@@ -2090,9 +2204,24 @@ class JobDiscard:
             offload_rows = db.execute(
                 "SELECT * FROM job_output_offloads ORDER BY at DESC LIMIT 30"
             ).fetchall()
+            all_offload_asc = db.execute(
+                "SELECT * FROM job_output_offloads ORDER BY at ASC"
+            ).fetchall()
             arch_disc_rows = db.execute(
                 "SELECT * FROM archive_tree_discards ORDER BY at DESC LIMIT 20"
             ).fetchall()
+        lingering_cold_by_jid = {}
+        for r in all_offload_asc:
+            j = r["job_id"]
+            tid = r["target_id"]
+            if r["mode"] == "discarded":
+                by_t = lingering_cold_by_jid.get(j)
+                if by_t is not None:
+                    by_t.pop(tid, None)
+                    if not by_t:
+                        lingering_cold_by_jid.pop(j, None)
+            else:
+                lingering_cold_by_jid.setdefault(j, {})[tid] = self._offload_row_to_record(r)
         discarded_ids = {r["job_id"] for r in disc_rows}
         recent_discards = [self._row_to_record(r) for r in recent_rows]
         recent_offloads = [self._offload_row_to_record(r) for r in offload_rows]
@@ -2246,6 +2375,7 @@ class JobDiscard:
                             "item_id": f"job:{jid}",
                             "job_id": jid,
                             "category": "offloaded_job",
+                            "cold_state": "active",
                             "bin": meta_bin,
                             "label": meta_label,
                             "outcome": meta_outcome,
@@ -2264,6 +2394,39 @@ class JobDiscard:
                             "can_discard": cold_avail,
                         })
                 continue
+
+            # Also expose lingering non-discarded cold copies for unreferenced restored jobs under `offloaded_job`.
+            lingering_map = lingering_cold_by_jid.get(jid)
+            primary_lingering = None
+            if lingering_map:
+                primary_lingering = list(lingering_map.values())[-1]
+                ling_bytes = sum(int(x.get("offloaded_bytes") or 0) for x in lingering_map.values())
+                ling_files = sum(int(x.get("offloaded_files") or 0) for x in lingering_map.values())
+                if (include_empty or ling_files > 0 or ling_bytes > 0) and ling_bytes >= min_bytes:
+                    if ended_before_ts is None or (job_ts is not None and job_ts < ended_before_ts):
+                        all_avail = all(cold_avail_by_id.get(tid, False) for tid in lingering_map)
+                        offloaded_jobs.append({
+                            "item_id": f"job:{jid}",
+                            "job_id": jid,
+                            "category": "offloaded_job",
+                            "cold_state": "restored_lingering",
+                            "bin": meta_bin,
+                            "label": meta_label,
+                            "outcome": meta_outcome,
+                            "started": meta_started,
+                            "ended": meta_ended,
+                            "offloaded_at": primary_lingering.get("at"),
+                            "out_bytes": ling_bytes,
+                            "out_files": ling_files,
+                            "apparent_bytes": ling_bytes,
+                            "reclaimable_bytes": ling_bytes,
+                            "cold_target_id": primary_lingering.get("target_id"),
+                            "cold_target_name": primary_lingering.get("target_name") or primary_lingering.get("target_id"),
+                            "cold_rel_path": primary_lingering.get("rel_path") or f"job-outputs/{jid}/out",
+                            "cold_available": all_avail,
+                            "can_offload": False,
+                            "can_discard": all_avail,
+                        })
 
             if not has_valid_out:
                 if jid in discarded_ids:
@@ -2313,6 +2476,9 @@ class JobDiscard:
                 "out_files": out_files,
                 "apparent_bytes": out_bytes,
                 "reclaimable_bytes": out_bytes,
+                "has_cold_copy": primary_lingering is not None,
+                "cold_target_id": primary_lingering.get("target_id") if primary_lingering else None,
+                "cold_target_name": (primary_lingering.get("target_name") or primary_lingering.get("target_id")) if primary_lingering else None,
                 "can_offload": has_cold,
                 "can_discard": True,
             })

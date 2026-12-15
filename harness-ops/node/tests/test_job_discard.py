@@ -1330,12 +1330,40 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
             json.dumps({"schema": "hgamey/dataset-manifest@1", "frames": []}), encoding="utf-8"
         )
 
-        # 4. Unmounted/unavailable cold target MUST fail closed 409 cold_target_unavailable without clearing offload!
+        # 4. Unmounted/unavailable cold target (both non-existent dir AND empty writable mountpoint dir!)
+        #    MUST fail closed without clearing offload record or output_offloaded.json!
         with mock.patch.object(dataset_storage, "_target_availability", return_value=(False, "存储目录未挂载或不可写")):
             code, err = self.cli("POST", f"/jobs/{j_single}/discard-output", {"confirm_job_id": j_single})
         self.assertEqual(code, 409, err)
         self.assertEqual(err["code"], "cold_target_unavailable")
         self.assertTrue((Path(self.jobs.dir) / j_single / "output_offloaded.json").is_file())
+        self.assertTrue((self.cold_dir / "job-outputs" / j_single / "out" / "sub" / "data.bin").is_file())
+
+        # Empty writable mountpoint directory (simulating unmounted SMB share on Linux):
+        cold_backing = self.tmp / "cold-storage-backing"
+        self.cold_dir.rename(cold_backing)
+        self.cold_dir.mkdir()
+        try:
+            code, err = self.cli("POST", f"/jobs/{j_single}/discard-output", {"confirm_job_id": j_single})
+            self.assertEqual(code, 409, err)
+            self.assertEqual(err["code"], "cold_copy_missing")
+            self.assertTrue((Path(self.jobs.dir) / j_single / "output_offloaded.json").is_file())
+            code, st_unm = self.cli("GET", f"/jobs/{j_single}")
+            self.assertEqual(code, 200, st_unm)
+            self.assertIsNotNone(st_unm.get("output_offload"))
+        finally:
+            self.cold_dir.rmdir()
+            cold_backing.rename(self.cold_dir)
+        # After remount, original cold copy is intact and still restorable/discardable!
+        code, st_remount = self.cli("GET", f"/jobs/{j_single}")
+        self.assertTrue(st_remount["output_offload"]["can_restore"])
+        self.assertTrue(st_remount["output_offload"]["can_discard"])
+        # Explicit scope="center" on active offloaded job must refuse and keep cold copy intact!
+        code, err = self.cli("POST", f"/jobs/{j_single}/discard-output", {
+            "confirm_job_id": j_single, "scope": "center",
+        })
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "output_offloaded")
         self.assertTrue((self.cold_dir / "job-outputs" / j_single / "out" / "sub" / "data.bin").is_file())
 
         # 5. Symlinked cold copy directory MUST fail closed 409 invalid_cold_dir (and abort batch before deleting j_batch_1)!
@@ -1374,17 +1402,25 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(err["code"], "offload_in_progress")
         self.jobs.dispatch.queue.set_state(fake_restore_jid, "done")
 
-        # 7. Listing `category=offloaded_job` shows unreferenced offloaded jobs (NOT j_ref, NOT j_restored)
-        #    while `category=all` keeps center-only summary cleanly separated!
+        # 7. Listing `category=offloaded_job` shows unreferenced offloaded jobs AND restored jobs with
+        #    lingering cold copies (NOT j_ref), while `category=all` keeps center-only summary separated!
         code, listing = self.cli("GET", "/jobs/unreferenced-outputs?category=offloaded_job")
         self.assertEqual(code, 200, listing)
-        off_ids = [it["job_id"] for it in listing["cleanup_items"]]
-        self.assertIn(j_single, off_ids)
-        self.assertIn(j_batch_1, off_ids)
-        self.assertIn(j_batch_2, off_ids)
-        self.assertNotIn(j_ref, off_ids)
-        self.assertNotIn(j_restored, off_ids)
-        self.assertEqual(listing["summary"]["offloaded_job"]["count"], 4)  # j_single, j_batch_1, j_batch_2, j_symlink
+        off_by_id = {it["job_id"]: it for it in listing["cleanup_items"]}
+        self.assertIn(j_single, off_by_id)
+        self.assertIn(j_batch_1, off_by_id)
+        self.assertIn(j_batch_2, off_by_id)
+        self.assertIn(j_restored, off_by_id)
+        self.assertEqual(off_by_id[j_restored]["cold_state"], "restored_lingering")
+        self.assertNotIn(j_ref, off_by_id)
+        self.assertEqual(listing["summary"]["offloaded_job"]["count"], 5)
+
+        # In default center listing, j_restored appears under unreferenced_job with has_cold_copy=True!
+        code, center_list = self.cli("GET", "/jobs/unreferenced-outputs?category=unreferenced_job")
+        self.assertEqual(code, 200, center_list)
+        r_item = next(it for it in center_list["cleanup_items"] if it["job_id"] == j_restored)
+        self.assertTrue(r_item["has_cold_copy"])
+        self.assertEqual(r_item["cold_target_id"], "cold-share")
 
         # 8. Playwright UI on /dash/jobs: discard j_single cold copy via inline confirmation!
         with self._browser_page() as page:
@@ -1435,7 +1471,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
             unref.locator("button.ds-batch-discard-btn").click()
             cbox = unref.locator(".ds-batch-confirm")
             cbox.wait_for(state="visible", timeout=5000)
-            self.assertIn("含冷存储副本", cbox.inner_text())
+            self.assertIn("冷存储作业副本", cbox.inner_text())
             cbox.locator("input.ds-discard-note").fill("批量清理冷副本")
             cbox.locator("button", has_text="确认批量丢弃（2 项）").click()
             unref.locator(".ds-discard-history", has_text=j_batch_1).wait_for(state="visible", timeout=10000)
@@ -1443,40 +1479,134 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertFalse((self.cold_dir / "job-outputs" / j_batch_1).exists())
         self.assertFalse((self.cold_dir / "job-outputs" / j_batch_2).exists())
 
-        # 10. Discarding j_restored (which was restored back to center) cleans BOTH center out/ AND lingering cold copy,
-        #     and invalidates space cache + triggers deferred auto-sync retry!
+        # 10. Scope isolation on restored job (j_restored):
+        #     (a) Discarding from `/dash/datasets` default (unreferenced_job) view sends scope="center",
+        #         explicitly notes the cold copy is preserved, deletes ONLY center out/, and KEEPS the cold copy!
+        with self._browser_page() as page:
+            page.context.add_cookies([{
+                "name": self.steer_cookie.split("=", 1)[0],
+                "value": self.steer_cookie.split("=", 1)[1],
+                "url": "http://%s:%d" % self.address,
+            }])
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            unref = page.locator("#unreferenced-jobs")
+            unref.wait_for(state="visible", timeout=10000)
+            r_row = unref.locator(f'tr[data-job="{j_restored}"]')
+            r_row.wait_for(state="visible", timeout=10000)
+            r_row.get_by_role("button", name="丢弃").click()
+            cbox = unref.locator(f'.ds-discard-confirm[data-job="{j_restored}"]')
+            cbox.wait_for(state="visible", timeout=5000)
+            self.assertIn("将保留", cbox.inner_text())
+            cbox.get_by_role("button", name=f"确认丢弃 {j_restored}").click()
+            unref.locator(".ds-discard-history", has_text=j_restored).wait_for(state="visible", timeout=10000)
+
+        self.assertFalse((Path(self.jobs.dir) / j_restored / "out" / "sub" / "data.bin").exists())
+        self.assertTrue(
+            (self.cold_dir / "job-outputs" / j_restored / "out" / "sub" / "data.bin").is_file(),
+            "center-only discard from UI must preserve lingering cold copy",
+        )
+
+        #     (b) Now explicitly discard the lingering cold copy with scope="cold" -> deletes cold copy
+        #         and triggers deferred auto-sync catch-up!
         retry_called = threading.Event()
         with mock.patch.object(
             self.jobs.dataset_storage, "retry_deferred_auto_sync",
             side_effect=lambda *a, **kw: (retry_called.set(), [])[1],
         ):
             code, r_disc = self.cli("POST", f"/jobs/{j_restored}/discard-output", {
-                "confirm_job_id": j_restored, "note": "清理已取回作业双端副本",
+                "confirm_job_id": j_restored, "scope": "cold", "note": "清理已取回作业冷副本",
             })
         self.assertEqual(code, 200, r_disc)
         self.assertTrue(retry_called.wait(timeout=5.0), "cold discard must trigger deferred auto-sync catch-up")
+        self.assertEqual(r_disc["scope"], "cold")
         self.assertEqual(r_disc["cold_target_id"], "cold-share")
         self.assertGreaterEqual(r_disc["cold_deleted_bytes"], 10000)
-        self.assertEqual(r_disc["center_deleted_bytes"], 10000)
-        self.assertEqual(r_disc["deleted_bytes"], r_disc["center_deleted_bytes"] + r_disc["cold_deleted_bytes"])
-        self.assertFalse((Path(self.jobs.dir) / j_restored / "out" / "sub" / "data.bin").exists())
+        self.assertEqual(r_disc["center_deleted_bytes"], 0)
         self.assertFalse((self.cold_dir / "job-outputs" / j_restored).exists())
 
-        # Verify SQLite audit records in BOTH job_output_discards and job_output_offloads!
+        # 11. Partial failure durability (`scope="all"`): if cold deletion succeeds and subsequent
+        #     center `out/` deletion hits EIO (503), the cold deletion audit & byte count MUST ALREADY
+        #     be persisted in BOTH SQLite tables, and retrying MUST finish center deletion without
+        #     erasing or zeroing out the cold deletion audit!
+        import errno
+        j_eio = "dddd44440007"
+        self._make_job(j_eio, {"data.bin": b"E" * 11000}, label="双端删中心EIO审计测试")
+        code, off_eio = self.cli("POST", f"/jobs/{j_eio}/offload-output", {"confirm_job_id": j_eio})
+        self.assertEqual(code, 202, off_eio)
+        self.assertEqual(_wait_for_job(self.jobs, off_eio["job"]["id"]).get("outcome"), "succeeded")
+        code, rst_eio = self.cli("POST", f"/jobs/{j_eio}/restore-output", {"confirm_job_id": j_eio})
+        self.assertEqual(code, 202, rst_eio)
+        self.assertEqual(_wait_for_job(self.jobs, rst_eio["job"]["id"]).get("outcome"), "succeeded")
+
+        # Default (omitted scope) on restored job preserves cold copy if only center is requested;
+        # here we explicitly test `scope="all"` with injected EIO on center `data.bin` unlink!
+        real_unlink = os.unlink
+
+        def eio_on_center_data(p, *a, **kw):
+            if str(p).endswith(f"/{j_eio}/out/data.bin"):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_unlink(p, *a, **kw)
+
+        with mock.patch.object(job_discard.os, "unlink", side_effect=eio_on_center_data):
+            code, err_eio = self.cli("POST", f"/jobs/{j_eio}/discard-output", {
+                "confirm_job_id": j_eio, "scope": "all", "note": "EIO分段持久化测试",
+            })
+        self.assertEqual(code, 503, err_eio)
+        self.assertEqual(err_eio["code"], "discard_storage_error")
+        self.assertFalse((self.cold_dir / "job-outputs" / j_eio).exists(), "cold copy was deleted before EIO")
+        self.assertTrue((Path(self.jobs.dir) / j_eio / "out" / "data.bin").is_file(), "center file remained due to EIO")
+
+        # Immediately after 503: BOTH SQLite tables MUST already record the real cold deletion!
         with sqlite3.connect(self.jobs.job_discard.db_path) as db:
-            disc_rows = db.execute(
-                "SELECT job_id, cold_target_id, cold_deleted_bytes, note FROM job_output_discards ORDER BY job_id ASC"
+            eio_disc_mid = db.execute(
+                "SELECT deleted_bytes, cold_target_id, cold_deleted_bytes FROM job_output_discards WHERE job_id=?",
+                (j_eio,),
+            ).fetchall()
+            eio_off_mid = db.execute(
+                "SELECT mode, offloaded_bytes FROM job_output_offloads WHERE job_id=? AND mode='discarded'",
+                (j_eio,),
+            ).fetchall()
+        self.assertEqual(len(eio_disc_mid), 1, eio_disc_mid)
+        self.assertEqual(eio_disc_mid[0][1], "cold-share")
+        self.assertGreaterEqual(eio_disc_mid[0][2], 11000)
+        self.assertEqual(len(eio_off_mid), 1, eio_off_mid)
+        self.assertGreaterEqual(eio_off_mid[0][1], 11000)
+
+        # Retry after clearing EIO -> cleans center `data.bin` and adds center audit while preserving cold audit!
+        code, retry_ok = self.cli("POST", f"/jobs/{j_eio}/discard-output", {
+            "confirm_job_id": j_eio, "scope": "all", "note": "EIO重试完成中心清理",
+        })
+        self.assertEqual(code, 200, retry_ok)
+        self.assertEqual(retry_ok["center_deleted_bytes"], 11000)
+        self.assertFalse((Path(self.jobs.dir) / j_eio / "out" / "data.bin").exists())
+        with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+            eio_disc_all = db.execute(
+                "SELECT deleted_bytes, cold_target_id, cold_deleted_bytes FROM job_output_discards WHERE job_id=? ORDER BY at ASC",
+                (j_eio,),
+            ).fetchall()
+        self.assertEqual(len(eio_disc_all), 2, eio_disc_all)
+        self.assertEqual(eio_disc_all[0][1], "cold-share")
+        self.assertGreaterEqual(eio_disc_all[0][2], 11000)
+        self.assertIsNone(eio_disc_all[1][1])
+        self.assertEqual(eio_disc_all[1][0], 11000)
+
+        # Verify SQLite audit records for all discarded cold copies!
+        with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+            cold_disc_rows = db.execute(
+                "SELECT job_id, cold_target_id, cold_deleted_bytes FROM job_output_discards "
+                "WHERE cold_target_id IS NOT NULL ORDER BY job_id ASC"
             ).fetchall()
             off_disc_rows = db.execute(
                 "SELECT job_id, target_id, mode FROM job_output_offloads WHERE mode='discarded' ORDER BY job_id ASC"
             ).fetchall()
-        self.assertEqual([r[0] for r in disc_rows], [j_single, j_batch_1, j_batch_2, j_restored])
-        self.assertTrue(all(r[1] == "cold-share" and r[2] > 0 for r in disc_rows), disc_rows)
+        self.assertEqual([r[0] for r in cold_disc_rows], [j_single, j_batch_1, j_batch_2, j_restored, j_eio])
+        self.assertTrue(all(r[1] == "cold-share" and r[2] > 0 for r in cold_disc_rows), cold_disc_rows)
         self.assertEqual(off_disc_rows, [
             (j_single, "cold-share", "discarded"),
             (j_batch_1, "cold-share", "discarded"),
             (j_batch_2, "cold-share", "discarded"),
             (j_restored, "cold-share", "discarded"),
+            (j_eio, "cold-share", "discarded"),
         ])
 
 

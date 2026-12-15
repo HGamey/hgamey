@@ -1820,7 +1820,7 @@
             okBtn.onclick = async () => {
               okBtn.disabled = true;
               try {
-                const payload = {confirm_job_id: job.id};
+                const payload = {confirm_job_id: job.id, scope: 'cold'};
                 if (noteInput.value.trim()) payload.note = noteInput.value.trim();
                 const res = await fetch(HGTarget.url(`${API}/jobs/${encodeURIComponent(job.id)}/discard-output`), {
                   method: 'POST',

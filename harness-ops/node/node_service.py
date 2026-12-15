@@ -2375,7 +2375,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 payload = json.loads(raw)
                 if not isinstance(payload, dict):
                     raise ValueError("discard-output request must be a JSON object")
-                unknown = set(payload) - {"confirm_job_id", "note"}
+                unknown = set(payload) - {"confirm_job_id", "note", "scope"}
                 if unknown:
                     raise ValueError("unsupported discard-output field(s): " + ", ".join(sorted(unknown)))
                 actor = "dashboard" if dashboard else "admin"
@@ -2384,6 +2384,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     payload.get("confirm_job_id"),
                     note=payload.get("note"),
                     actor=actor,
+                    scope=payload.get("scope"),
                 )
                 return self._send(200, rec)
             except job_discard.DiscardError as error:
@@ -2498,7 +2499,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 payload = json.loads(raw)
                 if not isinstance(payload, dict):
                     raise ValueError("cleanup batch request must be a JSON object")
-                allowed = {"action", "target_id", "job_ids", "archive_trees", "confirm_count", "note"}
+                allowed = {"action", "target_id", "job_ids", "archive_trees", "confirm_count", "note", "scope"}
                 unknown = set(payload) - allowed
                 if unknown:
                     raise ValueError("unsupported cleanup batch field(s): " + ", ".join(sorted(unknown)))
@@ -2510,6 +2511,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     target_id=payload.get("target_id"),
                     confirm_count=payload.get("confirm_count"),
                     note=payload.get("note"),
+                    scope=payload.get("scope"),
                     actor=actor,
                     request_id=self.headers.get("X-Request-ID"),
                 )
