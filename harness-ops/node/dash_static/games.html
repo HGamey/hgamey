@@ -59,7 +59,7 @@
   <section id="gray-layers-panel" class="gl-panel" aria-labelledby="gl-heading">
     <div class="section-heading">
       <div><h2 id="gl-heading">灰层版本</h2><span id="gl-count" class="count-label"></span></div>
-      <div class="gl-head-actions"><button id="gl-clear-default" class="ghost" type="button" hidden disabled>取消默认（回退内置）</button><button id="gl-refresh" class="ghost" type="button">刷新灰层</button></div>
+      <div class="gl-head-actions"><button id="gl-clear-default" class="ghost" type="button" hidden disabled>取消 Vulkan 默认</button><button id="gl-clear-default-gles" class="ghost" type="button" hidden disabled>取消 GLES 默认</button><button id="gl-refresh" class="ghost" type="button">刷新灰层</button></div>
     </div>
     <p id="gl-default-summary" class="note" role="status">正在读取灰层版本…</p>
     <p id="gl-action-message" class="note" role="status"></p>
@@ -75,6 +75,7 @@
       <form id="gl-register-form" class="gl-form">
         <div class="gl-form-grid">
           <label>层文件（.so）<input id="gl-file" type="file" accept=".so" required></label>
+          <label>图形 API<select id="gl-api"><option value="vulkan" selected>vulkan</option><option value="gles">gles</option></select></label>
           <label>源码提交（internal sha）<input id="gl-commit" type="text" placeholder="例如 0123abcd" required spellcheck="false" autocomplete="off"></label>
           <label>版本 ID（可选，默认同提交）<input id="gl-id" type="text" placeholder="留空则使用源码提交" spellcheck="false" autocomplete="off"></label>
           <label>回归证据作业 ID（空格或逗号分隔）<input id="gl-evidence" type="text" placeholder="12 位作业 ID，如 0123456789ab" spellcheck="false" autocomplete="off"></label>

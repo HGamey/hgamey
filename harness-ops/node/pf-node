@@ -1754,15 +1754,24 @@ def main():
         sys.exit(0 if result.get("paused") == (args[0] == "pause") else 1)
     if args[0] == "gray-layers":
         sub_args = args[1:]
-        if not sub_args or sub_args == ["list"]:
-            print(call("GET", "/gray-layers", attempts=1, raise_errors=True).decode())
+        if not sub_args or sub_args[0] == "list":
+            rest = list(sub_args[1:]) if sub_args else []
+            api_filter = None
+            while rest:
+                opt = rest.pop(0)
+                if opt == "--api" and rest:
+                    api_filter = rest.pop(0)
+                else:
+                    sys.exit(f"pf-node gray-layers list: 未知或缺少参数的选项 {opt}")
+            path = "/gray-layers" + (f"?api={urllib.parse.quote(api_filter, safe='')}" if api_filter else "")
+            print(call("GET", path, attempts=1, raise_errors=True).decode())
             return
         if sub_args[0] in ("-h", "--help"):
             print("用法:\n"
-                  "  pf-node gray-layers [list]\n"
+                  "  pf-node gray-layers [list] [--api vulkan|gles]\n"
                   "  pf-node gray-layers get <layer_id>\n"
-                  "  pf-node gray-layers register <file.so> --commit <sha> [--id ID] [--note TEXT] [--evidence JID...] [--default]\n"
-                  "  pf-node gray-layers set-default <layer_id|none> [--note TEXT]")
+                  "  pf-node gray-layers register <file.so> --commit <sha> [--api vulkan|gles] [--id ID] [--note TEXT] [--evidence JID...] [--default]\n"
+                  "  pf-node gray-layers set-default <layer_id|none> [--api vulkan|gles] [--note TEXT]")
             return
         if sub_args[0] == "get" and len(sub_args) == 2:
             print(call("GET", "/gray-layers/" + urllib.parse.quote(sub_args[1], safe=""),
@@ -1771,7 +1780,7 @@ def main():
         if sub_args[0] == "register" and len(sub_args) >= 2:
             so_path = sub_args[1]
             rest = list(sub_args[2:])
-            commit = lid = None
+            commit = lid = api_name = None
             note = ""
             evidence = []
             set_default = False
@@ -1779,6 +1788,8 @@ def main():
                 opt = rest.pop(0)
                 if opt == "--commit" and rest:
                     commit = rest.pop(0)
+                elif opt == "--api" and rest:
+                    api_name = rest.pop(0)
                 elif opt == "--id" and rest:
                     lid = rest.pop(0)
                 elif opt == "--note" and rest:
@@ -1801,6 +1812,8 @@ def main():
                 "filename": os.path.basename(so_path),
                 "set_default": set_default,
             }
+            if api_name:
+                meta["api"] = api_name
             if lid:
                 meta["layer_id"] = lid
             meta_b64 = _b64.b64encode(json.dumps(meta, ensure_ascii=False).encode("utf-8")).decode("ascii")
@@ -1814,13 +1827,19 @@ def main():
             target_id = None if sub_args[1].lower() in ("none", "null", "fallback") else sub_args[1]
             rest = list(sub_args[2:])
             note = ""
+            api_name = None
             while rest:
                 opt = rest.pop(0)
                 if opt == "--note" and rest:
                     note = rest.pop(0)
+                elif opt == "--api" and rest:
+                    api_name = rest.pop(0)
                 else:
                     sys.exit(f"pf-node gray-layers set-default: 未知或缺少参数的选项 {opt}")
-            body_bytes = json.dumps({"layer_id": target_id, "note": note}, ensure_ascii=False).encode("utf-8")
+            payload = {"layer_id": target_id, "note": note}
+            if api_name:
+                payload["api"] = api_name
+            body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             TARGET.require_write()
             print(call("POST", "/gray-layers/default", body_bytes, {
                 "Content-Type": "application/json",

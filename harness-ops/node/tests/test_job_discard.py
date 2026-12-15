@@ -462,7 +462,9 @@ class JobDiscardTests(unittest.TestCase):
                 )
             """)
             db.execute(
-                "INSERT INTO gray_layer_versions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO gray_layer_versions "
+                "(layer_id, source_commit, sha256, size_bytes, filename, note, evidence_jobs_json, registered_by, registered_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ("layer-v1", "0123abcd", "a" * 64, 4096, "libVkLayer_refknobs.so",
                  f"回归备注提及 {j_note}", json.dumps([j_ev]), "admin", 1700000000.0),
             )

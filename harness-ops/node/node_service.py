@@ -474,7 +474,11 @@ class Jobs:
         if (binname == "experiment") != ("experiment" in spec):
             raise ValueError("bin experiment and the experiment field go together")
         experiment = job_experiment.validate(spec) if binname == "experiment" else None
-        gray_layer = gray_layers.validate_frozen_spec(spec["gray_layer"]) if "gray_layer" in spec else None
+        gray_layer = (
+            gray_layers.validate_frozen_spec(spec["gray_layer"], binname=binname, argv=argv)
+            if "gray_layer" in spec
+            else None
+        )
         asset_refs = spec.get("asset_refs")
         if asset_refs is not None:
             import re as _re
@@ -598,6 +602,11 @@ class Jobs:
         job_preparation.prepare(self, jid, body, spec.get("inputs"))
         if binname == 'phonefarm' and argv[:3] == ['game-deploy', '--request', '@in/manifest.json']:
             self.deployments.prepare_assets(jid)
+        gray_layer_verified = (
+            gray_layers.verify_for_worker(self, jid, spec)
+            if spec.get("gray_layer") and self.gray_layers is None
+            else None
+        )
         gray_layer_path = (gray_layers.prepare_for_job(self, jid, spec["gray_layer"])
                            if spec.get("gray_layer") else None)
 
@@ -684,6 +693,7 @@ class Jobs:
         self._read_root.write_json(jid + "/prepared.json", {
             "command": command, "cwd": cwd,
             **({"gray_layer_path": gray_layer_path} if gray_layer_path else {}),
+            **({"gray_layer_verified": gray_layer_verified} if gray_layer_verified else {}),
         })
         meta = self._read_meta(jid)
         meta["phase"] = "queued"
@@ -1759,7 +1769,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     try:
                         if len(parts) == 1:
                             limit = int((q.get("audit_limit") or ["50"])[0])
-                            return self._send(200, jobs.gray_layers.list(audit_limit=limit))
+                            api_filter = (q.get("api") or [None])[0]
+                            return self._send(200, jobs.gray_layers.list(audit_limit=limit, api=api_filter))
                         if len(parts) == 2:
                             return self._send(200, jobs.gray_layers.get(unquote(parts[1])))
                         if len(parts) == 3 and parts[2] == "download":
@@ -2546,6 +2557,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         so_bytes,
                         source_commit=meta.get("source_commit"),
                         layer_id=meta.get("layer_id"),
+                        api=meta.get("api"),
                         note=meta.get("note") or "",
                         evidence_jobs=meta.get("evidence_jobs"),
                         filename=meta.get("filename"),
@@ -2571,11 +2583,12 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     payload = json.loads(raw)
                     if not isinstance(payload, dict) or "layer_id" not in payload:
                         raise ValueError("gray-layers/default requires a JSON object with layer_id (string or null)")
-                    unknown = set(payload) - {"layer_id", "note"}
+                    unknown = set(payload) - {"layer_id", "note", "api"}
                     if unknown:
                         raise ValueError("unsupported field(s): " + ", ".join(sorted(unknown)))
                     return self._send(200, jobs.gray_layers.set_default(
                         payload["layer_id"],
+                        api=payload.get("api"),
                         note=payload.get("note") or "",
                         actor=actor,
                     ))

@@ -45,7 +45,8 @@ def _worker_command(job_dir, lock_fd):
 
 SHARED_ENV = ("PF_APPROVAL_PUBKEY", "PF_APPROVAL_DECISION_DIR", "PF_APPROVAL_POLICY",
               "DEVLOCK_DIR", "PHONEFARM_STATE_DIR", "PF_OCR_DEPS",
-              "PF_GRAY_LAYER_SO", "PF_GRAY_LAYER_ID", "PF_GRAY_LAYER_COMMIT", "PF_GRAY_LAYER_SHA256")
+              "PF_GRAY_LAYER_SO", "PF_GLES_LAYER_SO", "PF_GRAY_LAYER_API",
+              "PF_GRAY_LAYER_ID", "PF_GRAY_LAYER_COMMIT", "PF_GRAY_LAYER_SHA256")
 
 def _acquire_runner_lock(store, jid, *, create_atomic=False, retry_seconds=0.05):
     """Acquire exclusive worker ownership of jid/runner.lock.

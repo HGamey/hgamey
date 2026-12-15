@@ -19,6 +19,7 @@ from device_scope import scope, lease_problem, lease_holders, same_binding, cano
 from job_policy import require_policy, request_facts
 from node_lease import device_access, prepare_receipt_directory
 from node_session import recovery_source_out, SessionError
+import gray_layers
 import job_runtime
 import job_apps
 import job_budget
@@ -161,6 +162,15 @@ class JobDispatch:
                     if canonical_resources(resources, saved) == prior["resources"]:
                         resources = prior["spec"]["resources"]
                     spec = {**spec, "device_binding": saved, "resources": resources}
+                if prior and gray_layers.same_frozen_spec(
+                        prior["spec"].get("gray_layer"),
+                        spec.get("gray_layer"),
+                        store=getattr(self.jobs, "gray_layers", None),
+                        jobs=self.jobs,
+                        jid=prior["job_id"]):
+                    # Replay hashes the original metadata; a legacy 6-field GLES record
+                    # stored before the api field existed must still match on retry.
+                    spec = {**spec, "gray_layer": prior["spec"]["gray_layer"]}
                 fingerprint = request_fingerprint(spec, body)
                 if admit is not None and not prior:
                     admit()
@@ -518,6 +528,7 @@ class JobDispatch:
                 raise ValueError("invalid prepared command")
             self.jobs.programs.require_session(spec, prepared)
             self.jobs.validate_prepared_scope(row, prepared)
+            gl = gray_layers.verify_prepared_for_launch(self.jobs, jid, spec, prepared)
             if policy == "process_group":
                 prepare_receipt_directory(self.jobs._read_root, jid)
             recovery_out = recovery_source_out(self.jobs, row)
@@ -550,12 +561,28 @@ class JobDispatch:
             env["PF_JOB_ACTOR"] = spec["actor_id"]
         if spec.get("research_id"):
             env["PF_JOB_RESEARCH"] = spec["research_id"]
-        if prepared.get("gray_layer_path") and isinstance(spec.get("gray_layer"), dict):
-            gl = spec["gray_layer"]
+        if gl is not None:
+            gl_api = gl.get("api") or "vulkan"
             env["PF_GRAY_LAYER_SO"] = prepared["gray_layer_path"]
+            env["PF_GRAY_LAYER_API"] = gl_api
+            if gl_api == "gles":
+                env["PF_GLES_LAYER_SO"] = prepared["gray_layer_path"]
+            else:
+                env.pop("PF_GLES_LAYER_SO", None)
             env["PF_GRAY_LAYER_ID"] = gl["layer_id"]
             env["PF_GRAY_LAYER_COMMIT"] = gl["source_commit"]
             env["PF_GRAY_LAYER_SHA256"] = gl["sha256"]
+        else:
+            # Strip inherited generic PF_GRAY_LAYER_* (typically pointing at a host
+            # Vulkan .so) for GLES commands that did not select a registered GLES layer.
+            try:
+                cmd_api = gray_layers._extract_command_api(spec.get("bin"), spec.get("argv"))
+            except ValueError:
+                cmd_api = None
+            if cmd_api == "gles":
+                for key in ("PF_GRAY_LAYER_SO", "PF_GRAY_LAYER_API", "PF_GRAY_LAYER_ID",
+                            "PF_GRAY_LAYER_COMMIT", "PF_GRAY_LAYER_SHA256"):
+                    env.pop(key, None)
         execution_scope = scope(spec, observation)
         execution_binding = execution_scope.get("binding", {})
         if execution_binding and not execution_binding.get("legacy_serial"):

@@ -68,7 +68,8 @@ class JobCenter:
             spec = layers.resolve_for_spec(spec, resolve_default=resolve_default_layer)
         elif 'gray_layer' in spec:
             import gray_layers
-            spec['gray_layer'] = gray_layers.validate_frozen_spec(spec['gray_layer'])
+            spec['gray_layer'] = gray_layers.validate_frozen_spec(
+                spec['gray_layer'], binname=spec.get('bin'), argv=spec.get('argv'))
         return {'spec': spec, 'research_devices': list(research_devices)}
 
     def select_request(self, spec, *, infer_access=True, resolve_default_layer=True):
@@ -93,12 +94,21 @@ class JobCenter:
         prior_local = self.local.dispatch.queue.by_request(key)
         effective_spec = spec
         resolve_default_layer = True
-        if prior_local is not None and 'gray_layer' not in spec:
+        if prior_local is not None:
+            same_command = (
+                spec.get('bin') == prior_local['spec'].get('bin')
+                and (spec.get('argv') or []) == (prior_local['spec'].get('argv') or [])
+            )
+            raw_gl = spec.get('gray_layer')
             prior_gl = prior_local['spec'].get('gray_layer')
-            if prior_gl is not None:
-                effective_spec = {**spec, 'gray_layer': prior_gl}
-            else:
-                resolve_default_layer = False
+            if same_command and 'gray_layer' not in spec:
+                if isinstance(prior_gl, dict) and prior_gl.get('selection') == 'default':
+                    effective_spec = {**spec, 'gray_layer': prior_gl}
+                elif prior_gl is None:
+                    resolve_default_layer = False
+            elif same_command and isinstance(raw_gl, str) and raw_gl.strip().lower() == 'default':
+                if isinstance(prior_gl, dict) and prior_gl.get('selection') == 'default':
+                    effective_spec = {**spec, 'gray_layer': prior_gl}
         node_id, request, phone = selection or self.select_request(
             effective_spec, infer_access=prior_local is None, resolve_default_layer=resolve_default_layer)
         if node_id == self.local.node_id and phone is None:
@@ -163,6 +173,8 @@ class JobCenter:
 
     def refresh(self, record):
         if record['execution_node_id'] == self.local.node_id:
+            if self.local.dispatch.queue.get(record['id']) is None:
+                return False
             self.observe(record, self.local.status(record['id']))
             return True
         if ((record.get('observation') or {}).get('queue', {}).get('state') == 'done'
@@ -180,18 +192,23 @@ class JobCenter:
     def transfer(self, record, body):
         if record.get('stop'):
             return self.status(record['id'])
+        request = record['request']
+        if (isinstance((request.get('spec') or {}).get('gray_layer'), dict)
+                and getattr(self.local, 'gray_layers', None) is not None):
+            resolved_spec = self.local.gray_layers.resolve_for_spec(request['spec'], resolve_default=False)
+            request = {**request, 'spec': resolved_spec}
         if record['execution_node_id'] == self.local.node_id:
             from job_capacity import check_fit
             if self.targets.mark_sent(record['id']):
-                job = self.local.accept(record['request'], body, record['request_id'], job_id=record['id'],
-                    admit=lambda: check_fit(record['request']['spec'], self.local.dispatch.queue.capacity()))
+                job = self.local.accept(request, body, record['request_id'], job_id=record['id'],
+                    admit=lambda: check_fit(request['spec'], self.local.dispatch.queue.capacity()))
                 self.observe(record, job)
             return self.status(record['id'])
         with self._guard:
             self._delivering[record['id']] += 1
         try:
             response = self.rpc(record, 'POST', '/node/executions/' + record['id'], body,
-                {'X-Execution': json.dumps({**record['request'], 'center_id': self.local.node_id}),
+                {'X-Execution': json.dumps({**request, 'center_id': self.local.node_id}),
                  'X-Request-ID': 'center:' + self.local.node_id + ':' + record['id']},
                 deliver=lambda: self.targets.mark_sent(record['id']))
         except ConnectionError:
