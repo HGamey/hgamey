@@ -85,8 +85,12 @@ class JobDispatch:
         self._intake_cond = threading.Condition()
         self._intake_active = 0
         self._draining = False
+        self._launching = threading.Event()
         self.thread = None
         self._closed = threading.Event()
+
+    def is_launching(self):
+        return self._launching.is_set()
 
     def drain_intake(self, timeout=25.0):
         """Stop accepting new local submissions and wait for in-flight `_prepare` calls to commit."""
@@ -452,6 +456,13 @@ class JobDispatch:
             self.queue.observe(jid, observation)
 
     def _launch(self, row):
+        self._launching.set()
+        try:
+            return self._launch_locked(row)
+        finally:
+            self._launching.clear()
+
+    def _launch_locked(self, row):
         row = self.queue.get(row["job_id"])
         if row["state"] != "claimed":
             return

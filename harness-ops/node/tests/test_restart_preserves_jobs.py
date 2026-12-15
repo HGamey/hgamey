@@ -736,6 +736,137 @@ class EndToEndRestartSurvivalTests(unittest.TestCase):
         lines = [line for line in out_bytes.decode("utf-8").splitlines() if line.strip()]
         self.assertEqual(len(lines), 1, f"expected job to execute exactly once, got: {lines!r}")
 
+    def test_sigterm_while_submit_waits_for_worker_launch_handoff_preserves_both_jobs(self):
+        rev1 = "7" * 40
+        r1 = self.root / "releases/rev-handoff-contended"
+        node_dir = self._copy_release(r1, rev1)
+        handoff_entered = self.root / "contended-handoff-entered.flag"
+        submit_b_waiting = self.root / "contended-submit-b-waiting.flag"
+
+        # Scaled budgets mirroring production (27s launch handoff > 25s intake cap,
+        # while well inside 31s service / 36s launcher budget).
+        nl_file = node_dir / "node_launch.py"
+        nl_file.write_text(
+            nl_file.read_text(encoding="utf-8").replace("STOP_SECONDS = 36", "STOP_SECONDS = 6.0", 1),
+            encoding="utf-8",
+        )
+        ns_file = node_dir / "node_service.py"
+        ns_src = ns_file.read_text(encoding="utf-8")
+        ns_src = ns_src.replace("SHUTDOWN_BUDGET_S = 31.0", "SHUTDOWN_BUDGET_S = 4.0", 1)
+        ns_src = ns_src.replace("INTAKE_DRAIN_CAP_S = 25.0", "INTAKE_DRAIN_CAP_S = 1.0", 1)
+        ns_src = ns_src.replace("RESPONSE_FLUSH_CAP_S = 5.0", "RESPONSE_FLUSH_CAP_S = 0.5", 1)
+        ns_file.write_text(ns_src, encoding="utf-8")
+
+        # Pause job A for 1.8s (> INTAKE_DRAIN_CAP_S=1.0s) after writing launch.json,
+        # before Popen creates the worker.
+        jr_file = node_dir / "job_runtime.py"
+        jr_src = jr_file.read_text(encoding="utf-8")
+        needle = 'log_fd = _open_file(store, jid + "/log", os.O_WRONLY | os.O_CREAT | os.O_APPEND)'
+        self.assertIn(needle, jr_src)
+        jr_file.write_text(
+            jr_src.replace(
+                needle,
+                f"import pathlib as _p\n"
+                f"        if not _p.Path({str(handoff_entered)!r}).exists():\n"
+                f"            _p.Path({str(handoff_entered)!r}).write_text(jid)\n"
+                f"            time.sleep(1.8)\n"
+                f"        " + needle,
+                1,
+            ),
+            encoding="utf-8",
+        )
+
+        # Signal right before submit B blocks on file_lock(self.intake_path).
+        jd_file = node_dir / "job_dispatch.py"
+        jd_src = jd_file.read_text(encoding="utf-8")
+        jd_needle = "        try:\n            with file_lock(self.intake_path):"
+        self.assertIn(jd_needle, jd_src)
+        jd_file.write_text(
+            jd_src.replace(
+                jd_needle,
+                f"        try:\n"
+                f"            if spec.get('label') == 'contended-b':\n"
+                f"                import pathlib as _p; _p.Path({str(submit_b_waiting)!r}).write_text('waiting')\n"
+                f"            with file_lock(self.intake_path):",
+                1,
+            ),
+            encoding="utf-8",
+        )
+
+        cursor = self.root / "harness-ops-contended"
+        cursor.symlink_to(r1)
+
+        proc1, log1 = self._start_launcher(cursor, "contended1")
+        node1 = self._wait_ready(proc1, log1, expected_revision=rev1)
+        nid = node1["node_id"]
+
+        # Submit job A and wait until dispatcher holds intake.lock inside launch.json -> Popen.
+        spec_a = {"bin": "phonefarm", "argv": ["count"], "label": "contended-a", "device_access": "none"}
+        st, raw = self._call("POST", "/jobs", b"", {"X-Job": json.dumps(spec_a), "X-Expected-Node-ID": nid}, timeout=15)
+        self.assertEqual(st, 200, raw)
+        jid_a = json.loads(raw)["id"]
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not handoff_entered.exists():
+            time.sleep(0.02)
+        self.assertTrue(handoff_entered.exists(), "job A did not enter launch handoff")
+
+        # Submit job B concurrently so it blocks on intake.lock behind job A's launch.
+        res_b = {}
+
+        def submit_b():
+            spec_b = {"bin": "phonefarm", "argv": ["quick"], "label": "contended-b", "device_access": "none"}
+            try:
+                s, r = self._call("POST", "/jobs", b"", {"X-Job": json.dumps(spec_b), "X-Expected-Node-ID": nid}, timeout=15)
+                res_b["status"] = s
+                res_b["body"] = json.loads(r)
+            except Exception as exc:
+                res_b["error"] = repr(exc)
+
+        tb = threading.Thread(target=submit_b)
+        tb.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not submit_b_waiting.exists():
+            time.sleep(0.02)
+        self.assertTrue(submit_b_waiting.exists(), "job B did not queue behind intake.lock")
+        time.sleep(0.05)
+
+        # Send SIGTERM while A is mid-launch (> INTAKE_DRAIN_CAP_S) and B is waiting on intake.lock.
+        proc1.terminate()
+        self.assertEqual(proc1.wait(timeout=20), 128 + signal.SIGTERM)
+        tb.join(timeout=10)
+
+        self._assert_service_exited_cleanly(log1)
+        self.assertNotIn("error", res_b, res_b)
+        self.assertEqual(res_b.get("status"), 200, res_b)
+        jid_b = res_b["body"]["id"]
+
+        # Restart launcher; job A must succeed once with intact output, and job B must also succeed.
+        proc2, log2 = self._start_launcher(cursor, "contended2")
+        self._wait_ready(proc2, log2, expected_revision=rev1)
+
+        for jid in (jid_a, jid_b):
+            deadline = time.monotonic() + 15
+            final = None
+            while time.monotonic() < deadline:
+                st, raw = self._call("GET", f"/jobs/{jid}", headers={"X-Expected-Node-ID": nid})
+                final = json.loads(raw)
+                if final["state"] == "finished" and (final.get("queue") or {}).get("state") == "done":
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(final)
+            self.assertEqual(final["outcome"], "succeeded", (jid, final))
+            self.assertEqual(final["exit"], 0, (jid, final))
+            self.assertFalse(final.get("lost"), (jid, final))
+
+        st, out_a = self._call("GET", f"/jobs/{jid_a}/out?path=runs.log", headers={"X-Expected-Node-ID": nid})
+        self.assertEqual(st, 200)
+        lines_a = [line for line in out_a.decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(lines_a), 1, f"expected job A to execute exactly once, got: {lines_a!r}")
+        st, out_b = self._call("GET", f"/jobs/{jid_b}/out?path=quick.txt", headers={"X-Expected-Node-ID": nid})
+        self.assertEqual(st, 200)
+        self.assertEqual(out_b.decode("utf-8"), "prepared-then-ran\n")
+
 
 if __name__ == "__main__":
     unittest.main()
