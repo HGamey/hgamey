@@ -926,6 +926,7 @@ class Jobs:
                 raise DirectoryError(507 if error.errno in {errno.ENOSPC, errno.EDQUOT} else 503,
                                      'artifact collection failed: ' + str(error)) from error
         target = jid + "/out" + ("/" + rel if rel else "")
+        cache_gen = self.export_cache.invalidation_token(jid)
         fd = self._read_root.open_fd(target)
         if stat.S_ISREG(os.fstat(fd).st_mode):
             f = os.fdopen(fd, "rb")
@@ -988,61 +989,146 @@ class Jobs:
             phase = "cache_lookup"
             hit = cached(signature)
             if hit is not None:
+                if self.export_cache.eviction_pending():
+                    try:
+                        self.export_cache.evict_if_needed(keep=(jid, os.path.basename(cache)))
+                    except Exception:  # noqa: BLE001
+                        pass
                 return hit
             phase = "lock"
-            with export_lock(self._read_root, jid):
-                destination_fd = cache_store.open_fd(prefix, directory=True)
-                phase = "cache_lookup"
-                hit = cached(signature)
-                if hit is not None:
-                    return hit
-                temporary = cache + "." + uuid.uuid4().hex + ".tmp"
-                phase = "create"
-                f = cache_store.create_file(temporary)
-                failure = None
-                try:
-                    phase = "archive"
-                    archived_signature = archive_directory(fd, f, limits=EXPORT_LIMITS, space_fd=destination_fd)
-                    if archived_signature != signature:
-                        raise ArtifactChanged("artifact directory changed before archiving; retry")
-                    phase = "publish_archive"
-                    replaced = None
-                    cache_store.replace(temporary, cache)
-                    replaced = True
-                    # Rename changes the file stamp: keep the original single
-                    # content hash after publication, then publish its metadata.
-                    phase = "describe"
-                    info = {"kind": "tar.gz", "path": os.path.normpath(rel or "."),
-                            **describe_file(f, self._sha_cache, self._out_guard)}
-                    phase = "publish_metadata"
-                    cache_store.write_json(cache + ".json", {"sig": signature, "size": info["size"], "info": info,
-                                                           **({"binding": binding} if binding is not None else {})})
-                except BaseException as error:
-                    failure = error
-                finally:
-                    try:
-                        cache_store.unlink(temporary)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as error:
-                        failure = storage_error(error, "cleanup", failure)
-                    if failure is not None:
-                        try:
-                            f.close()
-                        except OSError as error:
-                            if isinstance(failure, ExportError):
-                                failure = ExportError(failure.status, failure.code, str(failure),
-                                                      {**failure.details, "close_errno": error.errno})
-                            else:
-                                failure = storage_error(error, "close", failure)
-                if failure is not None:
-                    raise failure
-                # Record LRU access before releasing export_lock so concurrent eviction cannot unlink this brand-new entry.
-                self.export_cache.touch(jid, os.path.basename(cache))
+            lock_acquired = False
+            published_inodes = None
+            evict_keep = None
+            run_evict = False
+            unlinked_self = False
             try:
-                self.export_cache.evict_if_needed(keep=(jid, os.path.basename(cache)))
-            except Exception:  # noqa: BLE001
-                pass
+                with export_lock(self._read_root, jid):
+                    lock_acquired = True
+                    try:
+                        destination_fd = cache_store.open_fd(prefix, directory=True)
+                        phase = "cache_lookup"
+                        hit = cached(signature)
+                        if hit is not None:
+                            f, info = hit
+                        else:
+                            temporary = cache + "." + uuid.uuid4().hex + ".tmp"
+                            phase = "create"
+                            f = cache_store.create_file(temporary)
+                            failure = None
+                            try:
+                                phase = "archive"
+                                archived_signature = archive_directory(fd, f, limits=EXPORT_LIMITS, space_fd=destination_fd)
+                                if archived_signature != signature:
+                                    raise ArtifactChanged("artifact directory changed before archiving; retry")
+                                archive_size = os.fstat(f.fileno()).st_size
+                                oversized_for_cap = (
+                                    self.export_cache.max_bytes is not None
+                                    and archive_size > self.export_cache.max_bytes
+                                )
+                                if self.export_cache.invalidation_token(jid) != cache_gen or oversized_for_cap:
+                                    # Source outputs were purged/discarded while archiving, or this archive by itself
+                                    # exceeds max_bytes: unlink temporary BEFORE describe_file so st_ctime_ns is final
+                                    # for ensure_unchanged(), and deliver the open FD without publishing or evicting hot caches.
+                                    phase = "cleanup"
+                                    try:
+                                        cache_store.unlink(temporary)
+                                    except FileNotFoundError:
+                                        pass
+                                    phase = "describe"
+                                    info = {"kind": "tar.gz", "path": os.path.normpath(rel or "."),
+                                            **describe_file(f, self._sha_cache, self._out_guard)}
+                                    if oversized_for_cap:
+                                        run_evict = True
+                                else:
+                                    phase = "publish_archive"
+                                    replaced = None
+                                    cache_store.replace(temporary, cache)
+                                    replaced = True
+                                    run_evict = True
+                                    archive_ino = os.fstat(f.fileno()).st_ino
+                                    # Rename changes the file stamp: keep the original single
+                                    # content hash after publication, then publish its metadata.
+                                    phase = "describe"
+                                    info = {"kind": "tar.gz", "path": os.path.normpath(rel or "."),
+                                            **describe_file(f, self._sha_cache, self._out_guard)}
+                                    phase = "publish_metadata"
+                                    cache_store.write_json(cache + ".json", {"sig": signature, "size": info["size"], "info": info,
+                                                                           **({"binding": binding} if binding is not None else {})})
+                                    meta_ino = None
+                                    try:
+                                        meta_ino = os.stat(os.path.basename(cache) + ".json", dir_fd=destination_fd,
+                                                           follow_symlinks=False).st_ino
+                                    except OSError:
+                                        pass
+                                    if self.export_cache.invalidation_token(jid) != cache_gen:
+                                        self.export_cache._unlink_published_inodes_fd(
+                                            destination_fd, jid, os.path.basename(cache), archive_ino, meta_ino
+                                        )
+                                        unlinked_self = True
+                                    else:
+                                        published_inodes = (os.path.basename(cache), archive_ino, meta_ino)
+                                        evict_keep = (jid, os.path.basename(cache))
+                                        # Record LRU access before releasing export_lock so concurrent eviction cannot unlink this entry.
+                                        self.export_cache.touch(jid, os.path.basename(cache))
+                            except BaseException as error:
+                                failure = error
+                            finally:
+                                try:
+                                    cache_store.unlink(temporary)
+                                except FileNotFoundError:
+                                    pass
+                                except OSError as error:
+                                    failure = storage_error(error, "cleanup", failure)
+                                if failure is not None:
+                                    try:
+                                        f.close()
+                                    except OSError as error:
+                                        if isinstance(failure, ExportError):
+                                            failure = ExportError(failure.status, failure.code, str(failure),
+                                                                  {**failure.details, "close_errno": error.errno})
+                                        else:
+                                            failure = storage_error(error, "close", failure)
+                            if failure is not None:
+                                raise failure
+                    finally:
+                        if self.export_cache.has_pending_clear(jid):
+                            self.export_cache._consume_pending_clear_locked(jid)
+                            unlinked_self = True
+                            published_inodes = None
+                            evict_keep = None
+            finally:
+                if lock_acquired:
+                    if self.export_cache.has_pending_clear(jid):
+                        self.export_cache.drain_pending_clear(jid)
+                        unlinked_self = True
+                        published_inodes = None
+                        evict_keep = None
+                    elif published_inodes is not None and self.export_cache.invalidation_token(jid) != cache_gen:
+                        self.export_cache.unlink_if_unchanged(jid, *published_inodes)
+                        unlinked_self = True
+                        evict_keep = None
+                    if evict_keep is not None:
+                        try:
+                            ev_res = self.export_cache.evict_if_needed(keep=evict_keep)
+                            if ev_res.get("evicted_keep"):
+                                unlinked_self = True
+                        except Exception:  # noqa: BLE001
+                            pass
+                    elif run_evict or self.export_cache.eviction_pending():
+                        try:
+                            self.export_cache.evict_if_needed()
+                        except Exception:  # noqa: BLE001
+                            pass
+            if unlinked_self:
+                # Unlinking our own cache entry bumps st_ctime_ns; refresh artifact_stamp on the open FD
+                # (verifying content is unchanged) so HTTP ensure_unchanged() passes cleanly.
+                try:
+                    refreshed = describe_file(f, self._sha_cache, self._out_guard)
+                    if refreshed["size"] != info["size"] or refreshed["sha256"] != info["sha256"]:
+                        raise ArtifactChanged("export cache changed while unlinking; retry")
+                except BaseException:
+                    f.close()
+                    raise
             return f, info
         except OSError as error:
             raise storage_error(error, phase) from error

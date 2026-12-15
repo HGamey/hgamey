@@ -673,6 +673,55 @@ class DatasetCompactTests(unittest.TestCase):
             raw_detail.get_by_text("原始帧删除记录：").wait_for(state="visible", timeout=10000)
             self.assertFalse(Path(self.jobs.path(CAPTURE, "out", "capture", "f0001_tonemapped_8x4.raw")).exists())
 
+    def test_concurrent_purge_raw_invalidates_inflight_export_cache(self):
+        """An in-flight export paused before publish while purge-raw deletes raw frames must deliver
+        its open FD cleanly over HTTP 200 without leaving stale pre-purge `.outcache-*` files behind."""
+        import io
+        import tarfile
+        from unittest import mock
+        import node_service
+
+        self._register_raw_dataset("ds-race-purge")
+        code, started = self.cli("POST", "/results/ds-race-purge/compact", {"workers": 1})
+        self.assertEqual(code, 202, started)
+        self.assertEqual(wait_for_job(self.jobs, started["job"]["id"]).get("outcome"), "succeeded")
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_archive = node_service.archive_directory
+
+        def pause_after_archive(directory, output, limits=None, space_fd=None):
+            sig = real_archive(directory, output, limits=limits, space_fd=space_fd)
+            entered.set()
+            release.wait(10)
+            return sig
+
+        dl_res = {}
+
+        def _dl():
+            conn = http.client.HTTPConnection(*self.address, timeout=15)
+            try:
+                conn.request("GET", f"/jobs/{CAPTURE}/out", headers={"Authorization": f"Bearer {core.ADMIN}"})
+                resp = conn.getresponse()
+                dl_res["out"] = (resp.status, resp.read())
+            finally:
+                conn.close()
+
+        with mock.patch.object(node_service, "archive_directory", side_effect=pause_after_archive):
+            t = threading.Thread(target=_dl)
+            t.start()
+            self.assertTrue(entered.wait(5))
+            code, rec = self.cli("POST", "/results/ds-race-purge/purge-raw", {"confirm_result_id": "ds-race-purge"})
+            self.assertEqual(code, 200, rec)
+            release.set()
+            t.join(10)
+
+        self.assertEqual(dl_res["out"][0], 200)
+        with tarfile.open(fileobj=io.BytesIO(dl_res["out"][1]), mode="r:gz") as tf:
+            self.assertTrue(len(tf.getnames()) > 0)
+        self.assertEqual(self.jobs.export_cache.inspect(CAPTURE)["count"], 0)
+        self.assertEqual(list(Path(self.jobs.path(CAPTURE)).glob(".outcache-*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

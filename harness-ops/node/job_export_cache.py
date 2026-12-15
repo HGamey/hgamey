@@ -51,6 +51,9 @@ class ExportCache:
         self._access_lock = threading.Lock()
         self._access_seq = 0
         self._last_access = {}
+        self._job_gen = {}
+        self._pending_clear_jobs = set()
+        self._eviction_pending = False
         self._evict_lock = threading.Lock()
         if self.configured_root is not None:
             self.store = None
@@ -93,6 +96,83 @@ class ExportCache:
             for k in keys:
                 self._last_access.pop(k, None)
 
+    def invalidation_token(self, jid):
+        """Monotonic per-job generation bumped whenever source outputs are purged or discarded."""
+        with self._access_lock:
+            return self._job_gen.get(jid, 0)
+
+    def eviction_pending(self):
+        with self._access_lock:
+            return self._eviction_pending
+
+    def has_pending_clear(self, jid):
+        with self._access_lock:
+            return jid in self._pending_clear_jobs
+
+    def _consume_pending_clear_locked(self, jid):
+        """While caller ALREADY holds `export_lock(self.original, jid)`, drain any deferred clear for `jid`."""
+        with self._access_lock:
+            if jid not in self._pending_clear_jobs:
+                return False
+            self._pending_clear_jobs.discard(jid)
+        try:
+            self._inspect(jid, clear=True)
+        except (ExportError, OSError):
+            pass
+        return True
+
+    def drain_pending_clear(self, jid):
+        """Acquire `export_lock` outside the builder's lock to finish a deferred clear for `jid`."""
+        with self._access_lock:
+            if jid not in self._pending_clear_jobs:
+                return False
+            self._pending_clear_jobs.discard(jid)
+        try:
+            self.inspect(jid, clear=True)
+            return True
+        except ExportError as error:
+            if isinstance(getattr(error, "payload", None), dict) and error.payload.get("code") == "export_busy":
+                with self._access_lock:
+                    self._pending_clear_jobs.add(jid)
+            return False
+        except OSError:
+            return False
+
+    def _unlink_published_inodes_fd(self, directory, jid, cache_name, archive_ino, meta_ino):
+        """Unlink a just-published archive/metadata pair from open `directory` fd if their inodes still match."""
+        unlinked = []
+        targets = []
+        if meta_ino is not None:
+            targets.append((cache_name + ".json", meta_ino))
+        if archive_ino is not None:
+            targets.append((cache_name, archive_ino))
+        for name, expected_ino in targets:
+            if not CACHE_FILE.fullmatch(name):
+                continue
+            try:
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_ino == expected_ino:
+                    os.unlink(name, dir_fd=directory)
+                    unlinked.append(name)
+            except (FileNotFoundError, OSError):
+                pass
+        self._forget_access(jid, unlinked)
+
+    def unlink_if_unchanged(self, jid, cache_name, archive_ino, meta_ino):
+        """Under `export_lock`, unlink a just-published pair if its inodes still match."""
+        if self.error:
+            return
+        prefix = self.namespace + "/" + jid if self.configured_root is not None else jid
+        try:
+            with export_lock(self.original, jid):
+                directory = self.store.open_fd(prefix, directory=True)
+                try:
+                    self._unlink_published_inodes_fd(directory, jid, cache_name, archive_ino, meta_ino)
+                finally:
+                    os.close(directory)
+        except (ExportError, FileNotFoundError, NotADirectoryError, OSError, ValueError):
+            pass
+
     def target(self, jid):
         if self.error:
             raise self.error
@@ -117,15 +197,25 @@ class ExportCache:
             raise self.error
         if clear:
             with export_lock(self.original, jid):
-                return self._inspect(jid, clear=True)
+                res = self._inspect(jid, clear=True)
+            if self.eviction_pending():
+                try:
+                    self.evict_if_needed()
+                except Exception:  # noqa: BLE001
+                    pass
+            return res
         return self._inspect(jid)
 
     def clear_job_best_effort(self, jid):
         """Best-effort cleanup of regenerable export caches for one job.
-        Fast-paths without touching `.out-export.lock` if no cache files exist; skips safely on `export_busy`."""
+        Bumps the per-job invalidation generation so in-flight builders skip publishing stale caches,
+        fast-paths without touching `.out-export.lock` when no cache files exist, and records a
+        deferred clear if another export currently holds `export_lock`."""
         out = {"deleted_files": 0, "deleted_bytes": 0, "skipped_busy": False}
         if self.error or not re.fullmatch(r"[0-9a-f]{12}", str(jid or "")):
             return out
+        with self._access_lock:
+            self._job_gen[jid] = self._job_gen.get(jid, 0) + 1
         try:
             preview = self._inspect(jid, clear=False)
         except (ExportError, OSError):
@@ -135,8 +225,10 @@ class ExportCache:
         try:
             cleared = self.inspect(jid, clear=True)
         except ExportError as error:
-            if isinstance(error.payload, dict) and error.payload.get("code") == "export_busy":
+            if isinstance(getattr(error, "payload", None), dict) and error.payload.get("code") == "export_busy":
                 out["skipped_busy"] = True
+                with self._access_lock:
+                    self._pending_clear_jobs.add(jid)
             return out
         except OSError:
             return out
@@ -198,19 +290,20 @@ class ExportCache:
         finally:
             os.close(directory)
 
-    def _evict_unit(self, jid, unit, files, rank):
+    def _evict_unit(self, jid, unit, files, rank, *, ignore_access_bump=False):
         """Evict one scanned cache unit under `export_lock` if neither access seq nor on-disk files changed.
         Returns `(evicted_files, evicted_bytes)`."""
         prefix = self.namespace + "/" + jid if self.configured_root is not None else jid
         try:
             with export_lock(self.original, jid):
-                with self._access_lock:
-                    cur_seq = self._last_access.get((jid, unit))
-                if rank[0] == 1:
-                    if cur_seq != rank[1]:
+                if not ignore_access_bump:
+                    with self._access_lock:
+                        cur_seq = self._last_access.get((jid, unit))
+                    if rank[0] == 1:
+                        if cur_seq != rank[1]:
+                            return 0, 0
+                    elif cur_seq is not None:
                         return 0, 0
-                elif cur_seq is not None:
-                    return 0, 0
                 directory = self.store.open_fd(prefix, directory=True)
                 try:
                     scanned = {name: (ino, size, mtime_ns) for name, ino, size, mtime_ns in files}
@@ -264,8 +357,9 @@ class ExportCache:
     def evict_if_needed(self, *, keep=None):
         """Evict least-recently-used regenerable export cache units until total cache size <= `max_bytes`.
         Never touches originals, symlinks, `.tmp` files, or jobs holding `export_lock`. Preserves `keep`
-        unless the `keep` unit by itself exceeds `max_bytes` (including `max_bytes == 0`)."""
-        result = {"evicted_files": 0, "evicted_bytes": 0, "total_bytes": 0}
+        unless the `keep` unit by itself exceeds `max_bytes` (including `max_bytes == 0`) or skipping
+        busy jobs still leaves total cache size above `max_bytes`."""
+        result = {"evicted_files": 0, "evicted_bytes": 0, "total_bytes": 0, "evicted_keep": False}
         if self.error or self.max_bytes is None:
             return result
         keep_key = (keep[0], _cache_unit_key(keep[1])) if keep is not None else None
@@ -291,6 +385,25 @@ class ExportCache:
                         candidates.append(entry)
             result["total_bytes"] = total_bytes
             if total_bytes <= self.max_bytes:
+                with self._access_lock:
+                    self._eviction_pending = False
+                return result
+            # If the newly published `keep` unit by itself cannot fit in `max_bytes` (including
+            # `max_bytes == 0`), drop it FIRST so a single oversized export never wipes hot caches
+            # that already fit under the cap. The caller still streams its already-open FD.
+            if keep_candidate is not None and keep_candidate[4] > self.max_bytes:
+                rank, jid, unit, files, _ubytes = keep_candidate
+                ef, eb = self._evict_unit(jid, unit, files, rank, ignore_access_bump=True)
+                result["evicted_files"] += ef
+                result["evicted_bytes"] += eb
+                if ef > 0:
+                    result["evicted_keep"] = True
+                total_bytes = max(0, total_bytes - eb)
+                keep_candidate = None
+            if total_bytes <= self.max_bytes:
+                with self._access_lock:
+                    self._eviction_pending = False
+                result["total_bytes"] = total_bytes
                 return result
             candidates.sort(key=lambda item: (item[0], item[1], item[2]))
             for rank, jid, unit, files, _ubytes in candidates:
@@ -300,15 +413,18 @@ class ExportCache:
                 result["evicted_files"] += ef
                 result["evicted_bytes"] += eb
                 total_bytes = max(0, total_bytes - eb)
-            # If the newly published `keep` unit by itself cannot fit in `max_bytes` (e.g. max_bytes=0
-            # or a single archive larger than the cap), unlink it too (caller already holds its open FD).
+            # If skipping busy jobs still leaves total > max_bytes, unlink `keep` as well
+            # (caller still holds its open FD) so disk usage returns within cap immediately.
             if total_bytes > self.max_bytes and keep_candidate is not None:
-                rank, jid, unit, files, ubytes = keep_candidate
-                if ubytes > self.max_bytes:
-                    ef, eb = self._evict_unit(jid, unit, files, rank)
-                    result["evicted_files"] += ef
-                    result["evicted_bytes"] += eb
-                    total_bytes = max(0, total_bytes - eb)
+                rank, jid, unit, files, _ubytes = keep_candidate
+                ef, eb = self._evict_unit(jid, unit, files, rank, ignore_access_bump=True)
+                result["evicted_files"] += ef
+                result["evicted_bytes"] += eb
+                if ef > 0:
+                    result["evicted_keep"] = True
+                total_bytes = max(0, total_bytes - eb)
+            with self._access_lock:
+                self._eviction_pending = total_bytes > self.max_bytes
             result["total_bytes"] = max(0, total_bytes)
             return result
 

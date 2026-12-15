@@ -558,6 +558,193 @@ class ExportCacheTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             job_export_cache.validate_max_bytes(True)
 
+    def test_oversized_export_preserves_hot_caches_and_busy_eviction_never_stays_over_cap(self):
+        # Covers Finding 1 (single archive > cap must not evict existing hot caches) and
+        # Finding 2 (skipping a busy job must not leave disk over cap, including after failed build).
+        for use_external in (False, True):
+            with self.subTest(external=use_external), \
+                 tempfile.TemporaryDirectory(prefix="export-edge-") as temporary, \
+                 ExitStack() as cleanup:
+                root = Path(temporary).resolve()
+                cache_root = str(root / "cache") if use_external else None
+                cap = 20_000
+                jobs = Jobs(str(root / "node"), {}, export_cache_root=cache_root, export_cache_max_bytes=cap)
+                cleanup.callback(jobs._read_root.close)
+                cleanup.callback(jobs.export_cache.close)
+
+                j_a, j_b, j_big = "111111110001", "111111110002", "111111110003"
+                payloads = {
+                    j_a: os.urandom(5_000),
+                    j_b: os.urandom(5_000),
+                    j_big: os.urandom(48_000),
+                }
+                for jid, data in payloads.items():
+                    p = Path(jobs.path(jid))
+                    (p / "out").mkdir(parents=True)
+                    (p / "out" / "blob.bin").write_bytes(data)
+                    jobs._write_meta(jid, {"id": jid, "bin": "fixture", "started": 1, "exit": 0})
+
+                with endpoint(jobs) as (_url, request):
+                    # 1. Establish two hot caches (~11 KB total <= 20 KB cap) over real HTTP.
+                    for jid in (j_a, j_b):
+                        code, _, body = request(f"/jobs/{jid}/out")
+                        self.assertEqual(code, 200)
+                        with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as tf:
+                            self.assertEqual(tf.extractfile("./blob.bin").read(), payloads[jid])
+                    self.assertEqual(jobs.export_cache.inspect(j_a)["count"], 2)
+                    self.assertEqual(jobs.export_cache.inspect(j_b)["count"], 2)
+                    hot_total = jobs.export_cache.overview()["totals"]["bytes"]
+                    self.assertLessEqual(hot_total, cap)
+
+                    # 2. Export ~48 KB archive (> 20 KB cap) over real HTTP: HTTP 200 intact,
+                    #    j_big leaves 0 cache files, AND both j_a and j_b hot caches survive!
+                    code, _, big_body = request(f"/jobs/{j_big}/out")
+                    self.assertEqual(code, 200)
+                    with tarfile.open(fileobj=io.BytesIO(big_body), mode="r:gz") as tf:
+                        self.assertEqual(tf.extractfile("./blob.bin").read(), payloads[j_big])
+                    self.assertEqual(jobs.export_cache.inspect(j_big)["count"], 0)
+                    self.assertEqual(jobs.export_cache.inspect(j_a)["count"], 2,
+                                     "oversized export must not evict hot cache j_a")
+                    self.assertEqual(jobs.export_cache.inspect(j_b)["count"], 2,
+                                     "oversized export must not evict hot cache j_b")
+                    self.assertEqual(jobs.export_cache.overview()["totals"]["bytes"], hot_total)
+
+                    # 2b. Metadata-boundary oversized case: archive_size <= cap < archive_size + json_size
+                    #     (passes pre-check, caught in Step 1 of evict_if_needed, refreshes artifact_stamp -> HTTP 200!).
+                    j_edge = "111111110004"
+                    edge_data = os.urandom(12_000)
+                    (Path(jobs.path(j_edge)) / "out").mkdir(parents=True)
+                    (Path(jobs.path(j_edge)) / "out" / "blob.bin").write_bytes(edge_data)
+                    jobs._write_meta(j_edge, {"id": j_edge, "bin": "fixture", "started": 1, "exit": 0})
+                    # Measure archive size cleanly on a generous cap, then set cap between tar.gz size and tar.gz+json size.
+                    jobs.export_cache.max_bytes = 200_000
+                    code, _, edge_probe = request(f"/jobs/{j_edge}/out")
+                    self.assertEqual(code, 200)
+                    edge_unit_bytes = jobs.export_cache.inspect(j_edge)["bytes"]
+                    edge_tar_size = len(edge_probe)
+                    self.assertGreater(edge_unit_bytes, edge_tar_size)
+                    jobs.export_cache.inspect(j_edge, clear=True)
+                    jobs.export_cache.max_bytes = edge_tar_size + 1  # archive fits, archive+json exceeds cap!
+                    code, _, edge_body = request(f"/jobs/{j_edge}/out")
+                    self.assertEqual(code, 200)
+                    with tarfile.open(fileobj=io.BytesIO(edge_body), mode="r:gz") as tf:
+                        self.assertEqual(tf.extractfile("./blob.bin").read(), edge_data)
+                    self.assertEqual(jobs.export_cache.inspect(j_edge)["count"], 0)
+                    self.assertEqual(jobs.export_cache.inspect(j_a)["count"], 2,
+                                     "boundary-oversized export must not evict hot cache j_a")
+
+        # 3. Finding 2: Busy job skipped during eviction + failed build releasing lock never stays over cap!
+        with tempfile.TemporaryDirectory(prefix="export-busy-cap-") as temporary, ExitStack() as cleanup:
+            root = Path(temporary).resolve()
+            cap = 10_000
+            jobs = Jobs(str(root / "node"), {}, export_cache_max_bytes=cap)
+            cleanup.callback(jobs._read_root.close)
+            cleanup.callback(jobs.export_cache.close)
+
+            j_a, j_b, j_c = "222222220001", "222222220002", "222222220003"
+            data_a1, data_a2 = os.urandom(6_500), os.urandom(3_000)
+            data_b1, data_c1 = os.urandom(6_500), os.urandom(6_500)
+            for jid, subs in (
+                (j_a, {"sub1": data_a1, "sub2": data_a2}),
+                (j_b, {"sub1": data_b1}),
+                (j_c, {"sub1": data_c1}),
+            ):
+                for sub, content in subs.items():
+                    d = Path(jobs.path(jid)) / "out" / sub
+                    d.mkdir(parents=True)
+                    (d / "f.bin").write_bytes(content)
+                jobs._write_meta(jid, {"id": jid, "bin": "fixture", "started": 1, "exit": 0})
+
+            with endpoint(jobs) as (_url, request):
+                # Seed j_a/sub1 (~6.8 KB <= 10 KB cap).
+                code, _, body_a1 = request(f"/jobs/{j_a}/out?path=sub1")
+                self.assertEqual(code, 200)
+                self.assertEqual(jobs.export_cache.inspect(j_a)["count"], 2)
+
+                # Start j_a/sub2 in a thread, holding export_lock(j_a) and pausing inside archive_directory.
+                real_archive = node_service.archive_directory
+                a2_entered = threading.Event()
+                a2_release = threading.Event()
+
+                def hooked_archive(directory, output, limits=None, space_fd=None):
+                    try:
+                        fsize = os.stat("f.bin", dir_fd=directory).st_size
+                    except OSError:
+                        fsize = 999999
+                    if not a2_entered.is_set() and fsize < 4500:
+                        a2_entered.set()
+                        a2_release.wait(10)
+                    return real_archive(directory, output, limits=limits, space_fd=space_fd)
+
+                a2_out = {}
+
+                def run_a2():
+                    a2_out["res"] = request(f"/jobs/{j_a}/out?path=sub2")
+
+                with patch.object(node_service, "archive_directory", side_effect=hooked_archive):
+                    t_a2 = threading.Thread(target=run_a2)
+                    t_a2.start()
+                    self.assertTrue(a2_entered.wait(5), "j_a/sub2 never entered archive_directory")
+                    # While j_a holds export_lock(j_a), j_b/sub1 downloads over HTTP: skips busy j_a,
+                    # sees total > cap, drops j_b's cache and refreshes stamp -> HTTP 200, total <= cap!
+                    code_b, _, body_b = request(f"/jobs/{j_b}/out?path=sub1")
+                    self.assertEqual(code_b, 200)
+                    with tarfile.open(fileobj=io.BytesIO(body_b), mode="r:gz") as tf:
+                        self.assertEqual(tf.extractfile("./f.bin").read(), data_b1)
+                    self.assertLessEqual(jobs.export_cache.overview()["totals"]["bytes"], cap)
+                    self.assertEqual(jobs.export_cache.inspect(j_b)["count"], 0)
+                    self.assertEqual(jobs.export_cache.inspect(j_a)["count"], 2)
+                    # Modify j_a/sub2 source before resuming so j_a/sub2 fails with ArtifactChanged!
+                    (Path(jobs.path(j_a)) / "out" / "sub2" / "f.bin").write_bytes(os.urandom(3_100))
+                    a2_release.set()
+                    t_a2.join(10)
+
+                self.assertEqual(a2_out["res"][0], 409)
+                self.assertLessEqual(jobs.export_cache.overview()["totals"]["bytes"], cap)
+
+                # 3b. Two busy jobs exceed lowered cap -> _eviction_pending fires when failed build releases lock!
+                jobs.export_cache.max_bytes = 30_000
+                self.assertEqual(request(f"/jobs/{j_c}/out?path=sub1")[0], 200)
+                self.assertEqual(jobs.export_cache.inspect(j_a)["count"], 2)
+                self.assertEqual(jobs.export_cache.inspect(j_c)["count"], 2)
+                jobs.export_cache.max_bytes = cap  # now j_a + j_c (~13.6 KB) > 10 KB!
+
+                a2_entered2 = threading.Event()
+                a2_release2 = threading.Event()
+
+                def hooked_archive2(directory, output, limits=None, space_fd=None):
+                    try:
+                        fsize = os.stat("f.bin", dir_fd=directory).st_size
+                    except OSError:
+                        fsize = 999999
+                    if not a2_entered2.is_set() and fsize < 4500:
+                        a2_entered2.set()
+                        a2_release2.wait(10)
+                    return real_archive(directory, output, limits=limits, space_fd=space_fd)
+
+                a2_out2 = {}
+
+                def run_a2_again():
+                    a2_out2["res"] = request(f"/jobs/{j_a}/out?path=sub2")
+
+                with patch.object(node_service, "archive_directory", side_effect=hooked_archive2), \
+                     artifact_io.export_lock(jobs._read_root, j_c):
+                    t_a2b = threading.Thread(target=run_a2_again)
+                    t_a2b.start()
+                    self.assertTrue(a2_entered2.wait(5))
+                    # Both j_a and j_c are locked; j_b triggers eviction -> drops j_b, sets _eviction_pending=True!
+                    code_b2, _, body_b2 = request(f"/jobs/{j_b}/out?path=sub1")
+                    self.assertEqual(code_b2, 200)
+                    self.assertTrue(jobs.export_cache.eviction_pending())
+                    # Cause j_a/sub2 to fail with ArtifactChanged -> on lock release, pending eviction trims j_a!
+                    (Path(jobs.path(j_a)) / "out" / "sub2" / "f.bin").write_bytes(os.urandom(3_200))
+                    a2_release2.set()
+                    t_a2b.join(10)
+
+                self.assertEqual(a2_out2["res"][0], 409)
+                self.assertFalse(jobs.export_cache.eviction_pending())
+                self.assertLessEqual(jobs.export_cache.overview()["totals"]["bytes"], cap)
+
 
 if __name__ == "__main__":
     unittest.main()
