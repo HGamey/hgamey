@@ -237,7 +237,19 @@ def _sha256_file(path, expected_bytes):
     return h.hexdigest()
 
 
-def _copy_file_atomic(src_path, dst_path, expected_bytes, *, skip_if_present=True, expected_sha256=None, rel_label=None, space_guard=None):
+def _copy_file_atomic(
+    src_path,
+    dst_path,
+    expected_bytes,
+    *,
+    skip_if_present=True,
+    expected_sha256=None,
+    rel_label=None,
+    space_guard=None,
+    created_files=None,
+    replaced_files=None,
+    backup_nonce=None,
+):
     """Stream `src_path` to `dst_path` atomically while computing SHA-256 in a single read pass.
     Never re-reads `dst_path`. If `expected_sha256` is given and differs, refuses to commit and raises DiscardError."""
     dst = Path(dst_path)
@@ -275,7 +287,23 @@ def _copy_file_atomic(src_path, dst_path, expected_bytes, *, skip_if_present=Tru
                 500, "restore_verify_failed",
                 f"冷存储副本校验失败（SHA-256 不一致）：{label}（期望 {expected_sha256[:12]}，实际 {digest[:12]}）",
             )
-        os.replace(tmp, dst)
+        existed = os.path.lexists(dst)
+        if existed and replaced_files is not None and backup_nonce:
+            bak = dst.with_name(f".{dst.name}.hg-bak.{backup_nonce}")
+            os.replace(dst, bak)
+            try:
+                os.replace(tmp, dst)
+            except BaseException:
+                try:
+                    os.replace(bak, dst)
+                except OSError:
+                    pass
+                raise
+            replaced_files.append((dst, bak))
+        else:
+            os.replace(tmp, dst)
+            if not existed and created_files is not None:
+                created_files.append(dst)
         return digest
     except BaseException:
         try:
@@ -2170,7 +2198,7 @@ def validate_offload_argv(argv):
         raise ValueError("invalid job_offload plan_id")
 
 
-def _write_json_atomic(path, obj):
+def _write_json_atomic(path, obj, *, created_files=None, replaced_files=None, backup_nonce=None):
     dst = Path(path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=str(dst.parent))
@@ -2180,7 +2208,23 @@ def _write_json_atomic(path, obj):
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, dst)
+        existed = os.path.lexists(dst)
+        if existed and replaced_files is not None and backup_nonce:
+            bak = dst.with_name(f".{dst.name}.hg-bak.{backup_nonce}")
+            os.replace(dst, bak)
+            try:
+                os.replace(tmp_name, dst)
+            except BaseException:
+                try:
+                    os.replace(bak, dst)
+                except OSError:
+                    pass
+                raise
+            replaced_files.append((dst, bak))
+        else:
+            os.replace(tmp_name, dst)
+            if not existed and created_files is not None:
+                created_files.append(dst)
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -2249,6 +2293,8 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
     dst_out = dst_root / "out"
     created_files = []
     created_dirs = []
+    replaced_files = []
+    backup_nonce = secrets.token_hex(6)
     try:
         dataset_storage._mkdir_tracked(dst_out, created_dirs)
 
@@ -2262,21 +2308,19 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
             except OSError:
                 already = False
             if not already:
-                existed = dst_file.exists()
                 dataset_storage._mkdir_tracked(dst_file.parent, created_dirs)
                 try:
                     space_guard.before_write(expected_bytes)
                 except dataset_storage.TargetSpaceError as exc:
                     raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
-            else:
-                existed = True
             digest = _copy_file_atomic(
                 full_path, dst_file, expected_bytes, skip_if_present=True,
                 space_guard=None if already else space_guard,
+                created_files=None if already else created_files,
+                replaced_files=None if already else replaced_files,
+                backup_nonce=None if already else backup_nonce,
             )
             if not already:
-                if not existed:
-                    created_files.append(dst_file)
                 space_guard.note_written(expected_bytes)
             file_checksums[rel] = {"bytes": expected_bytes, "sha256": digest}
 
@@ -2322,28 +2366,35 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
             except (OSError, ValueError):
                 pass
         meta_dst = dst_root / "offload-meta.json"
-        meta_existed = meta_dst.exists()
-        _write_json_atomic(meta_dst, cold_meta)
-        if not meta_existed:
-            created_files.append(meta_dst)
+        _write_json_atomic(
+            meta_dst, cold_meta,
+            created_files=created_files, replaced_files=replaced_files, backup_nonce=backup_nonce,
+        )
 
         # Post-write space floor check BEFORE deleting center originals or recording offload completion.
         try:
             dataset_storage.check_target_space(target, 0)
         except dataset_storage.TargetSpaceError as exc:
             raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
+        dataset_storage._commit_replaced_backups(replaced_files)
     except DiscardError as exc:
         if exc.code == "target_space_insufficient":
-            dataset_storage._rollback_created_paths(created_files, created_dirs)
+            dataset_storage._rollback_created_paths(created_files, created_dirs, replaced_files)
+        else:
+            dataset_storage._rollback_created_paths([], [], replaced_files)
         raise
     except dataset_storage.TargetSpaceError as exc:
-        dataset_storage._rollback_created_paths(created_files, created_dirs)
+        dataset_storage._rollback_created_paths(created_files, created_dirs, replaced_files)
         raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
     except OSError as exc:
         if dataset_storage._is_space_oserror(exc):
-            dataset_storage._rollback_created_paths(created_files, created_dirs)
+            dataset_storage._rollback_created_paths(created_files, created_dirs, replaced_files)
             tse = dataset_storage._target_space_error_from_oserror(target, exc, remaining_bytes)
             raise DiscardError(409, "target_space_insufficient", str(tse), extra=tse.details) from exc
+        dataset_storage._rollback_created_paths([], [], replaced_files)
+        raise
+    except BaseException:
+        dataset_storage._rollback_created_paths([], [], replaced_files)
         raise
 
     # 4. Verification passed -> now remove ONLY the verified files from center `_jobs/<jid>/out/`.

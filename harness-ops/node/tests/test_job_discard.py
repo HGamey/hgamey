@@ -1259,12 +1259,17 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(_wait_for_job(self.jobs, rst_ok["job"]["id"]).get("outcome"), "succeeded")
         self.assertTrue((Path(self.jobs.dir) / j1 / "out" / "a.bin").is_file())
 
-        # 7. Cold offload hitting ENOSPC on file #2 after file #1 was already copied MUST convert to
-        #    target_space_insufficient, roll back file #1 & new cold dirs, and keep center files intact!
+        # 7. Cold offload hitting ENOSPC on file #2 after overwriting a pre-existing small file #1 MUST
+        #    convert to target_space_insufficient, restore original small file #1 (reclaiming the 1 MiB
+        #    replacement!), leave zero `.hg-bak.*`/`.tmp.*`, and keep center files intact!
         j_enospc = "cccc33330003"
         data_1 = b"M" * (1 << 20)
         data_2 = b"N" * (1 << 20)
         self._make_job(j_enospc, {"sub/a.bin": data_1, "sub/b.bin": data_2}, label="冷存储ENOSPC回滚测试")
+        old_cold_a = self.cold_dir / "job-outputs" / j_enospc / "out" / "sub" / "a.bin"
+        old_cold_a.parent.mkdir(parents=True, exist_ok=True)
+        old_cold_bytes = b"old-cold-a"
+        old_cold_a.write_bytes(old_cold_bytes)
         cfg["targets"][0]["min_free_bytes"] = 0
         self.storage_config.write_text(json.dumps(cfg), encoding="utf-8")
         self.jobs.dataset_storage._targets[0]["min_free_bytes"] = 0
@@ -1314,7 +1319,11 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertTrue(enospc_hit["hit"])
         self.assertEqual(ctx_e.exception.status, 409)
         self.assertEqual(ctx_e.exception.code, "target_space_insufficient")
-        self.assertFalse((self.cold_dir / "job-outputs" / j_enospc).exists(), "all cold files/dirs for j_enospc must be rolled back")
+        self.assertEqual(old_cold_a.read_bytes(), old_cold_bytes, "overwritten cold file must be restored to original small bytes")
+        self.assertEqual(
+            [p.name for p in old_cold_a.parent.iterdir()], ["a.bin"],
+            "no .hg-bak.* / .tmp.* / b.bin may remain in cold dir after ENOSPC rollback",
+        )
         self.assertEqual((Path(self.jobs.dir) / j_enospc / "out" / "sub" / "a.bin").read_bytes(), data_1)
         self.assertEqual((Path(self.jobs.dir) / j_enospc / "out" / "sub" / "b.bin").read_bytes(), data_2)
         self.assertFalse((Path(self.jobs.dir) / j_enospc / "output_offloaded.json").exists())

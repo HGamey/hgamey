@@ -2187,19 +2187,29 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
         register_two_file_ds("ds-ssh-final", "20261225a", "ee1100000001")
         remote_dir = self.tmp / "ssh_final_remote"
         remote_dir.mkdir()
-        # Pre-existing README.md inside <remote_dir>/ds-ssh-final MUST survive rollback & retry!
+        # Pre-existing README.md AND a pre-existing small same-name file (`a.bin`) MUST BOTH survive
+        # rollback byte-for-byte (2 MiB replacement reclaimed, original small file restored)!
         pre_dir = remote_dir / "ds-ssh-final"
         pre_dir.mkdir()
         readme_bytes = b"pre-existing-readme\n"
         (pre_dir / "README.md").write_bytes(readme_bytes)
+        old_a_bytes = b"old-small-a"
+        old_a_path = pre_dir / f"{CAPTURE[:8]}-ef0001" / "16x8" / "a.bin"
+        old_a_path.parent.mkdir(parents=True, exist_ok=True)
+        old_a_path.write_bytes(old_a_bytes)
 
         fakebin = self.tmp / "fake_ssh_final"
         fakebin.mkdir()
         fake_ssh = fakebin / "ssh"
         fake_ssh.write_text(
             f"#!{sys.executable}\n"
-            "import subprocess, sys\n"
-            "sys.exit(subprocess.run(['sh', '-c', sys.argv[-1]], stdin=sys.stdin).returncode)\n",
+            "import os, subprocess, sys\n"
+            "cmd = sys.argv[-1]\n"
+            "if os.environ.get('FAKE_DROP_PROMOTE_RECEIPT') == '1' and 'HG_PROMOTE_JSON:' in cmd:\n"
+            "    # Execute promote completely on remote host, then drop stdout and exit 255!\n"
+            "    subprocess.run(['sh', '-c', cmd], stdin=sys.stdin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "    sys.exit(255)\n"
+            "sys.exit(subprocess.run(['sh', '-c', cmd], stdin=sys.stdin).returncode)\n",
             encoding="utf-8",
         )
         fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
@@ -2252,10 +2262,14 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
                     self.node_id, "ff4400000001", "auto",
                 )
 
-        # ALL 4 MiB of promoted files & subdirs MUST be rolled back; README.md MUST survive; no staging left!
+        # ALL 4 MiB of promoted files (including overwritten `a.bin`!) MUST be rolled back:
+        # `a.bin` restored to original 11-byte content, README.md intact, no `.hg-stage-*` left!
         self.assertEqual(sorted(p.name for p in remote_dir.iterdir()), ["ds-ssh-final"])
-        self.assertEqual(sorted(p.name for p in pre_dir.iterdir()), ["README.md"])
         self.assertEqual((pre_dir / "README.md").read_bytes(), readme_bytes)
+        self.assertEqual(old_a_path.read_bytes(), old_a_bytes)
+        self.assertFalse((pre_dir / "dataset-manifest.json").exists())
+        self.assertFalse((pre_dir / f"{CAPTURE[:8]}-ef0002").exists())
+        self.assertEqual(remote_used_bytes(), len(readme_bytes) + len(old_a_bytes))
         with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
             loc = db.execute(
                 "SELECT status FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
@@ -2268,9 +2282,53 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
         self.assertEqual(loc["status"], "deferred_space")
         self.assertEqual(as_row["status"], "deferred_space")
 
-        # Release external pressure back to 0: because rollback reclaimed all 4 MiB, retry sees full 5 MiB & succeeds!
+        # 1b. Lost SSH promote receipt (exit 255 AFTER promote finished on remote host) + external space drop:
+        #     worker MUST query remote `<staging>/txn.json`, detect `state=promoted`, run final check ->
+        #     hit TargetSpaceError -> roll back via remote txn.json (restoring old `a.bin` + keeping README.md
+        #     + removing `<staging>`), and record `deferred_space` (NOT `failed` / stuck `started`)!
         budget_state["external_used"] = 0
-        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+        budget_state["inject_final_spike"] = True
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path, write=True) as db:
+            db.execute(
+                "UPDATE dataset_storage_auto_sync SET status='started', job_id=? WHERE result_id=? AND target_id=?",
+                ("ff4400000010", "ds-ssh-final", "ssh-final"),
+            )
+        with mock.patch.dict(os.environ, {
+                "PATH": f"{fakebin}:{os.environ.get('PATH', '')}",
+                "FAKE_DROP_PROMOTE_RECEIPT": "1",
+             }), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_remote_probe), \
+             mock.patch.object(dataset_storage, "_list_ssh_dir_inventory", side_effect=spike_during_final_inventory):
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-ssh-final", "ssh-final", "sync", str(self.tmp / "ssh_lost_rcpt_low"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                    self.node_id, "ff4400000010", "auto",
+                )
+        self.assertEqual(sorted(p.name for p in remote_dir.iterdir()), ["ds-ssh-final"])
+        self.assertEqual(old_a_path.read_bytes(), old_a_bytes)
+        self.assertEqual((pre_dir / "README.md").read_bytes(), readme_bytes)
+        self.assertEqual(remote_used_bytes(), len(readme_bytes) + len(old_a_bytes))
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
+            loc_lr = db.execute(
+                "SELECT status FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
+                ("ds-ssh-final", "ssh-final"),
+            ).fetchone()
+            as_lr = db.execute(
+                "SELECT status FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                ("ds-ssh-final", "ssh-final"),
+            ).fetchone()
+        self.assertEqual(loc_lr["status"], "deferred_space")
+        self.assertEqual(as_lr["status"], "deferred_space")
+
+        # 1c. Release external pressure back to 0 AND STILL drop the promote receipt (exit 255):
+        #     worker queries remote `txn.json`, verifies `<rid>`, passes space check, cleans `<staging>`,
+        #     and SUCCEEDS cleanly with README.md intact and 2 MiB `a.bin` committed!
+        budget_state["external_used"] = 0
+        with mock.patch.dict(os.environ, {
+                "PATH": f"{fakebin}:{os.environ.get('PATH', '')}",
+                "FAKE_DROP_PROMOTE_RECEIPT": "1",
+             }), \
              mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_remote_probe):
             rep_ok = dataset_storage.run_storage_job(
                 "ds-ssh-final", "ssh-final", "sync", str(self.tmp / "ssh_final_out2"),
@@ -2279,8 +2337,9 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
             )
         self.assertTrue(rep_ok["verified"], rep_ok)
         self.assertEqual(rep_ok["extra_files_count"], 1)
+        self.assertEqual(sorted(p.name for p in remote_dir.iterdir()), ["ds-ssh-final"])
         self.assertEqual((pre_dir / "README.md").read_bytes(), readme_bytes)
-        self.assertTrue((pre_dir / f"{CAPTURE[:8]}-ef0001" / "16x8" / "a.bin").is_file())
+        self.assertEqual(old_a_path.read_bytes(), f1_bytes)
         with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
             as_ok = db.execute(
                 "SELECT status FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
@@ -2288,7 +2347,7 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual(as_ok["status"], "synced")
 
-        # Also verify `created_root=True` SSH rollback removes the entire newly created `<rid>` directory.
+        # Also verify `created_root=True` SSH rollback (including lost receipt!) removes the entire `<rid>` dir.
         register_two_file_ds("ds-ssh-newroot", "20261225b", "ee1100000002")
         budget_state["external_used"] = 0
         budget_state["inject_final_spike"] = True
@@ -2299,9 +2358,11 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
                 budget_state["inject_final_spike"] = False
             return orig_list_inv(rdir, sub_segs, tgt)
 
-        # Clean ds-ssh-final from remote_dir so virtual headroom matches fresh 5 MiB budget.
         shutil.rmtree(pre_dir)
-        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+        with mock.patch.dict(os.environ, {
+                "PATH": f"{fakebin}:{os.environ.get('PATH', '')}",
+                "FAKE_DROP_PROMOTE_RECEIPT": "1",
+             }), \
              mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_remote_probe), \
              mock.patch.object(dataset_storage, "_list_ssh_dir_inventory", side_effect=spike_newroot):
             with self.assertRaises(dataset_storage.TargetSpaceError):
@@ -2310,32 +2371,39 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
                     self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
                     self.node_id, "ff4400000003", "auto",
                 )
-        self.assertEqual(list(remote_dir.iterdir()), [], "newly created <rid> dir must be completely removed on rollback")
+        self.assertEqual(list(remote_dir.iterdir()), [], "newly created <rid> dir and staging must be completely removed on rollback")
 
-        # Verify PowerShell rollback passes JSON payload over stdin (not CLI args) and guards ReparsePoint.
+        # Verify PowerShell promote, txn-read, and rollback scripts persist txn.json + backup/ & guard ReparsePoint.
         ps_target = {**ssh_target, "remote_dir": "C:/Datasets/HGamey", "verify_shell": "powershell"}
-        ps_calls = []
+        ps_cmds = []
 
-        def fake_ps_rb(cmd, **kw):
-            ps_calls.append((cmd, kw))
+        def fake_ps_txn(cmd, **kw):
+            ps_cmds.append(cmd[-1])
+            if len(ps_cmds) == 1:
+                return mock.Mock(returncode=0, stdout='HG_PROMOTE_JSON:{"state":"promoted","created_root":false,"created_files":[],"created_dirs":[],"replaced_files":["a.bin"]}\n', stderr="")
+            if len(ps_cmds) == 2:
+                return mock.Mock(returncode=0, stdout='HG_TXN_JSON:{"state":"promoted","created_root":false,"created_files":[],"created_dirs":[],"replaced_files":["a.bin"]}\n', stderr="")
             return mock.Mock(returncode=0, stdout="", stderr="")
 
-        with mock.patch.object(dataset_storage.subprocess, "run", side_effect=fake_ps_rb):
-            dataset_storage._rollback_ssh_promoted_files(
-                "ds-ssh-final",
-                {"created_root": False, "created_files": ["dataset-manifest.json", "ef0001/16x8/a.bin"], "created_dirs": ["ef0001", "ef0001/16x8"]},
-                ps_target,
-            )
-        self.assertEqual(len(ps_calls), 1)
-        rb_payload = json.loads(ps_calls[0][1]["input"])
-        self.assertEqual(rb_payload["created_files"], ["dataset-manifest.json", "ef0001/16x8/a.bin"])
-        ps_code = base64.b64decode(ps_calls[0][0][-1].split("-EncodedCommand ", 1)[1]).decode("utf-16-le")
-        self.assertIn("ConvertFrom-Json", ps_code)
-        self.assertIn("ReparsePoint", ps_code)
+        with mock.patch.object(dataset_storage.subprocess, "run", side_effect=fake_ps_txn):
+            pinfo, perr = dataset_storage._promote_ssh_staging_dir(".hg-stage-abcd1234", "ds-ssh-final", ps_target)
+            rstate = dataset_storage._read_ssh_txn_state(".hg-stage-abcd1234", ps_target)
+            dataset_storage._rollback_ssh_txn(".hg-stage-abcd1234", "ds-ssh-final", ps_target)
+        self.assertIsNone(perr)
+        self.assertEqual(pinfo["replaced_files"], ["a.bin"])
+        self.assertEqual(rstate["state"], "promoted")
+        for idx, raw_cmd in enumerate(ps_cmds):
+            ps_code = base64.b64decode(raw_cmd.split("-EncodedCommand ", 1)[1]).decode("utf-16-le")
+            self.assertIn("txn.json", ps_code)
+            if idx in (0, 2):
+                self.assertIn("replaced_files", ps_code)
+                self.assertIn("ReparsePoint", ps_code)
+                self.assertIn("backup", ps_code)
 
-        # 2. Directory sync hitting real ENOSPC while writing file #2 (after file #1 + manifest succeeded):
-        #    MUST roll back manifest + file #1 + new dirs, preserve pre-existing README.md, record
-        #    deferred_space (NOT failed / stuck started), and automatically succeed when retried!
+        # 2. Directory sync with pre-existing same-name small file (`a.bin`) overwritten by 2 MiB file #1,
+        #    then hitting real ENOSPC on file #2: MUST restore original small `a.bin` (reclaiming 2 MiB!),
+        #    roll back manifest + frame.json + new dirs, leave 0 `.hg-bak.*`/`.tmp.*` files, keep README.md,
+        #    record deferred_space, and automatically succeed when retried!
         self.jobs.dataset_storage._targets[0]["auto_sync"] = False
         self.jobs.dataset_storage._targets[0]["min_free_bytes"] = 0
         cfg_zero = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -2347,6 +2415,9 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
         dir_ds_root = self.auto_replica_dir / "ds-dir-enospc"
         dir_ds_root.mkdir(parents=True, exist_ok=True)
         (dir_ds_root / "README.md").write_bytes(readme_bytes)
+        dir_old_a = dir_ds_root / f"{CAPTURE[:8]}-ef0001" / "16x8" / "a.bin"
+        dir_old_a.parent.mkdir(parents=True, exist_ok=True)
+        dir_old_a.write_bytes(old_a_bytes)
 
         # Seed auto_sync row as `started` (exact state when a real auto-sync worker starts running).
         with dataset_storage._db_tx(self.jobs.dataset_storage.db_path, write=True) as db:
@@ -2397,9 +2468,14 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
                     self.node_id, "ff4400000004", "auto",
                 )
         self.assertTrue(enospc_injected["hit"], "ENOSPC fault must have been exercised on file #2")
-        # Manifest, file #1, frame.json, temp file, and new subdirs MUST all be rolled back; README.md stays!
-        self.assertEqual(sorted(p.name for p in dir_ds_root.iterdir()), ["README.md"])
+        # Overwritten `a.bin` MUST be restored to original 11 bytes (2 MiB reclaimed!), README.md intact,
+        # manifest/frame.json/b.bin/backups/tmps all gone!
+        self.assertEqual(dir_old_a.read_bytes(), old_a_bytes)
         self.assertEqual((dir_ds_root / "README.md").read_bytes(), readme_bytes)
+        self.assertFalse((dir_ds_root / "dataset-manifest.json").exists())
+        self.assertFalse((dir_ds_root / f"{CAPTURE[:8]}-ef0002").exists())
+        leftover_files = [p.relative_to(dir_ds_root).as_posix() for p in dir_ds_root.rglob("*") if p.is_file()]
+        self.assertEqual(sorted(leftover_files), ["README.md", f"{CAPTURE[:8]}-ef0001/16x8/a.bin"])
 
         with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
             loc_e = db.execute(
@@ -2420,9 +2496,10 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
         self.assertIsNotNone(enospc_out, retried)
         self.assertEqual(enospc_out["status"], "started")
         self.assertEqual(wait_for_job(self.jobs, enospc_out["job_id"]).get("outcome"), "succeeded")
-        self.assertTrue((dir_ds_root / f"{CAPTURE[:8]}-ef0001" / "16x8" / "a.bin").is_file())
-        self.assertTrue((dir_ds_root / f"{CAPTURE[:8]}-ef0002" / "16x8" / "b.bin").is_file())
+        self.assertEqual(dir_old_a.read_bytes(), f1_bytes)
+        self.assertEqual((dir_ds_root / f"{CAPTURE[:8]}-ef0002" / "16x8" / "b.bin").read_bytes(), f2_bytes)
         self.assertEqual((dir_ds_root / "README.md").read_bytes(), readme_bytes)
+        self.assertEqual(list(dir_ds_root.rglob("*.hg-bak.*")), [], "backups must be cleaned on commit")
 
 
 if __name__ == "__main__":
