@@ -252,11 +252,46 @@ class JobDispatch:
         committed = self.queue.set_state(row["job_id"], state, reason,
                                          host_capacity_release=release, observation=observation)
         if (row["state"] != "done" and state == "done"
-                and row["spec"].get("bin") == "dataset_compact"
-                and observation.get("outcome") == "succeeded"
                 and getattr(self.jobs, "dataset_storage", None) is not None):
-            self._schedule_compact_auto_sync(row)
+            bin_name = row["spec"].get("bin")
+            if bin_name == "dataset_compact" and observation.get("outcome") == "succeeded":
+                self._schedule_compact_auto_sync(row)
+            elif bin_name in ("dataset_storage", "job_offload"):
+                self._schedule_storage_post_completion(row, observation)
         return committed
+
+    def _schedule_storage_post_completion(self, row, observation):
+        jid = row["job_id"]
+        spec = row["spec"]
+        bin_name = spec.get("bin")
+        outcome = observation.get("outcome")
+        argv = spec.get("argv") or []
+        mode = None
+        for i, val in enumerate(argv):
+            if val == "--mode" and i + 1 < len(argv):
+                mode = argv[i + 1]
+                break
+        is_failed_auto_sync = (
+            bin_name == "dataset_storage"
+            and mode == "sync"
+            and spec.get("actor_id") == "auto"
+            and outcome != "succeeded"
+        )
+
+        def run():
+            svc = getattr(self.jobs, "dataset_storage", None)
+            if svc is None:
+                return
+            try:
+                svc.release_space_reservation(jid)
+                svc.invalidate_space_cache()
+                if not is_failed_auto_sync:
+                    svc.retry_deferred_auto_sync()
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Spawn off intake.lock so JobDispatch.submit() inside retry_deferred_auto_sync never deadlocks.
+        threading.Thread(target=run, daemon=True, name="dataset-storage-post").start()
 
     def _schedule_compact_auto_sync(self, row):
         jid = row["job_id"]

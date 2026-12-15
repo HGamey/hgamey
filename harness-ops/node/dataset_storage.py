@@ -8,6 +8,7 @@ repository, echoed in public API responses, or placed in job argv.
 from contextlib import contextmanager
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -36,10 +37,30 @@ VALID_MODES = {"sync", "move"}
 VALID_JOB_MODES = {"sync", "move", "delete"}
 VALID_LAYOUTS = {"dataset_tar", "archive_frames"}
 VALID_VERIFY_SHELLS = {"powershell", "posix"}
+DEFAULT_MIN_FREE_BYTES = 60 << 30  # 60 GiB (displayed as 60.0 GB)
+MAX_SAFE_INT = (1 << 53) - 1
+SPACE_PROBE_TIMEOUT_S = 15
+SPACE_CACHE_TTL_S = 30.0
+AUTO_SYNC_RETRY_INTERVAL_S = 180.0
+SPACE_MARGIN_NUM = 11
+SPACE_MARGIN_DEN = 10
 
 
 class StorageError(Exception):
     pass
+
+
+class TargetSpaceError(StorageError):
+    def __init__(self, message, details=None):
+        super().__init__(message)
+        self.code = "target_space_insufficient"
+        self.details = dict(details or {})
+
+
+def apply_space_margin(estimated_bytes):
+    """Apply the 10% pre-start safety margin (`ceil(estimated_bytes * 1.1)`) with exact integer math."""
+    est = max(0, int(estimated_bytes))
+    return (est * SPACE_MARGIN_NUM + SPACE_MARGIN_DEN - 1) // SPACE_MARGIN_DEN
 
 
 def load_storage_config(path):
@@ -96,6 +117,20 @@ def load_storage_config(path):
             raise ValueError(f"storage target {tid}: auto_sync must be a boolean")
         if auto_sync and (role != "replica" or "sync" not in modes):
             raise ValueError(f"storage target {tid}: auto_sync requires role='replica' and 'sync' in modes")
+        raw_min_free = entry.get("min_free_bytes")
+        if raw_min_free is None:
+            min_free_bytes = DEFAULT_MIN_FREE_BYTES
+        else:
+            if type(raw_min_free) is not int or not 0 <= raw_min_free <= MAX_SAFE_INT:
+                raise ValueError(f"storage target {tid}: min_free_bytes must be a non-negative integer")
+            min_free_bytes = raw_min_free
+        raw_disk_group = entry.get("disk_group")
+        if raw_disk_group is None:
+            disk_group = None
+        else:
+            if not isinstance(raw_disk_group, str) or not TARGET_ID.fullmatch(raw_disk_group):
+                raise ValueError(f"storage target {tid}: invalid disk_group {raw_disk_group!r}")
+            disk_group = raw_disk_group
 
         normalized = {
             "id": tid,
@@ -105,6 +140,8 @@ def load_storage_config(path):
             "modes": modes,
             "layout": layout,
             "auto_sync": auto_sync,
+            "min_free_bytes": min_free_bytes,
+            "disk_group": disk_group,
         }
         if kind == "directory":
             target_path = entry.get("path")
@@ -163,10 +200,10 @@ def _target_availability(target):
     return False, "不支持的存储目标类型"
 
 
-def public_target(target):
+def public_target(target, *, space=None):
     """Sanitized target description safe for API responses and web UI (never exposes paths/hosts/keys)."""
     available, reason = _target_availability(target)
-    return {
+    out = {
         "id": target["id"],
         "name": target["name"],
         "role": target["role"],
@@ -174,10 +211,245 @@ def public_target(target):
         "layout": target["layout"],
         "modes": list(target["modes"]),
         "auto_sync": bool(target.get("auto_sync")),
+        "min_free_bytes": int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES)),
         "can_delete": target["layout"] == "dataset_tar",
         "available": available,
         "unavailable_reason": reason,
     }
+    if space is not None:
+        out["space"] = dict(space)
+    return out
+
+
+def _parse_remote_space_output(stdout):
+    """Parse `FREE<TAB><free_bytes><TAB><total_bytes>` returned by remote space probe."""
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        raise StorageError("远端剩余空间未返回输出")
+    last = lines[-1]
+    parts = last.split("\t")
+    if len(parts) == 3 and parts[0] == "FREE" and parts[1].isdigit() and parts[2].isdigit():
+        return int(parts[1]), int(parts[2])
+    raise StorageError("远端剩余空间返回格式无效")
+
+
+def probe_target_space(target, *, timeout=SPACE_PROBE_TIMEOUT_S):
+    """Probe target free/total disk bytes. Always fails closed (ok=False, below_floor=True) on any error,
+    and never leaks internal hostnames, IPs, credentials, or filesystem paths in error text."""
+    min_free = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
+    checked_at = time.time()
+
+    def _fail(msg):
+        return {
+            "ok": False,
+            "free_bytes": None,
+            "total_bytes": None,
+            "min_free_bytes": min_free,
+            "below_floor": True,
+            "checked_at": checked_at,
+            "error": msg,
+        }
+
+    available, reason = _target_availability(target)
+    if not available:
+        return _fail(reason or "存储目标当前不可用")
+
+    kind = target["kind"]
+    if kind == "directory":
+        try:
+            st = os.statvfs(target["path"])
+        except OSError as exc:
+            err_name = exc.strerror or type(exc).__name__
+            return _fail(f"无法读取存储目录剩余空间（{err_name}）")
+        block_size = st.f_frsize or st.f_bsize
+        if block_size <= 0 or st.f_bavail < 0 or st.f_blocks < 0:
+            return _fail("存储目录返回无效的磁盘空间信息")
+        free_bytes = int(st.f_bavail) * int(block_size)
+        total_bytes = int(st.f_blocks) * int(block_size)
+        return {
+            "ok": True,
+            "free_bytes": free_bytes,
+            "total_bytes": total_bytes,
+            "min_free_bytes": min_free,
+            "below_floor": free_bytes < min_free,
+            "checked_at": checked_at,
+            "error": None,
+        }
+
+    if kind == "ssh_tar":
+        ssh_cmd = _ssh_base_cmd(target)
+        remote_dir = target["remote_dir"]
+        if target["verify_shell"] == "powershell":
+            win_base = remote_dir.replace("/", "\\").rstrip("\\")
+            if re.fullmatch(r"[A-Za-z]:", win_base):
+                win_base += "\\"
+            win_base = win_base.replace("'", "''")
+            ps_script = (
+                "$ErrorActionPreference = 'Stop'; "
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                f"$r = (Resolve-Path -LiteralPath '{win_base}').ProviderPath; "
+                "$root = [IO.Path]::GetPathRoot($r); "
+                "if (-not $root) { throw 'cannot resolve drive root' } "
+                "$d = New-Object System.IO.DriveInfo $root; "
+                "[Console]::Out.WriteLine(\"FREE`t$($d.AvailableFreeSpace)`t$($d.TotalSize)\")"
+            )
+            encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+            space_cmd = f"powershell -NoProfile -EncodedCommand {encoded}"
+        else:
+            py_space = (
+                "import os, sys\n"
+                "p = sys.argv[1]\n"
+                "if not os.path.isdir(p):\n"
+                "    sys.exit('remote_dir is not a directory')\n"
+                "st = os.statvfs(p)\n"
+                "bs = st.f_frsize or st.f_bsize\n"
+                "if bs <= 0 or st.f_bavail < 0 or st.f_blocks < 0:\n"
+                "    sys.exit('invalid statvfs values')\n"
+                "print(f'FREE\\t{st.f_bavail * bs}\\t{st.f_blocks * bs}')\n"
+            )
+            space_cmd = f"python3 -c {shlex.quote(py_space)} {shlex.quote(remote_dir)}"
+        try:
+            proc = subprocess.run(
+                [*ssh_cmd, space_cmd],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return _fail("SSH 探测目标剩余空间超时")
+        except OSError:
+            return _fail("无法启动 SSH 探测目标剩余空间")
+        if proc.returncode != 0:
+            return _fail(f"SSH 探测目标剩余空间失败（退出码 {proc.returncode}）")
+        try:
+            free_bytes, total_bytes = _parse_remote_space_output(proc.stdout)
+        except StorageError as exc:
+            return _fail(str(exc))
+        return {
+            "ok": True,
+            "free_bytes": free_bytes,
+            "total_bytes": total_bytes,
+            "min_free_bytes": min_free,
+            "below_floor": free_bytes < min_free,
+            "checked_at": checked_at,
+            "error": None,
+        }
+
+    return _fail("不支持的存储目标类型")
+
+
+def check_target_space(target, estimated_bytes, *, reserved_bytes=0, timeout=SPACE_PROBE_TIMEOUT_S, probe=None):
+    """Fail-closed pre-start target free-space guard.
+    Applies the unified 10% safety margin (`required = ceil(estimated_bytes * 1.1)`) and raises
+    TargetSpaceError whenever free space cannot be verified or
+    `free_bytes - reserved_bytes - required < min_free_bytes`."""
+    estimated = max(0, int(estimated_bytes))
+    required = apply_space_margin(estimated)
+    reserved = max(0, int(reserved_bytes))
+    min_free = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
+    if probe is None:
+        probe = probe_target_space(target, timeout=timeout)
+    free_bytes = probe.get("free_bytes")
+    ok = bool(probe.get("ok")) and free_bytes is not None
+    projected = (free_bytes - reserved - required) if ok else None
+    details = {
+        "target_id": target["id"],
+        "target_name": target["name"],
+        "free_bytes": free_bytes,
+        "total_bytes": probe.get("total_bytes"),
+        "estimated_bytes": estimated,
+        "required_bytes": required,
+        "reserved_bytes": reserved,
+        "min_free_bytes": min_free,
+        "projected_free_bytes": projected,
+        "probe_error": probe.get("error"),
+    }
+    if not ok:
+        reason = probe.get("error") or "探测失败"
+        raise TargetSpaceError(
+            f"存储目标 {target['name']} 无法探测剩余空间（{reason}），按空间不足拒绝写入："
+            f"剩余 未知，需要 {_human_bytes(required)}，保底 {_human_bytes(min_free)}",
+            details=details,
+        )
+    if projected < min_free:
+        res_note = f"（含在途预留 {_human_bytes(reserved)}）" if reserved > 0 else ""
+        after_note = (
+            "写完后将耗尽空间且低于保底"
+            if projected < 0
+            else f"写完后预计剩余 {_human_bytes(projected)}，低于保底"
+        )
+        raise TargetSpaceError(
+            f"存储目标 {target['name']} 空间不足：剩余 {_human_bytes(free_bytes)}，"
+            f"需要 {_human_bytes(required)}{res_note}，"
+            f"保底 {_human_bytes(min_free)}（{after_note}）",
+            details=details,
+        )
+    return probe
+
+
+def _estimate_write_bytes(ds, target, archive_root=None):
+    """Estimate plain bytes expected to be written to `target` for dataset `ds` before the 10% margin."""
+    if target["kind"] == "ssh_tar":
+        return sum(_expected_dataset_tar_map(ds).values())
+    if target["kind"] == "directory" and target["layout"] == "dataset_tar":
+        expected = _expected_dataset_tar_map(ds)
+        dst_root = Path(target["path"]) / ds.rid
+        needed = 0
+        for rel, sz in expected.items():
+            p = dst_root / rel
+            try:
+                if p.is_file() and not p.is_symlink() and p.stat().st_size == sz:
+                    continue
+            except OSError:
+                pass
+            needed += sz
+        return needed
+    if target["kind"] == "directory" and target["layout"] == "archive_frames":
+        dst_base = Path(target["path"])
+        dst_frames = dst_base / "frames"
+        needed = 0
+        for name, (entry, files) in ds.frames.items():
+            folder = dst_frames / name
+            for f in files:
+                p = folder / f["file"]
+                try:
+                    if p.is_file() and not p.is_symlink() and p.stat().st_size == f["bytes"]:
+                        continue
+                except OSError:
+                    pass
+                needed += int(f["bytes"])
+            dst_fj = folder / "frame.json"
+            try:
+                has_fj = dst_fj.is_file() and not dst_fj.is_symlink() and dst_fj.stat().st_size > 0
+            except OSError:
+                has_fj = False
+            if not has_fj:
+                src_fj = Path(archive_root) / "frames" / name / "frame.json" if archive_root else None
+                try:
+                    if src_fj is not None and src_fj.is_file():
+                        fj_len = src_fj.stat().st_size
+                    else:
+                        listed = json.loads(json.dumps(entry))
+                        for f in files:
+                            listed["tiers"][f["tier"]][f["channel"]]["file"] = f["file"]
+                        fj_len = len(
+                            (json.dumps({"dataset": ds.rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n")
+                            .encode("utf-8")
+                        )
+                except OSError:
+                    fj_len = 0
+                needed += fj_len
+        frames_txt_len = len(("\n".join(ds.frames.keys()) + "\n").encode("utf-8"))
+        dst_ftxt = dst_base / "datasets" / ds.rid / "frames.txt"
+        try:
+            has_ftxt = dst_ftxt.is_file() and not dst_ftxt.is_symlink() and dst_ftxt.stat().st_size == frames_txt_len
+        except OSError:
+            has_ftxt = False
+        if not has_ftxt:
+            needed += frames_txt_len
+        return needed
+    return _expected_counts(ds)["data_bytes"]
 
 
 def _expected_counts(ds):
@@ -274,7 +546,21 @@ def _open_ops_db(data_root):
             status TEXT NOT NULL,
             job_id TEXT,
             error TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (result_id, target_id)
+        )""")
+        auto_cols = {row["name"] for row in db.execute("PRAGMA table_info(dataset_storage_auto_sync)").fetchall()}
+        if "attempts" not in auto_cols:
+            db.execute("ALTER TABLE dataset_storage_auto_sync ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        db.execute("""CREATE TABLE IF NOT EXISTS dataset_storage_reservations (
+            job_id TEXT PRIMARY KEY,
+            target_id TEXT NOT NULL,
+            required_bytes INTEGER NOT NULL,
+            created_at REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS dataset_storage_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         )""")
     return db_path
 
@@ -296,7 +582,7 @@ def _db_tx(db_path, write=False):
         db.close()
 
 
-def _record_storage_result(db_path, record):
+def _record_storage_result(db_path, record, *, insert_op=True):
     rt_files = int(record.get("removed_target_files") or 0)
     rt_bytes = int(record.get("removed_target_bytes") or 0)
     with _db_tx(db_path, write=True) as db:
@@ -328,21 +614,22 @@ def _record_storage_result(db_path, record):
                 record["protected_files"], rt_files, rt_bytes, record["error"], record["updated_at"],
             ),
         )
-        db.execute(
-            """INSERT INTO dataset_storage_ops (
-                   op_id, result_id, target_id, target_name, mode, at, actor, job_id, status, verified,
-                   actual_files, expected_files, actual_bytes, expected_bytes,
-                   removed_source_files, removed_source_bytes, protected_files,
-                   removed_target_files, removed_target_bytes, error
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                "so-" + secrets.token_hex(6), record["result_id"], record["target_id"], record["target_name"],
-                record["mode"], record["updated_at"], record["actor"], record["job_id"], record["status"],
-                1 if record["verified"] else 0, record["actual_files"], record["expected_files"],
-                record["actual_bytes"], record["expected_bytes"], record["removed_source_files"],
-                record["removed_source_bytes"], record["protected_files"], rt_files, rt_bytes, record["error"],
-            ),
-        )
+        if insert_op:
+            db.execute(
+                """INSERT INTO dataset_storage_ops (
+                       op_id, result_id, target_id, target_name, mode, at, actor, job_id, status, verified,
+                       actual_files, expected_files, actual_bytes, expected_bytes,
+                       removed_source_files, removed_source_bytes, protected_files,
+                       removed_target_files, removed_target_bytes, error
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    "so-" + secrets.token_hex(6), record["result_id"], record["target_id"], record["target_name"],
+                    record["mode"], record["updated_at"], record["actor"], record["job_id"], record["status"],
+                    1 if record["verified"] else 0, record["actual_files"], record["expected_files"],
+                    record["actual_bytes"], record["expected_bytes"], record["removed_source_files"],
+                    record["removed_source_bytes"], record["protected_files"], rt_files, rt_bytes, record["error"],
+                ),
+            )
 
 
 # ── Worker minimal local adapter for NodeResults & Dataset ──
@@ -666,6 +953,44 @@ def _format_stdio_tail(err_bytes, out_bytes=b"", limit=600):
     if len(text) > limit:
         text = "..." + text[-limit:]
     return text
+
+
+def _disk_component_for_list(all_targets, target):
+    """Return sorted target IDs sharing the same physical disk as `target` via transitive closure
+    of identical `disk_group` and identical directory `st_dev`."""
+    items = list(all_targets)
+    by_id = {t["id"]: t for t in items}
+    if target["id"] not in by_id:
+        by_id[target["id"]] = target
+        items.append(target)
+
+    dev_by_id = {}
+    for t in items:
+        if t.get("kind") == "directory":
+            try:
+                dev_by_id[t["id"]] = os.stat(t["path"]).st_dev
+            except OSError:
+                dev_by_id[t["id"]] = None
+        else:
+            dev_by_id[t["id"]] = None
+
+    visited = {target["id"]}
+    frontier = [target["id"]]
+    while frontier:
+        cur_id = frontier.pop()
+        cur = by_id[cur_id]
+        cur_dg = cur.get("disk_group")
+        cur_dev = dev_by_id.get(cur_id)
+        for other in items:
+            oid = other["id"]
+            if oid in visited:
+                continue
+            same_dg = bool(cur_dg and other.get("disk_group") == cur_dg)
+            same_dev = (cur_dev is not None and dev_by_id.get(oid) == cur_dev)
+            if same_dg or same_dev:
+                visited.add(oid)
+                frontier.append(oid)
+    return sorted(visited)
 
 
 def _sync_ssh_tar(ds, target):
@@ -1160,9 +1485,12 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
             return report
 
         ds = dataset_download.Dataset(results, rid)
+        estimated_bytes = _estimate_write_bytes(ds, target, archive_root)
+        required_bytes = apply_space_margin(estimated_bytes)
+        check_target_space(target, estimated_bytes)
         print(
             f"存储任务 {job_id}: {mode} {rid} -> {target['name']} ({target_id}, {target['kind']}/{target['layout']}) "
-            f"| {len(ds.frames)} 帧",
+            f"| {len(ds.frames)} 帧 | 预计写入 {_human_bytes(estimated_bytes)}（含余量 {_human_bytes(required_bytes)}）",
             flush=True,
         )
         if target["kind"] == "directory":
@@ -1226,6 +1554,13 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
             "protected_files": protected_files, "error": None, "updated_at": now, "actor": actor,
         }
         _record_storage_result(db_path, record)
+        if mode == "sync":
+            with _db_tx(db_path, write=True) as db:
+                db.execute(
+                    "UPDATE dataset_storage_auto_sync SET status='synced', job_id=?, error=NULL, at=? "
+                    "WHERE result_id=? AND target_id=? AND status IN ('deferred_space', 'starting', 'started')",
+                    (job_id, now, rid, target_id),
+                )
 
         report = {
             "schema": "hgamey/dataset-storage-report@1",
@@ -1247,7 +1582,26 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
         )
         return report
     except Exception as exc:
-        if not isinstance(exc, StorageError) or "核对不一致" not in str(exc):
+        if isinstance(exc, TargetSpaceError) and actor == "auto" and mode == "sync" and target.get("auto_sync"):
+            now = time.time()
+            err_text = str(exc)[:500]
+            _record_storage_result(db_path, {
+                "result_id": rid, "target_id": target_id, "target_name": target["name"],
+                "target_role": target["role"], "status": "deferred_space", "mode": mode, "verified": False,
+                "verified_at": None, "actual_files": None, "expected_files": None,
+                "actual_bytes": None, "expected_bytes": None, "job_id": job_id,
+                "removed_source_files": 0, "removed_source_bytes": 0, "protected_files": 0,
+                "error": err_text, "updated_at": now, "actor": actor,
+            })
+            with _db_tx(db_path, write=True) as db:
+                db.execute(
+                    """INSERT INTO dataset_storage_auto_sync (result_id, target_id, at, status, job_id, error, attempts)
+                       VALUES (?, ?, ?, 'deferred_space', ?, ?, 1)
+                       ON CONFLICT(result_id, target_id) DO UPDATE SET
+                           at=excluded.at, status='deferred_space', job_id=excluded.job_id, error=excluded.error""",
+                    (rid, target_id, now, job_id, err_text),
+                )
+        elif not isinstance(exc, StorageError) or "核对不一致" not in str(exc):
             now = time.time()
             _record_storage_result(db_path, {
                 "result_id": rid, "target_id": target_id, "target_name": target["name"],
@@ -1265,18 +1619,209 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
 # ── Center service for querying locations and submitting sync/move jobs ──
 
 class DatasetStorage:
-    def __init__(self, jobs, results, config_path=None):
+    def __init__(self, jobs, results, config_path=None, *, auto_sync_retry_interval_s=AUTO_SYNC_RETRY_INTERVAL_S):
         self.jobs = jobs
         self.results = results
         self.config_path = config_path
         self._targets = load_storage_config(config_path) if config_path else []
         self._by_id = {t["id"]: t for t in self._targets}
         self.db_path = _open_ops_db(jobs.data_root)
+        self._disk_salt = self._load_or_create_disk_salt()
         self._dedup_lock = threading.Lock()
         self._dedup_cache = None
+        self._space_lock = threading.Lock()
+        self._space_cache_lock = threading.Lock()
+        self._space_cache = {}  # target_id -> (monotonic_ts, space_dict)
+        self._auto_sync_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._retry_interval_s = float(auto_sync_retry_interval_s or 0)
+        self._retry_thread = None
+        if self._targets and self._retry_interval_s > 0:
+            self._retry_thread = threading.Thread(
+                target=self._auto_sync_retry_loop, daemon=True, name="dataset-autosync-retry"
+            )
+            self._retry_thread.start()
 
-    def targets(self):
-        return [public_target(t) for t in self._targets]
+    def close(self):
+        self._stop_event.set()
+        t = self._retry_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+
+    def _auto_sync_retry_loop(self):
+        while not self._stop_event.wait(self._retry_interval_s):
+            try:
+                if self._has_deferred_auto_sync():
+                    self.retry_deferred_auto_sync()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _has_deferred_auto_sync(self):
+        try:
+            with self._db() as db:
+                row = db.execute(
+                    "SELECT 1 FROM dataset_storage_auto_sync WHERE status IN ('deferred_space', 'starting') LIMIT 1"
+                ).fetchone()
+            return row is not None
+        except sqlite3.Error:
+            return False
+
+    def invalidate_space_cache(self, target_id=None):
+        with self._space_cache_lock:
+            if target_id is None:
+                self._space_cache.clear()
+            else:
+                self._space_cache.pop(target_id, None)
+
+    def probe_space(self, target, *, fresh=False, timeout=SPACE_PROBE_TIMEOUT_S):
+        tid = target["id"]
+        now_mono = time.monotonic()
+        if not fresh:
+            with self._space_cache_lock:
+                cached = self._space_cache.get(tid)
+                if cached is not None and (now_mono - cached[0]) < SPACE_CACHE_TTL_S:
+                    res = dict(cached[1])
+                    min_free = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
+                    res["min_free_bytes"] = min_free
+                    res["below_floor"] = (not res["ok"]) or (res["free_bytes"] is None) or (res["free_bytes"] < min_free)
+                    return res
+        probed = probe_target_space(target, timeout=timeout)
+        with self._space_cache_lock:
+            self._space_cache[tid] = (time.monotonic(), dict(probed))
+        return probed
+
+    def _load_or_create_disk_salt(self):
+        with self._db(write=True) as db:
+            db.execute(
+                "INSERT OR IGNORE INTO dataset_storage_meta (key, value) VALUES ('disk_resource_salt', ?)",
+                (secrets.token_hex(16),),
+            )
+            row = db.execute(
+                "SELECT value FROM dataset_storage_meta WHERE key='disk_resource_salt'"
+            ).fetchone()
+        return row["value"]
+
+    def _disk_component_for(self, target):
+        """Return the sorted list of configured target IDs sharing the same physical disk as `target`
+        via transitive closure of identical `disk_group` and identical directory `st_dev`.
+        Used identically by BOTH in-flight space reservations and scheduler mutual-exclusion locks."""
+        return _disk_component_for_list(self._targets, target)
+
+    def disk_resource_key(self, target):
+        """Opaque, stable scheduling key for mutual exclusion across targets sharing a disk.
+        Derived from `_disk_component_for(target)` so scheduling locks and space reservations
+        always merge identical volumes and never expose raw `disk_group` names or `st_dev`."""
+        members = self._disk_component_for(target)
+        raw_key = "component:" + ",".join(members)
+        digest = hashlib.sha256(f"{self._disk_salt}:{raw_key}".encode("utf-8")).hexdigest()[:16]
+        return f"disk-{digest}"
+
+    def _same_disk_target_ids(self, target):
+        return set(self._disk_component_for(target))
+
+    def record_space_reservation(self, job_id, target_id, required_bytes):
+        with self._db(write=True) as db:
+            db.execute(
+                """INSERT INTO dataset_storage_reservations (job_id, target_id, required_bytes, created_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(job_id) DO UPDATE SET
+                       target_id=excluded.target_id, required_bytes=excluded.required_bytes,
+                       created_at=excluded.created_at""",
+                (job_id, target_id, max(0, int(required_bytes)), time.time()),
+            )
+
+    def release_space_reservation(self, job_id):
+        if not job_id:
+            return
+        try:
+            with self._db(write=True) as db:
+                db.execute("DELETE FROM dataset_storage_reservations WHERE job_id=?", (job_id,))
+        except sqlite3.Error:
+            pass
+
+    def _active_reserved_bytes_locked(self, target):
+        """Sum estimated write bytes of all active storage/offload jobs targeting the same disk.
+        Caller must hold `self._space_lock`."""
+        same_disk_ids = self._same_disk_target_ids(target)
+        active_rows = []
+        active_ids = set()
+        queue = self.jobs.dispatch.queue
+        with queue._transaction() as db:
+            qrows = db.execute("SELECT * FROM jobs ORDER BY sequence DESC").fetchall()
+        for raw_row in qrows:
+            row = queue._row(raw_row)
+            if row["state"] not in ACTIVE_STATES:
+                continue
+            spec = row.get("spec") or {}
+            if spec.get("bin") in ("dataset_storage", "job_offload"):
+                active_ids.add(row["job_id"])
+                active_rows.append(row)
+
+        saved_by_jid = {}
+        with self._db(write=True) as db:
+            res_rows = db.execute("SELECT job_id, target_id, required_bytes FROM dataset_storage_reservations").fetchall()
+            stale = [r["job_id"] for r in res_rows if r["job_id"] not in active_ids]
+            if stale:
+                db.executemany("DELETE FROM dataset_storage_reservations WHERE job_id=?", [(j,) for j in stale])
+            for r in res_rows:
+                if r["job_id"] in active_ids:
+                    saved_by_jid[r["job_id"]] = (r["target_id"], int(r["required_bytes"]))
+
+        total = 0
+        for jid, (tid, req_b) in saved_by_jid.items():
+            if tid in same_disk_ids:
+                total += max(0, req_b)
+
+        # Fallback for active jobs submitted prior to upgrade (no reservation row yet).
+        arch_root = self.jobs.dataset_archive.path if self.jobs.dataset_archive else None
+        for row in active_rows:
+            jid = row["job_id"]
+            if jid in saved_by_jid:
+                continue
+            spec = row.get("spec") or {}
+            argv = spec.get("argv") or []
+            bin_name = spec.get("bin")
+            tid = self._arg(argv, "--target-id")
+            mode = self._arg(argv, "--mode")
+            if tid not in same_disk_ids:
+                continue
+            if bin_name == "dataset_storage" and mode in ("sync", "move"):
+                j_rid = self._arg(argv, "--result-id")
+                t_obj = self._by_id.get(tid)
+                if j_rid and t_obj is not None:
+                    try:
+                        ds = dataset_download.Dataset(self.results, j_rid)
+                        total += apply_space_margin(_estimate_write_bytes(ds, t_obj, arch_root))
+                    except (ResultError, OSError):
+                        pass
+            elif bin_name == "job_offload" and mode == "offload-batch":
+                plan_id = self._arg(argv, "--plan")
+                if plan_id and re.fullmatch(r"[0-9a-f]{16}", plan_id):
+                    plan_path = Path(self.jobs.data_root) / "_results" / "offload_plans" / f"{plan_id}.json"
+                    try:
+                        doc = json.loads(plan_path.read_text(encoding="utf-8"))
+                        raw_sum = sum(
+                            max(0, int(j.get("reclaimable_bytes") or 0))
+                            for j in (doc.get("jobs") or []) if isinstance(j, dict)
+                        )
+                        total += apply_space_margin(raw_sum)
+                    except (OSError, ValueError):
+                        pass
+        return total
+
+    def ensure_target_space_for_write_locked(self, target, estimated_bytes):
+        """Run a fresh fail-closed pre-start space check (with 10% margin and in-flight reservations).
+        Caller must hold `self._space_lock`. Returns `(probe, reserved_bytes, required_bytes)`."""
+        reserved = self._active_reserved_bytes_locked(target)
+        probe = self.probe_space(target, fresh=True)
+        try:
+            check_target_space(target, estimated_bytes, reserved_bytes=reserved, probe=probe)
+        except TargetSpaceError as exc:
+            raise ResultError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
+        return probe, reserved, apply_space_margin(estimated_bytes)
+
+    def targets(self, *, refresh=False):
+        return [public_target(t, space=self.probe_space(t, fresh=refresh)) for t in self._targets]
 
     def has_archive_fallback(self):
         return any(t["kind"] == "directory" and t["layout"] == "archive_frames" for t in self._targets)
@@ -1580,9 +2125,10 @@ class DatasetStorage:
             self._dedup_cache = (key, result)
         return result
 
-    def status(self, rid):
+    def status(self, rid, *, refresh=False):
         rid = identifier(rid)
         self.results.manifest(rid)  # ensures 404 if unknown
+        is_sup = self._is_superseded(rid)
         try:
             ds = dataset_download.Dataset(self.results, rid)
             has_manifest = True
@@ -1618,8 +2164,12 @@ class DatasetStorage:
             op_rows = db.execute(
                 "SELECT * FROM dataset_storage_ops WHERE result_id=? ORDER BY at DESC LIMIT 20", (rid,)
             ).fetchall()
+            auto_rows = db.execute(
+                "SELECT * FROM dataset_storage_auto_sync WHERE result_id=?", (rid,)
+            ).fetchall()
 
         saved_by_target = {r["target_id"]: dict(r) for r in loc_rows}
+        auto_by_target = {r["target_id"]: dict(r) for r in auto_rows}
         latest_actor_by_target = {}
         for r in op_rows:
             latest_actor_by_target.setdefault(r["target_id"], r["actor"])
@@ -1633,10 +2183,12 @@ class DatasetStorage:
         seen_ids = set()
         arch_root = self.jobs.dataset_archive.path if self.jobs.dataset_archive else None
         for t in self._targets:
-            pub = public_target(t)
+            space = self.probe_space(t, fresh=refresh)
+            pub = public_target(t, space=space)
             tid = t["id"]
             seen_ids.add(tid)
             saved = saved_by_target.get(tid)
+            auto_rec = auto_by_target.get(tid)
             active = active_by_target.get(tid)
             can_move = False
             move_already_on_target = 0
@@ -1653,11 +2205,25 @@ class DatasetStorage:
                     if cov["complete"]:
                         can_move = True
                         move_already_on_target = cov["covered_from_target_files"]
+            saved_status = saved["status"] if saved else None
+            if saved_status is None and auto_rec and auto_rec["status"] == "deferred_space" and not is_sup:
+                saved_status = "deferred_space"
+            if saved_status == "deferred_space" and is_sup:
+                saved_status = "skipped_superseded"
+            effective_status = "running" if active else (saved_status or "none")
+            effective_actor = (
+                active["actor"] if active
+                else ("auto" if effective_status == "deferred_space" else latest_actor_by_target.get(tid))
+            )
+            effective_error = (
+                saved["error"] if (saved and saved.get("error"))
+                else (auto_rec["error"] if (auto_rec and effective_status == "deferred_space") else None)
+            )
             merged.append({
                 **pub,
-                "status": "running" if active else (saved["status"] if saved else "none"),
-                "mode": active["mode"] if active else (saved["mode"] if saved else None),
-                "actor": active["actor"] if active else latest_actor_by_target.get(tid),
+                "status": effective_status,
+                "mode": active["mode"] if active else (saved["mode"] if saved else ("sync" if effective_status == "deferred_space" else None)),
+                "actor": effective_actor,
                 "can_move": can_move,
                 "move_already_on_target_files": move_already_on_target,
                 "verified": bool(saved["verified"]) if saved else False,
@@ -1673,8 +2239,8 @@ class DatasetStorage:
                 "protected_files": saved["protected_files"] if saved else 0,
                 "removed_target_files": saved["removed_target_files"] if saved else 0,
                 "removed_target_bytes": saved["removed_target_bytes"] if saved else 0,
-                "error": saved["error"] if saved else None,
-                "updated_at": saved["updated_at"] if saved else None,
+                "error": effective_error,
+                "updated_at": saved["updated_at"] if saved else (auto_rec["at"] if auto_rec else None),
             })
 
         # Keep historical locations for targets no longer present in config.
@@ -1744,7 +2310,7 @@ class DatasetStorage:
             "history": history,
         }
 
-    def all_datasets(self):
+    def all_datasets(self, *, refresh=False):
         """Fast summary of per-version external storage states (from SQLite + active storage jobs)."""
         with self._db() as db:
             rows = db.execute(
@@ -1755,6 +2321,13 @@ class DatasetStorage:
                 "SELECT result_id, target_id, actor FROM dataset_storage_ops ORDER BY at DESC"
             ).fetchall():
                 op_actors.setdefault((r["result_id"], r["target_id"]), r["actor"])
+            deferred_rows = db.execute(
+                "SELECT result_id, target_id, at, status, error FROM dataset_storage_auto_sync "
+                "WHERE status='deferred_space'"
+            ).fetchall()
+
+        with self.results._db() as rdb:
+            superseded_ids = {r[0] for r in rdb.execute("SELECT DISTINCT superseded_id FROM supersessions").fetchall()}
 
         active_map = {}
         queue = self.jobs.dispatch.queue
@@ -1779,15 +2352,28 @@ class DatasetStorage:
                     "queue_state": row["state"],
                 }
 
-        pub_by_id = {t["id"]: public_target(t) for t in self._targets}
+        pub_by_id = {t["id"]: public_target(t, space=self.probe_space(t, fresh=refresh)) for t in self._targets}
+        deferred_counts = {t["id"]: 0 for t in self._targets}
         items = {}
         seen = set()
+        synced_pairs = set()
         for r in rows:
             rid = r["result_id"]
             tid = r["target_id"]
             seen.add((rid, tid))
+            if r["status"] == "synced" and r["verified"]:
+                synced_pairs.add((rid, tid))
             pub = pub_by_id.get(tid)
             active = active_map.get((rid, tid))
+            eff_status = "running" if active else r["status"]
+            if eff_status == "deferred_space" and rid in superseded_ids:
+                eff_status = "skipped_superseded"
+            if eff_status == "deferred_space" and tid in deferred_counts:
+                deferred_counts[tid] += 1
+            eff_actor = (
+                active["actor"] if active
+                else ("auto" if eff_status == "deferred_space" else op_actors.get((rid, tid)))
+            )
             items.setdefault(rid, []).append({
                 "id": tid,
                 "name": pub["name"] if pub else r["target_name"],
@@ -1795,12 +2381,13 @@ class DatasetStorage:
                 "kind": pub["kind"] if pub else "unconfigured",
                 "layout": pub["layout"] if pub else None,
                 "auto_sync": pub["auto_sync"] if pub else False,
+                "min_free_bytes": pub["min_free_bytes"] if pub else None,
                 "can_delete": pub["can_delete"] if pub else False,
                 "available": pub["available"] if pub else False,
                 "unavailable_reason": pub["unavailable_reason"] if pub else "该存储目标已不在当前中心配置中",
-                "status": "running" if active else r["status"],
+                "status": eff_status,
                 "mode": active["mode"] if active else r["mode"],
-                "actor": active["actor"] if active else op_actors.get((rid, tid)),
+                "actor": eff_actor,
                 "verified": bool(r["verified"]),
                 "verified_at": r["verified_at"],
                 "actual_files": r["actual_files"],
@@ -1812,6 +2399,46 @@ class DatasetStorage:
                 "job_id": active["job_id"] if active else r["job_id"],
                 "error": r["error"],
                 "updated_at": r["updated_at"],
+            })
+
+        for dr in deferred_rows:
+            rid = dr["result_id"]
+            tid = dr["target_id"]
+            if (rid, tid) in seen or (rid, tid) in synced_pairs or rid in superseded_ids:
+                continue
+            pub = pub_by_id.get(tid)
+            if pub is None:
+                continue
+            active = active_map.get((rid, tid))
+            seen.add((rid, tid))
+            eff_status = "running" if active else "deferred_space"
+            if eff_status == "deferred_space":
+                deferred_counts[tid] = deferred_counts.get(tid, 0) + 1
+            items.setdefault(rid, []).append({
+                "id": tid,
+                "name": pub["name"],
+                "role": pub["role"],
+                "kind": pub["kind"],
+                "layout": pub["layout"],
+                "auto_sync": pub["auto_sync"],
+                "min_free_bytes": pub["min_free_bytes"],
+                "can_delete": pub["can_delete"],
+                "available": pub["available"],
+                "unavailable_reason": pub["unavailable_reason"],
+                "status": eff_status,
+                "mode": active["mode"] if active else "sync",
+                "actor": active["actor"] if active else "auto",
+                "verified": False,
+                "verified_at": None,
+                "actual_files": None,
+                "expected_files": None,
+                "actual_bytes": None,
+                "expected_bytes": None,
+                "removed_target_files": 0,
+                "removed_target_bytes": 0,
+                "job_id": active["job_id"] if active else None,
+                "error": dr["error"],
+                "updated_at": dr["at"],
             })
 
         for (rid, tid), active in active_map.items():
@@ -1827,6 +2454,7 @@ class DatasetStorage:
                 "kind": pub["kind"],
                 "layout": pub["layout"],
                 "auto_sync": pub["auto_sync"],
+                "min_free_bytes": pub["min_free_bytes"],
                 "can_delete": pub["can_delete"],
                 "available": pub["available"],
                 "unavailable_reason": pub["unavailable_reason"],
@@ -1846,10 +2474,16 @@ class DatasetStorage:
                 "updated_at": None,
             })
 
+        targets_out = []
+        for tid, pub in pub_by_id.items():
+            t_entry = dict(pub)
+            t_entry["deferred_auto_sync_count"] = deferred_counts.get(tid, 0)
+            targets_out.append(t_entry)
+
         dedup = self._dedup_accounting()
         return {
             "schema_version": 1,
-            "targets": list(pub_by_id.values()),
+            "targets": targets_out,
             "items": items,
             "center_summary": dedup["summary"],
             "center_by_result": dedup["per_dataset"],
@@ -1867,11 +2501,195 @@ class DatasetStorage:
             ).fetchone()
         return row is not None
 
+    def _attempt_auto_sync_one(self, rid, target, *, is_retry=False):
+        tid = target["id"]
+        with self._auto_sync_lock:
+            if self._is_superseded(rid):
+                if is_retry:
+                    with self._db(write=True) as db:
+                        db.execute(
+                            "UPDATE dataset_storage_auto_sync SET status='skipped_superseded', error=NULL, at=? "
+                            "WHERE result_id=? AND target_id=? AND status='deferred_space'",
+                            (time.time(), rid, tid),
+                        )
+                        db.execute(
+                            "UPDATE dataset_storage_locations SET status='skipped_superseded', error=NULL, updated_at=? "
+                            "WHERE result_id=? AND target_id=? AND status='deferred_space'",
+                            (time.time(), rid, tid),
+                        )
+                return None
+
+            try:
+                src_manifest = self.results.manifest(rid)
+            except ResultError:
+                return None
+            if not src_manifest.get("dataset"):
+                return None
+            try:
+                ds = dataset_download.Dataset(self.results, rid)
+            except ResultError:
+                return None
+            center = self._center_presence(ds)
+            if center["kind"] != "archive" or not center["verified"]:
+                return None
+
+            with self._db(write=True) as db:
+                loc = db.execute(
+                    "SELECT status, verified FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
+                    (rid, tid),
+                ).fetchone()
+                if loc and loc["status"] == "synced" and loc["verified"]:
+                    if is_retry:
+                        db.execute(
+                            "UPDATE dataset_storage_auto_sync SET status='synced', error=NULL, at=? "
+                            "WHERE result_id=? AND target_id=? AND status='deferred_space'",
+                            (time.time(), rid, tid),
+                        )
+                    return None
+                existing = db.execute(
+                    "SELECT status, attempts FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                    (rid, tid),
+                ).fetchone()
+                now = time.time()
+                if not is_retry:
+                    if existing is not None:
+                        return None
+                    attempt = 1
+                    was_deferred = False
+                    db.execute(
+                        "INSERT INTO dataset_storage_auto_sync (result_id, target_id, at, status, job_id, error, attempts) "
+                        "VALUES (?, ?, ?, 'starting', NULL, NULL, ?)",
+                        (rid, tid, now, attempt),
+                    )
+                else:
+                    if existing is None or existing["status"] != "deferred_space":
+                        return None
+                    attempt = int(existing["attempts"] or 0) + 1
+                    was_deferred = True
+                    cur = db.execute(
+                        "UPDATE dataset_storage_auto_sync SET status='starting', job_id=NULL, attempts=?, at=? "
+                        "WHERE result_id=? AND target_id=? AND status='deferred_space'",
+                        (attempt, now, rid, tid),
+                    )
+                    if cur.rowcount != 1:
+                        return None
+
+            req_id = f"auto-sync:{rid}:{tid}" if attempt <= 1 else f"auto-sync:{rid}:{tid}:r{attempt}"
+            try:
+                started = self.start(rid, tid, "sync", actor="auto", request_id=req_id)
+                jid = started["job"]["id"]
+                with self._db(write=True) as db:
+                    cur = db.execute(
+                        "UPDATE dataset_storage_auto_sync SET status='started', job_id=?, error=NULL, at=? "
+                        "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=? AND job_id IS NULL",
+                        (jid, time.time(), rid, tid, attempt),
+                    )
+                    if cur.rowcount == 0:
+                        row = db.execute(
+                            "SELECT status, job_id, error FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                            (rid, tid),
+                        ).fetchone()
+                        return {
+                            "result_id": rid,
+                            "target_id": tid,
+                            "status": row["status"] if row else "started",
+                            "job_id": (row["job_id"] if (row and row["job_id"]) else jid),
+                            "error": row["error"] if row else None,
+                        }
+                return {"result_id": rid, "target_id": tid, "status": "started", "job_id": jid, "error": None}
+            except Exception as exc:  # noqa: BLE001
+                err_text = str(exc)[:500]
+                now = time.time()
+                if isinstance(exc, ResultError) and exc.code == "target_space_insufficient":
+                    with self._db(write=True) as db:
+                        db.execute(
+                            "UPDATE dataset_storage_auto_sync SET status='deferred_space', job_id=NULL, error=?, at=? "
+                            "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
+                            (err_text, now, rid, tid, attempt),
+                        )
+                    _record_storage_result(
+                        self.db_path,
+                        {
+                            "result_id": rid, "target_id": tid, "target_name": target["name"],
+                            "target_role": target["role"], "status": "deferred_space", "mode": "sync",
+                            "verified": False, "verified_at": None,
+                            "actual_files": None, "expected_files": None,
+                            "actual_bytes": None, "expected_bytes": None,
+                            "job_id": "", "removed_source_files": 0, "removed_source_bytes": 0,
+                            "protected_files": 0, "error": err_text, "updated_at": now,
+                            "actor": "auto",
+                        },
+                        insert_op=not was_deferred,
+                    )
+                    probe_failed = (exc.extra or {}).get("free_bytes") is None
+                    return {
+                        "result_id": rid, "target_id": tid, "status": "deferred_space",
+                        "job_id": None, "error": err_text, "probe_failed": probe_failed,
+                    }
+
+                if isinstance(exc, ResultError) and exc.code == "storage_job_running":
+                    if is_retry:
+                        with self._db(write=True) as db:
+                            db.execute(
+                                "UPDATE dataset_storage_auto_sync SET status='deferred_space', at=? "
+                                "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
+                                (now, rid, tid, attempt),
+                            )
+                        return {"result_id": rid, "target_id": tid, "status": "deferred_space", "job_id": None, "error": err_text}
+                    with self._db(write=True) as db:
+                        db.execute(
+                            "UPDATE dataset_storage_auto_sync SET status='skipped_active', error=?, at=? "
+                            "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
+                            (err_text, now, rid, tid, attempt),
+                        )
+                    return {"result_id": rid, "target_id": tid, "status": "skipped_active", "job_id": None, "error": err_text}
+
+                if is_retry and was_deferred and isinstance(exc, ResultError) and exc.code == "storage_target_unavailable":
+                    with self._db(write=True) as db:
+                        db.execute(
+                            "UPDATE dataset_storage_auto_sync SET status='deferred_space', error=?, at=? "
+                            "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
+                            (err_text, now, rid, tid, attempt),
+                        )
+                    _record_storage_result(
+                        self.db_path,
+                        {
+                            "result_id": rid, "target_id": tid, "target_name": target["name"],
+                            "target_role": target["role"], "status": "deferred_space", "mode": "sync",
+                            "verified": False, "verified_at": None,
+                            "actual_files": None, "expected_files": None,
+                            "actual_bytes": None, "expected_bytes": None,
+                            "job_id": "", "removed_source_files": 0, "removed_source_bytes": 0,
+                            "protected_files": 0, "error": err_text, "updated_at": now,
+                            "actor": "auto",
+                        },
+                        insert_op=False,
+                    )
+                    return {"result_id": rid, "target_id": tid, "status": "deferred_space", "job_id": None, "error": err_text, "probe_failed": True}
+
+                with self._db(write=True) as db:
+                    db.execute(
+                        "UPDATE dataset_storage_auto_sync SET status='failed', error=?, at=? "
+                        "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
+                        (err_text, now, rid, tid, attempt),
+                    )
+                _record_storage_result(self.db_path, {
+                    "result_id": rid, "target_id": tid, "target_name": target["name"],
+                    "target_role": target["role"], "status": "failed", "mode": "sync",
+                    "verified": False, "verified_at": None,
+                    "actual_files": None, "expected_files": None,
+                    "actual_bytes": None, "expected_bytes": None,
+                    "job_id": "", "removed_source_files": 0, "removed_source_bytes": 0,
+                    "protected_files": 0, "error": err_text, "updated_at": now,
+                    "actor": "auto",
+                })
+                return {"result_id": rid, "target_id": tid, "status": "failed", "job_id": None, "error": err_text}
+
     def maybe_auto_sync(self, rid):
         """Automatically start sync jobs (actor='auto') to `role='replica'` targets with `auto_sync=True`
         once a non-superseded dataset version is verified in the center archive (`center.kind == 'archive'`
-        and `center.verified is True`). Each `(result_id, target_id)` is attempted at most once; failures
-        are recorded for visibility on /dash/datasets and never silently retried."""
+        and `center.verified is True`). Space-floor rejections are persisted as `deferred_space` so they
+        catch up automatically on future auto-sync triggers, storage completions, or periodic sweeps."""
         rid = identifier(rid)
         auto_targets = [
             t for t in self._targets
@@ -1879,76 +2697,86 @@ class DatasetStorage:
         ]
         if not auto_targets:
             return []
-        try:
-            src_manifest = self.results.manifest(rid)
-        except ResultError:
-            return []
-        if not src_manifest.get("dataset"):
-            return []
-        if self._is_superseded(rid):
-            return []
-        try:
-            ds = dataset_download.Dataset(self.results, rid)
-        except ResultError:
-            return []
-        center = self._center_presence(ds)
-        if center["kind"] != "archive" or not center["verified"]:
-            return []
-
         outcomes = []
         for target in auto_targets:
-            tid = target["id"]
+            res = self._attempt_auto_sync_one(rid, target, is_retry=False)
+            if res is not None:
+                outcomes.append(res)
+                if not res.get("probe_failed"):
+                    self.retry_deferred_auto_sync(target_id=target["id"], exclude_result_id=rid)
+        return outcomes
+
+    def _reconcile_orphaned_auto_sync(self):
+        """Recover any `starting` row left behind by a crash between DB insert and job submission."""
+        cutoff = time.time() - 60.0
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT result_id, target_id, at FROM dataset_storage_auto_sync "
+                "WHERE status='starting' AND job_id IS NULL AND at < ?",
+                (cutoff,),
+            ).fetchall()
+        for r in rows:
+            rid, tid = r["result_id"], r["target_id"]
+            existing_jobs = [
+                j for j in self._storage_jobs_for(rid)
+                if j["target_id"] == tid and j["mode"] == "sync"
+            ]
+            active_sync = next((j for j in existing_jobs if j["queue_state"] in ACTIVE_STATES), None)
             with self._db(write=True) as db:
-                if db.execute(
-                    "SELECT 1 FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
-                    (rid, tid),
-                ).fetchone():
-                    continue
                 loc = db.execute(
                     "SELECT status, verified FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
                     (rid, tid),
                 ).fetchone()
                 if loc and loc["status"] == "synced" and loc["verified"]:
-                    continue
-                now = time.time()
-                db.execute(
-                    "INSERT INTO dataset_storage_auto_sync (result_id, target_id, at, status, job_id, error) "
-                    "VALUES (?, ?, ?, 'starting', NULL, NULL)",
-                    (rid, tid, now),
-                )
-            try:
-                started = self.start(
-                    rid, tid, "sync", actor="auto", request_id=f"auto-sync:{rid}:{tid}"
-                )
-                jid = started["job"]["id"]
-                with self._db(write=True) as db:
                     db.execute(
-                        "UPDATE dataset_storage_auto_sync SET status='started', job_id=?, error=NULL "
-                        "WHERE result_id=? AND target_id=?",
-                        (jid, rid, tid),
+                        "UPDATE dataset_storage_auto_sync SET status='synced', error=NULL "
+                        "WHERE result_id=? AND target_id=? AND status='starting' AND job_id IS NULL",
+                        (rid, tid),
                     )
-                outcomes.append({"target_id": tid, "status": "started", "job_id": jid, "error": None})
-            except Exception as exc:  # noqa: BLE001
-                err_text = str(exc)[:500]
-                is_running = isinstance(exc, ResultError) and exc.code == "storage_job_running"
-                rec_status = "skipped_active" if is_running else "failed"
-                with self._db(write=True) as db:
+                elif active_sync is not None:
                     db.execute(
-                        "UPDATE dataset_storage_auto_sync SET status=?, error=? WHERE result_id=? AND target_id=?",
-                        (rec_status, err_text, rid, tid),
+                        "UPDATE dataset_storage_auto_sync SET status='started', job_id=? "
+                        "WHERE result_id=? AND target_id=? AND status='starting' AND job_id IS NULL",
+                        (active_sync["job_id"], rid, tid),
                     )
-                if not is_running:
-                    _record_storage_result(self.db_path, {
-                        "result_id": rid, "target_id": tid, "target_name": target["name"],
-                        "target_role": target["role"], "status": "failed", "mode": "sync",
-                        "verified": False, "verified_at": None,
-                        "actual_files": None, "expected_files": None,
-                        "actual_bytes": None, "expected_bytes": None,
-                        "job_id": "", "removed_source_files": 0, "removed_source_bytes": 0,
-                        "protected_files": 0, "error": err_text, "updated_at": time.time(),
-                        "actor": "auto",
-                    })
-                outcomes.append({"target_id": tid, "status": rec_status, "job_id": None, "error": err_text})
+                else:
+                    db.execute(
+                        "UPDATE dataset_storage_auto_sync SET status='deferred_space' "
+                        "WHERE result_id=? AND target_id=? AND status='starting' AND job_id IS NULL",
+                        (rid, tid),
+                    )
+
+    def retry_deferred_auto_sync(self, target_id=None, *, exclude_result_id=None):
+        """Retry auto-sync datasets previously deferred due to insufficient target free space."""
+        self._reconcile_orphaned_auto_sync()
+        with self._db() as db:
+            if target_id is not None:
+                rows = db.execute(
+                    "SELECT result_id, target_id FROM dataset_storage_auto_sync "
+                    "WHERE status='deferred_space' AND target_id=? ORDER BY at ASC",
+                    (target_id,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT result_id, target_id FROM dataset_storage_auto_sync "
+                    "WHERE status='deferred_space' ORDER BY at ASC"
+                ).fetchall()
+        outcomes = []
+        probe_failed_targets = set()
+        for r in rows:
+            rid, tid = r["result_id"], r["target_id"]
+            if exclude_result_id is not None and rid == exclude_result_id:
+                continue
+            if tid in probe_failed_targets:
+                continue
+            target = self._by_id.get(tid)
+            if target is None or target["role"] != "replica" or not target.get("auto_sync") or "sync" not in target["modes"]:
+                continue
+            res = self._attempt_auto_sync_one(rid, target, is_retry=True)
+            if res is not None:
+                outcomes.append(res)
+                if res.get("probe_failed"):
+                    probe_failed_targets.add(tid)
         return outcomes
 
     def start(self, rid, target_id, mode, *, confirm_result_id=None, actor="admin", request_id=None):
@@ -1979,13 +2807,14 @@ class DatasetStorage:
         src_manifest = self.results.manifest(rid)
         if not src_manifest.get("dataset"):
             raise ResultError(409, "not_a_dataset", "该结果不是数据集")
+        ds = None
+        arch_root = self.jobs.dataset_archive.path if self.jobs.dataset_archive else None
         if mode != "delete":
             ds = dataset_download.Dataset(self.results, rid)
             center = self._center_presence(ds)
             if center["status"] != "present":
                 can_complete_move = False
                 if mode == "move" and target["kind"] == "directory" and target["layout"] == "archive_frames":
-                    arch_root = self.jobs.dataset_archive.path if self.jobs.dataset_archive else None
                     cov = _move_coverage(ds, target, self.jobs.dir, arch_root)
                     if cov["complete"]:
                         can_complete_move = True
@@ -2002,28 +2831,49 @@ class DatasetStorage:
                         f"中心磁盘缺少该版本的全部文件（当前 {center['present_files']}/{center['expected_files']}），无法{('挪动' if mode == 'move' else '同步')}"
                     )
 
-        active = [
-            j for j in self._storage_jobs_for(rid)
-            if j["target_id"] == target_id and j["queue_state"] in ACTIVE_STATES
-        ]
-        if active:
-            raise ResultError(409, "storage_job_running", f"该版本到 {target['name']} 已有存储作业进行中：{active[0]['job_id']}")
-
         if mode == "delete":
+            active = [
+                j for j in self._storage_jobs_for(rid)
+                if j["target_id"] == target_id and j["queue_state"] in ACTIVE_STATES
+            ]
+            if active:
+                raise ResultError(409, "storage_job_running", f"该版本到 {target['name']} 已有存储作业进行中：{active[0]['job_id']}")
             label = f"从{target['name']}删除数据集：{rid}"
+            argv = ["--result-id", rid, "--target-id", target_id, "--mode", mode, "--out", "@out"]
+            spec = {
+                "bin": "dataset_storage",
+                "argv": argv,
+                "label": label,
+                "device_access": "none",
+                "resources": [f"dataset-storage:{rid}:{target_id}"],
+                **({"actor_id": actor} if actor else {}),
+            }
+            job = self.jobs.start(spec, b"", request_id=request_id)
         else:
-            verb = "挪动" if mode == "move" else "同步"
-            label = f"{verb}数据集：{rid} → {target['name']}"
-        argv = ["--result-id", rid, "--target-id", target_id, "--mode", mode, "--out", "@out"]
-        spec = {
-            "bin": "dataset_storage",
-            "argv": argv,
-            "label": label,
-            "device_access": "none",
-            "resources": [f"dataset-storage:{rid}:{target_id}"],
-            **({"actor_id": actor} if actor else {}),
-        }
-        job = self.jobs.start(spec, b"", request_id=request_id)
+            with self._space_lock:
+                active = [
+                    j for j in self._storage_jobs_for(rid)
+                    if j["target_id"] == target_id and j["queue_state"] in ACTIVE_STATES
+                ]
+                if active:
+                    raise ResultError(409, "storage_job_running", f"该版本到 {target['name']} 已有存储作业进行中：{active[0]['job_id']}")
+                estimated_bytes = _estimate_write_bytes(ds, target, arch_root)
+                _, _, required_bytes = self.ensure_target_space_for_write_locked(target, estimated_bytes)
+                verb = "挪动" if mode == "move" else "同步"
+                label = f"{verb}数据集：{rid} → {target['name']}"
+                argv = ["--result-id", rid, "--target-id", target_id, "--mode", mode, "--out", "@out"]
+                disk_key = self.disk_resource_key(target)
+                spec = {
+                    "bin": "dataset_storage",
+                    "argv": argv,
+                    "label": label,
+                    "device_access": "none",
+                    "resources": [f"dataset-storage:{rid}:{target_id}", f"storage-write:{disk_key}"],
+                    **({"actor_id": actor} if actor else {}),
+                }
+                job = self.jobs.start(spec, b"", request_id=request_id)
+                if job.get("state") != "finished":
+                    self.record_space_reservation(job["id"], target_id, required_bytes)
         return {
             "schema_version": 1,
             "result_id": rid,

@@ -97,6 +97,9 @@
 .ds-center-summary { margin: 0 0 var(--sp-3); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); font-size: var(--fs-sm); }
 .ds-center-summary-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-2); color: var(--ink); }
 .ds-center-summary-sub { margin-top: 2px; font-size: var(--fs-xs); line-height: 1.4; }
+.ds-storage-targets-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.ds-storage-target-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); font-size: var(--fs-xs); }
+.ds-target-name { font-weight: 600; color: var(--ink); }
 .ds-size-cell { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.3; }
 .ds-size-primary { font-weight: 500; }
 .ds-size-apparent { font-size: var(--fs-xs); color: var(--muted); }

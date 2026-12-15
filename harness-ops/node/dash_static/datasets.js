@@ -120,10 +120,15 @@
     if (opened.has(item.result_id)) { opened.delete(item.result_id); toggle(); }
     return [tr, panel];
   }
-  function render(items) {
+  function render(items, forceRefresh = false) {
     const box = $('datasets'), empty = !items.length;
     box.hidden = empty; showMessage(empty ? '还没有登记过数据集。' : '');
-    if (empty) return box.replaceChildren();
+    if (empty) {
+      box.replaceChildren();
+      json(forceRefresh ? '/datasets/storage?refresh=1' : '/datasets/storage')
+        .then(found => renderStorageTargets(found.targets || []), () => {});
+      return;
+    }
     const table = el('table', null, 'ds-table'), head = el('tr');
     head.append(...COLUMNS.map(([label, kind]) => el('th', label, kind)));
     const thead = el('thead'); thead.append(head); table.append(thead);
@@ -158,12 +163,12 @@
     }
     showSamples(table);
     showSpecs(table);
-    showStorage(table, items);
+    showStorage(table, items, forceRefresh);
   }
   const isReplicaPresent = t => !!(t?.can_delete && (t.status === 'synced' || t.status === 'moved' || (t.status === 'failed' && t.mode === 'delete')));
   const isReplicaDeleting = t => !!(t?.status === 'running' && t.mode === 'delete');
-  function refreshStaleReplicas() {
-    if (currentTable && currentTable.isConnected) showStorage(currentTable, currentItems);
+  function refreshStaleReplicas(forceRefresh = false) {
+    if (currentTable && currentTable.isConnected) showStorage(currentTable, currentItems, forceRefresh);
   }
   function renderCenterSummary(summary) {
     const old = $('ds-center-summary');
@@ -233,15 +238,62 @@
     cell.append(box);
   }
 
-  async function showStorage(table, items) {
+  function renderStorageTargets(targets) {
+    const old = $('ds-storage-targets');
+    if (old) old.remove();
+    if (!targets || !targets.length) return;
+    const ROLE_LABEL = {replica: '副本', cold: '冷存储', archive: '归档', other: '存储'};
+    const bar = el('section', null, 'ds-center-summary ds-storage-targets');
+    bar.id = 'ds-storage-targets';
+    const head = el('div', null, 'ds-center-summary-main');
+    head.append(el('strong', '外部存储目标空间'));
+    bar.append(head);
+    const list = el('div', null, 'ds-storage-targets-list');
+    for (const t of targets) {
+      const row = el('div', null, 'ds-storage-target-row');
+      row.dataset.targetId = t.id;
+      const nameEl = el('span', t.name, 'ds-target-name');
+      const roleEl = el('span', ROLE_LABEL[t.role] || t.role, 'note');
+      row.append(nameEl, roleEl);
+      const sp = t.space;
+      const floorText = t.min_free_bytes != null ? size(t.min_free_bytes) : DASH;
+      if (!t.available) {
+        row.append(
+          el('span', `不可用 · 保底 ${floorText}`, 'tag bad'),
+          el('span', t.unavailable_reason || '存储目标不可用', 'note task-error'),
+        );
+      } else if (!sp || !sp.ok || sp.free_bytes == null) {
+        row.append(
+          el('span', `空间未知 · 保底 ${floorText}`, 'tag bad'),
+          el('span', sp?.error || '无法探测剩余空间（已按不足拒绝写入）', 'note task-error'),
+        );
+      } else {
+        const totalNote = sp.total_bytes > 0 ? ` / 总 ${size(sp.total_bytes)}` : '';
+        const text = sp.below_floor
+          ? `空间不足 · 剩余 ${size(sp.free_bytes)} / 保底 ${floorText}${totalNote}`
+          : `剩余 ${size(sp.free_bytes)} / 保底 ${floorText}${totalNote}`;
+        row.append(el('span', text, `tag ${sp.below_floor ? 'bad' : 'ok'}`));
+      }
+      if (t.deferred_auto_sync_count > 0) {
+        row.append(el('span', `${count(t.deferred_auto_sync_count)} 个版本空间不足，未同步`, 'tag warn'));
+      }
+      list.append(row);
+    }
+    bar.append(list);
+    const dsBox = $('datasets');
+    if (dsBox?.parentNode) dsBox.parentNode.insertBefore(bar, dsBox);
+  }
+
+  async function showStorage(table, items, forceRefresh = false) {
     if (stalePoll) { clearTimeout(stalePoll); stalePoll = null; }
     let found;
-    try { found = await json('/datasets/storage'); } catch (_) { return; }
+    try { found = await json(forceRefresh ? '/datasets/storage?refresh=1' : '/datasets/storage'); } catch (_) { return; }
     if (!table.isConnected) return;
     const byRid = found.items || {};
     const centerByRid = found.center_by_result || {};
 
     renderCenterSummary(found.center_summary);
+    renderStorageTargets(found.targets || []);
 
     for (const old of table.querySelectorAll('.ds-stale-tag, .ds-autosync-tag')) old.remove();
     const oldBanner = $('ds-stale-replicas');
@@ -259,18 +311,23 @@
       }
       if (!item.superseded_by) {
         for (const t of locs) {
-          if (t.role !== 'replica' || t.actor !== 'auto') continue;
           let label = null, tone = null;
-          if (t.status === 'running' && t.mode === 'sync') {
-            anyAutoRunning = true;
-            label = `自动同步中 · ${t.name}`;
+          if (t.status === 'deferred_space') {
+            label = `空间不足，未同步 · ${t.name}`;
             tone = 'warn';
-          } else if (t.status === 'failed' && t.mode === 'sync') {
-            label = `自动同步失败 · ${t.name}${t.error ? `：${t.error}` : ''}`;
-            tone = 'bad';
+          } else if (t.role === 'replica' && t.actor === 'auto') {
+            if (t.status === 'running' && t.mode === 'sync') {
+              anyAutoRunning = true;
+              label = `自动同步中 · ${t.name}`;
+              tone = 'warn';
+            } else if (t.status === 'failed' && t.mode === 'sync') {
+              label = `自动同步失败 · ${t.name}${t.error ? `：${t.error}` : ''}`;
+              tone = 'bad';
+            }
           }
           if (label && firstCell) {
             const tag = el('span', label, `tag ${tone} ds-autosync-tag`);
+            if (t.error) tag.title = t.error;
             const specsEl = firstCell.querySelector('.ds-row-specs');
             if (specsEl) firstCell.insertBefore(tag, specsEl); else firstCell.append(tag);
           }
@@ -458,7 +515,7 @@
     const box = $('message'); box.hidden = !text; box.textContent = text || ''; box.classList.toggle('task-error', !!retry);
     if (retry) { const again = el('button', '重试', 'ghost'); again.type = 'button'; again.onclick = retry; box.append(' ', again); }
   }
-  async function load() {
+  async function load(forceRefresh = false) {
     $('refresh').disabled = true;
     try {
       const node = await HGTarget.ready();
@@ -478,9 +535,9 @@
             if (app && title && !games.has(app)) games.set(app, title);
           }
         }, () => {})]);
-      render(items);
+      render(items, forceRefresh);
       loadUnreferencedJobs();
-    } catch (error) { showMessage(`数据集没读出来：${error.message}`, load); }
+    } catch (error) { showMessage(`数据集没读出来：${error.message}`, () => load(forceRefresh)); }
     finally { $('refresh').disabled = false; }
   }
 
@@ -658,11 +715,17 @@
       selAllLabel.append(selAll, ' 全选当前列表');
       const selSummary = el('span', '已选 0 项', 'note');
       let coldSel = null;
+      const coldOptionText = ct => {
+        const sp = ct.space;
+        const floorText = ct.min_free_bytes != null ? size(ct.min_free_bytes) : DASH;
+        if (sp && sp.ok && sp.free_bytes != null) return `${ct.name}（剩余 ${size(sp.free_bytes)} / 保底 ${floorText}）`;
+        return `${ct.name}（空间未知 / 保底 ${floorText}）`;
+      };
       if (coldTargets.length > 1) {
         coldSel = document.createElement('select');
         coldSel.id = 'cleanup-cold-target';
         for (const ct of coldTargets) {
-          const opt = document.createElement('option'); opt.value = ct.id; opt.textContent = ct.name;
+          const opt = document.createElement('option'); opt.value = ct.id; opt.textContent = coldOptionText(ct);
           coldSel.append(opt);
         }
       }
@@ -1435,12 +1498,22 @@
           stateWord = t.mode === 'move' ? '挪动中' : t.mode === 'delete' ? '删除中' : (isAuto ? '自动同步中' : '同步中');
         } else if ((t.status === 'synced' || t.status === 'moved') && t.verified) {
           tone = 'ok'; stateWord = t.status === 'moved' ? '已挪动并核对' : (isAuto ? '已自动同步并核对' : '已同步并核对');
+        } else if (t.status === 'deferred_space') {
+          tone = 'warn'; stateWord = '空间不足，未同步';
         } else if (t.status === 'deleted') {
           tone = 'off'; stateWord = '已从目标删除';
         } else if (t.status === 'failed') { tone = 'bad'; stateWord = isAuto ? '自动同步失败' : '上次失败'; }
         row.append(el('span', `${t.name} · ${stateWord}`, `tag ${tone}`));
 
         const summaryParts = [];
+        if (t.space) {
+          const floorText = t.min_free_bytes != null ? size(t.min_free_bytes) : DASH;
+          if (t.space.ok && t.space.free_bytes != null) {
+            summaryParts.push(`目标剩余 ${size(t.space.free_bytes)} / 保底 ${floorText}`);
+          } else {
+            summaryParts.push(`目标空间未知 / 保底 ${floorText}`);
+          }
+        }
         if (t.status === 'deleted') {
           if (t.removed_target_files > 0) {
             summaryParts.push(`已删除 ${count(t.removed_target_files)} 个文件（释放 ${size(t.removed_target_bytes)}）`);
@@ -1463,7 +1536,8 @@
         if (!t.available && t.unavailable_reason) summaryParts.push(t.unavailable_reason);
         if (summaryParts.length) {
           row.append(el('span', summaryParts.join(' · '),
-            t.status === 'failed' ? 'ds-compact-summary task-error' : 'ds-compact-summary'));
+            (t.status === 'failed' || t.status === 'deferred_space')
+              ? 'ds-compact-summary task-error' : 'ds-compact-summary'));
         }
 
         if (t.job_id) {
@@ -1594,6 +1668,8 @@
             detailText = h.removed_target_files > 0
               ? `删除 ${count(h.removed_target_files)} 个文件（释放 ${size(h.removed_target_bytes)}）`
               : '目标目录已不存在';
+          } else if (h.status === 'deferred_space') {
+            detailText = `空间不足，未同步：${h.error || '目标剩余空间低于保底'}`;
           } else if (h.status === 'failed') {
             detailText = `失败：${h.error || '未知错误'}`;
           } else {
@@ -1855,6 +1931,6 @@
     if (zooming?.url) URL.revokeObjectURL(zooming.url);
     zooming = null; image.classList.remove('ds-pixels', 'ds-loading', 'ds-original'); image.style.width = '';
   });
-  $('refresh').addEventListener('click', load);
+  $('refresh').addEventListener('click', () => load(true));
   load();
 })();

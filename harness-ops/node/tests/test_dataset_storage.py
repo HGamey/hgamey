@@ -75,10 +75,45 @@ class DatasetStorageConfigUnitTests(unittest.TestCase):
             }), encoding="utf-8")
             targets = dataset_storage.load_storage_config(str(cfg_path))
             self.assertEqual([t["id"] for t in targets], ["lan-win", "cold-nas"])
-            public_json = json.dumps([dataset_storage.public_target(t) for t in targets])
+            self.assertEqual(targets[0]["min_free_bytes"], dataset_storage.DEFAULT_MIN_FREE_BYTES)
+            self.assertEqual(targets[1]["min_free_bytes"], dataset_storage.DEFAULT_MIN_FREE_BYTES)
+            public_list = [dataset_storage.public_target(t) for t in targets]
+            self.assertEqual(public_list[0]["min_free_bytes"], dataset_storage.DEFAULT_MIN_FREE_BYTES)
+            public_json = json.dumps(public_list)
             # Private addresses, paths and key paths must NEVER appear in public target output.
             for secret in ("198.51.100.10", "user@", str(fake_key), "D:/Datasets", str(local_dir)):
                 self.assertNotIn(secret, public_json)
+
+            # Custom min_free_bytes and internal disk_group validation (disk_group never leaked publicly).
+            floor_cfg = tmp / "floor.json"
+            floor_cfg.write_text(json.dumps({
+                "schema": "hgamey/dataset-storage@1",
+                "targets": [{
+                    "id": "custom-floor", "name": "定制保底", "role": "replica", "kind": "directory",
+                    "modes": ["sync"], "layout": "dataset_tar", "path": str(local_dir),
+                    "min_free_bytes": 100 << 30, "disk_group": "shared-disk-a",
+                }],
+            }), encoding="utf-8")
+            loaded_floor = dataset_storage.load_storage_config(str(floor_cfg))
+            self.assertEqual(loaded_floor[0]["min_free_bytes"], 100 << 30)
+            self.assertEqual(loaded_floor[0]["disk_group"], "shared-disk-a")
+            pub_floor = dataset_storage.public_target(loaded_floor[0])
+            self.assertEqual(pub_floor["min_free_bytes"], 100 << 30)
+            self.assertNotIn("disk_group", pub_floor)
+            self.assertNotIn("shared-disk-a", json.dumps(pub_floor))
+
+            for bad_min in (-1, True, False, "60GB", 1.5):
+                bad_floor = tmp / "bad-floor.json"
+                bad_floor.write_text(json.dumps({
+                    "schema": "hgamey/dataset-storage@1",
+                    "targets": [{
+                        "id": "bad-f", "name": "坏保底", "role": "replica", "kind": "directory",
+                        "modes": ["sync"], "layout": "dataset_tar", "path": str(local_dir),
+                        "min_free_bytes": bad_min,
+                    }],
+                }), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    dataset_storage.load_storage_config(str(bad_floor))
 
             # Reject bad remote_dir containing shell metacharacters.
             bad_cfg = tmp / "bad.json"
@@ -167,10 +202,12 @@ class DatasetStorageTests(unittest.TestCase):
                 {
                     "id": "lan-replica", "name": "局域网副本", "role": "replica", "kind": "directory",
                     "modes": ["sync"], "layout": "dataset_tar", "path": str(self.replica_dir),
+                    "min_free_bytes": 0,
                 },
                 {
                     "id": "cold-share", "name": "冷存储", "role": "cold", "kind": "directory",
                     "modes": ["sync", "move"], "layout": "archive_frames", "path": str(self.cold_dir),
+                    "min_free_bytes": 0,
                 },
             ],
         }), encoding="utf-8")
@@ -185,6 +222,8 @@ class DatasetStorageTests(unittest.TestCase):
 
         def stop_workers():
             import job_runtime
+            if getattr(self.jobs, "dataset_storage", None) is not None:
+                self.jobs.dataset_storage.close()
             self.jobs.dispatch.close()
             for row in self.jobs.dispatch.queue.rows():
                 deadline = time.monotonic() + 10.0
@@ -451,6 +490,7 @@ class DatasetStorageTests(unittest.TestCase):
             "role": "replica",
             "kind": "ssh_tar",
             "layout": "dataset_tar",
+            "min_free_bytes": 0,
             "remote_dir": str(remote_dir),
             "verify_shell": "posix",
             "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
@@ -949,16 +989,17 @@ class DatasetAutoSyncTests(unittest.TestCase):
                 {
                     "id": "auto-replica", "name": "自动副本", "role": "replica", "kind": "directory",
                     "modes": ["sync"], "layout": "dataset_tar", "path": str(self.auto_replica_dir),
-                    "auto_sync": True,
+                    "auto_sync": True, "min_free_bytes": 0,
                 },
                 {
                     "id": "manual-replica", "name": "手动副本", "role": "replica", "kind": "directory",
                     "modes": ["sync"], "layout": "dataset_tar", "path": str(self.manual_replica_dir),
-                    "auto_sync": False,
+                    "auto_sync": False, "min_free_bytes": 0,
                 },
                 {
                     "id": "cold-share", "name": "冷存储", "role": "cold", "kind": "directory",
                     "modes": ["sync", "move"], "layout": "archive_frames", "path": str(self.cold_dir),
+                    "min_free_bytes": 0,
                 },
             ],
         }), encoding="utf-8")
@@ -973,6 +1014,8 @@ class DatasetAutoSyncTests(unittest.TestCase):
 
         def stop_workers():
             import job_runtime
+            if getattr(self.jobs, "dataset_storage", None) is not None:
+                self.jobs.dataset_storage.close()
             self.jobs.dispatch.close()
             for row in self.jobs.dispatch.queue.rows():
                 deadline = time.monotonic() + 10.0
@@ -1177,6 +1220,702 @@ class DatasetAutoSyncTests(unittest.TestCase):
         self.assertEqual(done.get("outcome"), "succeeded", done)
         self.assertEqual(done.get("actor_id"), "auto")
 
+
+class DatasetStorageTargetSpaceTests(unittest.TestCase):
+    cli = core.CoreFlowTests.cli
+    _browser_page = core.CoreFlowTests._browser_page
+    request = DatasetStorageTests.request
+    _register_compact_dataset = DatasetStorageTests._register_compact_dataset
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+        root = str(self.tmp / "node")
+        self.archive = self.tmp / "dataset-archive"
+        self.archive.mkdir(parents=True)
+        self.auto_replica_dir = self.tmp / "auto-replica"
+        self.auto_replica_dir.mkdir(parents=True)
+        self.cold_dir = self.tmp / "cold-storage"
+        self.cold_dir.mkdir(parents=True)
+        self.config_path = self.tmp / "storage.json"
+        self.floor_bytes = 60 << 30  # 60 GiB default
+        self.config_path.write_text(json.dumps({
+            "schema": "hgamey/dataset-storage@1",
+            "targets": [
+                {
+                    "id": "auto-replica", "name": "办公室副本", "role": "replica", "kind": "directory",
+                    "modes": ["sync"], "layout": "dataset_tar", "path": str(self.auto_replica_dir),
+                    "auto_sync": True, "min_free_bytes": self.floor_bytes, "disk_group": "win-c",
+                },
+                {
+                    "id": "cold-share", "name": "冷存储", "role": "cold", "kind": "directory",
+                    "modes": ["sync", "move"], "layout": "archive_frames", "path": str(self.cold_dir),
+                    "min_free_bytes": self.floor_bytes, "disk_group": "win-c",
+                },
+            ],
+        }), encoding="utf-8")
+
+        self.archive_root = SafeRoot(str(self.archive))
+        self.addCleanup(self.archive_root.close)
+        self.jobs = Jobs(
+            root, {"fixture": (sys.executable, root)}, data_dir=root,
+            dataset_archive=self.archive_root, dataset_storage_config=str(self.config_path),
+        )
+        self.addCleanup(self.jobs._read_root.close)
+
+        def stop_workers():
+            import job_runtime
+            if getattr(self.jobs, "dataset_storage", None) is not None:
+                self.jobs.dataset_storage.close()
+            self.jobs.dispatch.close()
+            for row in self.jobs.dispatch.queue.rows():
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and job_runtime.runner_alive(self.jobs._read_root, row["job_id"]):
+                    time.sleep(0.05)
+
+        self.addCleanup(stop_workers)
+        self.jobs.leases.snapshot = lambda **kw: {"status": "clear", "error": None}
+        board = dash.Dash.__new__(dash.Dash)
+        board._pass = lambda: core.VIEW
+        board._steer_pass = lambda: core.STEER
+        board.job_service = self.jobs
+        board.last_view, board.wake, board.monitor = 0, threading.Event(), core.NoDevices()
+        board.showcase_dir = str(self.tmp / "showcase")
+        self.board = board
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(core.NoDevices(), self.jobs, core.ADMIN, board))
+        thread = start_http_server(server)
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+        self.addCleanup(stop)
+        self.address = server.server_address
+        self.node_id = self.jobs.games.node_id
+        self.view_cookie = f"{dash.COOKIE}={board._cookie_val(core.VIEW)}"
+        self.steer_cookie = f"{dash.STEER_COOKIE}={board._cookie_val(core.STEER, b'hgamey-steer-v1')}"
+
+    def test_probe_target_space_directory_ssh_powershell_posix_and_fail_closed(self):
+        import base64
+        import subprocess
+
+        # 1. Directory target normal statvfs + statvfs OSError fail-closed without path leak.
+        dir_target = self.jobs.dataset_storage._by_id["cold-share"]
+        real_probe = dataset_storage.probe_target_space(dir_target)
+        self.assertTrue(real_probe["ok"], real_probe)
+        self.assertIsInstance(real_probe["free_bytes"], int)
+        self.assertEqual(real_probe["min_free_bytes"], self.floor_bytes)
+
+        with mock.patch.object(dataset_storage.os, "statvfs", side_effect=OSError(5, "Input/output error", str(self.cold_dir))):
+            err_probe = dataset_storage.probe_target_space(dir_target)
+        self.assertFalse(err_probe["ok"])
+        self.assertIsNone(err_probe["free_bytes"])
+        self.assertTrue(err_probe["below_floor"])
+        self.assertNotIn(str(self.cold_dir), err_probe["error"] or "")
+
+        # 2. PowerShell SSH probe command encodes DriveInfo AvailableFreeSpace and parses FREE output;
+        #    non-zero exit, timeout, and garbage output all fail closed without leaking host/path.
+        ps_target = {
+            "id": "office-ps", "name": "Windows副本", "role": "replica", "kind": "ssh_tar",
+            "modes": ["sync"], "layout": "dataset_tar", "auto_sync": False,
+            "min_free_bytes": 60 << 30,
+            "ssh": {"destination": "user@198.51.100.77", "extra_args": ["-o", "BatchMode=yes"]},
+            "remote_dir": "C:/Datasets/HGamey", "verify_shell": "powershell",
+        }
+        seen_cmds = []
+
+        def ok_ps(cmd, **kw):
+            seen_cmds.append((cmd, kw))
+            return mock.Mock(returncode=0, stdout="FREE\t34359738368\t1000000000000\r\n", stderr="")
+
+        with mock.patch.object(dataset_storage.subprocess, "run", side_effect=ok_ps):
+            ps_res = dataset_storage.probe_target_space(ps_target)
+        self.assertTrue(ps_res["ok"], ps_res)
+        self.assertEqual(ps_res["free_bytes"], 34359738368)
+        self.assertEqual(ps_res["total_bytes"], 1000000000000)
+        self.assertTrue(ps_res["below_floor"])
+        self.assertEqual(seen_cmds[0][1]["stdin"], subprocess.DEVNULL)
+        encoded = seen_cmds[0][0][-1].split("-EncodedCommand ", 1)[1]
+        ps_text = base64.b64decode(encoded).decode("utf-16-le")
+        self.assertIn("C:\\Datasets\\HGamey", ps_text)
+        self.assertIn("DriveInfo", ps_text)
+        self.assertIn("AvailableFreeSpace", ps_text)
+
+        with mock.patch.object(
+            dataset_storage.subprocess, "run",
+            return_value=mock.Mock(returncode=255, stdout="", stderr="ssh: connect to host 198.51.100.77 port 22: No route"),
+        ):
+            ps_fail = dataset_storage.probe_target_space(ps_target)
+        self.assertFalse(ps_fail["ok"])
+        self.assertTrue(ps_fail["below_floor"])
+        self.assertNotIn("198.51.100.77", ps_fail["error"] or "")
+
+        with mock.patch.object(
+            dataset_storage.subprocess, "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["ssh"], timeout=15),
+        ):
+            ps_to = dataset_storage.probe_target_space(ps_target)
+        self.assertFalse(ps_to["ok"])
+        self.assertTrue(ps_to["below_floor"])
+        self.assertIn("超时", ps_to["error"] or "")
+
+        with mock.patch.object(
+            dataset_storage.subprocess, "run",
+            return_value=mock.Mock(returncode=0, stdout="not-a-valid-line\n", stderr=""),
+        ):
+            ps_bad = dataset_storage.probe_target_space(ps_target)
+        self.assertFalse(ps_bad["ok"])
+        self.assertTrue(ps_bad["below_floor"])
+
+        # 3. POSIX SSH probe via real fake ssh binary succeeds on existing remote_dir and fails closed on absent dir.
+        fakebin = self.tmp / "fake_ssh_space"
+        fakebin.mkdir()
+        fake_ssh = fakebin / "ssh"
+        fake_ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "sys.exit(subprocess.run(['sh', '-c', sys.argv[-1]]).returncode)\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
+        posix_dir = self.tmp / "posix_remote"
+        posix_dir.mkdir()
+        posix_target = {
+            "id": "posix-rep", "name": "Linux副本", "role": "replica", "kind": "ssh_tar",
+            "modes": ["sync"], "layout": "dataset_tar", "auto_sync": False,
+            "min_free_bytes": 1024,
+            "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
+            "remote_dir": str(posix_dir), "verify_shell": "posix",
+        }
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}):
+            pos_ok = dataset_storage.probe_target_space(posix_target)
+            self.assertTrue(pos_ok["ok"], pos_ok)
+            self.assertGreater(pos_ok["free_bytes"], 0)
+            missing_target = {**posix_target, "remote_dir": str(self.tmp / "nonexistent_mount")}
+            pos_miss = dataset_storage.probe_target_space(missing_target)
+            self.assertFalse(pos_miss["ok"])
+            self.assertTrue(pos_miss["below_floor"])
+
+    def test_sync_move_space_guard_reservations_worker_toctou_and_delete_unblocked(self):
+        # Disable auto_sync first so we control manual sync/move submissions cleanly.
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = False
+        self._register_compact_dataset("ds-sp-1", version="20261215", index_jid="aa1100000001")
+        ds = dataset_storage.dataset_download.Dataset(self.jobs.results, "ds-sp-1")
+        rep_target = self.jobs.dataset_storage._by_id["auto-replica"]
+        cold_target = self.jobs.dataset_storage._by_id["cold-share"]
+        est_rep = dataset_storage._estimate_write_bytes(ds, rep_target, str(self.archive))
+        req_rep = dataset_storage.apply_space_margin(est_rep)
+        est_cold = dataset_storage._estimate_write_bytes(ds, cold_target, str(self.archive))
+        req_cold = dataset_storage.apply_space_margin(est_cold)
+        self.assertGreater(est_rep, 0)
+        self.assertGreater(req_rep, est_rep)
+        self.assertGreater(est_cold, 0)
+        self.assertGreater(req_cold, est_cold)
+
+        def fake_probe(free_bytes, *, ok=True, error=None):
+            return lambda target, **kw: {
+                "ok": ok, "free_bytes": free_bytes if ok else None,
+                "total_bytes": (1 << 40) if ok else None,
+                "min_free_bytes": target["min_free_bytes"],
+                "below_floor": (not ok) or (free_bytes < target["min_free_bytes"]),
+                "checked_at": time.time(), "error": error,
+            }
+
+        # 1. Free space 1 byte short of floor + required -> 409 target_space_insufficient with all 3 numbers.
+        short_free = self.floor_bytes + req_rep - 1
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=fake_probe(short_free)):
+            code, body = self.cli("POST", "/results/ds-sp-1/storage/sync", {"target_id": "auto-replica"})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "target_space_insufficient")
+        self.assertEqual(body["free_bytes"], short_free)
+        self.assertEqual(body["estimated_bytes"], est_rep)
+        self.assertEqual(body["required_bytes"], req_rep)
+        self.assertEqual(body["min_free_bytes"], self.floor_bytes)
+        self.assertIn("剩余", body["error"])
+        self.assertIn("需要", body["error"])
+        self.assertIn("保底", body["error"])
+
+        # Same for cold move!
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=fake_probe(self.floor_bytes + req_cold - 1)):
+            code, body = self.cli("POST", "/results/ds-sp-1/storage/move", {
+                "target_id": "cold-share", "confirm_result_id": "ds-sp-1",
+            })
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "target_space_insufficient")
+
+        # 2. Probe failure -> fail-closed 409 target_space_insufficient!
+        with mock.patch.object(
+            dataset_storage, "probe_target_space",
+            side_effect=fake_probe(None, ok=False, error="SSH 探测目标剩余空间失败（退出码 255）"),
+        ):
+            code, body = self.cli("POST", "/results/ds-sp-1/storage/sync", {"target_id": "auto-replica"})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "target_space_insufficient")
+        self.assertIsNone(body["free_bytes"])
+        self.assertIn("无法探测剩余空间", body["error"])
+
+        # 3. Active reservation on same disk_group ("win-c") blocks concurrent submission that would cross floor!
+        self._register_compact_dataset("ds-sp-2", version="20261215b", index_jid="aa1100000002")
+        fake_active_jid = "ee1122334455"
+        self.jobs.dispatch.queue.reserve(
+            "req-active-cold", "fp-active-cold",
+            {"bin": "dataset_storage", "argv": ["--result-id", "ds-sp-1", "--target-id", "cold-share", "--mode", "sync", "--out", "@out"]},
+            ["dataset-storage:ds-sp-1:cold-share"],
+            job_id=fake_active_jid,
+        )
+        self.jobs.dataset_storage.record_space_reservation(fake_active_jid, "cold-share", req_rep)
+        # Free is enough for 1 dataset (+500B), NOT enough for reserved + 2nd dataset!
+        tight_free = self.floor_bytes + req_rep + 500
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=fake_probe(tight_free)):
+            code, body = self.cli("POST", "/results/ds-sp-2/storage/sync", {"target_id": "auto-replica"})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "target_space_insufficient")
+        self.assertEqual(body["reserved_bytes"], req_rep)
+        self.assertIn("在途预留", body["error"])
+        # Mark that synthetic job done and verify stale reservation is automatically pruned!
+        self.jobs.dispatch.queue.set_state(fake_active_jid, "done")
+        with self.jobs.dataset_storage._space_lock:
+            self.assertEqual(self.jobs.dataset_storage._active_reserved_bytes_locked(rep_target), 0)
+
+        # 4. Worker-side TOCTOU check: run_storage_job aborts BEFORE writing any file if space dropped.
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=fake_probe(self.floor_bytes - 10)):
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-sp-1", "auto-replica", "sync", str(self.tmp / "w_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "ff0000000001", "admin",
+                )
+        self.assertFalse((self.auto_replica_dir / "ds-sp-1").exists(), "worker must not write when below floor")
+
+        # 5. Lower floor to 0 on disk so real worker sync succeeds, then raise floor back above free space
+        #    and verify DELETE is NOT blocked by low free space!
+        cfg_data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        for t in cfg_data["targets"]:
+            t["min_free_bytes"] = 0
+        self.config_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+        for t in self.jobs.dataset_storage._targets:
+            t["min_free_bytes"] = 0
+        code, synced = self.cli("POST", "/results/ds-sp-1/storage/sync", {"target_id": "auto-replica"})
+        self.assertEqual(code, 202, synced)
+        self.assertEqual(wait_for_job(self.jobs, synced["job"]["id"]).get("outcome"), "succeeded")
+        self.assertTrue((self.auto_replica_dir / "ds-sp-1" / "dataset-manifest.json").is_file())
+
+        for t in self.jobs.dataset_storage._targets:
+            t["min_free_bytes"] = self.floor_bytes
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=fake_probe(0)):
+            code, deleted = self.cli("POST", "/results/ds-sp-1/storage/delete", {
+                "target_id": "auto-replica", "confirm_result_id": "ds-sp-1",
+            })
+        self.assertEqual(code, 202, deleted)
+        self.assertEqual(wait_for_job(self.jobs, deleted["job"]["id"]).get("outcome"), "succeeded")
+        self.assertFalse((self.auto_replica_dir / "ds-sp-1").exists())
+
+    def test_auto_sync_defers_on_low_space_shows_ui_and_catches_up_automatically(self):
+        low_free = 32 << 30  # 32 GiB < 60 GiB floor
+        high_free = 200 << 30  # 200 GiB >> 60 GiB floor
+        state = {"free": low_free}
+
+        def dynamic_probe(target, **kw):
+            f = state["free"]
+            mf = target["min_free_bytes"]
+            return {
+                "ok": True, "free_bytes": f, "total_bytes": 1000 << 30,
+                "min_free_bytes": mf, "below_floor": f < mf,
+                "checked_at": time.time(), "error": None,
+            }
+
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_probe):
+            # Register ds-def-1 while target has only 32 GB free (< 60 GB floor).
+            self._register_compact_dataset("ds-def-1", version="20261215", index_jid="bb1100000001")
+            # Register ds-def-old while low, then supersede it with ds-def-new!
+            self._register_compact_dataset("ds-def-old", version="20261214", index_jid="bb1100000002")
+            self._register_compact_dataset(
+                "ds-def-new", version="20261216", index_jid="bb1100000003", supersedes=["ds-def-old"]
+            )
+
+            # ds-def-1 and ds-def-new must be recorded as deferred_space (not silently dropped, not permanently failed).
+            code, all_st = self.cli("GET", "/datasets/storage")
+            self.assertEqual(code, 200, all_st)
+            t_auto = next(t for t in all_st["targets"] if t["id"] == "auto-replica")
+            self.assertEqual(t_auto["min_free_bytes"], self.floor_bytes)
+            self.assertEqual(t_auto["space"]["free_bytes"], low_free)
+            self.assertTrue(t_auto["space"]["below_floor"])
+            # Superseded ds-def-old must NOT be counted in deferred_auto_sync_count!
+            self.assertEqual(t_auto["deferred_auto_sync_count"], 2)
+
+            code, st1 = self.cli("GET", "/results/ds-def-1/storage")
+            self.assertEqual(code, 200, st1)
+            auto_entry = next(t for t in st1["targets"] if t["id"] == "auto-replica")
+            self.assertEqual(auto_entry["status"], "deferred_space")
+            self.assertEqual(auto_entry["actor"], "auto")
+            self.assertIn("剩余", auto_entry["error"] or "")
+            self.assertIn("需要", auto_entry["error"] or "")
+            self.assertIn("保底", auto_entry["error"] or "")
+            ops_before = len(st1["history"])
+
+            # Retrying while space is still low must keep deferred_space and NOT flood dataset_storage_ops!
+            still_low = self.jobs.dataset_storage.retry_deferred_auto_sync()
+            self.assertTrue(all(o["status"] == "deferred_space" for o in still_low), still_low)
+            code, st1_again = self.cli("GET", "/results/ds-def-1/storage")
+            self.assertEqual(len(st1_again["history"]), ops_before)
+
+            # Playwright UI: storage targets bar shows free & floor; waiting dataset shows「空间不足，未同步」.
+            with self._browser_page() as page:
+                page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+                tbar = page.locator("#ds-storage-targets")
+                tbar.wait_for(state="visible", timeout=10000)
+                tbar_text = tbar.inner_text()
+                self.assertIn("办公室副本", tbar_text)
+                self.assertIn("32.0 GB", tbar_text)
+                self.assertIn("60.0 GB", tbar_text)
+                self.assertIn("2 个版本空间不足，未同步", tbar_text)
+
+                row = page.locator('tr.ds-version[data-result="ds-def-1"]')
+                row.wait_for(state="visible", timeout=10000)
+                row.locator(".ds-autosync-tag", has_text="空间不足，未同步 · 办公室副本").wait_for(state="visible", timeout=10000)
+                row.click()
+                detail = page.locator('tr.ds-version[data-result="ds-def-1"] + tr.ds-detail')
+                detail.get_by_text("办公室副本 · 空间不足，未同步", exact=True).wait_for(state="visible", timeout=10000)
+                self.assertIn("保底 60.0 GB", detail.inner_text())
+
+            # Now space recovers AND worker config permits writing (lower config floor to 0 on disk so subprocess passes real statvfs).
+            cfg_data = json.loads(self.config_path.read_text(encoding="utf-8"))
+            for t in cfg_data["targets"]:
+                t["min_free_bytes"] = 0
+            self.config_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+            state["free"] = high_free
+
+            # Simulate worker-side auto-sync catch-up via retry_deferred_auto_sync:
+            # ds-def-1 & ds-def-new MUST sync automatically, while superseded ds-def-old MUST be skipped!
+            caught = self.jobs.dataset_storage.retry_deferred_auto_sync()
+            started_by_rid = {o["result_id"]: o["job_id"] for o in caught if o["status"] == "started"}
+            self.assertEqual(set(started_by_rid), {"ds-def-1", "ds-def-new"}, caught)
+            for rid, jid in started_by_rid.items():
+                done = wait_for_job(self.jobs, jid)
+                self.assertEqual(done.get("outcome"), "succeeded", done)
+                self.assertEqual(done.get("actor_id"), "auto")
+                self.assertTrue((self.auto_replica_dir / rid / "dataset-manifest.json").is_file())
+
+            self.assertFalse((self.auto_replica_dir / "ds-def-old").exists(), "superseded dataset must not auto-sync")
+            code, all_after = self.cli("GET", "/datasets/storage?refresh=1")
+            t_auto_after = next(t for t in all_after["targets"] if t["id"] == "auto-replica")
+            self.assertEqual(t_auto_after["deferred_auto_sync_count"], 0)
+            self.assertFalse(t_auto_after["space"]["below_floor"])
+
+            # Verify a worker-side TargetSpaceError on an auto-sync job transitions to deferred_space
+            # and catches up with a fresh request_id (never replaying the failed job).
+            self._register_compact_dataset("ds-def-worker", version="20261217", index_jid="bb1100000004")
+            w_jobs = self.jobs.dataset_storage._storage_jobs_for("ds-def-worker")
+            self.assertEqual(len(w_jobs), 1)
+            wait_for_job(self.jobs, w_jobs[0]["job_id"])
+
+            # Now test a dataset whose auto-sync worker hits TargetSpaceError directly, then delete triggers auto-catchup!
+            self._register_compact_dataset("ds-def-hook", version="20261218", index_jid="bb1100000005")
+            hook_jobs = self.jobs.dataset_storage._storage_jobs_for("ds-def-hook")
+            wait_for_job(self.jobs, hook_jobs[0]["job_id"])
+            # Force ds-def-del-wait to defer while low, then delete ds-def-hook -> delete completion hook triggers catch-up!
+            state["free"] = low_free
+            self._register_compact_dataset("ds-def-del-wait", version="20261219", index_jid="bb1100000006")
+            self.assertEqual(self.jobs.dataset_storage._storage_jobs_for("ds-def-del-wait"), [])
+
+            # Space becomes sufficient as ds-def-hook gets deleted; completion hook must auto-start ds-def-del-wait!
+            state["free"] = high_free
+            code, del_resp = self.cli("POST", "/results/ds-def-hook/storage/delete", {
+                "target_id": "auto-replica", "confirm_result_id": "ds-def-hook",
+            })
+            self.assertEqual(code, 202, del_resp)
+            self.assertEqual(wait_for_job(self.jobs, del_resp["job"]["id"]).get("outcome"), "succeeded")
+
+            deadline = time.monotonic() + 15.0
+            resumed_jid = None
+            while time.monotonic() < deadline:
+                js = self.jobs.dataset_storage._storage_jobs_for("ds-def-del-wait")
+                if js:
+                    resumed_jid = js[0]["job_id"]
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(resumed_jid, "delete completion hook did not trigger deferred auto-sync catch-up")
+            self.assertEqual(wait_for_job(self.jobs, resumed_jid).get("outcome"), "succeeded")
+
+            # Also verify worker-side TargetSpaceError with actor="auto" writes deferred_space & retries with new job_id!
+            state["free"] = low_free
+            self._register_compact_dataset("ds-w-defer", version="20261220", index_jid="bb1100000007")
+            # Simulate a worker run hitting TargetSpaceError with actor="auto"
+            cfg_hi = json.loads(self.config_path.read_text(encoding="utf-8"))
+            cfg_hi["targets"][0]["min_free_bytes"] = self.floor_bytes
+            self.config_path.write_text(json.dumps(cfg_hi), encoding="utf-8")
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-w-defer", "auto-replica", "sync", str(self.tmp / "w_defer_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "ff0000000002", "auto",
+                )
+            code, st_wd = self.cli("GET", "/results/ds-w-defer/storage")
+            self.assertEqual(next(t for t in st_wd["targets"] if t["id"] == "auto-replica")["status"], "deferred_space")
+
+            # Lower worker floor back to 0 and restore free -> retry_deferred_auto_sync starts fresh job & succeeds!
+            cfg_hi["targets"][0]["min_free_bytes"] = 0
+            self.config_path.write_text(json.dumps(cfg_hi), encoding="utf-8")
+            state["free"] = high_free
+            retried = self.jobs.dataset_storage.retry_deferred_auto_sync()
+            wd_out = next((o for o in retried if o["result_id"] == "ds-w-defer"), None)
+            self.assertIsNotNone(wd_out, retried)
+            self.assertEqual(wd_out["status"], "started")
+            self.assertNotEqual(wd_out["job_id"], "ff0000000002")
+            self.assertEqual(wait_for_job(self.jobs, wd_out["job_id"]).get("outcome"), "succeeded")
+
+            # Also verify periodic background sweep thread catches up automatically after external disk cleanup!
+            state["free"] = low_free
+            self._register_compact_dataset("ds-bg-sweep", version="20261221", index_jid="bb1100000008")
+            self.assertEqual(self.jobs.dataset_storage._storage_jobs_for("ds-bg-sweep"), [])
+            bg_svc = dataset_storage.DatasetStorage(
+                self.jobs, self.jobs.results, config_path=str(self.config_path),
+                auto_sync_retry_interval_s=0.1,
+            )
+            bg_svc._targets[0]["min_free_bytes"] = self.floor_bytes
+            self.addCleanup(bg_svc.close)
+            state["free"] = high_free
+            deadline = time.monotonic() + 10.0
+            bg_jid = None
+            while time.monotonic() < deadline:
+                js = bg_svc._storage_jobs_for("ds-bg-sweep")
+                if js:
+                    bg_jid = js[0]["job_id"]
+                    break
+                time.sleep(0.05)
+            bg_svc.close()
+            self.assertIsNotNone(bg_jid, "periodic background sweep did not catch up deferred dataset")
+            self.assertEqual(wait_for_job(self.jobs, bg_jid).get("outcome"), "succeeded")
+
+            # Also verify registering a NEW dataset after external space recovery triggers catch-up
+            # of an earlier deferred_space dataset immediately via maybe_auto_sync!
+            state["free"] = low_free
+            self._register_compact_dataset("ds-wait-for-new", version="20261221a", index_jid="bb1100000009")
+            self.assertEqual(self.jobs.dataset_storage._storage_jobs_for("ds-wait-for-new"), [])
+            state["free"] = high_free
+            self._register_compact_dataset("ds-new-triggers-old", version="20261221b", index_jid="bb110000000a")
+            wait_jobs = self.jobs.dataset_storage._storage_jobs_for("ds-wait-for-new")
+            new_jobs = self.jobs.dataset_storage._storage_jobs_for("ds-new-triggers-old")
+            self.assertEqual(len(wait_jobs), 1, "new dataset auto-sync must catch up earlier deferred_space")
+            self.assertEqual(len(new_jobs), 1)
+            self.assertEqual(wait_for_job(self.jobs, wait_jobs[0]["job_id"]).get("outcome"), "succeeded")
+            self.assertEqual(wait_for_job(self.jobs, new_jobs[0]["job_id"]).get("outcome"), "succeeded")
+
+    def test_ten_percent_margin_opaque_disk_resource_partial_disk_group_and_autosync_worker_race(self):
+        import job_queue
+
+        # 1. Exact unified 10% safety margin (`ceil(estimated_bytes * 1.1)`):
+        #    For an 8 MiB payload, `ceil(8 MiB * 1.1) == 9,227,469` B; a target with only
+        #    8,798,208 B above floor MUST be rejected BEFORE writing any file on BOTH center
+        #    API and worker entry (directory + ssh_tar), while exact `floor + required` succeeds!
+        self.assertEqual(dataset_storage.apply_space_margin(8 << 20), 9_227_469)
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = False
+
+        big_bytes = b"Z" * (8 << 20)  # 8 MiB
+        big_rel = "frames/ef0001/16x8/payload.bin"
+        big_path = self.archive / big_rel
+        big_path.parent.mkdir(parents=True, exist_ok=True)
+        big_path.write_bytes(big_bytes)
+        big_manifest = json.dumps({
+            "schema": "hgamey/dataset-manifest@1",
+            "dataset": "十成余量测试", "version": "20261222", "game_id": "com.example.game",
+            "pairing": "real", "scenes": ["s1"], "jobs": [CAPTURE],
+            "frames": [{
+                "frame": "ef0001", "job": CAPTURE, "scene": "s1",
+                "tiers": {"16x8": {"payload": {
+                    "path": f"archive:{big_rel}", "size": [16, 8], "format": "BIN",
+                    "bytes": len(big_bytes), "sha256": hashlib.sha256(big_bytes).hexdigest(),
+                }}},
+            }],
+            "size_bytes": len(big_bytes),
+        }).encode("utf-8")
+        j_big = "cc1100000001"
+        jdir = Path(self.jobs.dir) / j_big
+        (jdir / "out").mkdir(parents=True, exist_ok=True)
+        (jdir / "out" / "dataset-manifest.json").write_bytes(big_manifest)
+        self.jobs._write_meta(j_big, {
+            "id": j_big, "bin": "fixture", "argv": [], "started": 1.0, "ended": 2.0,
+            "state": "finished", "phase": "finished", "outcome": "succeeded", "exit": 0,
+        })
+        code, reg = self.cli("POST", "/results", {
+            "schema": "phonefarm/result@1", "result_id": "ds-margin-8m", "title": "十成余量测试",
+            "job_id": j_big, "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+            "dataset": {"name": "十成余量测试", "version": "20261222", "pairing": "real"},
+            "sources": [{"kind": "job_output", "name": "dataset-manifest", "job_id": j_big, "path": "dataset-manifest.json"}],
+        })
+        self.assertEqual(code, 201, reg)
+
+        ds = dataset_storage.dataset_download.Dataset(self.jobs.results, "ds-margin-8m")
+        rep_target = self.jobs.dataset_storage._by_id["auto-replica"]
+        cold_target = self.jobs.dataset_storage._by_id["cold-share"]
+        est_8m = dataset_storage._estimate_write_bytes(ds, rep_target, str(self.archive))
+        req_8m = dataset_storage.apply_space_margin(est_8m)
+        self.assertGreater(est_8m, 8 << 20)
+        self.assertGreaterEqual(req_8m, 9_227_469)
+
+        def make_probe(free_bytes):
+            return {
+                "ok": True, "free_bytes": free_bytes, "total_bytes": 1 << 40,
+                "min_free_bytes": self.floor_bytes, "below_floor": free_bytes < self.floor_bytes,
+                "checked_at": time.time(), "error": None,
+            }
+
+        # Exact headroom from review (8,798,208 B above floor): rejected at both center & worker!
+        with mock.patch.object(dataset_storage, "probe_target_space", return_value=make_probe(self.floor_bytes + 8_798_208)):
+            code, err = self.cli("POST", "/results/ds-margin-8m/storage/sync", {"target_id": "auto-replica"})
+            self.assertEqual(code, 409, err)
+            self.assertEqual(err["code"], "target_space_insufficient")
+            self.assertEqual(err["estimated_bytes"], est_8m)
+            self.assertEqual(err["required_bytes"], req_8m)
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-margin-8m", "auto-replica", "sync", str(self.tmp / "margin_reject_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "ff2200000001", "admin",
+                )
+        self.assertFalse((self.auto_replica_dir / "ds-margin-8m").exists(), "rejected worker must write nothing")
+
+        # Exact boundary (`floor + req_8m`) succeeds in worker!
+        with mock.patch.object(dataset_storage, "probe_target_space", return_value=make_probe(self.floor_bytes + req_8m)):
+            rep_ok = dataset_storage.run_storage_job(
+                "ds-margin-8m", "auto-replica", "sync", str(self.tmp / "margin_pass_out"),
+                self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                self.node_id, "ff2200000002", "admin",
+            )
+        self.assertTrue(rep_ok["verified"], rep_ok)
+
+        # SSH target applies the exact same 10% margin formula before invoking ssh!
+        ssh_target = {
+            "id": "ssh-margin", "name": "远端副本", "role": "replica", "kind": "ssh_tar",
+            "modes": ["sync"], "layout": "dataset_tar", "auto_sync": False,
+            "min_free_bytes": self.floor_bytes, "disk_group": "win-c",
+            "remote_dir": "/tmp/unused", "verify_shell": "posix",
+            "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
+        }
+        ssh_cfg = self.tmp / "ssh_margin.json"
+        ssh_cfg.write_text(json.dumps({"schema": "hgamey/dataset-storage@1", "targets": [ssh_target]}), encoding="utf-8")
+        with mock.patch.object(dataset_storage, "probe_target_space", return_value=make_probe(self.floor_bytes + 8_798_208)),              mock.patch.object(dataset_storage.subprocess, "Popen") as mock_popen:
+            with self.assertRaises(dataset_storage.TargetSpaceError):
+                dataset_storage.run_storage_job(
+                    "ds-margin-8m", "ssh-margin", "sync", str(self.tmp / "ssh_margin_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                    self.node_id, "ff2200000003", "admin",
+                )
+        mock_popen.assert_not_called()
+
+        # 2. Internal `disk_group` ("win-c") MUST NEVER leak into POST 202 or GET /jobs/<id> `resources`,
+        #    and partial `disk_group` across same-filesystem targets still merges into one opaque mutex!
+        k_rep = self.jobs.dataset_storage.disk_resource_key(rep_target)
+        k_cold = self.jobs.dataset_storage.disk_resource_key(cold_target)
+        self.assertEqual(k_rep, k_cold)
+        self.assertNotIn("win-c", k_rep)
+
+        dir_a = self.tmp / "same_fs_a"
+        dir_b = self.tmp / "same_fs_b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        partial_cfg = self.tmp / "partial_dg.json"
+        partial_cfg.write_text(json.dumps({
+            "schema": "hgamey/dataset-storage@1",
+            "targets": [
+                {
+                    "id": "dir-grouped", "name": "分组目录", "role": "replica", "kind": "directory",
+                    "modes": ["sync"], "layout": "dataset_tar", "path": str(dir_a),
+                    "min_free_bytes": 0, "disk_group": "win-c",
+                },
+                {
+                    "id": "dir-ungrouped", "name": "未分组同盘目录", "role": "replica", "kind": "directory",
+                    "modes": ["sync"], "layout": "dataset_tar", "path": str(dir_b),
+                    "min_free_bytes": 0,
+                },
+                {
+                    "id": "ssh-grouped", "name": "同组SSH", "role": "replica", "kind": "ssh_tar",
+                    "modes": ["sync"], "layout": "dataset_tar", "remote_dir": "/tmp/unused",
+                    "verify_shell": "posix", "min_free_bytes": 0, "disk_group": "win-c",
+                    "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
+                },
+            ],
+        }), encoding="utf-8")
+        svc = dataset_storage.DatasetStorage(self.jobs, self.jobs.results, config_path=str(partial_cfg), auto_sync_retry_interval_s=0)
+        self.addCleanup(svc.close)
+        ta, tb, tc = svc._by_id["dir-grouped"], svc._by_id["dir-ungrouped"], svc._by_id["ssh-grouped"]
+        expected_set = {"dir-grouped", "dir-ungrouped", "ssh-grouped"}
+        self.assertEqual(svc._same_disk_target_ids(ta), expected_set)
+        self.assertEqual(svc._same_disk_target_ids(tb), expected_set)
+        self.assertEqual(svc._same_disk_target_ids(tc), expected_set)
+        ka, kb, kc = svc.disk_resource_key(ta), svc.disk_resource_key(tb), svc.disk_resource_key(tc)
+        self.assertEqual(ka, kb)
+        self.assertEqual(kb, kc)
+        self.assertNotIn("win-c", ka)
+
+        # Verify HTTP submissions with partial disk_group collide in scheduler and never leak "win-c"!
+        self._register_compact_dataset("ds-dg-1", version="20261224a", index_jid="dd1100000002")
+        self._register_compact_dataset("ds-dg-2", version="20261224b", index_jid="dd1100000003")
+        self.jobs.dataset_storage._by_id["auto-replica"]["min_free_bytes"] = 0
+        self.jobs.dataset_storage._by_id["cold-share"]["min_free_bytes"] = 0
+        self.jobs.dataset_storage._by_id["auto-replica"]["disk_group"] = "win-c"
+        self.jobs.dataset_storage._by_id["cold-share"]["disk_group"] = None
+        cfg_partial = json.loads(self.config_path.read_text(encoding="utf-8"))
+        cfg_partial["targets"][0]["min_free_bytes"] = 0
+        cfg_partial["targets"][1]["min_free_bytes"] = 0
+        cfg_partial["targets"][0]["disk_group"] = "win-c"
+        cfg_partial["targets"][1].pop("disk_group", None)
+        self.config_path.write_text(json.dumps(cfg_partial), encoding="utf-8")
+        c1, h1 = self.cli("POST", "/results/ds-dg-1/storage/sync", {"target_id": "auto-replica"})
+        c2, h2 = self.cli("POST", "/results/ds-dg-2/storage/sync", {"target_id": "cold-share"})
+        self.assertEqual((c1, c2), (202, 202), (h1, h2))
+        self.assertNotIn("win-c", json.dumps(h1))
+        self.assertNotIn("win-c", json.dumps(h2))
+        hrow1 = self.jobs.dispatch.queue.get(h1["job"]["id"])
+        hrow2 = self.jobs.dispatch.queue.get(h2["job"]["id"])
+        self.assertTrue(job_queue.reservation_conflicts(hrow1, hrow2))
+        wait_for_job(self.jobs, h1["job"]["id"])
+        wait_for_job(self.jobs, h2["job"]["id"])
+        code, jst = self.cli("GET", f"/jobs/{h1['job']['id']}")
+        self.assertEqual(code, 200, jst)
+        self.assertNotIn("win-c", json.dumps(jst))
+
+        # 3. Auto-sync worker-vs-submitter race: worker records `deferred_space` BEFORE `start()`
+        #    returns -> submitter MUST NOT overwrite `deferred_space` with `started`!
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = False
+        self._register_compact_dataset("ds-race-1", version="20261225", index_jid="cc1100000002")
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = True
+        self.jobs.dataset_storage._targets[0]["min_free_bytes"] = self.floor_bytes
+        cfg_hi = json.loads(self.config_path.read_text(encoding="utf-8"))
+        cfg_hi["targets"][0]["min_free_bytes"] = self.floor_bytes
+        self.config_path.write_text(json.dumps(cfg_hi), encoding="utf-8")
+
+        def fake_start_worker_already_deferred(rid, tid, mode, **kw):
+            with mock.patch.object(dataset_storage, "probe_target_space", return_value=make_probe(self.floor_bytes - 4096)):
+                with self.assertRaises(dataset_storage.TargetSpaceError):
+                    dataset_storage.run_storage_job(
+                        rid, tid, mode, str(self.tmp / "race_out"),
+                        self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                        self.node_id, "ff2200000009", "auto",
+                    )
+            return {"job": {"id": "ff2200000009"}}
+
+        with mock.patch.object(self.jobs.dataset_storage, "start", side_effect=fake_start_worker_already_deferred):
+            outcomes = self.jobs.dataset_storage.maybe_auto_sync("ds-race-1")
+        self.assertEqual(len(outcomes), 1, outcomes)
+        self.assertEqual(outcomes[0]["status"], "deferred_space", outcomes)
+
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
+            arow = db.execute(
+                "SELECT status, job_id FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                ("ds-race-1", "auto-replica"),
+            ).fetchone()
+        self.assertEqual(arow["status"], "deferred_space")
+
+        cfg_hi["targets"][0]["min_free_bytes"] = 0
+        self.config_path.write_text(json.dumps(cfg_hi), encoding="utf-8")
+        self.jobs.dataset_storage._targets[0]["min_free_bytes"] = 0
+        retried = self.jobs.dataset_storage.retry_deferred_auto_sync()
+        race_out = next((o for o in retried if o["result_id"] == "ds-race-1"), None)
+        self.assertIsNotNone(race_out, retried)
+        self.assertEqual(race_out["status"], "started")
+        self.assertEqual(wait_for_job(self.jobs, race_out["job_id"]).get("outcome"), "succeeded")
 
 if __name__ == "__main__":
     unittest.main()
