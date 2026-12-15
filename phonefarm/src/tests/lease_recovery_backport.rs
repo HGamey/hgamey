@@ -3,6 +3,9 @@
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
     dir: PathBuf,
@@ -12,18 +15,18 @@ impl Fixture {
     fn new(label: &str) -> Self {
         let root = std::env::var_os("PHONEFARM_BACKPORT_FIXTURE_ROOT");
         let retain = root.is_some();
-        let dir = root
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!(
-                "lease-backport-{label}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let parent = root.map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&parent).unwrap();
+        let dir = parent.join(format!(
+            "lease-backport-{label}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
         Self { dir, retain }
     }
     fn status(&self) -> Value {
