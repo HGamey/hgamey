@@ -177,6 +177,12 @@ if args[:1] == ["quick"]:
     (out / "quick.txt").write_text("prepared-then-ran\n", encoding="utf-8")
     print("quick-ok", flush=True)
     sys.exit(0)
+if args[:1] == ["count"]:
+    out = pathlib.Path(os.environ["PF_JOB_OUT"])
+    with (out / "runs.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"run:{os.getpid()}\n")
+    print("count-ok", flush=True)
+    sys.exit(0)
 sys.exit(2)
 """
 
@@ -663,6 +669,72 @@ class EndToEndRestartSurvivalTests(unittest.TestCase):
         elapsed2 = time.monotonic() - t0
         self._assert_service_exited_cleanly(log2)
         self.assertLess(elapsed2, 2.5, f"overlong prepare shutdown took {elapsed2:.2f}s (expected clean exit ~1s)")
+
+    def test_sigterm_during_worker_launch_handoff_preserves_job_without_replay(self):
+        rev1 = "6" * 40
+        r1 = self.root / "releases/rev-handoff"
+        node_dir = self._copy_release(r1, rev1)
+        handoff_entered = self.root / "handoff-entered.flag"
+
+        # Inject a 3.0s pause right after launch.json is published and before Popen runs:
+        # this exceeds any short close() cap (like 2s) while staying well inside the
+        # remaining shutdown budget when no prepare is stuck.
+        jr_file = node_dir / "job_runtime.py"
+        jr_src = jr_file.read_text(encoding="utf-8")
+        needle = 'log_fd = _open_file(store, jid + "/log", os.O_WRONLY | os.O_CREAT | os.O_APPEND)'
+        self.assertIn(needle, jr_src)
+        jr_file.write_text(
+            jr_src.replace(
+                needle,
+                f"import pathlib as _p; _p.Path({str(handoff_entered)!r}).write_text(jid); time.sleep(3.0)\n        " + needle,
+                1,
+            ),
+            encoding="utf-8",
+        )
+        cursor = self.root / "harness-ops-handoff"
+        cursor.symlink_to(r1)
+
+        proc1, log1 = self._start_launcher(cursor, "handoff1")
+        node1 = self._wait_ready(proc1, log1, expected_revision=rev1)
+        nid = node1["node_id"]
+
+        spec = {"bin": "phonefarm", "argv": ["count"], "label": "handoff-test", "device_access": "none"}
+        st, raw = self._call("POST", "/jobs", b"", {"X-Job": json.dumps(spec), "X-Expected-Node-ID": nid}, timeout=15)
+        self.assertEqual(st, 200, raw)
+        jid = json.loads(raw)["id"]
+
+        # Wait until dispatcher has written launch.json and is paused right before Popen.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not handoff_entered.exists():
+            time.sleep(0.02)
+        self.assertTrue(handoff_entered.exists(), "dispatcher did not enter launch.json -> Popen handoff window")
+
+        # Send SIGTERM mid-handoff: service must let the in-flight launch handoff complete
+        # and exit cleanly (rc=0), rather than killing the daemon dispatcher thread early.
+        proc1.terminate()
+        self.assertEqual(proc1.wait(timeout=20), 128 + signal.SIGTERM)
+        self._assert_service_exited_cleanly(log1)
+
+        # Restart launcher; the job must complete once as done/succeeded with intact output.
+        proc2, log2 = self._start_launcher(cursor, "handoff2")
+        self._wait_ready(proc2, log2, expected_revision=rev1)
+
+        deadline = time.monotonic() + 15
+        final = None
+        while time.monotonic() < deadline:
+            st, raw = self._call("GET", f"/jobs/{jid}", headers={"X-Expected-Node-ID": nid})
+            final = json.loads(raw)
+            if final["state"] == "finished" and (final.get("queue") or {}).get("state") == "done":
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(final)
+        self.assertEqual(final["outcome"], "succeeded", final)
+        self.assertEqual(final["exit"], 0, final)
+        self.assertFalse(final.get("lost"), final)
+        st, out_bytes = self._call("GET", f"/jobs/{jid}/out?path=runs.log", headers={"X-Expected-Node-ID": nid})
+        self.assertEqual(st, 200)
+        lines = [line for line in out_bytes.decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, f"expected job to execute exactly once, got: {lines!r}")
 
 
 if __name__ == "__main__":

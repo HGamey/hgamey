@@ -3693,7 +3693,9 @@ def main():
             response_timeout = min(RESPONSE_FLUSH_CAP_S, max(0.0, shutdown_deadline - time.monotonic()))
             if not srv.drain_active_requests(timeout=response_timeout):
                 log(f"警告：停机等待在途 HTTP 响应超时（{response_timeout:.1f}s），继续退出")
-            dispatch_timeout = max(0.5, min(2.0, (shutdown_deadline + 1.5) - time.monotonic()))
+            # Intake is drained (no stuck prepare holding intake.lock), so give any in-flight
+            # worker launch handoff (launch.json -> Popen) the remaining shutdown budget.
+            dispatch_timeout = max(1.0, (shutdown_deadline + 2.0) - time.monotonic())
         if not jobs.dispatch.close(timeout=dispatch_timeout):
             log(f"警告：停机等待调度线程结束超时（{dispatch_timeout:.1f}s），继续退出")
         if connector:
