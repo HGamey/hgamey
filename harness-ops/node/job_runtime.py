@@ -18,6 +18,10 @@ from job_budget import RunBudget, RunDiskGuard, normalize as normalize_budget, n
 from runtime_identity import read_program_report, runtime_snapshot
 
 
+class AlreadyLaunchedError(ValueError):
+    """Raised when a job already has a live worker or an existing launch.json record."""
+
+
 def _open_file(store, rel, flags):
     parent, name = store._parent(rel)
     try:
@@ -91,7 +95,7 @@ def _acquire_runner_lock(store, jid, *, create_atomic=False, retry_seconds=0.05)
                 return lock_fd
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise ValueError("job already has a live worker") from None
+                    raise AlreadyLaunchedError("job already has a live worker") from None
                 time.sleep(0.002)
     except BaseException:
         os.close(lock_fd)
@@ -132,7 +136,7 @@ def launch(store, jid, job_dir, command, cwd, env, execution_policy=None, contai
         if disk_guard is not None:
             launch_spec["disk_guard"] = disk_guard
         if not store.publish_json_once(jid + "/launch.json", launch_spec):
-            raise ValueError("job was already launched; create a new job instead of replaying it")
+            raise AlreadyLaunchedError("job was already launched; create a new job instead of replaying it")
         log_fd = _open_file(store, jid + "/log", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
         os.close(log_fd)  # Make the raw log readable before the worker starts.
         diag_fd = _open_file(store, jid + "/runner.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
