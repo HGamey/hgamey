@@ -1900,15 +1900,23 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(orows_end[1], ("discarded", planned_files, planned_bytes))
 
     def test_cold_discard_inventory_eio_retry_lstat_eio_and_pending_reoffload_guard(self):
+        import dataset_storage
         import errno
         cold_b = self.tmp / "cold-storage-b2"
         cold_b.mkdir(parents=True)
+        cold_alias = self.tmp / "cold-storage-alias"
+        os.symlink(str(self.cold_dir), str(cold_alias))
         cfg = {
             "schema": "hgamey/dataset-storage@1",
             "targets": [
                 {
                     "id": "cold-a", "name": "冷库A", "role": "cold", "kind": "directory",
                     "modes": ["sync", "move"], "layout": "archive_frames", "path": str(self.cold_dir),
+                    "min_free_bytes": 0,
+                },
+                {
+                    "id": "cold-alias", "name": "冷库A别名", "role": "cold", "kind": "directory",
+                    "modes": ["sync", "move"], "layout": "archive_frames", "path": str(cold_alias),
                     "min_free_bytes": 0,
                 },
                 {
@@ -1919,7 +1927,8 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
             ],
         }
         self.storage_config.write_text(json.dumps(cfg), encoding="utf-8")
-        self.jobs.dataset_storage._targets = tuple(cfg["targets"])
+        loaded_targets = dataset_storage.load_storage_config(str(self.storage_config))
+        self.jobs.dataset_storage._targets = tuple(loaded_targets)
 
         # 1. Inventory scandir EIO BEFORE deletion MUST fail closed 503 without deleting any file or writing 0-byte audit!
         j_inv = "dddd77770001"
@@ -2006,7 +2015,36 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(drow, (first_did, "partial_failed", 20000, planned_bytes))
         self.assertEqual(omode, "discard_failed")
 
-        # After IO recovers, retry completes cleanly with full planned_bytes!
+        # 2b. Unmounted volume leaving an existing empty `job-outputs/` dir on the mountpoint during
+        #     retry of `partial_failed` MUST fail closed `409 cold_copy_missing` and preserve audit,
+        #     output_offloaded.json, and remaining files on the real volume once remounted!
+        cold_backing = self.tmp / "cold-storage-unmounted-backing"
+        self.cold_dir.rename(cold_backing)
+        (self.cold_dir / "job-outputs").mkdir(parents=True)
+        try:
+            code, um_err = self.cli("POST", f"/jobs/{j_inv}/discard-output", {
+                "confirm_job_id": j_inv, "scope": "cold", "target_id": "cold-a",
+            })
+            self.assertEqual(code, 409, um_err)
+            self.assertEqual(um_err["code"], "cold_copy_missing")
+            self.assertTrue((Path(self.jobs.dir) / j_inv / "output_offloaded.json").is_file())
+            with sqlite3.connect(self.jobs.job_discard.db_path) as db:
+                drow_um = db.execute(
+                    "SELECT discard_id, status, deleted_bytes, planned_bytes FROM job_output_discards WHERE job_id=?",
+                    (j_inv,),
+                ).fetchone()
+                omode_um = db.execute(
+                    "SELECT mode FROM job_output_offloads WHERE job_id=? ORDER BY rowid DESC LIMIT 1",
+                    (j_inv,),
+                ).fetchone()[0]
+            self.assertEqual(drow_um, (first_did, "partial_failed", 20000, planned_bytes))
+            self.assertEqual(omode_um, "discard_failed")
+        finally:
+            shutil.rmtree(self.cold_dir)
+            cold_backing.rename(self.cold_dir)
+        self.assertEqual((cold_inv_dir / "out" / "b.bin").read_bytes(), b"B" * 12000)
+
+        # After IO & mount recover, retry completes cleanly with full planned_bytes!
         code, fin_ok = self.cli("POST", f"/jobs/{j_inv}/discard-output", {
             "confirm_job_id": j_inv, "scope": "cold", "target_id": "cold-a",
         })
@@ -2044,26 +2082,29 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
             })
         self.assertEqual(code, 503, p_re)
 
-        # Single offload, batch offload, and worker offload to cold-a are all blocked 409 cold_discard_pending!
-        code, err_s = self.cli("POST", f"/jobs/{j_reoff}/offload-output", {
-            "confirm_job_id": j_reoff, "target_id": "cold-a",
-        })
-        self.assertEqual(code, 409, err_s)
-        self.assertEqual(err_s["code"], "cold_discard_pending")
-        code, err_b = self.cli("POST", "/jobs/cleanup/batch", {
-            "action": "offload", "job_ids": [j_reoff], "target_id": "cold-a", "confirm_count": 1,
-        })
-        self.assertEqual(code, 409, err_b)
-        self.assertEqual(err_b["code"], "cold_discard_pending")
-        with self.assertRaises(job_discard.DiscardError) as w_ctx:
-            job_discard._offload_one_job(
-                {"job_id": j_reoff, "mode": "full", "protected_paths": []},
-                cfg["targets"][0], self.jobs.dir, self.jobs.job_discard.db_path, "admin", None, "ff0000000099",
-            )
-        self.assertEqual(w_ctx.exception.code, "cold_discard_pending")
+        # Single offload, batch offload, and worker offload to BOTH cold-a AND symlink alias cold-alias
+        # are blocked 409 cold_discard_pending!
+        for blocked_tid, target_obj in (("cold-a", loaded_targets[0]), ("cold-alias", loaded_targets[1])):
+            code, err_s = self.cli("POST", f"/jobs/{j_reoff}/offload-output", {
+                "confirm_job_id": j_reoff, "target_id": blocked_tid,
+            })
+            self.assertEqual(code, 409, (blocked_tid, err_s))
+            self.assertEqual(err_s["code"], "cold_discard_pending")
+            code, err_b = self.cli("POST", "/jobs/cleanup/batch", {
+                "action": "offload", "job_ids": [j_reoff], "target_id": blocked_tid, "confirm_count": 1,
+            })
+            self.assertEqual(code, 409, (blocked_tid, err_b))
+            self.assertEqual(err_b["code"], "cold_discard_pending")
+            with self.assertRaises(job_discard.DiscardError) as w_ctx:
+                job_discard._offload_one_job(
+                    {"job_id": j_reoff, "mode": "full", "protected_paths": []},
+                    target_obj, self.jobs.dir, self.jobs.job_discard.db_path,
+                    "admin", None, "ff0000000099", all_targets=loaded_targets,
+                )
+            self.assertEqual(w_ctx.exception.code, "cold_discard_pending")
         self.assertTrue((Path(self.jobs.dir) / j_reoff / "out" / "a.bin").is_file(), "center files untouched")
 
-        # Offloading to a DIFFERENT cold target (cold-b) is STILL allowed!
+        # Offloading to a genuinely independent cold target (cold-b) is STILL allowed!
         code, o_b = self.cli("POST", f"/jobs/{j_reoff}/offload-output", {
             "confirm_job_id": j_reoff, "target_id": "cold-b",
         })
@@ -2082,6 +2123,30 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         code, st_b = self.cli("GET", f"/jobs/{j_reoff}")
         self.assertEqual(st_b["output_offload"]["target_id"], "cold-b")
         self.assertTrue(st_b["output_offload"]["can_restore"])
+
+        # 4. Even without a pending discard, offloading a restored job to a symlink alias of the SAME
+        #    physical directory must be refused (409 cold_target_alias_conflict) instead of treating
+        #    one directory as two independent copies, while an independent cold target (cold-b) still works!
+        j_alias2 = "dddd77770003"
+        self._make_job(j_alias2, {"a.bin": b"Z" * 10000}, label="目录别名拒绝双副本测试")
+        code, oa1 = self.cli("POST", f"/jobs/{j_alias2}/offload-output", {
+            "confirm_job_id": j_alias2, "target_id": "cold-a",
+        })
+        self.assertEqual(code, 202, oa1)
+        self.assertEqual(_wait_for_job(self.jobs, oa1["job"]["id"]).get("outcome"), "succeeded")
+        code, ra1 = self.cli("POST", f"/jobs/{j_alias2}/restore-output", {"confirm_job_id": j_alias2})
+        self.assertEqual(code, 202, ra1)
+        self.assertEqual(_wait_for_job(self.jobs, ra1["job"]["id"]).get("outcome"), "succeeded")
+        code, err_al = self.cli("POST", f"/jobs/{j_alias2}/offload-output", {
+            "confirm_job_id": j_alias2, "target_id": "cold-alias",
+        })
+        self.assertEqual(code, 409, err_al)
+        self.assertEqual(err_al["code"], "cold_target_alias_conflict")
+        code, ob2 = self.cli("POST", f"/jobs/{j_alias2}/offload-output", {
+            "confirm_job_id": j_alias2, "target_id": "cold-b",
+        })
+        self.assertEqual(code, 202, ob2)
+        self.assertEqual(_wait_for_job(self.jobs, ob2["job"]["id"]).get("outcome"), "succeeded")
 
 
 if __name__ == "__main__":
