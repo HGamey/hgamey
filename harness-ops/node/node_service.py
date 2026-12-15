@@ -2375,7 +2375,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 payload = json.loads(raw)
                 if not isinstance(payload, dict):
                     raise ValueError("discard-output request must be a JSON object")
-                unknown = set(payload) - {"confirm_job_id", "note", "scope"}
+                unknown = set(payload) - {"confirm_job_id", "note", "scope", "target_id"}
                 if unknown:
                     raise ValueError("unsupported discard-output field(s): " + ", ".join(sorted(unknown)))
                 actor = "dashboard" if dashboard else "admin"
@@ -2385,6 +2385,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     note=payload.get("note"),
                     actor=actor,
                     scope=payload.get("scope"),
+                    target_id=payload.get("target_id"),
                 )
                 return self._send(200, rec)
             except job_discard.DiscardError as error:
@@ -2499,7 +2500,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 payload = json.loads(raw)
                 if not isinstance(payload, dict):
                     raise ValueError("cleanup batch request must be a JSON object")
-                allowed = {"action", "target_id", "job_ids", "archive_trees", "confirm_count", "note", "scope"}
+                allowed = {"action", "target_id", "job_ids", "archive_trees", "cold_copies", "confirm_count", "note", "scope"}
                 unknown = set(payload) - allowed
                 if unknown:
                     raise ValueError("unsupported cleanup batch field(s): " + ", ".join(sorted(unknown)))
@@ -2508,6 +2509,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     payload.get("action"),
                     job_ids=payload.get("job_ids"),
                     archive_trees=payload.get("archive_trees"),
+                    cold_copies=payload.get("cold_copies"),
                     target_id=payload.get("target_id"),
                     confirm_count=payload.get("confirm_count"),
                     note=payload.get("note"),
