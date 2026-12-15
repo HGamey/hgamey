@@ -170,7 +170,7 @@ impl Session {
     fn require_eval(&self) -> Result<(), String> { require_parent(&self.state.borrow()) }
     fn package(&self) -> String { self.state.borrow()["package"].as_str().unwrap().into() }
     fn remote(&self) -> String { self.state.borrow()["remote"].as_str().unwrap().into() }
-    fn api(&self) -> LayerApi { session_api(&self.state.borrow()).unwrap_or(LayerApi::Vulkan) }
+    pub(crate) fn api(&self) -> LayerApi { session_api(&self.state.borrow()).unwrap_or(LayerApi::Vulkan) }
 
     pub fn configure_api(&self, api: LayerApi) -> Result<(), String> {
         self.ready()?;
@@ -907,7 +907,13 @@ impl Session {
 
     pub fn narrow(&self) -> Result<(), String> { self.set_property(self.api().global_prop(), "") }
     pub fn set_storeop(&self, on: bool) -> Result<(), String> { self.set_property(graylayer::STOREOP_ON_PROP, if on { "1" } else { "0" }) }
-    pub fn trigger(&self, go: u32) -> Result<(), String> { self.set_property(graylayer::FA_GO_PROP, &go.to_string()) }
+    pub fn trigger(&self, go: u32) -> Result<(), String> {
+        let prop = match self.api() {
+            LayerApi::Vulkan => graylayer::FA_GO_PROP,
+            LayerApi::Gles => graylayer::GLES_AUDIT_GO_PROP,
+        };
+        self.set_property(prop, &go.to_string())
+    }
     pub fn tap(&self, x: u32, y: u32) -> Result<(), String> { self.write("tap", &format!("input tap {x} {y}")) }
     pub fn swipe(&self, x1: u32, y1: u32, x2: u32, y2: u32, duration_ms: u32) -> Result<(), String> {
         if !(1..=10_000).contains(&duration_ms) { return Err("swipe duration must be 1..10000 ms".into()); }
@@ -922,12 +928,31 @@ impl Session {
 
     fn json_output(&self, audit: bool, go: Option<u32>) -> Result<Option<Value>, String> {
         let api = self.api();
+        let pkg = self.package();
         let audit_stem = api.output_stems()[1];
-        for path in output_paths_for(&self.package(), api).into_iter().filter(|p| p.contains(audit_stem) == audit) {
+        let mut candidates: Vec<String> = Vec::new();
+        if audit && api == LayerApi::Gles {
+            if let Some(expected) = go {
+                candidates.push(format!("/storage/emulated/0/Android/data/{pkg}/files/gles_audit_{expected}.json"));
+                candidates.push(format!("/data/data/{pkg}/gles_audit_{expected}.json"));
+                candidates.push(format!("/data/local/tmp/gles_audit_{expected}.json"));
+            }
+        }
+        candidates.extend(
+            output_paths_for(&pkg, api)
+                .into_iter()
+                .filter(|p| p.contains(audit_stem) == audit),
+        );
+        for path in candidates {
             if !self.present(&path)? { continue; }
             let text = self.root_read("capture_json", &format!("cat {}", q(&path)))?;
             let value: Value = serde_json::from_str(&text).map_err(|e| format!("invalid capture JSON at {path}: {e}"))?;
-            if go.is_none_or(|expected| value["go"].as_u64() == Some(expected.into())) { return Ok(Some(value)); }
+            if go.is_none_or(|expected| {
+                value["go"].as_u64() == Some(expected.into())
+                    || (api == LayerApi::Gles && value["tag"].as_str() == Some(expected.to_string().as_str()))
+            }) {
+                return Ok(Some(value));
+            }
         }
         Ok(None)
     }
@@ -1538,8 +1563,14 @@ fn valid_label(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 fn valid_marker(name: &str) -> bool {
-    valid_label(name) && name.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        && !matches!(name, "knobs_layer_out.json" | "knobs_frameaudit.json" | "gles_layer_out.json" | "gles_audit.json")
+    valid_marker_for_api(name, LayerApi::Vulkan)
+}
+fn valid_marker_for_api(name: &str, api: LayerApi) -> bool {
+    let reserved = match api {
+        LayerApi::Vulkan => matches!(name, "knobs_layer_out.json" | "knobs_frameaudit.json"),
+        LayerApi::Gles => matches!(name, "gles_layer_out.json" | "gles_audit.json"),
+    };
+    valid_label(name) && name.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') && !reserved
 }
 fn launch_marker_path(package: &str, marker: &str) -> String {
     format!("/storage/emulated/0/Android/data/{package}/files/{marker}")
@@ -1549,7 +1580,7 @@ fn session_output_paths(state: &Value) -> Result<Vec<String>, String> {
     let api = session_api(state)?;
     let mut paths = output_paths_for(package, api);
     if let Some(marker) = state["launch_marker"].as_str() {
-        if !valid_marker(marker) { return Err("invalid gray launch marker filename".into()); }
+        if !valid_marker_for_api(marker, api) { return Err("invalid gray launch marker filename".into()); }
         paths.push(launch_marker_path(package, marker));
     }
     if completion_owner(state)? == REFBENCH_OWNER {
@@ -1829,7 +1860,8 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
         }
     }
     if state["schema"] == SCHEMA || state["schema"] == CONTROL_RESOURCE_SCHEMA {
-        if state.get("launch_marker").is_none_or(|v| !v.is_null() && v.as_str().is_none_or(|s| !valid_marker(s)))
+        let api = session_api(state)?;
+        if state.get("launch_marker").is_none_or(|v| !v.is_null() && v.as_str().is_none_or(|s| !valid_marker_for_api(s, api)))
             || state["generation"].as_u64().is_none()
             || state.get("round_label").is_none_or(|v| !v.is_null() && v.as_str().is_none_or(|s| !valid_label(s)))
             || state.get("base_recovery").is_none_or(|v| !v.is_null() && v.as_str().is_none_or(|p| Path::new(p).parent() != Some(dir)))
@@ -2286,7 +2318,18 @@ mod tests {
         let paths = output_paths_for(pkg, LayerApi::Gles);
         assert!(paths.iter().any(|p| p.ends_with("/gles_layer_out.json")));
         assert!(paths.iter().any(|p| p.ends_with("/gles_audit.json")));
-        assert!(!valid_marker("gles_layer_out.json"));
+        assert!(!valid_marker_for_api("gles_layer_out.json", LayerApi::Gles));
+        assert!(!valid_marker_for_api("gles_audit.json", LayerApi::Gles));
+        // Legacy Vulkan records (with api omitted -> Vulkan) must still allow GLES filenames as custom launch_marker.
+        assert!(valid_marker_for_api("gles_layer_out.json", LayerApi::Vulkan));
+        assert!(valid_marker_for_api("gles_audit.json", LayerApi::Vulkan));
+        assert!(!valid_marker_for_api("knobs_layer_out.json", LayerApi::Vulkan));
+        assert!(valid_marker_for_api("knobs_layer_out.json", LayerApi::Gles));
+        let legacy_vk_state = json!({"schema": SCHEMA, "completion_owner": EVAL_OWNER, "package": pkg, "launch_marker": "gles_layer_out.json"});
+        let legacy_paths = session_output_paths(&legacy_vk_state).unwrap();
+        assert!(legacy_paths.iter().any(|p| p.ends_with("/gles_layer_out.json")));
+        let gles_conflict_state = json!({"schema": SCHEMA, "completion_owner": EVAL_OWNER, "package": pkg, "api": "gles", "launch_marker": "gles_layer_out.json"});
+        assert!(session_output_paths(&gles_conflict_state).is_err());
         assert_eq!(
             marker_rendered_frames(&json!({"layer_loaded": true, "pkg": pkg, "frames": 30}), pkg),
             Some(30)

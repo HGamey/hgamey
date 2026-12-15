@@ -61,6 +61,7 @@ pub(crate) const LAYER_PROPERTIES: [&str; 13] = [
 pub(crate) const GLES_SO: &str = "libGLES_layer_refknobs.so";
 pub(crate) const GLES_STATE: &str = "/data/local/tmp/gles_layer_state";
 pub(crate) const GLES_TARGET_PROP: &str = "debug.knobs.gles_target";
+pub(crate) const GLES_AUDIT_GO_PROP: &str = "debug.knobs.gles_audit_go";
 pub(crate) const GLES_LAYER_PROPERTIES: [&str; 14] = [
     "debug.gles.layers",
     GLES_TARGET_PROP,
@@ -434,9 +435,16 @@ impl GrayLayer {
         if st.is_empty() {
             l.push("state = <无>  (未施加)".into());
         } else {
-            let dir = st.split_once('|').map(|x| x.1).unwrap_or("");
             l.push(format!("state = {st}  (处于施加态)"));
-            l.push(self.ashell(&format!("su -c 'ls -laZ \"{dir}/{SO}\" 2>&1'"), 15));
+            match parse_layer_state(&st) {
+                Ok((_, dir)) => {
+                    let target = format!("{dir}/{SO}");
+                    l.push(self.ashell(&root_command(&format!("ls -laZ {}", shell_quote(&target))), 15));
+                }
+                Err(e) => {
+                    l.push(format!("state_check = <无效> ({e})"));
+                }
+            }
         }
         l.push(format!(
             "debug.gles.layers = [{}]",
@@ -450,9 +458,16 @@ impl GrayLayer {
         if gst.is_empty() {
             l.push("gles_state = <无>  (未施加)".into());
         } else {
-            let dir = gst.split_once('|').map(|x| x.1).unwrap_or("");
             l.push(format!("gles_state = {gst}  (处于施加态)"));
-            l.push(self.ashell(&format!("su -c 'ls -laZ \"{dir}/{GLES_SO}\" 2>&1'"), 15));
+            match parse_layer_state(&gst) {
+                Ok((_, dir)) => {
+                    let target = format!("{dir}/{GLES_SO}");
+                    l.push(self.ashell(&root_command(&format!("ls -laZ {}", shell_quote(&target))), 15));
+                }
+                Err(e) => {
+                    l.push(format!("gles_state_check = <无效> ({e})"));
+                }
+            }
         }
         l.join("\n")
     }
@@ -636,12 +651,16 @@ fn layer_so_path_with(env_override: Option<&str>) -> String {
 }
 
 pub(crate) fn gles_layer_so_path() -> String {
-    let env_override = std::env::var("PF_GLES_LAYER_SO").ok();
-    gles_layer_so_path_with(env_override.as_deref())
+    let gles_override = std::env::var("PF_GLES_LAYER_SO").ok();
+    let job_override = std::env::var("PF_GRAY_LAYER_SO").ok();
+    gles_layer_so_path_with(gles_override.as_deref(), job_override.as_deref())
 }
 
-fn gles_layer_so_path_with(env_override: Option<&str>) -> String {
-    if let Some(p) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+fn gles_layer_so_path_with(gles_override: Option<&str>, job_override: Option<&str>) -> String {
+    if let Some(p) = gles_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return p.to_string();
+    }
+    if let Some(p) = job_override.map(str::trim).filter(|s| !s.is_empty()) {
         return p.to_string();
     }
     match resolve_path("knobs/gray/gles_build/out/libGLES_layer_refknobs.so") {
@@ -1036,7 +1055,7 @@ mod npuop_props_tests {
 
     #[test]
     fn gles_layer_api_contract_and_so_path() {
-        use super::{gles_layer_so_path_with, LayerApi, GLES_SO, GLES_STATE};
+        use super::{gles_layer_so_path_with, parse_layer_state, LayerApi, GLES_SO, GLES_STATE};
         assert_eq!(LayerApi::parse("vulkan").unwrap(), LayerApi::Vulkan);
         assert_eq!(LayerApi::parse("gles").unwrap(), LayerApi::Gles);
         assert_eq!(LayerApi::parse("egl").unwrap(), LayerApi::Gles);
@@ -1051,9 +1070,21 @@ mod npuop_props_tests {
         assert!(gles.layer_properties().contains(&"debug.gles.layers"));
         assert!(gles.layer_properties().contains(&"debug.knobs.gles_replay"));
         assert_eq!(
-            gles_layer_so_path_with(Some(" /tmp/libGLES_layer_refknobs.so ")),
+            gles_layer_so_path_with(Some(" /tmp/libGLES_layer_refknobs.so "), Some("/tmp/job/selected.so")),
             "/tmp/libGLES_layer_refknobs.so"
         );
-        assert!(gles_layer_so_path_with(None).ends_with("knobs/gray/gles_build/out/libGLES_layer_refknobs.so"));
+        assert_eq!(
+            gles_layer_so_path_with(None, Some(" /tmp/job/selected.so ")),
+            "/tmp/job/selected.so"
+        );
+        assert_eq!(
+            gles_layer_so_path_with(Some("   "), Some("/tmp/job/selected.so")),
+            "/tmp/job/selected.so"
+        );
+        assert!(gles_layer_so_path_with(None, None).ends_with("knobs/gray/gles_build/out/libGLES_layer_refknobs.so"));
+        assert!(parse_layer_state("com.example.app|/data/app/x/lib/arm64").is_ok());
+        assert!(parse_layer_state("com.example.app|../escape").is_err());
+        assert!(parse_layer_state("com.example.app|/data/app/../escape").is_err());
+        assert!(parse_layer_state("bad pkg|/data/app/x").is_err());
     }
 }
