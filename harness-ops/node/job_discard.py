@@ -2573,6 +2573,16 @@ def run_offload_worker(mode, target_id, plan_id, out_dir, data_root, jobs_dir, s
 
     results_list = []
     if mode == "offload-batch":
+        same_disk_ids = dataset_storage._disk_component_for_list(list(targets.values()), target)
+        active_qids = dataset_storage._active_queue_job_ids(jobs_dir)
+        _, rec_fail = dataset_storage._recover_pending_ssh_txns(
+            db_path, targets, same_disk_ids, active_job_ids=active_qids, exclude_job_id=worker_job_id
+        )
+        if rec_fail:
+            raise DiscardError(
+                409, "target_recovery_pending",
+                f"目标 {target['name']} 同卷存在 {len(rec_fail)} 个未恢复的远端暂存事务，当前无法回滚，拒绝开始迁移",
+            )
         total_remaining = 0
         for entry in entries:
             _, _, _, _, _, _, rem = _inventory_offload_entry(entry, target, jobs_dir)

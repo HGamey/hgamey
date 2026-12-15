@@ -763,6 +763,20 @@ def _open_ops_db(data_root):
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS dataset_storage_pending_txns (
+            staging_name TEXT PRIMARY KEY,
+            target_id TEXT NOT NULL,
+            result_id TEXT NOT NULL,
+            job_id TEXT,
+            actor TEXT NOT NULL DEFAULT 'admin',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            last_error TEXT
+        )""")
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS dataset_storage_pending_txns_by_target "
+            "ON dataset_storage_pending_txns(target_id, created_at ASC)"
+        )
     return db_path
 
 
@@ -1387,16 +1401,194 @@ def _format_stdio_tail(err_bytes, out_bytes=b"", limit=600):
     return text
 
 
+def _disk_component_for_list(all_targets, target):
+    """Return sorted target IDs sharing the same physical disk as `target` via transitive closure
+    of identical `disk_group` and identical directory `st_dev`."""
+    items = list(all_targets)
+    by_id = {t["id"]: t for t in items}
+    if target["id"] not in by_id:
+        by_id[target["id"]] = target
+        items.append(target)
+
+    dev_by_id = {}
+    for t in items:
+        if t.get("kind") == "directory":
+            try:
+                dev_by_id[t["id"]] = os.stat(t["path"]).st_dev
+            except OSError:
+                dev_by_id[t["id"]] = None
+        else:
+            dev_by_id[t["id"]] = None
+
+    visited = {target["id"]}
+    frontier = [target["id"]]
+    while frontier:
+        cur_id = frontier.pop()
+        cur = by_id[cur_id]
+        cur_dg = cur.get("disk_group")
+        cur_dev = dev_by_id.get(cur_id)
+        for other in items:
+            oid = other["id"]
+            if oid in visited:
+                continue
+            same_dg = bool(cur_dg and other.get("disk_group") == cur_dg)
+            same_dev = (cur_dev is not None and dev_by_id.get(oid) == cur_dev)
+            if same_dg or same_dev:
+                visited.add(oid)
+                frontier.append(oid)
+    return sorted(visited)
+
+
+def _record_pending_ssh_txn(db_path, staging_name, target_id, result_id, job_id, actor="admin"):
+    if not db_path:
+        return
+    now = time.time()
+    with _db_tx(db_path, write=True) as db:
+        db.execute(
+            """INSERT INTO dataset_storage_pending_txns
+               (staging_name, target_id, result_id, job_id, actor, created_at, updated_at, last_error)
+               VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+               ON CONFLICT(staging_name) DO UPDATE SET
+                   target_id=excluded.target_id, result_id=excluded.result_id,
+                   job_id=excluded.job_id, actor=excluded.actor, updated_at=excluded.updated_at""",
+            (staging_name, target_id, result_id, job_id, actor or "admin", now, now),
+        )
+
+
+def _touch_pending_ssh_txn(db_path, staging_name, last_error):
+    if not db_path:
+        return
+    try:
+        with _db_tx(db_path, write=True) as db:
+            db.execute(
+                "UPDATE dataset_storage_pending_txns SET updated_at=?, last_error=? WHERE staging_name=?",
+                (time.time(), str(last_error or "")[:500], staging_name),
+            )
+    except sqlite3.Error:
+        pass
+
+
+def _clear_pending_ssh_txn(db_path, staging_name):
+    if not db_path:
+        return
+    try:
+        with _db_tx(db_path, write=True) as db:
+            db.execute("DELETE FROM dataset_storage_pending_txns WHERE staging_name=?", (staging_name,))
+    except sqlite3.Error:
+        pass
+
+
+def _list_pending_ssh_txns(db_path, target_ids=None):
+    if not db_path:
+        return []
+    try:
+        with _db_tx(db_path, write=False) as db:
+            if target_ids is None:
+                rows = db.execute(
+                    "SELECT * FROM dataset_storage_pending_txns ORDER BY created_at ASC"
+                ).fetchall()
+            else:
+                tids = [t for t in target_ids if t]
+                if not tids:
+                    return []
+                ph = ",".join("?" for _ in tids)
+                rows = db.execute(
+                    f"SELECT * FROM dataset_storage_pending_txns WHERE target_id IN ({ph}) ORDER BY created_at ASC",
+                    tuple(tids),
+                ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.Error:
+        return []
+
+
+def _has_pending_ssh_txn_for_job(db_path, job_id):
+    if not db_path or not job_id:
+        return False
+    try:
+        with _db_tx(db_path, write=False) as db:
+            row = db.execute(
+                "SELECT 1 FROM dataset_storage_pending_txns WHERE job_id=? LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+
+
+def _active_queue_job_ids(jobs_dir):
+    """Best-effort read-only lookup of currently active job IDs from `<jobs_dir>/.queue.sqlite3`."""
+    if not jobs_dir:
+        return set()
+    qpath = os.path.join(str(jobs_dir), ".queue.sqlite3")
+    if not os.path.isfile(qpath):
+        return set()
+    try:
+        conn = sqlite3.connect(f"file:{qpath}?mode=ro", uri=True, timeout=5)
+        try:
+            ph = ",".join("?" for _ in ACTIVE_STATES)
+            rows = conn.execute(
+                f"SELECT job_id FROM jobs WHERE state IN ({ph})",
+                tuple(ACTIVE_STATES),
+            ).fetchall()
+            return {r[0] for r in rows if r and r[0]}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return set()
+
+
+def _recover_pending_ssh_txns(db_path, targets_by_id, target_ids, *, active_job_ids=(), exclude_job_id=None):
+    """Roll back any unresolved remote SSH transactions on `target_ids` whose owning job is no
+    longer active. Returns `(recovered_count, failed_rows)`. Caller must guarantee volume mutual
+    exclusion (either scheduler `storage-write` lock or center `_space_lock` with no active writer)."""
+    rows = _list_pending_ssh_txns(db_path, target_ids)
+    if not rows:
+        return 0, []
+    active_set = set(active_job_ids or ())
+    if exclude_job_id:
+        active_set.add(exclude_job_id)
+    recovered = 0
+    failed = []
+    for row in rows:
+        owner_jid = row.get("job_id")
+        if owner_jid and owner_jid in active_set:
+            continue
+        tid = row["target_id"]
+        t = targets_by_id.get(tid)
+        if t is None or t.get("kind") != "ssh_tar":
+            continue
+        ok = _rollback_ssh_txn(row["staging_name"], row["result_id"], t)
+        if ok:
+            _clear_pending_ssh_txn(db_path, row["staging_name"])
+            recovered += 1
+            try:
+                with _db_tx(db_path, write=True) as db:
+                    db.execute(
+                        "UPDATE dataset_storage_locations SET status='failed', "
+                        "error='已自动回滚未确认的远端暂存事务，可重新同步', updated_at=? "
+                        "WHERE result_id=? AND target_id=? AND status='recovery_pending'",
+                        (time.time(), row["result_id"], tid),
+                    )
+            except sqlite3.Error:
+                pass
+        else:
+            _touch_pending_ssh_txn(db_path, row["staging_name"], "恢复回滚时仍无法连接远端目标")
+            failed.append(row)
+    return recovered, failed
+
+
 def _cleanup_ssh_staging_dir(staging_name, target):
     """Best-effort removal of an exclusive remote staging directory after an aborted/failed transfer.
-    Retries briefly so remote `tar` has time to release file handles (especially on Windows)."""
+    Retries briefly so remote `tar` has time to release file handles (especially on Windows).
+    Returns True if removal/absence was confirmed, False if all retries failed."""
     for attempt in range(3):
         try:
             _delete_ssh_tar(staging_name, target)
-            return
+            return True
         except (StorageError, OSError, ValueError):
             if attempt < 2:
                 time.sleep(0.3)
+    return False
 
 
 def _prepare_ssh_staging_dir(staging_name, target):
@@ -1583,7 +1775,8 @@ def _rollback_ssh_txn(staging_name, rid, target):
             "if (Test-Path -LiteralPath $txn -PathType Leaf) { "
             "  $doc = [System.IO.File]::ReadAllText($txn, [System.Text.Encoding]::UTF8) | ConvertFrom-Json; "
             "  if ($doc.created_root) { "
-            "    if (Test-Path -LiteralPath $dst) { "
+            f"    $stgSrc = Join-Path $stg '{ps_rid}'; "
+            "    if ((-not (Test-Path -LiteralPath $stgSrc)) -and (Test-Path -LiteralPath $dst)) { "
             "      $di = Get-Item -LiteralPath $dst -Force; "
             "      if (-not ($di.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $di.PSIsContainer) { "
             "        Remove-Item -LiteralPath $dst -Recurse -Force "
@@ -1650,7 +1843,8 @@ def _rollback_ssh_txn(staging_name, rid, target):
             "    with open(txn, encoding='utf-8') as fh:\n"
             "        doc = json.load(fh)\n"
             "    if doc.get('created_root'):\n"
-            "        if os.path.lexists(dst):\n"
+            "        stg_src = os.path.join(stg, sys.argv[3])\n"
+            "        if (not os.path.lexists(stg_src)) and os.path.lexists(dst):\n"
             "            dst_st = os.lstat(dst)\n"
             "            if not stat.S_ISLNK(dst_st.st_mode) and stat.S_ISDIR(dst_st.st_mode) and os.path.dirname(os.path.realpath(dst)) == base:\n"
             "                shutil.rmtree(dst)\n"
@@ -1699,11 +1893,12 @@ def _rollback_ssh_txn(staging_name, rid, target):
         try:
             proc = subprocess.run([*ssh_cmd, rb_cmd], stdin=subprocess.DEVNULL, capture_output=True, text=True)
             if proc.returncode == 0:
-                return
+                return True
         except OSError:
             pass
         if attempt < 2:
             time.sleep(0.3)
+    return False
 
 
 def _promote_ssh_staging_dir(staging_name, rid, target, *, required_bytes=0):
@@ -1749,8 +1944,9 @@ def _promote_ssh_staging_dir(staging_name, rid, target, *, required_bytes=0):
             "} "
             "try { "
             "  if (-not (Test-Path -LiteralPath $dst)) { "
-            "    Move-Item -LiteralPath $src -Destination $dst; "
             "    $createdRoot = $true; "
+            "    $null = Write-Txn 'creating_root'; "
+            "    Move-Item -LiteralPath $src -Destination $dst; "
             "    $payload = Write-Txn 'promoted' "
             "  } else { "
             "    $di = Get-Item -LiteralPath $dst -Force; "
@@ -1800,9 +1996,9 @@ def _promote_ssh_staging_dir(staging_name, rid, target, *, required_bytes=0):
             "    $payload = Write-Txn 'promoted' "
             "  } "
             "} catch { "
-            "  if ($createdRoot -and (Test-Path -LiteralPath $dst)) { "
+            "  if ($createdRoot -and (-not (Test-Path -LiteralPath $src)) -and (Test-Path -LiteralPath $dst)) { "
             "    try { Remove-Item -LiteralPath $dst -Recurse -Force } catch {} "
-            "  } elseif (Test-Path -LiteralPath $dst) { "
+            "  } elseif ((-not $createdRoot) -and (Test-Path -LiteralPath $dst)) { "
             "    for ($i = $replacedFiles.Count - 1; $i -ge 0; $i--) { "
             "      $rw = $replacedFiles[$i].Replace('/', '\\'); "
             "      $bp = Join-Path $bakRoot $rw; $fp = Join-Path $dst $rw; "
@@ -1854,8 +2050,9 @@ def _promote_ssh_staging_dir(staging_name, rid, target, *, required_bytes=0):
             "    return payload\n"
             "try:\n"
             "    if not os.path.lexists(dst):\n"
-            "        os.rename(src, dst)\n"
             "        created_root = True\n"
+            "        write_txn('creating_root')\n"
+            "        os.rename(src, dst)\n"
             "        payload = write_txn('promoted')\n"
             "    else:\n"
             "        st = os.lstat(dst)\n"
@@ -1907,9 +2104,9 @@ def _promote_ssh_staging_dir(staging_name, rid, target, *, required_bytes=0):
             "        shutil.rmtree(src, ignore_errors=True)\n"
             "        payload = write_txn('promoted')\n"
             "except BaseException:\n"
-            "    if created_root and os.path.isdir(dst) and not os.path.islink(dst):\n"
+            "    if created_root and (not os.path.lexists(src)) and os.path.isdir(dst) and not os.path.islink(dst):\n"
             "        shutil.rmtree(dst, ignore_errors=True)\n"
-            "    else:\n"
+            "    elif not created_root:\n"
             "        for rel in reversed(replaced_files):\n"
             "            try:\n"
             "                bp = os.path.join(bak_root, *rel.split('/'))\n"
@@ -1948,11 +2145,12 @@ def _promote_ssh_staging_dir(staging_name, rid, target, *, required_bytes=0):
     return promoted_info, None
 
 
-def _sync_ssh_tar(ds, target, *, initial_probe=None):
+def _sync_ssh_tar(ds, target, *, initial_probe=None, db_path=None, job_id=None, actor="admin"):
     """Stream dataset tar over SSH into an exclusive per-run transaction dir under `remote_dir`,
     verify manifest & target free-space floor inside staging before promoting, persist a durable
-    remote transaction journal + backup of overwritten files until final confirmation, and roll
-    back completely (including after lost SSH promote receipts) on any failure or space breach."""
+    remote transaction journal + center pending-txn ledger until final confirmation, and roll
+    back completely (including after interrupted first-time rename, lost SSH promote receipts,
+    or prolonged disconnect via subsequent recovery) on any failure or space breach."""
     archive = dataset_download.Archive(ds, None)
     archive.check()
     expected = _expected_dataset_tar_map(ds)
@@ -1963,15 +2161,19 @@ def _sync_ssh_tar(ds, target, *, initial_probe=None):
     staging_name = _safe_version_dirname(f".hg-stage-{secrets.token_hex(8)}")
     staged_dir_posix = remote_dir.rstrip("/") + "/" + staging_name
 
-    if target["verify_shell"] == "powershell":
-        _prepare_ssh_staging_dir(staging_name, target)
-        # Windows OpenSSH tar accepts forward slashes in -C path.
-        unpack_cmd = f'tar -xf - -C "{staged_dir_posix}"'
-    else:
-        unpack_cmd = f"mkdir -p {shlex.quote(staged_dir_posix)} && tar -xf - -C {shlex.quote(staged_dir_posix)}"
+    # Persist center-side pending txn ledger BEFORE creating remote staging so a prolonged
+    # disconnect past the rollback retry window can always be recovered on reconnect/retry.
+    _record_pending_ssh_txn(db_path, staging_name, target["id"], ds.rid, job_id, actor)
 
     txn_closed = False
     try:
+        if target["verify_shell"] == "powershell":
+            _prepare_ssh_staging_dir(staging_name, target)
+            # Windows OpenSSH tar accepts forward slashes in -C path.
+            unpack_cmd = f'tar -xf - -C "{staged_dir_posix}"'
+        else:
+            unpack_cmd = f"mkdir -p {shlex.quote(staged_dir_posix)} && tar -xf - -C {shlex.quote(staged_dir_posix)}"
+
         proc = subprocess.Popen(
             [*ssh_cmd, unpack_cmd],
             stdin=subprocess.PIPE,
@@ -2041,7 +2243,10 @@ def _sync_ssh_tar(ds, target, *, initial_probe=None):
         err_tail = _format_stdio_tail(err_buf[0] if err_buf else b"", out_buf[0] if out_buf else b"")
         if proc.returncode != 0 or write_err is not None:
             if _is_space_oserror(write_err) or _is_remote_space_error_text(err_tail):
-                _cleanup_ssh_staging_dir(staging_name, target)
+                if _cleanup_ssh_staging_dir(staging_name, target):
+                    _clear_pending_ssh_txn(db_path, staging_name)
+                else:
+                    _touch_pending_ssh_txn(db_path, staging_name, err_tail or str(write_err))
                 txn_closed = True
                 raise _target_space_error_from_remote_text(target, err_tail or str(write_err), total_alloc)
             detail = f"退出码 {proc.returncode}"
@@ -2055,7 +2260,10 @@ def _sync_ssh_tar(ds, target, *, initial_probe=None):
         staged_actual = _list_ssh_dir_inventory(remote_dir, [staging_name, ds.rid], target)
         staged_res = _compare_manifest_files(expected, staged_actual)
         if not staged_res["verified"]:
-            _cleanup_ssh_staging_dir(staging_name, target)
+            if _cleanup_ssh_staging_dir(staging_name, target):
+                _clear_pending_ssh_txn(db_path, staging_name)
+            else:
+                _touch_pending_ssh_txn(db_path, staging_name, "staged manifest mismatch cleanup failed")
             txn_closed = True
             return staged_res
 
@@ -2077,20 +2285,28 @@ def _sync_ssh_tar(ds, target, *, initial_probe=None):
         actual = _list_ssh_dir_inventory(remote_dir, [ds.rid], target)
         result = _compare_manifest_files(expected, actual)
         if not result["verified"]:
-            _rollback_ssh_txn(staging_name, ds.rid, target)
+            if _rollback_ssh_txn(staging_name, ds.rid, target):
+                _clear_pending_ssh_txn(db_path, staging_name)
+            else:
+                _touch_pending_ssh_txn(db_path, staging_name, "post-promote verify mismatch rollback failed")
             txn_closed = True
             return result
 
         # 5. Final space floor check inside the rollback boundary before finalizing the transaction.
         check_target_space(target, 0)
 
-        # 6. Finalize: remove `<staging_name>` (including `txn.json` and `backup/`).
-        _cleanup_ssh_staging_dir(staging_name, target)
+        # 6. Finalize: remove `<staging_name>` (including `txn.json` and `backup/`) and clear ledger.
+        if not _cleanup_ssh_staging_dir(staging_name, target):
+            raise StorageError("远端清理本轮事务目录失败，待恢复重试")
+        _clear_pending_ssh_txn(db_path, staging_name)
         txn_closed = True
         return result
-    except BaseException:
+    except BaseException as exc:
         if not txn_closed:
-            _rollback_ssh_txn(staging_name, ds.rid, target)
+            if _rollback_ssh_txn(staging_name, ds.rid, target):
+                _clear_pending_ssh_txn(db_path, staging_name)
+            else:
+                _touch_pending_ssh_txn(db_path, staging_name, str(exc)[:500])
         raise
 
 
@@ -2504,6 +2720,19 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
                 )
             return report
 
+        same_disk_ids = _disk_component_for_list(list(targets.values()), target)
+        active_qids = _active_queue_job_ids(jobs_dir)
+        rec_n, rec_fail = _recover_pending_ssh_txns(
+            db_path, targets, same_disk_ids, active_job_ids=active_qids, exclude_job_id=job_id
+        )
+        if rec_n:
+            print(f"启动前已自动回滚同卷 {rec_n} 个未确认的远端暂存事务", flush=True)
+        if rec_fail:
+            raise StorageError(
+                f"目标 {target['name']} 同卷存在 {len(rec_fail)} 个未恢复的远端暂存事务，"
+                f"当前无法连接完成回滚，拒绝开始新写入"
+            )
+
         ds = dataset_download.Dataset(results, rid)
         required_bytes = _estimate_required_bytes(ds, target, archive_root)
         initial_probe = check_target_space(target, required_bytes)
@@ -2519,7 +2748,10 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
             else:
                 res = _sync_directory_dataset_tar(ds, target, space_guard=space_guard)
         elif target["kind"] == "ssh_tar":
-            res = _sync_ssh_tar(ds, target, initial_probe=initial_probe)
+            res = _sync_ssh_tar(
+                ds, target, initial_probe=initial_probe,
+                db_path=db_path, job_id=job_id, actor=actor,
+            )
         else:
             raise StorageError(f"不支持的目标类型 {target['kind']}")
 
@@ -2578,7 +2810,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
             with _db_tx(db_path, write=True) as db:
                 db.execute(
                     "UPDATE dataset_storage_auto_sync SET status='synced', job_id=?, error=NULL, at=? "
-                    "WHERE result_id=? AND target_id=? AND status IN ('deferred_space', 'starting', 'started')",
+                    "WHERE result_id=? AND target_id=? AND status IN ('deferred_space', 'deferred_recovery', 'starting', 'started')",
                     (job_id, now, rid, target_id),
                 )
 
@@ -2602,7 +2834,29 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
         )
         return report
     except Exception as exc:
-        if isinstance(exc, TargetSpaceError) and actor == "auto" and mode == "sync" and target.get("auto_sync"):
+        has_pending = _has_pending_ssh_txn_for_job(db_path, job_id)
+        is_recovery_block = isinstance(exc, StorageError) and "未恢复的远端暂存事务" in str(exc)
+        if has_pending or (is_recovery_block and actor == "auto" and mode == "sync" and target.get("auto_sync")):
+            now = time.time()
+            err_text = str(exc)[:500]
+            _record_storage_result(db_path, {
+                "result_id": rid, "target_id": target_id, "target_name": target["name"],
+                "target_role": target["role"], "status": "recovery_pending", "mode": mode, "verified": False,
+                "verified_at": None, "actual_files": None, "expected_files": None,
+                "actual_bytes": None, "expected_bytes": None, "job_id": job_id,
+                "removed_source_files": 0, "removed_source_bytes": 0, "protected_files": 0,
+                "error": err_text, "updated_at": now, "actor": actor,
+            })
+            if actor == "auto" and mode == "sync" and target.get("auto_sync"):
+                with _db_tx(db_path, write=True) as db:
+                    db.execute(
+                        """INSERT INTO dataset_storage_auto_sync (result_id, target_id, at, status, job_id, error, attempts)
+                           VALUES (?, ?, ?, 'deferred_recovery', ?, ?, 1)
+                           ON CONFLICT(result_id, target_id) DO UPDATE SET
+                               at=excluded.at, status='deferred_recovery', job_id=excluded.job_id, error=excluded.error""",
+                        (rid, target_id, now, job_id, err_text),
+                    )
+        elif isinstance(exc, TargetSpaceError) and actor == "auto" and mode == "sync" and target.get("auto_sync"):
             now = time.time()
             err_text = str(exc)[:500]
             _record_storage_result(db_path, {
@@ -2680,9 +2934,12 @@ class DatasetStorage:
         try:
             with self._db() as db:
                 row = db.execute(
-                    "SELECT 1 FROM dataset_storage_auto_sync WHERE status IN ('deferred_space', 'starting') LIMIT 1"
+                    "SELECT 1 FROM dataset_storage_auto_sync WHERE status IN ('deferred_space', 'deferred_recovery', 'starting') LIMIT 1"
                 ).fetchone()
-            return row is not None
+                if row is not None:
+                    return True
+                pt = db.execute("SELECT 1 FROM dataset_storage_pending_txns LIMIT 1").fetchone()
+            return pt is not None
         except sqlite3.Error:
             return False
 
@@ -2725,39 +2982,7 @@ class DatasetStorage:
         """Return the sorted list of configured target IDs sharing the same physical disk as `target`
         via transitive closure of identical `disk_group` and identical directory `st_dev`.
         Used identically by BOTH in-flight space reservations and scheduler mutual-exclusion locks."""
-        all_targets = list(self._targets)
-        by_id = {t["id"]: t for t in all_targets}
-        if target["id"] not in by_id:
-            by_id[target["id"]] = target
-            all_targets.append(target)
-
-        dev_by_id = {}
-        for t in all_targets:
-            if t["kind"] == "directory":
-                try:
-                    dev_by_id[t["id"]] = os.stat(t["path"]).st_dev
-                except OSError:
-                    dev_by_id[t["id"]] = None
-            else:
-                dev_by_id[t["id"]] = None
-
-        visited = {target["id"]}
-        frontier = [target["id"]]
-        while frontier:
-            cur_id = frontier.pop()
-            cur = by_id[cur_id]
-            cur_dg = cur.get("disk_group")
-            cur_dev = dev_by_id.get(cur_id)
-            for other in all_targets:
-                oid = other["id"]
-                if oid in visited:
-                    continue
-                same_dg = bool(cur_dg and other.get("disk_group") == cur_dg)
-                same_dev = (cur_dev is not None and dev_by_id.get(oid) == cur_dev)
-                if same_dg or same_dev:
-                    visited.add(oid)
-                    frontier.append(oid)
-        return sorted(visited)
+        return _disk_component_for_list(self._targets, target)
 
     def disk_resource_key(self, target):
         """Opaque, stable scheduling key for mutual exclusion across targets sharing a disk.
@@ -2860,8 +3085,58 @@ class DatasetStorage:
                         pass
         return total
 
+    def _active_storage_and_offload_jobs(self):
+        """Return `(active_job_ids, active_disk_resources)` across currently active queue rows."""
+        active_ids = set()
+        active_disk_res = set()
+        queue = self.jobs.dispatch.queue
+        with queue._transaction() as db:
+            qrows = db.execute("SELECT * FROM jobs ORDER BY sequence DESC").fetchall()
+        for raw_row in qrows:
+            row = queue._row(raw_row)
+            if row["state"] not in ACTIVE_STATES:
+                continue
+            spec = row.get("spec") or {}
+            if spec.get("bin") in ("dataset_storage", "job_offload"):
+                active_ids.add(row["job_id"])
+            for r in row.get("resources") or ():
+                if isinstance(r, str) and r.startswith("storage-write:"):
+                    active_disk_res.add(r)
+        return active_ids, active_disk_res
+
+    def _recover_pending_txns_for_target_locked(self, target):
+        """Recover orphaned remote SSH transactions on `target`'s disk component under volume mutual
+        exclusion BEFORE probing free space for a new write. Caller must hold `self._space_lock`."""
+        same_disk_ids = self._same_disk_target_ids(target)
+        pending = _list_pending_ssh_txns(self.db_path, same_disk_ids)
+        if not pending:
+            return 0, []
+        active_ids, active_disk_res = self._active_storage_and_offload_jobs()
+        orphaned = [row for row in pending if not (row.get("job_id") and row["job_id"] in active_ids)]
+        if not orphaned:
+            return 0, []
+        disk_res = f"storage-write:{self.disk_resource_key(target)}"
+        if disk_res in active_disk_res:
+            raise ResultError(
+                409, "target_recovery_pending",
+                f"目标 {target['name']} 同卷存在 {len(orphaned)} 个待恢复暂存事务且当前有写入作业进行中，请稍后重试",
+            )
+        recovered, failed = _recover_pending_ssh_txns(
+            self.db_path, self._by_id, same_disk_ids, active_job_ids=active_ids
+        )
+        if recovered > 0:
+            self.invalidate_space_cache()
+        return recovered, failed
+
     def ensure_target_space_for_write_locked(self, target, required_bytes):
-        """Fresh fail-closed space check including in-flight reservations. Caller must hold `self._space_lock`."""
+        """Recover any orphaned remote transactions on the volume FIRST, then run a fresh fail-closed
+        space check including in-flight reservations. Caller must hold `self._space_lock`."""
+        _, rec_fail = self._recover_pending_txns_for_target_locked(target)
+        if rec_fail:
+            raise ResultError(
+                409, "target_recovery_pending",
+                f"目标 {target['name']} 同卷存在 {len(rec_fail)} 个未恢复的远端暂存事务，当前无法连接完成回滚，拒绝开始新写入",
+            )
         reserved = self._active_reserved_bytes_locked(target)
         probe = self.probe_space(target, fresh=True)
         try:
@@ -3256,23 +3531,23 @@ class DatasetStorage:
                         can_move = True
                         move_already_on_target = cov["covered_from_target_files"]
             saved_status = saved["status"] if saved else None
-            if saved_status is None and auto_rec and auto_rec["status"] == "deferred_space" and not is_sup:
-                saved_status = "deferred_space"
-            if saved_status == "deferred_space" and is_sup:
+            if saved_status is None and auto_rec and auto_rec["status"] in ("deferred_space", "deferred_recovery") and not is_sup:
+                saved_status = auto_rec["status"]
+            if saved_status in ("deferred_space", "deferred_recovery") and is_sup:
                 saved_status = "skipped_superseded"
             effective_status = "running" if active else (saved_status or "none")
             effective_actor = (
                 active["actor"] if active
-                else ("auto" if effective_status == "deferred_space" else latest_actor_by_target.get(tid))
+                else ("auto" if effective_status in ("deferred_space", "deferred_recovery") else latest_actor_by_target.get(tid))
             )
             effective_error = (
                 saved["error"] if (saved and saved.get("error"))
-                else (auto_rec["error"] if (auto_rec and effective_status == "deferred_space") else None)
+                else (auto_rec["error"] if (auto_rec and effective_status in ("deferred_space", "deferred_recovery")) else None)
             )
             merged.append({
                 **pub,
                 "status": effective_status,
-                "mode": active["mode"] if active else (saved["mode"] if saved else ("sync" if effective_status == "deferred_space" else None)),
+                "mode": active["mode"] if active else (saved["mode"] if saved else ("sync" if effective_status in ("deferred_space", "deferred_recovery") else None)),
                 "actor": effective_actor,
                 "can_move": can_move,
                 "move_already_on_target_files": move_already_on_target,
@@ -3372,7 +3647,8 @@ class DatasetStorage:
             ).fetchall():
                 op_actors.setdefault((r["result_id"], r["target_id"]), r["actor"])
             deferred_rows = db.execute(
-                "SELECT result_id, target_id, at, error FROM dataset_storage_auto_sync WHERE status='deferred_space'"
+                "SELECT result_id, target_id, at, status, error FROM dataset_storage_auto_sync "
+                "WHERE status IN ('deferred_space', 'deferred_recovery')"
             ).fetchall()
 
         with self.results._db() as rdb:
@@ -3415,13 +3691,13 @@ class DatasetStorage:
             pub = pub_by_id.get(tid)
             active = active_map.get((rid, tid))
             eff_status = "running" if active else r["status"]
-            if eff_status == "deferred_space" and rid in superseded_ids:
+            if eff_status in ("deferred_space", "deferred_recovery") and rid in superseded_ids:
                 eff_status = "skipped_superseded"
-            if eff_status == "deferred_space" and tid in deferred_counts:
+            if eff_status in ("deferred_space", "deferred_recovery") and tid in deferred_counts:
                 deferred_counts[tid] += 1
             eff_actor = (
                 active["actor"] if active
-                else ("auto" if eff_status == "deferred_space" else op_actors.get((rid, tid)))
+                else ("auto" if eff_status in ("deferred_space", "deferred_recovery") else op_actors.get((rid, tid)))
             )
             items.setdefault(rid, []).append({
                 "id": tid,
@@ -3460,8 +3736,9 @@ class DatasetStorage:
                 continue
             active = active_map.get((rid, tid))
             seen.add((rid, tid))
-            eff_status = "running" if active else "deferred_space"
-            if eff_status == "deferred_space":
+            dstatus = dr["status"] if dr["status"] in ("deferred_space", "deferred_recovery") else "deferred_space"
+            eff_status = "running" if active else dstatus
+            if eff_status in ("deferred_space", "deferred_recovery"):
                 deferred_counts[tid] = deferred_counts.get(tid, 0) + 1
             items.setdefault(rid, []).append({
                 "id": tid,
@@ -3558,12 +3835,12 @@ class DatasetStorage:
                     with self._db(write=True) as db:
                         db.execute(
                             "UPDATE dataset_storage_auto_sync SET status='skipped_superseded', error=NULL, at=? "
-                            "WHERE result_id=? AND target_id=? AND status='deferred_space'",
+                            "WHERE result_id=? AND target_id=? AND status IN ('deferred_space', 'deferred_recovery')",
                             (time.time(), rid, tid),
                         )
                         db.execute(
                             "UPDATE dataset_storage_locations SET status='skipped_superseded', error=NULL, updated_at=? "
-                            "WHERE result_id=? AND target_id=? AND status='deferred_space'",
+                            "WHERE result_id=? AND target_id=? AND status IN ('deferred_space', 'deferred_recovery', 'recovery_pending')",
                             (time.time(), rid, tid),
                         )
                 return None
@@ -3591,7 +3868,7 @@ class DatasetStorage:
                     if is_retry:
                         db.execute(
                             "UPDATE dataset_storage_auto_sync SET status='synced', error=NULL, at=? "
-                            "WHERE result_id=? AND target_id=? AND status='deferred_space'",
+                            "WHERE result_id=? AND target_id=? AND status IN ('deferred_space', 'deferred_recovery')",
                             (time.time(), rid, tid),
                         )
                     return None
@@ -3605,19 +3882,21 @@ class DatasetStorage:
                         return None
                     attempt = 1
                     was_deferred = False
+                    prev_deferred_status = "deferred_space"
                     db.execute(
                         "INSERT INTO dataset_storage_auto_sync (result_id, target_id, at, status, job_id, error, attempts) "
                         "VALUES (?, ?, ?, 'starting', NULL, NULL, ?)",
                         (rid, tid, now, attempt),
                     )
                 else:
-                    if existing is None or existing["status"] != "deferred_space":
+                    if existing is None or existing["status"] not in ("deferred_space", "deferred_recovery"):
                         return None
                     attempt = int(existing["attempts"] or 0) + 1
                     was_deferred = True
+                    prev_deferred_status = existing["status"]
                     cur = db.execute(
                         "UPDATE dataset_storage_auto_sync SET status='starting', job_id=NULL, attempts=?, at=? "
-                        "WHERE result_id=? AND target_id=? AND status='deferred_space'",
+                        "WHERE result_id=? AND target_id=? AND status IN ('deferred_space', 'deferred_recovery')",
                         (attempt, now, rid, tid),
                     )
                     if cur.rowcount != 1:
@@ -3649,6 +3928,32 @@ class DatasetStorage:
             except Exception as exc:  # noqa: BLE001
                 err_text = str(exc)[:500]
                 now = time.time()
+                if isinstance(exc, ResultError) and exc.code == "target_recovery_pending":
+                    with self._db(write=True) as db:
+                        db.execute(
+                            "UPDATE dataset_storage_auto_sync SET status='deferred_recovery', job_id=NULL, error=?, at=? "
+                            "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
+                            (err_text, now, rid, tid, attempt),
+                        )
+                    _record_storage_result(
+                        self.db_path,
+                        {
+                            "result_id": rid, "target_id": tid, "target_name": target["name"],
+                            "target_role": target["role"], "status": "recovery_pending", "mode": "sync",
+                            "verified": False, "verified_at": None,
+                            "actual_files": None, "expected_files": None,
+                            "actual_bytes": None, "expected_bytes": None,
+                            "job_id": "", "removed_source_files": 0, "removed_source_bytes": 0,
+                            "protected_files": 0, "error": err_text, "updated_at": now,
+                            "actor": "auto",
+                        },
+                        insert_op=not was_deferred,
+                    )
+                    return {
+                        "result_id": rid, "target_id": tid, "status": "deferred_recovery",
+                        "job_id": None, "error": err_text, "probe_failed": True,
+                    }
+
                 if isinstance(exc, ResultError) and exc.code == "target_space_insufficient":
                     with self._db(write=True) as db:
                         db.execute(
@@ -3678,14 +3983,13 @@ class DatasetStorage:
 
                 if isinstance(exc, ResultError) and exc.code == "storage_job_running":
                     if is_retry:
-                        # Keep deferred until an active sync succeeds (run_storage_job marks it synced) or delete finishes.
                         with self._db(write=True) as db:
                             db.execute(
-                                "UPDATE dataset_storage_auto_sync SET status='deferred_space', at=? "
+                                "UPDATE dataset_storage_auto_sync SET status=?, at=? "
                                 "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
-                                (now, rid, tid, attempt),
+                                (prev_deferred_status, now, rid, tid, attempt),
                             )
-                        return {"result_id": rid, "target_id": tid, "status": "deferred_space", "job_id": None, "error": err_text}
+                        return {"result_id": rid, "target_id": tid, "status": prev_deferred_status, "job_id": None, "error": err_text}
                     with self._db(write=True) as db:
                         db.execute(
                             "UPDATE dataset_storage_auto_sync SET status='skipped_active', error=?, at=? "
@@ -3697,15 +4001,15 @@ class DatasetStorage:
                 if is_retry and was_deferred and isinstance(exc, ResultError) and exc.code == "storage_target_unavailable":
                     with self._db(write=True) as db:
                         db.execute(
-                            "UPDATE dataset_storage_auto_sync SET status='deferred_space', error=?, at=? "
+                            "UPDATE dataset_storage_auto_sync SET status=?, error=?, at=? "
                             "WHERE result_id=? AND target_id=? AND status='starting' AND attempts=?",
-                            (err_text, now, rid, tid, attempt),
+                            (prev_deferred_status, err_text, now, rid, tid, attempt),
                         )
                     _record_storage_result(
                         self.db_path,
                         {
                             "result_id": rid, "target_id": tid, "target_name": target["name"],
-                            "target_role": target["role"], "status": "deferred_space", "mode": "sync",
+                            "target_role": target["role"], "status": ("recovery_pending" if prev_deferred_status == "deferred_recovery" else "deferred_space"), "mode": "sync",
                             "verified": False, "verified_at": None,
                             "actual_files": None, "expected_files": None,
                             "actual_bytes": None, "expected_bytes": None,
@@ -3715,7 +4019,7 @@ class DatasetStorage:
                         },
                         insert_op=False,
                     )
-                    return {"result_id": rid, "target_id": tid, "status": "deferred_space", "job_id": None, "error": err_text, "probe_failed": True}
+                    return {"result_id": rid, "target_id": tid, "status": prev_deferred_status, "job_id": None, "error": err_text, "probe_failed": True}
 
                 with self._db(write=True) as db:
                     db.execute(
@@ -3795,20 +4099,46 @@ class DatasetStorage:
                         (rid, tid),
                     )
 
+    def recover_pending_txns(self, target_id=None):
+        """Recover orphaned remote SSH transactions across configured targets under volume mutual
+        exclusion. Returns total number of recovered transactions."""
+        pending = _list_pending_ssh_txns(self.db_path, [target_id] if target_id is not None else None)
+        if not pending:
+            return 0
+        seen_components = set()
+        total_recovered = 0
+        for row in pending:
+            t = self._by_id.get(row["target_id"])
+            if t is None:
+                continue
+            comp = tuple(self._disk_component_for(t))
+            if comp in seen_components:
+                continue
+            seen_components.add(comp)
+            with self._space_lock:
+                try:
+                    rec_n, _ = self._recover_pending_txns_for_target_locked(t)
+                    total_recovered += rec_n
+                except ResultError:
+                    pass
+        return total_recovered
+
     def retry_deferred_auto_sync(self, target_id=None):
-        """Retry auto-sync datasets previously deferred due to insufficient target free space."""
+        """Recover any orphaned remote transactions FIRST, then retry auto-sync datasets previously
+        deferred due to insufficient target free space or pending transaction recovery."""
+        self.recover_pending_txns(target_id=target_id)
         self._reconcile_orphaned_auto_sync()
         with self._db() as db:
             if target_id is not None:
                 rows = db.execute(
                     "SELECT result_id, target_id FROM dataset_storage_auto_sync "
-                    "WHERE status='deferred_space' AND target_id=? ORDER BY at ASC",
+                    "WHERE status IN ('deferred_space', 'deferred_recovery') AND target_id=? ORDER BY at ASC",
                     (target_id,),
                 ).fetchall()
             else:
                 rows = db.execute(
                     "SELECT result_id, target_id FROM dataset_storage_auto_sync "
-                    "WHERE status='deferred_space' ORDER BY at ASC"
+                    "WHERE status IN ('deferred_space', 'deferred_recovery') ORDER BY at ASC"
                 ).fetchall()
         outcomes = []
         probe_failed_targets = set()

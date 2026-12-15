@@ -2501,6 +2501,317 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
         self.assertEqual((dir_ds_root / "README.md").read_bytes(), readme_bytes)
         self.assertEqual(list(dir_ds_root.rglob("*.hg-bak.*")), [], "backups must be cleaned on commit")
 
+    def test_ssh_first_publish_kill_after_rename_and_prolonged_disconnect_recovery(self):
+        self.jobs.dataset_storage._targets[0]["auto_sync"] = False
+        f1_bytes = b"P" * (2 << 20)
+        f2_bytes = b"Q" * (2 << 20)
+        f1_rel = "frames/wf0001/16x8/a.bin"
+        f2_rel = "frames/wf0002/16x8/b.bin"
+        for rel, data in ((f1_rel, f1_bytes), (f2_rel, f2_bytes)):
+            p = self.archive / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+
+        def register_ds(rid, ver, jid):
+            manifest = json.dumps({
+                "schema": "hgamey/dataset-manifest@1",
+                "dataset": f"WAL测试-{rid}", "version": ver, "game_id": "com.example.game",
+                "pairing": "real", "scenes": ["s1"], "jobs": [CAPTURE],
+                "frames": [
+                    {
+                        "frame": "wf0001", "job": CAPTURE, "scene": "s1",
+                        "tiers": {"16x8": {"a": {
+                            "path": f"archive:{f1_rel}", "size": [16, 8], "format": "BIN",
+                            "bytes": len(f1_bytes), "sha256": hashlib.sha256(f1_bytes).hexdigest(),
+                        }}},
+                    },
+                    {
+                        "frame": "wf0002", "job": CAPTURE, "scene": "s1",
+                        "tiers": {"16x8": {"b": {
+                            "path": f"archive:{f2_rel}", "size": [16, 8], "format": "BIN",
+                            "bytes": len(f2_bytes), "sha256": hashlib.sha256(f2_bytes).hexdigest(),
+                        }}},
+                    },
+                ],
+                "size_bytes": len(f1_bytes) + len(f2_bytes),
+            }).encode("utf-8")
+            jdir = Path(self.jobs.dir) / jid
+            (jdir / "out").mkdir(parents=True, exist_ok=True)
+            (jdir / "out" / "dataset-manifest.json").write_bytes(manifest)
+            self.jobs._write_meta(jid, {
+                "id": jid, "bin": "fixture", "argv": [], "started": 1.0, "ended": 2.0,
+                "state": "finished", "phase": "finished", "outcome": "succeeded", "exit": 0,
+            })
+            code, reg = self.cli("POST", "/results", {
+                "schema": "phonefarm/result@1", "result_id": rid, "title": f"WAL测试-{rid}",
+                "job_id": jid, "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+                "dataset": {"name": f"WAL测试-{rid}", "version": ver, "pairing": "real"},
+                "sources": [{"kind": "job_output", "name": "dataset-manifest", "job_id": jid, "path": "dataset-manifest.json"}],
+            })
+            self.assertEqual(code, 201, reg)
+
+        remote_dir = self.tmp / "ssh_wal_remote"
+        remote_dir.mkdir()
+        disconnect_flag = self.tmp / "ssh_disconnected.flag"
+        kill_after_rename_flag = self.tmp / "ssh_kill_after_rename.flag"
+        trip_disconnect_on_promote_flag = self.tmp / "ssh_trip_disconnect.flag"
+
+        fakebin = self.tmp / "fake_ssh_wal"
+        fakebin.mkdir()
+        fake_ssh = fakebin / "ssh"
+        fake_ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import os, pathlib, subprocess, sys\n"
+            "cmd = sys.argv[-1]\n"
+            f"disc = pathlib.Path({str(disconnect_flag)!r})\n"
+            f"kill_ren = pathlib.Path({str(kill_after_rename_flag)!r})\n"
+            f"trip = pathlib.Path({str(trip_disconnect_on_promote_flag)!r})\n"
+            "if disc.exists():\n"
+            "    sys.stderr.write('ssh: connection lost\\n')\n"
+            "    sys.exit(255)\n"
+            "if kill_ren.exists() and 'HG_PROMOTE_JSON:' in cmd and 'os.rename(src, dst)' in cmd:\n"
+            "    # Simulate SIGKILL immediately after os.rename(src, dst) and BEFORE write_txn('promoted')!\n"
+            "    patched = cmd.replace('os.rename(src, dst)', 'os.rename(src, dst); os._exit(137)', 1)\n"
+            "    kill_ren.unlink()\n"
+            "    sys.exit(subprocess.run(['sh', '-c', patched], stdin=sys.stdin).returncode)\n"
+            "if trip.exists() and 'HG_PROMOTE_JSON:' in cmd:\n"
+            "    # Execute promote completely on remote host, then sever SSH for receipt + all retries!\n"
+            "    subprocess.run(['sh', '-c', cmd], stdin=sys.stdin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "    trip.unlink()\n"
+            "    disc.write_text('1', encoding='utf-8')\n"
+            "    sys.exit(255)\n"
+            "sys.exit(subprocess.run(['sh', '-c', cmd], stdin=sys.stdin).returncode)\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
+
+        ssh_target = {
+            "id": "ssh-wal", "name": "SSH事务恢复", "role": "replica", "kind": "ssh_tar",
+            "modes": ["sync"], "layout": "dataset_tar", "auto_sync": True,
+            "min_free_bytes": self.floor_bytes, "disk_group": "win-c",
+            "remote_dir": str(remote_dir), "verify_shell": "posix",
+            "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]},
+        }
+        ssh_cfg = self.tmp / "ssh_wal.json"
+        ssh_cfg.write_text(json.dumps({"schema": "hgamey/dataset-storage@1", "targets": [ssh_target]}), encoding="utf-8")
+
+        def remote_used_bytes():
+            total = 0
+            for root_d, _, fns in os.walk(remote_dir):
+                for fn in fns:
+                    total += (Path(root_d) / fn).stat().st_size
+            return total
+
+        def dynamic_probe(target, **kw):
+            if disconnect_flag.exists():
+                return {
+                    "ok": False, "free_bytes": None, "total_bytes": None,
+                    "min_free_bytes": target["min_free_bytes"], "below_floor": True,
+                    "checked_at": time.time(), "error": "SSH 探测目标剩余空间失败（退出码 255）",
+                }
+            free = max(0, self.floor_bytes + (5 << 20) - remote_used_bytes())
+            return {
+                "ok": True, "free_bytes": free, "total_bytes": 1 << 40,
+                "min_free_bytes": target["min_free_bytes"], "below_floor": free < target["min_free_bytes"],
+                "checked_at": time.time(), "error": None,
+            }
+
+        # Part A: First-time publish killed RIGHT AFTER `os.rename(src, dst)` and BEFORE `write_txn('promoted')`.
+        # Because `creating_root` intent was persisted to `txn.json` BEFORE `os.rename`, rollback MUST find
+        # `txn.json` (NOT HG_TXN_ABSENT), see `src` already moved out of `<staging>`, and remove all 4 MiB in `<rid>`!
+        register_ds("ds-ssh-wal-1", "20261226a", "ef1100000001")
+        kill_after_rename_flag.write_text("1", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_probe):
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage.run_storage_job(
+                    "ds-ssh-wal-1", "ssh-wal", "sync", str(self.tmp / "wal_out_1"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                    self.node_id, "ff5500000001", "admin",
+                )
+        self.assertFalse(kill_after_rename_flag.exists(), "kill-after-rename hook must have triggered")
+        self.assertEqual(list(remote_dir.iterdir()), [], "first-time publish killed after rename must roll back <rid> and <staging>")
+        self.assertEqual(dataset_storage._list_pending_ssh_txns(self.jobs.dataset_storage.db_path), [])
+
+        # Part B: Prolonged SSH disconnect past ALL read & rollback retries -> pending txn persisted on center;
+        # after reconnect, recovery runs BEFORE space pre-check (reclaiming 4 MiB so 5 MiB budget fits!) in BOTH:
+        #   (B1) direct worker retry (`run_storage_job`), and
+        #   (B2) center periodic sweep / `retry_deferred_auto_sync()` respecting volume mutex!
+        register_ds("ds-ssh-disc-1", "20261226b", "ef1100000002")
+        pre_dir = remote_dir / "ds-ssh-disc-1"
+        pre_dir.mkdir()
+        readme_bytes = b"keep-readme-disc\n"
+        old_a_bytes = b"old-disc-a"
+        (pre_dir / "README.md").write_bytes(readme_bytes)
+        old_a_path = pre_dir / f"{CAPTURE[:8]}-wf0001" / "16x8" / "a.bin"
+        old_a_path.parent.mkdir(parents=True, exist_ok=True)
+        old_a_path.write_bytes(old_a_bytes)
+
+        trip_disconnect_on_promote_flag.write_text("1", encoding="utf-8")
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path, write=True) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO dataset_storage_auto_sync (result_id, target_id, at, status, job_id, error, attempts) "
+                "VALUES (?, ?, ?, 'started', ?, NULL, 1)",
+                ("ds-ssh-disc-1", "ssh-wal", time.time(), "ff5500000002"),
+            )
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_probe):
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage.run_storage_job(
+                    "ds-ssh-disc-1", "ssh-wal", "sync", str(self.tmp / "wal_out_2"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                    self.node_id, "ff5500000002", "auto",
+                )
+        # Verify remote still holds 4 MiB uncommitted files + staging txn, center recorded pending txn & recovery states.
+        self.assertTrue(disconnect_flag.exists())
+        self.assertGreater(remote_used_bytes(), 4 << 20)
+        pending_rows = dataset_storage._list_pending_ssh_txns(self.jobs.dataset_storage.db_path)
+        self.assertEqual(len(pending_rows), 1, pending_rows)
+        self.assertEqual(pending_rows[0]["result_id"], "ds-ssh-disc-1")
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
+            loc_p = db.execute(
+                "SELECT status FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
+                ("ds-ssh-disc-1", "ssh-wal"),
+            ).fetchone()
+            as_p = db.execute(
+                "SELECT status FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                ("ds-ssh-disc-1", "ssh-wal"),
+            ).fetchone()
+        self.assertEqual(loc_p["status"], "recovery_pending")
+        self.assertEqual(as_p["status"], "deferred_recovery")
+
+        # While still disconnected, direct worker retry MUST fail closed and keep pending txn row.
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_probe):
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage.run_storage_job(
+                    "ds-ssh-disc-1", "ssh-wal", "sync", str(self.tmp / "wal_out_2b"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                    self.node_id, "ff5500000003", "auto",
+                )
+        self.assertEqual(len(dataset_storage._list_pending_ssh_txns(self.jobs.dataset_storage.db_path)), 1)
+
+        # (B1) Reconnect SSH! Currently remote_used > 4 MiB so headroom is < 1 MiB (would fail space pre-check
+        #      unless recovery runs FIRST!). Direct worker retry MUST recover & reclaim 4 MiB BEFORE pre-check,
+        #      then pass pre-check and succeed!
+        disconnect_flag.unlink()
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_probe):
+            rep_b1 = dataset_storage.run_storage_job(
+                "ds-ssh-disc-1", "ssh-wal", "sync", str(self.tmp / "wal_out_3"),
+                self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                self.node_id, "ff5500000004", "auto",
+            )
+        self.assertTrue(rep_b1["verified"], rep_b1)
+        self.assertEqual(dataset_storage._list_pending_ssh_txns(self.jobs.dataset_storage.db_path), [])
+        self.assertEqual(sorted(p.name for p in remote_dir.iterdir()), ["ds-ssh-disc-1"])
+        self.assertEqual((pre_dir / "README.md").read_bytes(), readme_bytes)
+        self.assertEqual(old_a_path.read_bytes(), f1_bytes)
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path) as db:
+            as_b1 = db.execute(
+                "SELECT status FROM dataset_storage_auto_sync WHERE result_id=? AND target_id=?",
+                ("ds-ssh-disc-1", "ssh-wal"),
+            ).fetchone()
+        self.assertEqual(as_b1["status"], "synced")
+
+        # (B2) Center `retry_deferred_auto_sync()` & volume-mutex guard:
+        #      Start with empty remote_dir, create prolonged disconnect leaving pending txn for ds-ssh-disc-2.
+        shutil.rmtree(pre_dir)
+        register_ds("ds-ssh-disc-2", "20261226c", "ef1100000003")
+        pre2 = remote_dir / "ds-ssh-disc-2"
+        pre2.mkdir()
+        (pre2 / "README.md").write_bytes(readme_bytes)
+        old2_a = pre2 / f"{CAPTURE[:8]}-wf0001" / "16x8" / "a.bin"
+        old2_a.parent.mkdir(parents=True, exist_ok=True)
+        old2_a.write_bytes(old_a_bytes)
+
+        trip_disconnect_on_promote_flag.write_text("1", encoding="utf-8")
+        with dataset_storage._db_tx(self.jobs.dataset_storage.db_path, write=True) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO dataset_storage_auto_sync (result_id, target_id, at, status, job_id, error, attempts) "
+                "VALUES (?, ?, ?, 'started', ?, NULL, 1)",
+                ("ds-ssh-disc-2", "ssh-wal", time.time(), "ff5500000005"),
+            )
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_probe):
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage.run_storage_job(
+                    "ds-ssh-disc-2", "ssh-wal", "sync", str(self.tmp / "wal_out_4"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                    self.node_id, "ff5500000005", "auto",
+                )
+        self.assertEqual(len(dataset_storage._list_pending_ssh_txns(self.jobs.dataset_storage.db_path)), 1)
+
+        # Build center DatasetStorage service pointing at ssh_cfg (so retry_deferred_auto_sync runs center logic).
+        svc = dataset_storage.DatasetStorage(
+            self.jobs, self.jobs.results, config_path=str(ssh_cfg), auto_sync_retry_interval_s=0,
+        )
+        self.addCleanup(svc.close)
+
+        # Reconnect SSH, BUT first hold the volume's `storage-write` mutex via an active queue job:
+        # `recover_pending_txns()` MUST respect the mutex and leave the remote txn untouched!
+        disconnect_flag.unlink()
+        disk_key = svc.disk_resource_key(svc._by_id["ssh-wal"])
+        active_holder = "ee9988776655"
+        self.jobs.dispatch.queue.reserve(
+            "req-vol-lock", "fp-vol-lock",
+            {"bin": "dataset_storage", "argv": ["--result-id", "other", "--target-id", "ssh-wal", "--mode", "sync", "--out", "@out"]},
+            [f"storage-write:{disk_key}"],
+            job_id=active_holder,
+        )
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_probe):
+            self.assertEqual(svc.recover_pending_txns(), 0)
+        self.assertEqual(len(dataset_storage._list_pending_ssh_txns(self.jobs.dataset_storage.db_path)), 1)
+
+        # Release the volume mutex: now `retry_deferred_auto_sync()` recovers the pending txn FIRST
+        # (restoring old2_a & reclaiming 4 MiB BEFORE space pre-check!), then passes pre-check and starts a fresh sync!
+        self.jobs.dispatch.queue.set_state(active_holder, "done")
+        # Lower config min_free_bytes to 0 for the spawned subprocess (which uses real probe) while keeping
+        # `svc`'s in-memory min_free_bytes = self.floor_bytes so center pre-check uses dynamic_probe with tight 5 MiB budget!
+        cfg_sub = json.loads(ssh_cfg.read_text(encoding="utf-8"))
+        cfg_sub["targets"][0]["min_free_bytes"] = 0
+        ssh_cfg.write_text(json.dumps(cfg_sub), encoding="utf-8")
+
+        orig_start = svc.start
+        recovered_before_probe = {"seen": False, "old_restored": False}
+
+        def check_recovered_then_start(rid, tid, mode, **kw):
+            recovered_before_probe["seen"] = (len(dataset_storage._list_pending_ssh_txns(svc.db_path)) == 0)
+            recovered_before_probe["old_restored"] = (old2_a.is_file() and old2_a.read_bytes() == old_a_bytes)
+            return orig_start(rid, tid, mode, **kw)
+
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_probe), \
+             mock.patch.object(svc, "start", side_effect=check_recovered_then_start):
+            retried = svc.retry_deferred_auto_sync()
+        self.assertTrue(recovered_before_probe["seen"], "pending txn must be recovered BEFORE retry starts")
+        self.assertTrue(recovered_before_probe["old_restored"], "original small file must be restored before retry")
+        out2 = next((o for o in retried if o["result_id"] == "ds-ssh-disc-2"), None)
+        self.assertIsNotNone(out2, retried)
+        self.assertEqual(out2["status"], "started", out2)
+        wait_for_job(self.jobs, out2["job_id"])
+
+        # (B3) Direct `svc.start()` (without prior sweep!) MUST ALSO recover an orphaned pending txn
+        #      BEFORE `probe_space` runs so a direct HTTP retry succeeds when reclaimed space makes it fit!
+        trip_disconnect_on_promote_flag.write_text("1", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_probe):
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage.run_storage_job(
+                    "ds-ssh-disc-2", "ssh-wal", "sync", str(self.tmp / "wal_out_5"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(ssh_cfg),
+                    self.node_id, "ff5500000006", "admin",
+                )
+        self.assertEqual(len(dataset_storage._list_pending_ssh_txns(svc.db_path)), 1)
+        disconnect_flag.unlink()
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}), \
+             mock.patch.object(dataset_storage, "probe_target_space", side_effect=dynamic_probe):
+            direct_started = svc.start("ds-ssh-disc-2", "ssh-wal", "sync", actor="admin")
+        self.assertEqual(dataset_storage._list_pending_ssh_txns(svc.db_path), [])
+        self.assertEqual(old2_a.read_bytes(), old_a_bytes)
+        wait_for_job(self.jobs, direct_started["job"]["id"])
+
 
 if __name__ == "__main__":
     unittest.main()
