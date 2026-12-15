@@ -173,6 +173,8 @@ class JobCenter:
 
     def refresh(self, record):
         if record['execution_node_id'] == self.local.node_id:
+            if self.local.dispatch.queue.get(record['id']) is None:
+                return False
             self.observe(record, self.local.status(record['id']))
             return True
         if ((record.get('observation') or {}).get('queue', {}).get('state') == 'done'

@@ -887,6 +887,100 @@ class GrayLayerLocalTests(unittest.TestCase):
                 {"gray_layer_path": gles_prepared_path},
             )
 
+        # 6e. Local device-bound target record interrupted before transfer (sent_at=None, local queue empty)
+        # retries cleanly through POST /jobs after upgrade, preserves original ID/digest, and runs once;
+        # a cross-API undelivered local record is rejected (400) before entering the local queue.
+        local_dev_raw = {
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+            "gray_layer": "gles-3333cccc",
+            "device_ref": f"{self.node_id}/LOCALDEV1",
+            "device_access": "none",
+        }
+        local_dev_req_id = "req-local-target-undelivered-gles"
+        local_dev_jid = "ab12cd34ef56"
+        self.jobs.center.targets.reserve({
+            "id": local_dev_jid,
+            "request_id": self.jobs.dispatch.request_key(local_dev_req_id),
+            "fingerprint": _req_fp(local_dev_raw, b""),
+            "execution_node_id": self.node_id,
+            "request": {
+                "spec": {
+                    "bin": "phonefarm",
+                    "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+                    "gray_layer": legacy_gles_explicit,
+                    "device_access": "none",
+                },
+                "research_devices": [],
+            },
+            "submitted_at": time.time(),
+            "device_selection": {
+                "ref": f"{self.node_id}/LOCALDEV1",
+                "node_id": self.node_id,
+                "device_id": "LOCALDEV1",
+                "serial": "LOCALDEV1",
+                "model": None,
+            },
+            "sent_at": None,
+            "stop": None,
+            "observation": None,
+        })
+        self.assertIsNone(self.jobs.dispatch.queue.get(local_dev_jid))
+        local_launches = []
+        orig_local_launch = self.jobs.dispatch._launch_locked
+
+        def _count_local_launch(row):
+            if row["job_id"] == local_dev_jid:
+                local_launches.append(row["job_id"])
+            return orig_local_launch(row)
+
+        with patch.object(self.jobs.dispatch, "_launch_locked", side_effect=_count_local_launch):
+            code_l1, st_l1, obs_l1 = self.submit_and_wait(local_dev_raw, request_id=local_dev_req_id)
+            self.assertEqual(code_l1, 200, st_l1)
+            self.assertEqual(st_l1["id"], local_dev_jid)
+            self.assertEqual(st_l1["outcome"], "succeeded", st_l1)
+            self.assertIsNotNone(obs_l1)
+            self.assertEqual(obs_l1["so_sha256"], sha_gles)
+            self.assertEqual(obs_l1["pf_gray_layer_api"], "gles")
+            self.assertEqual(obs_l1["pf_gles_layer_so"], obs_l1["pf_gray_layer_so"])
+
+            code_l2, st_l2, _ = self.submit_and_wait(local_dev_raw, request_id=local_dev_req_id)
+            self.assertEqual(code_l2, 200, st_l2)
+            self.assertEqual(st_l2["id"], local_dev_jid)
+            self.assertEqual(local_launches, [local_dev_jid])
+
+        bad_local_raw = {
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+            "device_ref": f"{self.node_id}/LOCALDEV1",
+            "device_access": "none",
+        }
+        bad_local_req_id = "req-local-target-undelivered-cross"
+        bad_local_jid = "ab12cd34ef99"
+        self.jobs.center.targets.reserve({
+            "id": bad_local_jid,
+            "request_id": self.jobs.dispatch.request_key(bad_local_req_id),
+            "fingerprint": _req_fp(bad_local_raw, b""),
+            "execution_node_id": self.node_id,
+            "request": {
+                "spec": {
+                    "bin": "phonefarm",
+                    "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+                    "gray_layer": legacy_vk_default,
+                    "device_access": "none",
+                },
+                "research_devices": [],
+            },
+            "submitted_at": time.time(),
+            "device_selection": None,
+            "sent_at": None,
+            "stop": None,
+            "observation": None,
+        })
+        code_bad_l, err_bad_l, _ = self.submit_and_wait(bad_local_raw, request_id=bad_local_req_id)
+        self.assertEqual(code_bad_l, 400, err_bad_l)
+        self.assertIsNone(self.jobs.dispatch.queue.get(bad_local_jid))
+
         # Restore original defaults before remaining steps
         self.assertEqual(self.request_json("POST", "/gray-layers/default", {"layer_id": "1111aaaa"}, headers=self.admin_headers)[0], 200)
         self.assertEqual(self.request_json("POST", "/gray-layers/default", {"layer_id": "gles-3333cccc"}, headers=self.admin_headers)[0], 200)
