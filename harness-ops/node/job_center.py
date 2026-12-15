@@ -93,12 +93,17 @@ class JobCenter:
         prior_local = self.local.dispatch.queue.by_request(key)
         effective_spec = spec
         resolve_default_layer = True
-        if prior_local is not None and 'gray_layer' not in spec:
+        if prior_local is not None:
+            raw_gl = spec.get('gray_layer')
             prior_gl = prior_local['spec'].get('gray_layer')
-            if prior_gl is not None:
-                effective_spec = {**spec, 'gray_layer': prior_gl}
-            else:
-                resolve_default_layer = False
+            if 'gray_layer' not in spec:
+                if prior_gl is not None:
+                    effective_spec = {**spec, 'gray_layer': prior_gl}
+                else:
+                    resolve_default_layer = False
+            elif isinstance(raw_gl, str) and raw_gl.strip().lower() == 'default':
+                if isinstance(prior_gl, dict) and prior_gl.get('selection') == 'default':
+                    effective_spec = {**spec, 'gray_layer': prior_gl}
         node_id, request, phone = selection or self.select_request(
             effective_spec, infer_access=prior_local is None, resolve_default_layer=resolve_default_layer)
         if node_id == self.local.node_id and phone is None:

@@ -476,7 +476,8 @@ class GrayLayers:
         if "api" not in acols:
             conn.execute("ALTER TABLE gray_layer_audit ADD COLUMN api TEXT NOT NULL DEFAULT 'vulkan'")
         # Sync per-API defaults table with legacy singleton table, preserving any
-        # newer Vulkan default change (including clearing to NULL) made during a rollback.
+        # newer valid Vulkan default change (including clearing to NULL) made during a rollback,
+        # while ignoring a legacy pointer that was pointed at a non-Vulkan (e.g. GLES) layer.
         vk_row = conn.execute(
             "SELECT layer_id, updated_by, updated_at, note FROM gray_layer_defaults WHERE api = ?",
             (DEFAULT_API,),
@@ -484,21 +485,43 @@ class GrayLayers:
         legacy = conn.execute(
             "SELECT layer_id, updated_by, updated_at, note FROM gray_layer_default WHERE singleton = 1"
         ).fetchone()
-        if legacy is not None and (
-            vk_row is None
-            or float(legacy["updated_at"]) > float(vk_row["updated_at"])
-            or (
-                float(legacy["updated_at"]) == float(vk_row["updated_at"])
-                and legacy["layer_id"] != vk_row["layer_id"]
-            )
-        ):
-            conn.execute(
-                "INSERT INTO gray_layer_defaults (api, layer_id, updated_by, updated_at, note) "
-                "VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(api) DO UPDATE SET layer_id=excluded.layer_id, "
-                "updated_by=excluded.updated_by, updated_at=excluded.updated_at, note=excluded.note",
-                (DEFAULT_API, legacy["layer_id"], legacy["updated_by"], legacy["updated_at"], legacy["note"]),
-            )
+        if legacy is not None:
+            legacy_lid = legacy["layer_id"]
+            legacy_valid = True
+            if legacy_lid is not None:
+                vrow = conn.execute(
+                    "SELECT api FROM gray_layer_versions WHERE layer_id = ?", (legacy_lid,)
+                ).fetchone()
+                if vrow is not None and self._row_api(vrow) != DEFAULT_API:
+                    legacy_valid = False
+            if not legacy_valid:
+                # Repair legacy singleton pointer back to the last valid Vulkan default (or NULL).
+                keep_lid = vk_row["layer_id"] if vk_row is not None else None
+                keep_by = vk_row["updated_by"] if vk_row is not None else legacy["updated_by"]
+                keep_at = vk_row["updated_at"] if vk_row is not None else legacy["updated_at"]
+                keep_note = vk_row["note"] if vk_row is not None else ""
+                conn.execute(
+                    "INSERT INTO gray_layer_default (singleton, layer_id, updated_by, updated_at, note) "
+                    "VALUES (1, ?, ?, ?, ?) "
+                    "ON CONFLICT(singleton) DO UPDATE SET layer_id=excluded.layer_id, "
+                    "updated_by=excluded.updated_by, updated_at=excluded.updated_at, note=excluded.note",
+                    (keep_lid, keep_by, keep_at, keep_note),
+                )
+            elif (
+                vk_row is None
+                or float(legacy["updated_at"]) > float(vk_row["updated_at"])
+                or (
+                    float(legacy["updated_at"]) == float(vk_row["updated_at"])
+                    and legacy_lid != vk_row["layer_id"]
+                )
+            ):
+                conn.execute(
+                    "INSERT INTO gray_layer_defaults (api, layer_id, updated_by, updated_at, note) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(api) DO UPDATE SET layer_id=excluded.layer_id, "
+                    "updated_by=excluded.updated_by, updated_at=excluded.updated_at, note=excluded.note",
+                    (DEFAULT_API, legacy_lid, legacy["updated_by"], legacy["updated_at"], legacy["note"]),
+                )
         conn.commit()
 
     def _row_api(self, row):
@@ -654,7 +677,7 @@ class GrayLayers:
             row = conn.execute(
                 "SELECT * FROM gray_layer_versions WHERE layer_id = ?", (drow["layer_id"],)
             ).fetchone()
-            if row is None:
+            if row is None or self._row_api(row) != target_api:
                 return None
             return self._row_to_dict(row, {target_api: drow["layer_id"]})
 
@@ -845,7 +868,14 @@ class GrayLayers:
             return {**spec, "gray_layer": self._freeze(rec, "default")}
 
         if isinstance(raw, dict):
-            return {**spec, "gray_layer": validate_frozen_spec(raw)}
+            frozen = validate_frozen_spec(raw)
+            frozen_api = frozen.get("api", DEFAULT_API)
+            if command_api is not None and frozen_api != command_api:
+                raise ValueError(
+                    f"gray layer {frozen['layer_id']} is registered for api={frozen_api}, "
+                    f"but command targets api={command_api}"
+                )
+            return {**spec, "gray_layer": frozen}
 
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError("gray_layer must be a registered layer_id string")

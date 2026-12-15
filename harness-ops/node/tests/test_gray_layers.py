@@ -579,11 +579,14 @@ class GrayLayerLocalTests(unittest.TestCase):
             self.assertEqual(code, 400, (bad_argv, err_bad_api))
 
         # 6. Cross-API explicit selection is rejected (400), including aliases like --api egl / --api vk
+        # and already-frozen gray_layer objects (both 6-key Vulkan and 7-key GLES dicts).
         for argv_cross, lid_cross in (
             (["gray-layer", "probe", "com.example.gles", "--api", "gles"], "1111aaaa"),
             (["gray-layer", "probe", "com.example.gles", "--api", "egl"], "1111aaaa"),
+            (["gray-layer", "probe", "com.example.gles", "--api", "egl"], st_vk["gray_layer"]),
             (["gray-layer", "probe", "com.example.vk"], "gles-3333cccc"),
             (["gray-layer", "probe", "com.example.vk", "--api", "vk"], "gles-3333cccc"),
+            (["gray-layer", "probe", "com.example.vk"], st_gles["gray_layer"]),
         ):
             code, err_cross, _ = self.submit_and_wait({
                 "bin": "phonefarm",
@@ -591,6 +594,62 @@ class GrayLayerLocalTests(unittest.TestCase):
                 "gray_layer": lid_cross,
             })
             self.assertEqual(code, 400, (argv_cross, lid_cross, err_cross))
+
+        # 6b. Explicit gray_layer="default" remains idempotent across default switches (both Vulkan & GLES),
+        # while reusing the same request_id with different argv still conflicts (409).
+        code, st_vk_def_str, _ = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.vk"],
+            "gray_layer": "default",
+        }, request_id="req-explicit-default-vk")
+        self.assertEqual(code, 200, st_vk_def_str)
+        self.assertEqual(st_vk_def_str["gray_layer"]["layer_id"], "1111aaaa")
+
+        code, st_gles_def_str, _ = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+            "gray_layer": "default",
+        }, request_id="req-explicit-default-gles")
+        self.assertEqual(code, 200, st_gles_def_str)
+        self.assertEqual(st_gles_def_str["gray_layer"]["layer_id"], "gles-3333cccc")
+
+        # Register new Vulkan & GLES versions and switch both defaults
+        self.assertEqual(self.register_binary(make_elf(b"vk-v2-5555eeee", 4096), {
+            "source_commit": "5555eeee", "api": "vulkan", "set_default": True,
+        })[0], 201)
+        self.assertEqual(self.register_binary(make_elf(b"gles-v2-6666ffff", 4096), {
+            "source_commit": "6666ffff", "layer_id": "gles-6666ffff", "api": "gles", "set_default": True,
+        })[0], 201)
+
+        code, st_vk_def_retry, _ = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.vk"],
+            "gray_layer": "default",
+        }, request_id="req-explicit-default-vk")
+        self.assertEqual(code, 200, st_vk_def_retry)
+        self.assertEqual(st_vk_def_retry["id"], st_vk_def_str["id"])
+        self.assertEqual(st_vk_def_retry["gray_layer"]["layer_id"], "1111aaaa")
+
+        code, st_gles_def_retry, _ = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+            "gray_layer": "default",
+        }, request_id="req-explicit-default-gles")
+        self.assertEqual(code, 200, st_gles_def_retry)
+        self.assertEqual(st_gles_def_retry["id"], st_gles_def_str["id"])
+        self.assertEqual(st_gles_def_retry["gray_layer"]["layer_id"], "gles-3333cccc")
+
+        # Altered argv on same request_id still returns 409 conflict
+        code, err_conflict, _ = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.other"],
+            "gray_layer": "default",
+        }, request_id="req-explicit-default-vk")
+        self.assertEqual(code, 409, err_conflict)
+
+        # Restore original defaults before remaining steps
+        self.assertEqual(self.request_json("POST", "/gray-layers/default", {"layer_id": "1111aaaa"}, headers=self.admin_headers)[0], 200)
+        self.assertEqual(self.request_json("POST", "/gray-layers/default", {"layer_id": "gles-3333cccc"}, headers=self.admin_headers)[0], 200)
 
         # 7. Clearing GLES default leaves Vulkan default untouched
         code, clr_gles = self.request_json("POST", "/gray-layers/default", {
@@ -620,7 +679,7 @@ class GrayLayerLocalTests(unittest.TestCase):
         )
         self.assertEqual(
             {i["layer_id"] for i in json.loads(lst_cli.stdout)["items"]},
-            {"gles-3333cccc", "gles-4444dddd"},
+            {"gles-3333cccc", "gles-6666ffff", "gles-4444dddd"},
         )
 
         # 9. Legacy SQLite schema (without api column or gray_layer_defaults table) migrates cleanly
@@ -702,6 +761,26 @@ class GrayLayerLocalTests(unittest.TestCase):
             conn.commit()
         reupgraded2 = gray_layers.GrayLayers(fake_jobs)
         self.assertEqual(reupgraded2.list()["default_layer_ids"], {"vulkan": None, "gles": None})
+
+        # 11. Rollback pointing legacy gray_layer_default at a GLES layer must NOT make GLES the Vulkan default!
+        reupgraded2.set_default("legacy-vk2")
+        reupgraded2.register(so_gles, source_commit="3333cccc", layer_id="gles-rollback", api="gles")
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "UPDATE gray_layer_default SET layer_id = 'gles-rollback', updated_by = 'admin', updated_at = 9999999999.0, note = 'bad legacy pick' WHERE singleton = 1"
+            )
+            conn.commit()
+        reupgraded3 = gray_layers.GrayLayers(fake_jobs)
+        self.assertEqual(reupgraded3.list()["default_layer_ids"], {"vulkan": "legacy-vk2", "gles": None})
+        self.assertEqual(reupgraded3.default("vulkan")["layer_id"], "legacy-vk2")
+        self.assertEqual(reupgraded3.default("vulkan")["api"], "vulkan")
+
+        # Defense-in-depth: even if gray_layer_defaults('vulkan') were corrupted to point at a GLES layer,
+        # default('vulkan') refuses to return a non-Vulkan layer.
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("UPDATE gray_layer_defaults SET layer_id = 'gles-rollback' WHERE api = 'vulkan'")
+            conn.commit()
+        self.assertIsNone(reupgraded3.default("vulkan"))
 
     def test_games_and_jobs_dashboard_ui(self):
         # Register one version first + run one job using it so we can test both /dash/games and /dash/jobs
