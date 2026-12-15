@@ -354,13 +354,14 @@ class JobDispatch:
             self.thread = threading.Thread(target=self._run, daemon=True)
             self.thread.start()
 
-    def close(self):
+    def close(self, timeout=None):
         """Stop dispatching and finish the current tick before closing storage."""
         with self.guard:
             self._closed.set()
             thread = self.thread
         if thread:
-            thread.join()
+            thread.join(timeout=timeout)
+        return thread is None or not thread.is_alive()
 
     def _run(self):
         try:

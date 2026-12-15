@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -435,6 +436,7 @@ class EndToEndRestartSurvivalTests(unittest.TestCase):
         self.assertEqual(proc1.wait(timeout=15), 128 + signal.SIGTERM)
         t.join(timeout=10)
 
+        self._assert_service_exited_cleanly(log1)
         self.assertNotIn("error", result, result)
         self.assertEqual(result.get("status"), 200, result)
         jid = result["body"]["id"]
@@ -528,6 +530,7 @@ class EndToEndRestartSurvivalTests(unittest.TestCase):
             t.join(timeout=10)
 
             self.assertEqual(rc, 128 + signal.SIGTERM)
+            self._assert_service_exited_cleanly(log1)
             self.assertNotIn("error", result, result)
             self.assertEqual(result.get("status"), 200, result)
             self.assertIn("id", result.get("body") or {}, result)
@@ -535,6 +538,131 @@ class EndToEndRestartSurvivalTests(unittest.TestCase):
             self.assertLess(elapsed, 4.0, f"shutdown waited too long ({elapsed:.2f}s), likely blocked on idle keep-alive")
         finally:
             idle.close()
+
+    def _assert_service_exited_cleanly(self, log_path):
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        self.assertRegex(
+            text,
+            r"node-launch: service stopped pid=\d+ rc=0\b",
+            f"service child did not exit cleanly (rc=0) before launcher SIGKILL:\n{text[-1500:]}",
+        )
+
+    def test_shutdown_budget_coordination_and_overlong_prepare_exits_cleanly(self):
+        import node_launch
+        import node_service
+
+        # Production constants must leave room for accept-loop stop, intake drain,
+        # response flush, and teardown before node_launch escalates to SIGKILL.
+        self.assertGreaterEqual(
+            node_service.SHUTDOWN_BUDGET_S,
+            node_service.INTAKE_DRAIN_CAP_S + node_service.RESPONSE_FLUSH_CAP_S + 0.5,
+        )
+        self.assertGreaterEqual(
+            node_launch.STOP_SECONDS,
+            node_service.SHUTDOWN_BUDGET_S + 4.0,
+        )
+
+        # Case 1: Near-cap prepare + near-cap response flush with scaled budgets ->
+        # client receives 200 + job ID AND launcher records service child rc=0 (not -9).
+        rev1 = "5" * 40
+        r1 = self.root / "releases/rev-budget"
+        node_dir = self._copy_release(r1, rev1)
+        prep_entered = self.root / "budget-prep-entered.flag"
+        prep_file = node_dir / "job_preparation.py"
+        prep_file.write_text(
+            prep_file.read_text(encoding="utf-8")
+            + f"\n_orig_prepare = prepare\n"
+            + f"def prepare(*args, **kwargs):\n"
+            + f"    import pathlib, time\n"
+            + f"    pathlib.Path({str(prep_entered)!r}).write_text('in-prep')\n"
+            + f"    time.sleep(0.85)\n"
+            + f"    return _orig_prepare(*args, **kwargs)\n",
+            encoding="utf-8",
+        )
+        nl_file = node_dir / "node_launch.py"
+        nl_file.write_text(
+            nl_file.read_text(encoding="utf-8").replace("STOP_SECONDS = 36", "STOP_SECONDS = 3.0", 1),
+            encoding="utf-8",
+        )
+        ns_file = node_dir / "node_service.py"
+        ns_src = ns_file.read_text(encoding="utf-8")
+        ns_src = ns_src.replace("SHUTDOWN_BUDGET_S = 31.0", "SHUTDOWN_BUDGET_S = 2.0", 1)
+        ns_src = ns_src.replace("INTAKE_DRAIN_CAP_S = 25.0", "INTAKE_DRAIN_CAP_S = 1.0", 1)
+        ns_src = ns_src.replace("RESPONSE_FLUSH_CAP_S = 5.0", "RESPONSE_FLUSH_CAP_S = 0.5", 1)
+        needle = "self.end_headers()\n            self.wfile.write(data)"
+        self.assertIn(needle, ns_src)
+        ns_src = ns_src.replace(
+            needle,
+            'self.end_headers()\n            if self.command == "POST" and self.path.startswith("/jobs"): time.sleep(0.35)\n            self.wfile.write(data)',
+            1,
+        )
+        ns_file.write_text(ns_src, encoding="utf-8")
+        cursor = self.root / "harness-ops-budget"
+        cursor.symlink_to(r1)
+
+        proc1, log1 = self._start_launcher(cursor, "budget1")
+        node1 = self._wait_ready(proc1, log1, expected_revision=rev1)
+        nid = node1["node_id"]
+        result = {}
+
+        def submit_worker():
+            spec = {"bin": "phonefarm", "argv": ["quick"], "label": "budget-fit", "device_access": "none"}
+            try:
+                st, raw = self._call("POST", "/jobs", b"", {"X-Job": json.dumps(spec), "X-Expected-Node-ID": nid}, timeout=15)
+                result["status"] = st
+                result["body"] = json.loads(raw)
+            except Exception as exc:
+                result["error"] = repr(exc)
+
+        t = threading.Thread(target=submit_worker)
+        t.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not prep_entered.exists():
+            time.sleep(0.02)
+        self.assertTrue(prep_entered.exists())
+
+        proc1.terminate()
+        self.assertEqual(proc1.wait(timeout=15), 128 + signal.SIGTERM)
+        t.join(timeout=10)
+        self._assert_service_exited_cleanly(log1)
+        self.assertNotIn("error", result, result)
+        self.assertEqual(result.get("status"), 200, result)
+        self.assertIn("id", result.get("body") or {}, result)
+
+        # Case 2: Overlong prepare (5s > INTAKE_DRAIN_CAP_S=1.0s) times out intake cleanly
+        # without adding RESPONSE_FLUSH_CAP_S and exits rc=0 before STOP_SECONDS=3.0s.
+        prep_entered2 = self.root / "budget-overlong-entered.flag"
+        prep_file.write_text(
+            prep_file.read_text(encoding="utf-8").replace(str(prep_entered), str(prep_entered2)).replace("time.sleep(0.85)", "time.sleep(5.0)"),
+            encoding="utf-8",
+        )
+        proc2, log2 = self._start_launcher(cursor, "budget2")
+        node2 = self._wait_ready(proc2, log2, expected_revision=rev1)
+        nid2 = node2["node_id"]
+        def submit_overlong():
+            try:
+                self._call(
+                    "POST", "/jobs", b"",
+                    {"X-Job": json.dumps({"bin": "phonefarm", "argv": ["quick"], "label": "overlong", "device_access": "none"}),
+                     "X-Expected-Node-ID": nid2},
+                    timeout=15,
+                )
+            except Exception:
+                pass
+
+        t2 = threading.Thread(target=submit_overlong, daemon=True)
+        t2.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not prep_entered2.exists():
+            time.sleep(0.02)
+        self.assertTrue(prep_entered2.exists())
+
+        t0 = time.monotonic()
+        proc2.terminate()
+        self.assertEqual(proc2.wait(timeout=15), 128 + signal.SIGTERM)
+        elapsed2 = time.monotonic() - t0
+        self._assert_service_exited_cleanly(log2)
+        self.assertLess(elapsed2, 2.5, f"overlong prepare shutdown took {elapsed2:.2f}s (expected clean exit ~1s)")
 
 
 if __name__ == "__main__":
