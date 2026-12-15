@@ -474,7 +474,11 @@ class Jobs:
         if (binname == "experiment") != ("experiment" in spec):
             raise ValueError("bin experiment and the experiment field go together")
         experiment = job_experiment.validate(spec) if binname == "experiment" else None
-        gray_layer = gray_layers.validate_frozen_spec(spec["gray_layer"]) if "gray_layer" in spec else None
+        gray_layer = (
+            gray_layers.validate_frozen_spec(spec["gray_layer"], binname=binname, argv=argv)
+            if "gray_layer" in spec
+            else None
+        )
         asset_refs = spec.get("asset_refs")
         if asset_refs is not None:
             import re as _re

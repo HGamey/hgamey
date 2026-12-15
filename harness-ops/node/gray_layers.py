@@ -242,7 +242,7 @@ def _needs_default_gray_layer(binname, argv):
     return False
 
 
-def validate_frozen_spec(value):
+def validate_frozen_spec(value, *, binname=None, argv=None):
     """Validate a center-resolved gray_layer object attached to a job spec."""
     if not isinstance(value, dict):
         raise ValueError("gray_layer must be a resolved layer object")
@@ -271,6 +271,12 @@ def validate_frozen_spec(value):
         raise ValueError("gray_layer.selection must be 'default' or 'explicit'")
     if not isinstance(api, str) or api not in SUPPORTED_APIS:
         raise ValueError("gray_layer.api must be 'vulkan' or 'gles'")
+    if binname is not None:
+        command_api = _extract_command_api(binname, argv)
+        if command_api is not None and api != command_api:
+            raise ValueError(
+                f"gray layer {lid} is registered for api={api}, but command targets api={command_api}"
+            )
     out = {
         "layer_id": lid,
         "source_commit": commit,
@@ -870,6 +876,23 @@ class GrayLayers:
         if isinstance(raw, dict):
             frozen = validate_frozen_spec(raw)
             frozen_api = frozen.get("api", DEFAULT_API)
+            try:
+                registered = self.get(frozen["layer_id"])
+            except GrayLayerError:
+                registered = None
+            if registered is not None:
+                reg_api = registered.get("api", DEFAULT_API)
+                if registered["sha256"] != frozen["sha256"]:
+                    raise ValueError(
+                        f"gray layer {frozen['layer_id']} sha256 does not match registered version"
+                    )
+                if "api" in raw and frozen_api != reg_api:
+                    raise ValueError(
+                        f"gray layer {frozen['layer_id']} is registered for api={reg_api}, not api={frozen_api}"
+                    )
+                frozen_api = reg_api
+                if reg_api != DEFAULT_API:
+                    frozen = {**frozen, "api": reg_api}
             if command_api is not None and frozen_api != command_api:
                 raise ValueError(
                     f"gray layer {frozen['layer_id']} is registered for api={frozen_api}, "

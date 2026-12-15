@@ -578,8 +578,11 @@ class GrayLayerLocalTests(unittest.TestCase):
             code, err_bad_api, _ = self.submit_and_wait({"bin": "phonefarm", "argv": bad_argv})
             self.assertEqual(code, 400, (bad_argv, err_bad_api))
 
-        # 6. Cross-API explicit selection is rejected (400), including aliases like --api egl / --api vk
-        # and already-frozen gray_layer objects (both 6-key Vulkan and 7-key GLES dicts).
+        # 6. Cross-API explicit selection is rejected (400), including aliases like --api egl / --api vk,
+        # already-frozen gray_layer objects (both 6-key Vulkan and 7-key GLES dicts), and a legacy
+        # 6-key dict (missing "api") produced during a rollback for a registered GLES version.
+        rollback_6key_gles = {k: v for k, v in st_gles["gray_layer"].items() if k != "api"}
+        tampered_vk_dict = {**st_vk["gray_layer"], "sha256": "0" * 64}
         for argv_cross, lid_cross in (
             (["gray-layer", "probe", "com.example.gles", "--api", "gles"], "1111aaaa"),
             (["gray-layer", "probe", "com.example.gles", "--api", "egl"], "1111aaaa"),
@@ -587,6 +590,8 @@ class GrayLayerLocalTests(unittest.TestCase):
             (["gray-layer", "probe", "com.example.vk"], "gles-3333cccc"),
             (["gray-layer", "probe", "com.example.vk", "--api", "vk"], "gles-3333cccc"),
             (["gray-layer", "probe", "com.example.vk"], st_gles["gray_layer"]),
+            (["gray-layer", "probe", "com.example.vk"], rollback_6key_gles),
+            (["gray-layer", "probe", "com.example.vk"], tampered_vk_dict),
         ):
             code, err_cross, _ = self.submit_and_wait({
                 "bin": "phonefarm",
@@ -594,6 +599,29 @@ class GrayLayerLocalTests(unittest.TestCase):
                 "gray_layer": lid_cross,
             })
             self.assertEqual(code, 400, (argv_cross, lid_cross, err_cross))
+
+        # Direct Jobs.accept on an upgraded worker node also rejects an old center's
+        # 6-key Vulkan gray_layer attached to a --api gles command, while accepting Vulkan.
+        with self.assertRaises(ValueError):
+            self.jobs.accept(
+                {
+                    "spec": {
+                        "bin": "phonefarm",
+                        "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+                        "gray_layer": st_vk["gray_layer"],
+                    },
+                    "research_devices": [],
+                },
+                b"",
+                "req-worker-reject-old-center-vk-on-gles",
+            )
+        code_ok_dict, st_ok_dict, _ = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.vk"],
+            "gray_layer": st_vk["gray_layer"],
+        })
+        self.assertEqual(code_ok_dict, 200, st_ok_dict)
+        self.assertEqual(set(st_ok_dict["gray_layer"].keys()), legacy_vk_keys)
 
         # 6b. Explicit gray_layer="default" remains idempotent across default switches (both Vulkan & GLES),
         # while reusing the same request_id with different argv still conflicts (409).
