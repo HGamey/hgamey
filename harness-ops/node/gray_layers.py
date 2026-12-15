@@ -323,12 +323,104 @@ def same_frozen_spec(prior_gl, cur_gl, *, store=None):
     )
 
 
-def verify_prepared_for_launch(jobs, spec, prepared):
+def _validate_verified_meta(meta, frozen, raw_gl, *, binname=None, argv=None):
+    if not isinstance(meta, dict):
+        raise ValueError("center gray-layer verification payload must be an object")
+    api = meta.get("api")
+    if not isinstance(api, str) or api not in SUPPORTED_APIS:
+        raise ValueError(f"center gray-layer verification returned unsupported api={api!r}")
+    for key in ("layer_id", "sha256", "size_bytes", "source_commit", "filename"):
+        if meta.get(key) != frozen[key]:
+            raise ValueError(f"gray layer {frozen['layer_id']} {key} does not match center registry")
+    if "api" in raw_gl and raw_gl["api"] != api:
+        raise ValueError(
+            f"gray layer {frozen['layer_id']} is registered on center for api={api}, not api={raw_gl['api']}"
+        )
+    if binname is not None:
+        command_api = _extract_command_api(binname, argv)
+        if command_api is not None and api != command_api:
+            raise ValueError(
+                f"gray layer {frozen['layer_id']} is registered on center for api={api}, "
+                f"but command targets api={command_api}"
+            )
+    out = dict(frozen)
+    if api != DEFAULT_API:
+        out["api"] = api
+    else:
+        out.pop("api", None)
+    verified = {
+        "layer_id": frozen["layer_id"],
+        "api": api,
+        "sha256": frozen["sha256"],
+        "size_bytes": frozen["size_bytes"],
+        "source_commit": frozen["source_commit"],
+        "filename": frozen["filename"],
+    }
+    return out, verified
+
+
+def _fetch_layer_meta_from_center(jobs, jid, frozen):
+    import http.client
+    from node_connector import exchange
+    config = getattr(jobs, "connection", None)
+    if not isinstance(config, dict) or not config.get("url") or not config.get("token") or not config.get("center_id"):
+        raise ValueError(
+            f"cannot verify gray layer {frozen['layer_id']} API: execution node has no center connection"
+        )
+    try:
+        response = exchange(
+            config["url"],
+            "GET",
+            f"/node-connect/gray-layers/{jid}/{frozen['sha256']}/meta",
+            headers={
+                "Authorization": "Bearer " + config["token"],
+                "X-Expected-Node-ID": config["center_id"],
+            },
+            max_bytes=64 << 10,
+        )
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        raise ValueError(
+            f"cannot verify gray layer {frozen['layer_id']} API on center: {error}"
+        ) from None
+    if response["status"] != 200:
+        detail = ""
+        try:
+            payload = json.loads(response["body"])
+            if isinstance(payload, dict) and payload.get("error"):
+                detail = f": {payload['error']}"
+        except ValueError:
+            pass
+        raise ValueError(
+            f"cannot verify gray layer {frozen['layer_id']} API on center (HTTP {response['status']}{detail})"
+        )
+    try:
+        return json.loads(response["body"])
+    except ValueError as error:
+        raise ValueError(
+            f"cannot verify gray layer {frozen['layer_id']} API on center: invalid JSON ({error})"
+        ) from None
+
+
+def verify_for_worker(jobs, jid, spec):
+    """Confirm a remote job's frozen gray_layer identity and true API against center during preparation."""
+    raw_gl = spec.get("gray_layer") if isinstance(spec, dict) else None
+    if not isinstance(raw_gl, dict):
+        raise ValueError("spec gray_layer must be a resolved layer object")
+    frozen = validate_frozen_spec(raw_gl)
+    meta = _fetch_layer_meta_from_center(jobs, jid, frozen)
+    _, verified = _validate_verified_meta(
+        meta, frozen, raw_gl, binname=spec.get("bin"), argv=spec.get("argv")
+    )
+    return verified
+
+
+def verify_prepared_for_launch(jobs, jid, spec, prepared):
     """Validate frozen gray_layer metadata and prepared binary before spawning a worker.
 
     Protects queued jobs created before an upgrade: resolves the authoritative registered API on
-    center/standalone nodes, rejects cross-API or unregistered/tampered layers before execution,
-    and confirms the prepared binary matches the frozen digest and size.
+    center/standalone nodes or via center verification on execution nodes, rejects cross-API or
+    unconfirmed/unregistered/tampered layers before execution, and confirms the prepared binary
+    matches the frozen digest and size.
     """
     raw_gl = spec.get("gray_layer") if isinstance(spec, dict) else None
     gl_path = prepared.get("gray_layer_path") if isinstance(prepared, dict) else None
@@ -345,7 +437,13 @@ def verify_prepared_for_launch(jobs, spec, prepared):
         resolved = store.resolve_for_spec(spec, resolve_default=False)
         frozen = resolved["gray_layer"]
     else:
-        frozen = validate_frozen_spec(raw_gl, binname=spec.get("bin"), argv=spec.get("argv"))
+        base = validate_frozen_spec(raw_gl)
+        verified_meta = prepared.get("gray_layer_verified")
+        if verified_meta is None:
+            verified_meta = _fetch_layer_meta_from_center(jobs, jid, base)
+        frozen, _ = _validate_verified_meta(
+            verified_meta, base, raw_gl, binname=spec.get("bin"), argv=spec.get("argv")
+        )
     if not _verify_file(gl_path, frozen["sha256"], frozen["size_bytes"]):
         raise ValueError(f"prepared gray layer binary for {frozen['layer_id']} is missing or corrupted")
     return frozen

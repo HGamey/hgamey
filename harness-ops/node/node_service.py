@@ -602,6 +602,11 @@ class Jobs:
         job_preparation.prepare(self, jid, body, spec.get("inputs"))
         if binname == 'phonefarm' and argv[:3] == ['game-deploy', '--request', '@in/manifest.json']:
             self.deployments.prepare_assets(jid)
+        gray_layer_verified = (
+            gray_layers.verify_for_worker(self, jid, spec)
+            if spec.get("gray_layer") and self.gray_layers is None
+            else None
+        )
         gray_layer_path = (gray_layers.prepare_for_job(self, jid, spec["gray_layer"])
                            if spec.get("gray_layer") else None)
 
@@ -688,6 +693,7 @@ class Jobs:
         self._read_root.write_json(jid + "/prepared.json", {
             "command": command, "cwd": cwd,
             **({"gray_layer_path": gray_layer_path} if gray_layer_path else {}),
+            **({"gray_layer_verified": gray_layer_verified} if gray_layer_verified else {}),
         })
         meta = self._read_meta(jid)
         meta["phase"] = "queued"

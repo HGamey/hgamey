@@ -526,7 +526,7 @@ class JobDispatch:
                 raise ValueError("invalid prepared command")
             self.jobs.programs.require_session(spec, prepared)
             self.jobs.validate_prepared_scope(row, prepared)
-            gl = gray_layers.verify_prepared_for_launch(self.jobs, spec, prepared)
+            gl = gray_layers.verify_prepared_for_launch(self.jobs, jid, spec, prepared)
             if policy == "process_group":
                 prepare_receipt_directory(self.jobs._read_root, jid)
             recovery_out = recovery_source_out(self.jobs, row)

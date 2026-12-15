@@ -876,12 +876,13 @@ class GrayLayerLocalTests(unittest.TestCase):
         self.assertEqual(obs_q_vk["pf_gray_layer_api"], "vulkan")
         self.assertIsNone(obs_q_vk["pf_gles_layer_so"])
 
-        # Worker without registry also refuses queued 6-field layer on --api gles before launch
-        worker_stub = type("WorkerStub", (), {"gray_layers": None})()
+        # Worker without registry or center connection refuses queued 6-field layer before launch
+        worker_stub = type("WorkerStub", (), {"gray_layers": None, "connection": None})()
         gles_prepared_path = str(Path(self.jobs.dir) / jid_q_ok_gles / "in" / ".gray-layer" / "libGLES_layer_refknobs.so")
         with self.assertRaises(ValueError):
             gray_layers.verify_prepared_for_launch(
                 worker_stub,
+                jid_q_ok_gles,
                 {"bin": "phonefarm", "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"], "gray_layer": legacy_gles_explicit},
                 {"gray_layer_path": gles_prepared_path},
             )
@@ -1172,6 +1173,159 @@ class GrayLayerMultiNodeTests(unittest.TestCase):
             headers={"Authorization": "Bearer " + cfg["token"], "X-Expected-Node-ID": cfg["center_id"]},
         )
         self.assertEqual(bad_job["status"], 404)
+        bad_meta = exchange(
+            cfg["url"], "GET", f"/node-connect/gray-layers/ffffffffffff/{sha}/meta",
+            headers={"Authorization": "Bearer " + cfg["token"], "X-Expected-Node-ID": cfg["center_id"]},
+        )
+        self.assertEqual(bad_meta["status"], 404)
+
+    def test_worker_verifies_legacy_queued_layer_api_against_center(self):
+        from job_dispatch import file_lock as _file_lock, request_fingerprint as _req_fp
+
+        so_vk = make_elf(b"worker-legacy-vk-1111aaaa", 8192)
+        sha_vk = hashlib.sha256(so_vk).hexdigest()
+        so_gles = make_elf(b"worker-legacy-gles-2222bbbb", 8192)
+        sha_gles = hashlib.sha256(so_gles).hexdigest()
+
+        self.center.jobs.gray_layers.register(
+            so_vk, source_commit="1111aaaa", api="vulkan", set_default=True, actor="admin",
+        )
+        self.center.jobs.gray_layers.register(
+            so_gles, source_commit="2222bbbb", layer_id="gles-2222bbbb", api="gles", set_default=True, actor="admin",
+        )
+        self.assertIsNone(self.worker.gray_layers)
+
+        def _seed_legacy_remote_queued(jid, req_id, argv, legacy_gl, so_bytes, *, register_target=True):
+            stored_spec = {
+                "bin": "phonefarm",
+                "argv": list(argv),
+                "label": None,
+                "gray_layer": legacy_gl,
+                "resources": [],
+                "device_access": "none",
+            }
+            if register_target:
+                self.center.jobs.center.targets.reserve({
+                    "id": jid,
+                    "request_id": req_id,
+                    "fingerprint": _req_fp(stored_spec, b""),
+                    "execution_node_id": self.worker.node_id,
+                    "request": {"spec": stored_spec, "research_devices": []},
+                    "submitted_at": time.time(),
+                    "device_selection": None,
+                    "sent_at": time.time(),
+                    "stop": None,
+                    "observation": None,
+                })
+            # Materialize exactly what an older worker left on disk before upgrade:
+            # 6-field gray_layer in queue, prepared.json WITHOUT gray_layer_verified.
+            req_key = self.worker.dispatch.request_key("center:" + self.center.jobs.node_id + ":" + jid)
+            with _file_lock(self.worker.dispatch.intake_path):
+                row, created = self.worker.dispatch.queue.reserve(
+                    req_key, _req_fp(stored_spec, b""), stored_spec, stored_spec["resources"], job_id=jid,
+                )
+                self.assertTrue(created)
+                self.worker._read_root.mkdir(jid)
+                self.worker._read_root.mkdir(jid + "/in")
+                self.worker._read_root.mkdir(jid + "/out")
+                self.worker._write_meta(jid, {**self.worker.dispatch.base_meta(row), "phase": "queued"})
+                with self.worker._read_root.create_file(jid + "/log"):
+                    pass
+                gl_dir = Path(self.worker.path(jid, "in", ".gray-layer"))
+                gl_dir.mkdir(parents=True, exist_ok=True)
+                gl_path = gl_dir / legacy_gl["filename"]
+                gl_path.write_bytes(so_bytes)
+                exe, cwd = self.worker.bins["phonefarm"]
+                self.worker._read_root.write_json(jid + "/prepared.json", {
+                    "command": [exe, *argv],
+                    "cwd": cwd,
+                    "gray_layer_path": str(gl_path),
+                })
+                self.worker.dispatch.queue.ready(jid)
+
+        def _wait_worker_job(jid):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                st = self.worker.status(jid)
+                if st.get("state") == "finished" and (st.get("queue") or {}).get("state") == "done":
+                    obs_path = Path(self.worker.dir) / jid / "out" / "observed.json"
+                    obs = json.loads(obs_path.read_text(encoding="utf-8")) if obs_path.is_file() else None
+                    return st, obs
+                time.sleep(0.05)
+            self.fail(f"worker job {jid} did not finish in time")
+
+        legacy_gles = {
+            "layer_id": "gles-2222bbbb",
+            "source_commit": "2222bbbb",
+            "sha256": sha_gles,
+            "size_bytes": len(so_gles),
+            "filename": "libGLES_layer_refknobs.so",
+            "selection": "default",
+        }
+        legacy_vk = {
+            "layer_id": "1111aaaa",
+            "source_commit": "1111aaaa",
+            "sha256": sha_vk,
+            "size_bytes": len(so_vk),
+            "filename": "libVkLayer_refknobs.so",
+            "selection": "default",
+        }
+
+        # 1. Reverse mismatch: baseline rollback attached registered GLES layer to --api vk
+        _seed_legacy_remote_queued(
+            "aa0011223344", "req-remote-vk-with-gles",
+            ["gray-layer", "probe", "com.example.vk", "--api", "vk"],
+            legacy_gles, so_gles,
+        )
+        # 2. Positive control: legacy queued Vulkan job whose identity center confirms as vulkan
+        _seed_legacy_remote_queued(
+            "bb0011223344", "req-remote-vk-with-vk",
+            ["gray-layer", "probe", "com.example.vk", "--api", "vk"],
+            legacy_vk, so_vk,
+        )
+        # 3. Legacy queued GLES job whose identity center confirms as gles -> gets GLES env
+        _seed_legacy_remote_queued(
+            "cc0011223344", "req-remote-gles-with-gles",
+            ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+            legacy_gles, so_gles,
+        )
+        # 4. Unconfirmable legacy record (not present in center targets -> /meta 404) -> refused unstarted
+        _seed_legacy_remote_queued(
+            "dd0011223344", "req-remote-unconfirmable",
+            ["gray-layer", "probe", "com.example.vk", "--api", "vk"],
+            legacy_vk, so_vk, register_target=False,
+        )
+
+        self.worker.dispatch.start()
+
+        st_mismatch, obs_mismatch = _wait_worker_job("aa0011223344")
+        self.assertEqual(st_mismatch["outcome"], "failed", st_mismatch)
+        self.assertIsNone(st_mismatch["exit"])
+        self.assertIsNone(obs_mismatch)
+        self.assertIn("api=gles", st_mismatch.get("note") or "")
+        self.assertIn("api=vulkan", st_mismatch.get("note") or "")
+
+        st_vk, obs_vk = _wait_worker_job("bb0011223344")
+        self.assertEqual(st_vk["outcome"], "succeeded", st_vk)
+        self.assertEqual(st_vk["exit"], 0)
+        self.assertIsNotNone(obs_vk)
+        self.assertEqual(obs_vk["so_sha256"], sha_vk)
+        self.assertEqual(obs_vk["pf_gray_layer_api"], "vulkan")
+        self.assertIsNone(obs_vk["pf_gles_layer_so"])
+
+        st_gles, obs_gles = _wait_worker_job("cc0011223344")
+        self.assertEqual(st_gles["outcome"], "succeeded", st_gles)
+        self.assertEqual(st_gles["exit"], 0)
+        self.assertIsNotNone(obs_gles)
+        self.assertEqual(obs_gles["so_sha256"], sha_gles)
+        self.assertEqual(obs_gles["pf_gray_layer_api"], "gles")
+        self.assertEqual(obs_gles["pf_gles_layer_so"], obs_gles["pf_gray_layer_so"])
+
+        st_unconf, obs_unconf = _wait_worker_job("dd0011223344")
+        self.assertEqual(st_unconf["outcome"], "failed", st_unconf)
+        self.assertIsNone(st_unconf["exit"])
+        self.assertIsNone(obs_unconf)
+        self.assertIn("cannot verify gray layer", st_unconf.get("note") or "")
 
 
 if __name__ == "__main__":
