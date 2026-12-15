@@ -908,11 +908,91 @@ impl Session {
     pub fn narrow(&self) -> Result<(), String> { self.set_property(self.api().global_prop(), "") }
     pub fn set_storeop(&self, on: bool) -> Result<(), String> { self.set_property(graylayer::STOREOP_ON_PROP, if on { "1" } else { "0" }) }
     pub fn trigger(&self, go: u32) -> Result<(), String> {
-        let prop = match self.api() {
-            LayerApi::Vulkan => graylayer::FA_GO_PROP,
-            LayerApi::Gles => graylayer::GLES_AUDIT_GO_PROP,
-        };
-        self.set_property(prop, &go.to_string())
+        let api = self.api();
+        if api == LayerApi::Gles {
+            self.acquire_gles_audit_tag(go)?;
+            return self.set_property(graylayer::GLES_AUDIT_GO_PROP, &go.to_string());
+        }
+        self.set_property(graylayer::FA_GO_PROP, &go.to_string())
+    }
+
+    fn acquire_gles_audit_tag(&self, tag: u32) -> Result<(), String> {
+        self.ready()?;
+        if self.state.borrow()["stage"] != "active" {
+            return Err("GLES audit trigger requires an active session".into());
+        }
+        let already = self
+            .state
+            .borrow()
+            .get("gles_audit_tags")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_u64() == Some(u64::from(tag))));
+        if already {
+            return Ok(());
+        }
+        let pkg = self.package();
+        let token = self.state.borrow()["token"].as_str().unwrap_or("").to_owned();
+        let candidates = gles_audit_tag_paths(&pkg, tag);
+        let mut new_entries = Vec::with_capacity(candidates.len());
+        for path in &candidates {
+            let (parent, name) = split_path(path)?;
+            let backup = format!("{parent}/.phonefarm-gray-{token}-{name}.bak");
+            if self.present(&backup)? {
+                return Err(format!("GLES audit backup already exists: {backup}"));
+            }
+            let orig_present = self.present(path)?;
+            new_entries.push(json!({
+                "path": path,
+                "backup": backup,
+                "original_present": orig_present,
+                "acquired": false,
+                "backup_done": false,
+                "restored": false,
+                "archive": null,
+            }));
+        }
+        let start_idx;
+        {
+            let mut state = self.state.borrow_mut();
+            if state.get("gles_audit_tags").and_then(Value::as_array).is_none() {
+                state["gles_audit_tags"] = json!([]);
+            }
+            state["gles_audit_tags"].as_array_mut().unwrap().push(json!(tag));
+            let files = state["files"].as_array_mut().ok_or("missing gray session files")?;
+            start_idx = files.len();
+            files.extend(new_entries);
+        }
+        self.save()?;
+        for offset in 0..candidates.len() {
+            let index = start_idx + offset;
+            let (path, backup, orig_present) = {
+                let state = self.state.borrow();
+                let f = &state["files"][index];
+                (
+                    f["path"].as_str().unwrap().to_owned(),
+                    f["backup"].as_str().unwrap().to_owned(),
+                    f["original_present"] == true,
+                )
+            };
+            self.expect_presence(&path, orig_present)?;
+            self.expect_presence(&backup, false)?;
+            if orig_present {
+                self.root_update(
+                    "backup_history",
+                    &format!("mv -- {} {}", q(&path), q(&backup)),
+                    |state| {
+                        state["files"][index]["backup_done"] = json!(true);
+                        state["files"][index]["acquired"] = json!(true);
+                    },
+                )?;
+                self.expect_presence(&path, false)?;
+                self.expect_presence(&backup, true)?;
+            } else {
+                self.state.borrow_mut()["files"][index]["acquired"] = json!(true);
+                self.save()?;
+            }
+        }
+        Ok(())
     }
     pub fn tap(&self, x: u32, y: u32) -> Result<(), String> { self.write("tap", &format!("input tap {x} {y}")) }
     pub fn swipe(&self, x1: u32, y1: u32, x2: u32, y2: u32, duration_ms: u32) -> Result<(), String> {
@@ -1552,6 +1632,14 @@ fn output_paths(package: &str) -> Vec<String> {
     output_paths_for(package, LayerApi::Vulkan)
 }
 
+fn gles_audit_tag_paths(package: &str, tag: u32) -> [String; 3] {
+    [
+        format!("/storage/emulated/0/Android/data/{package}/files/gles_audit_{tag}.json"),
+        format!("/data/data/{package}/gles_audit_{tag}.json"),
+        format!("/data/local/tmp/gles_audit_{tag}.json"),
+    ]
+}
+
 fn output_paths_for(package: &str, api: LayerApi) -> Vec<String> {
     api.output_stems().iter().flat_map(|name| [
         format!("/storage/emulated/0/Android/data/{package}/files/{name}.json"),
@@ -1585,6 +1673,15 @@ fn session_output_paths(state: &Value) -> Result<Vec<String>, String> {
     }
     if completion_owner(state)? == REFBENCH_OWNER {
         paths.extend(["refbench_out.json", "refbench_started"].map(|name| launch_marker_path(package, name)));
+    }
+    if api == LayerApi::Gles {
+        if let Some(tags) = state.get("gles_audit_tags") {
+            let arr = tags.as_array().ok_or("invalid gles_audit_tags")?;
+            for item in arr {
+                let tag = item.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("invalid gles_audit_tags entry")?;
+                paths.extend(gles_audit_tag_paths(package, tag));
+            }
+        }
     }
     Ok(paths)
 }
@@ -1897,6 +1994,23 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
         }
     }
     let api = session_api(state)?;
+    if let Some(tags) = state.get("gles_audit_tags") {
+        let Some(arr) = tags.as_array() else {
+            return Err("invalid gles_audit_tags".into());
+        };
+        if api != LayerApi::Gles || arr.len() > 256 {
+            return Err("invalid gles_audit_tags for session API".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for item in arr {
+            let Some(tag) = item.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+                return Err("invalid gles_audit_tags entry".into());
+            };
+            if !seen.insert(tag) {
+                return Err("duplicate gles_audit_tags entry".into());
+            }
+        }
+    }
     let api_props = api.layer_properties();
     if let Some(extra) = state.get("extra_properties") {
         let Some(obj) = extra.as_object() else {
@@ -2330,6 +2444,10 @@ mod tests {
         assert!(legacy_paths.iter().any(|p| p.ends_with("/gles_layer_out.json")));
         let gles_conflict_state = json!({"schema": SCHEMA, "completion_owner": EVAL_OWNER, "package": pkg, "api": "gles", "launch_marker": "gles_layer_out.json"});
         assert!(session_output_paths(&gles_conflict_state).is_err());
+        let gles_audit_state = json!({"schema": SCHEMA, "completion_owner": CONTROL_OWNER, "package": pkg, "api": "gles", "gles_audit_tags": [17]});
+        let gles_audit_paths = session_output_paths(&gles_audit_state).unwrap();
+        assert!(gles_audit_paths.iter().any(|p| p.ends_with("/files/gles_audit_17.json")));
+        assert!(gles_audit_paths.iter().any(|p| p.ends_with("/gles_audit_17.json")));
         assert_eq!(
             marker_rendered_frames(&json!({"layer_loaded": true, "pkg": pkg, "frames": 30}), pkg),
             Some(30)

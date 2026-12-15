@@ -171,7 +171,7 @@ impl LayerApi {
     }
 }
 
-pub(crate) const USAGE: &str = "用法: phonefarm gray-layer {status|off [pkg] [--json]} [--serial S]\n挂层使用: phonefarm gray-layer session --mode MODE --package PKG --serial S --out DIR --max-seconds N\n旧 probe/loadop/passdump/frameaudit/frameaudit-ts/target 已退役；旧 --keep-prop 的仅安装不启动语义不再提供，新 session 始终启动目标。\ncopyprobe/upop 当前不支持执行（包括自定义 SO）；工件与历史证据仍可离线分析。\nnpuop 挂层同样退役 (尚未接入持久 Session)；旧 eval npuop 中断留下的挂载用: phonefarm gray-layer npuop-restore <run 目录> [pkg] [--serial S]";
+pub(crate) const USAGE: &str = "用法: phonefarm gray-layer {status|off [pkg] [--api vulkan|gles] [--json]} [--serial S]\n挂层使用: phonefarm gray-layer session [--api vulkan|gles] --mode MODE --package PKG --serial S --out DIR --max-seconds N\n旧 probe/loadop/passdump/frameaudit/frameaudit-ts/target 已退役；旧 --keep-prop 的仅安装不启动语义不再提供，新 session 始终启动目标。\ncopyprobe/upop 当前不支持执行（包括自定义 SO）；工件与历史证据仍可离线分析。\nnpuop 挂层同样退役 (尚未接入持久 Session)；旧 eval npuop 中断留下的挂载用: phonefarm gray-layer npuop-restore <run 目录> [pkg] [--serial S]";
 
 /// Only the old install-and-exit commands are retired. The same mode names
 /// remain available to the persistent control Session.
@@ -651,16 +651,18 @@ fn layer_so_path_with(env_override: Option<&str>) -> String {
 }
 
 pub(crate) fn gles_layer_so_path() -> String {
-    let gles_override = std::env::var("PF_GLES_LAYER_SO").ok();
     let job_override = std::env::var("PF_GRAY_LAYER_SO").ok();
-    gles_layer_so_path_with(gles_override.as_deref(), job_override.as_deref())
+    let gles_override = std::env::var("PF_GLES_LAYER_SO").ok();
+    gles_layer_so_path_with(job_override.as_deref(), gles_override.as_deref())
 }
 
-fn gles_layer_so_path_with(gles_override: Option<&str>, job_override: Option<&str>) -> String {
-    if let Some(p) = gles_override.map(str::trim).filter(|s| !s.is_empty()) {
+fn gles_layer_so_path_with(job_override: Option<&str>, gles_override: Option<&str>) -> String {
+    // Job-pinned PF_GRAY_LAYER_SO always takes precedence over host-level PF_GLES_LAYER_SO
+    // so recorded job artifact digests match the binary pushed to the device.
+    if let Some(p) = job_override.map(str::trim).filter(|s| !s.is_empty()) {
         return p.to_string();
     }
-    if let Some(p) = job_override.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = gles_override.map(str::trim).filter(|s| !s.is_empty()) {
         return p.to_string();
     }
     match resolve_path("knobs/gray/gles_build/out/libGLES_layer_refknobs.so") {
@@ -1069,17 +1071,18 @@ mod npuop_props_tests {
         assert_eq!(gles.state_path(), GLES_STATE);
         assert!(gles.layer_properties().contains(&"debug.gles.layers"));
         assert!(gles.layer_properties().contains(&"debug.knobs.gles_replay"));
+        // Job-pinned PF_GRAY_LAYER_SO wins over host PF_GLES_LAYER_SO; PF_GLES_LAYER_SO wins over fallback.
         assert_eq!(
-            gles_layer_so_path_with(Some(" /tmp/libGLES_layer_refknobs.so "), Some("/tmp/job/selected.so")),
-            "/tmp/libGLES_layer_refknobs.so"
-        );
-        assert_eq!(
-            gles_layer_so_path_with(None, Some(" /tmp/job/selected.so ")),
+            gles_layer_so_path_with(Some(" /tmp/job/selected.so "), Some("/tmp/host/libGLES_layer_refknobs.so")),
             "/tmp/job/selected.so"
         );
         assert_eq!(
-            gles_layer_so_path_with(Some("   "), Some("/tmp/job/selected.so")),
-            "/tmp/job/selected.so"
+            gles_layer_so_path_with(None, Some(" /tmp/host/libGLES_layer_refknobs.so ")),
+            "/tmp/host/libGLES_layer_refknobs.so"
+        );
+        assert_eq!(
+            gles_layer_so_path_with(Some("   "), Some("/tmp/host/libGLES_layer_refknobs.so")),
+            "/tmp/host/libGLES_layer_refknobs.so"
         );
         assert!(gles_layer_so_path_with(None, None).ends_with("knobs/gray/gles_build/out/libGLES_layer_refknobs.so"));
         assert!(parse_layer_state("com.example.app|/data/app/x/lib/arm64").is_ok());
