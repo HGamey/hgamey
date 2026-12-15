@@ -44,6 +44,8 @@ out_dir = pathlib.Path(os.environ["PF_JOB_OUT"])
 (out_dir / "observed.json").write_text(json.dumps({
     "argv": args,
     "pf_gray_layer_so": so,
+    "pf_gles_layer_so": os.environ.get("PF_GLES_LAYER_SO"),
+    "pf_gray_layer_api": os.environ.get("PF_GRAY_LAYER_API"),
     "pf_gray_layer_id": os.environ.get("PF_GRAY_LAYER_ID"),
     "pf_gray_layer_commit": os.environ.get("PF_GRAY_LAYER_COMMIT"),
     "pf_gray_layer_sha256": os.environ.get("PF_GRAY_LAYER_SHA256"),
@@ -438,6 +440,208 @@ class GrayLayerLocalTests(unittest.TestCase):
             time.sleep(0.05)
         else:
             self.fail("CLI submitted job did not finish")
+
+    def test_multi_api_vulkan_and_gles_coexistence_and_isolation(self):
+        so_vk = make_elf(b"vk-default-1111aaaa", 8192)
+        sha_vk = hashlib.sha256(so_vk).hexdigest()
+        so_gles = make_elf(b"gles-default-3333cccc", 10240)
+        sha_gles = hashlib.sha256(so_gles).hexdigest()
+
+        # 1. Register Vulkan default only
+        code, reg_vk = self.register_binary(so_vk, {
+            "source_commit": "1111aaaa",
+            "api": "vulkan",
+            "set_default": True,
+        })
+        self.assertEqual(code, 201, reg_vk)
+        self.assertEqual(reg_vk["layer"]["api"], "vulkan")
+        self.assertTrue(reg_vk["layer"]["is_default"])
+
+        # 2. With NO GLES default configured, --api gles must NOT receive Vulkan's default .so!
+        code, st_gles_fb, obs_gles_fb = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+        })
+        self.assertEqual(code, 200, st_gles_fb)
+        self.assertNotIn("gray_layer", st_gles_fb)
+        self.assertIsNone(obs_gles_fb["pf_gray_layer_so"])
+        self.assertIsNone(obs_gles_fb["pf_gles_layer_so"])
+
+        # 3. Register GLES layer via agent token (without touching Vulkan default)
+        self.jobs.agents.create({"name": "neon-gles", "note": "gles line"})
+        gles_tok = self.jobs.agents.issue_token("neon-gles")["token"]
+        gles_headers = {"Authorization": f"Bearer {gles_tok}", "X-Expected-Node-ID": self.node_id}
+        code, reg_gles = self.register_binary(so_gles, {
+            "source_commit": "3333cccc",
+            "layer_id": "gles-3333cccc",
+            "api": "gles",
+            "note": "GLES 4-tier native replay",
+            "evidence_jobs": ["1234567890ef"],
+        }, headers=gles_headers)
+        self.assertEqual(code, 201, reg_gles)
+        self.assertEqual(reg_gles["layer"]["api"], "gles")
+        self.assertEqual(reg_gles["layer"]["filename"], "libGLES_layer_refknobs.so")
+        self.assertEqual(reg_gles["layer"]["registered_by"], "agent:neon-gles")
+        self.assertFalse(reg_gles["layer"]["is_default"])
+
+        # 4. Admin sets GLES default; Vulkan default remains 1111aaaa
+        code, bad_api = self.request_json("POST", "/gray-layers/default", {
+            "layer_id": "gles-3333cccc", "api": "vulkan",
+        }, headers=self.admin_headers)
+        self.assertEqual(code, 400, bad_api)
+        self.assertEqual(bad_api["code"], "api_mismatch")
+
+        code, set_gles = self.request_json("POST", "/gray-layers/default", {
+            "layer_id": "gles-3333cccc", "note": "启用 GLES 默认",
+        }, headers=self.admin_headers)
+        self.assertEqual(code, 200, set_gles)
+        self.assertEqual(set_gles["api"], "gles")
+        self.assertEqual(set_gles["default_layer_ids"], {"vulkan": "1111aaaa", "gles": "gles-3333cccc"})
+
+        # GET /gray-layers?api=gles filters cleanly
+        code, listed_gles = self.request_json("GET", "/gray-layers?api=gles", headers=self.admin_headers)
+        self.assertEqual(code, 200)
+        self.assertEqual([i["layer_id"] for i in listed_gles["items"]], ["gles-3333cccc"])
+        self.assertEqual(listed_gles["default_layer_id"], "gles-3333cccc")
+        self.assertEqual(listed_gles["default_layer_ids"], {"vulkan": "1111aaaa", "gles": "gles-3333cccc"})
+
+        # 5. Default job resolution selects per-API default and sets PF_GRAY_LAYER_API / PF_GLES_LAYER_SO
+        code, st_vk, obs_vk = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.vk"],
+        })
+        self.assertEqual(code, 200, st_vk)
+        self.assertEqual(st_vk["gray_layer"]["layer_id"], "1111aaaa")
+        self.assertEqual(st_vk["gray_layer"]["api"], "vulkan")
+        self.assertEqual(obs_vk["pf_gray_layer_api"], "vulkan")
+        self.assertEqual(obs_vk["so_sha256"], sha_vk)
+        self.assertIsNone(obs_vk["pf_gles_layer_so"])
+
+        code, st_gles, obs_gles = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+        })
+        self.assertEqual(code, 200, st_gles)
+        self.assertEqual(st_gles["gray_layer"]["layer_id"], "gles-3333cccc")
+        self.assertEqual(st_gles["gray_layer"]["api"], "gles")
+        self.assertEqual(st_gles["gray_layer"]["selection"], "default")
+        self.assertEqual(obs_gles["pf_gray_layer_api"], "gles")
+        self.assertEqual(obs_gles["so_sha256"], sha_gles)
+        self.assertEqual(obs_gles["pf_gles_layer_so"], obs_gles["pf_gray_layer_so"])
+        self.assertIn("/in/.gray-layer/libGLES_layer_refknobs.so", obs_gles["pf_gray_layer_so"])
+
+        # --api=gles syntax also resolves the GLES default in resolve_for_spec
+        resolved_eq = self.jobs.gray_layers.resolve_for_spec({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "session", "com.example.gles", "--api=gles"],
+        })
+        self.assertEqual(resolved_eq["gray_layer"]["layer_id"], "gles-3333cccc")
+        self.assertEqual(resolved_eq["gray_layer"]["api"], "gles")
+
+        # 6. Cross-API explicit selection is rejected (400)
+        code, err_cross1, _ = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.gles", "--api", "gles"],
+            "gray_layer": "1111aaaa",
+        })
+        self.assertEqual(code, 400, err_cross1)
+
+        code, err_cross2, _ = self.submit_and_wait({
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.vk"],
+            "gray_layer": "gles-3333cccc",
+        })
+        self.assertEqual(code, 400, err_cross2)
+
+        # 7. Clearing GLES default leaves Vulkan default untouched
+        code, clr_gles = self.request_json("POST", "/gray-layers/default", {
+            "layer_id": None, "api": "gles", "note": "仅回退 GLES",
+        }, headers=self.admin_headers)
+        self.assertEqual(code, 200, clr_gles)
+        self.assertEqual(clr_gles["api"], "gles")
+        self.assertEqual(clr_gles["default_layer_ids"], {"vulkan": "1111aaaa", "gles": None})
+
+        # 8. CLI --api gles register & list (with agent token file)
+        so_path = self.tmp / "libGLES_layer_refknobs.so"
+        so_path.write_bytes(make_elf(b"cli-gles-4444dddd", 6144))
+        agent_tok_file = self.tmp / "gles-agent.token"
+        agent_tok_file.write_text(gles_tok, encoding="utf-8")
+        agent_tok_file.chmod(0o600)
+        base_cmd = [sys.executable, str(core.NODE / "pf-node"), "--url", self.url,
+                    "--node-id", self.node_id, "--token-file", str(agent_tok_file)]
+        reg_cli = subprocess.run(
+            base_cmd + ["gray-layers", "register", str(so_path), "--commit", "4444dddd",
+                        "--api", "gles", "--id", "gles-4444dddd"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(reg_cli.stdout)["layer"]["api"], "gles")
+        lst_cli = subprocess.run(
+            base_cmd + ["gray-layers", "list", "--api", "gles"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(
+            {i["layer_id"] for i in json.loads(lst_cli.stdout)["items"]},
+            {"gles-3333cccc", "gles-4444dddd"},
+        )
+
+        # 9. Legacy SQLite schema (without api column or gray_layer_defaults table) migrates cleanly
+        import sqlite3
+        mig_root = self.tmp / "mig-data"
+        (mig_root / "_results").mkdir(parents=True)
+        db_path = mig_root / "_results" / "dataset_ops.sqlite3"
+        with sqlite3.connect(db_path) as conn:
+            conn.executescript("""
+                CREATE TABLE gray_layer_versions (
+                    layer_id TEXT PRIMARY KEY,
+                    source_commit TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    filename TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    evidence_jobs_json TEXT NOT NULL DEFAULT '[]',
+                    registered_by TEXT NOT NULL,
+                    registered_at REAL NOT NULL
+                );
+                CREATE TABLE gray_layer_default (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    layer_id TEXT,
+                    updated_by TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    note TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE gray_layer_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    action TEXT NOT NULL,
+                    layer_id TEXT,
+                    previous_layer_id TEXT,
+                    source_commit TEXT,
+                    sha256 TEXT,
+                    actor TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    at REAL NOT NULL
+                );
+            """)
+            conn.execute(
+                "INSERT INTO gray_layer_versions VALUES (?, ?, ?, ?, ?, '', '[]', 'admin', 1.0)",
+                ("legacy-vk", "1111aaaa", sha_vk, len(so_vk), "libVkLayer_refknobs.so"),
+            )
+            conn.execute(
+                "INSERT INTO gray_layer_default VALUES (1, 'legacy-vk', 'admin', 1.0, 'old default')"
+            )
+            conn.execute(
+                "INSERT INTO gray_layer_audit (action, layer_id, previous_layer_id, source_commit, sha256, actor, note, at) "
+                "VALUES ('register', 'legacy-vk', NULL, '1111aaaa', ?, 'admin', '', 1.0)",
+                (sha_vk,),
+            )
+            conn.commit()
+        fake_jobs = type("FakeJobs", (), {"data_root": str(mig_root), "node_id": "0" * 32})()
+        migrated = gray_layers.GrayLayers(fake_jobs)
+        mig_list = migrated.list()
+        self.assertEqual(mig_list["default_layer_id"], "legacy-vk")
+        self.assertEqual(mig_list["default_layer_ids"], {"vulkan": "legacy-vk", "gles": None})
+        self.assertEqual(mig_list["items"][0]["api"], "vulkan")
+        self.assertTrue(mig_list["items"][0]["is_default"])
+        self.assertEqual(mig_list["audit"][0]["api"], "vulkan")
 
     def test_games_and_jobs_dashboard_ui(self):
         # Register one version first + run one job using it so we can test both /dash/games and /dash/jobs

@@ -1759,7 +1759,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     try:
                         if len(parts) == 1:
                             limit = int((q.get("audit_limit") or ["50"])[0])
-                            return self._send(200, jobs.gray_layers.list(audit_limit=limit))
+                            api_filter = (q.get("api") or [None])[0]
+                            return self._send(200, jobs.gray_layers.list(audit_limit=limit, api=api_filter))
                         if len(parts) == 2:
                             return self._send(200, jobs.gray_layers.get(unquote(parts[1])))
                         if len(parts) == 3 and parts[2] == "download":
@@ -2546,6 +2547,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         so_bytes,
                         source_commit=meta.get("source_commit"),
                         layer_id=meta.get("layer_id"),
+                        api=meta.get("api"),
                         note=meta.get("note") or "",
                         evidence_jobs=meta.get("evidence_jobs"),
                         filename=meta.get("filename"),
@@ -2571,11 +2573,12 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     payload = json.loads(raw)
                     if not isinstance(payload, dict) or "layer_id" not in payload:
                         raise ValueError("gray-layers/default requires a JSON object with layer_id (string or null)")
-                    unknown = set(payload) - {"layer_id", "note"}
+                    unknown = set(payload) - {"layer_id", "note", "api"}
                     if unknown:
                         raise ValueError("unsupported field(s): " + ", ".join(sorted(unknown)))
                     return self._send(200, jobs.gray_layers.set_default(
                         payload["layer_id"],
+                        api=payload.get("api"),
                         note=payload.get("note") or "",
                         actor=actor,
                     ))

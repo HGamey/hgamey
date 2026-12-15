@@ -552,7 +552,11 @@ class JobDispatch:
             env["PF_JOB_RESEARCH"] = spec["research_id"]
         if prepared.get("gray_layer_path") and isinstance(spec.get("gray_layer"), dict):
             gl = spec["gray_layer"]
+            gl_api = gl.get("api") or "vulkan"
             env["PF_GRAY_LAYER_SO"] = prepared["gray_layer_path"]
+            env["PF_GRAY_LAYER_API"] = gl_api
+            if gl_api == "gles":
+                env["PF_GLES_LAYER_SO"] = prepared["gray_layer_path"]
             env["PF_GRAY_LAYER_ID"] = gl["layer_id"]
             env["PF_GRAY_LAYER_COMMIT"] = gl["source_commit"]
             env["PF_GRAY_LAYER_SHA256"] = gl["sha256"]

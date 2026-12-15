@@ -1,4 +1,4 @@
-"""Registered Vulkan gray-layer (.so) versions, default selection, audit log, and worker materialization."""
+"""Registered Vulkan/GLES gray-layer (.so) versions, per-API default selection, audit log, and worker materialization."""
 from contextlib import closing
 import base64
 import hashlib
@@ -17,7 +17,17 @@ from artifact_io import SafeRoot
 
 SCHEMA_VERSION = 1
 MAX_SO_BYTES = 64 << 20  # 64 MiB
-DEFAULT_FILENAME = "libVkLayer_refknobs.so"
+SUPPORTED_APIS = ("vulkan", "gles")
+DEFAULT_API = "vulkan"
+DEFAULT_FILENAMES = {
+    "vulkan": "libVkLayer_refknobs.so",
+    "gles": "libGLES_layer_refknobs.so",
+}
+FALLBACK_PATHS = {
+    "vulkan": "knobs/gray/build/out/libVkLayer_refknobs.so",
+    "gles": "knobs/gray/build/out/libGLES_layer_refknobs.so",
+}
+DEFAULT_FILENAME = DEFAULT_FILENAMES[DEFAULT_API]
 ELF_MAGIC = b"\x7fELF"
 WORKER_CHUNK_BYTES = 1 << 20  # 1 MiB chunks for remote worker fetch
 
@@ -86,9 +96,20 @@ def _validate_layer_id(value, fallback_commit):
     return lid
 
 
-def _validate_filename(value):
+def _validate_api(value):
     if value is None or (isinstance(value, str) and not value.strip()):
-        return DEFAULT_FILENAME
+        return DEFAULT_API
+    if not isinstance(value, str):
+        raise GrayLayerError(400, "invalid_request", "api must be 'vulkan' or 'gles'")
+    api = value.strip().lower()
+    if api not in SUPPORTED_APIS:
+        raise GrayLayerError(400, "invalid_request", f"api must be one of {', '.join(SUPPORTED_APIS)}")
+    return api
+
+
+def _validate_filename(value, api=DEFAULT_API):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return DEFAULT_FILENAMES.get(api, DEFAULT_FILENAME)
     if not isinstance(value, str):
         raise GrayLayerError(400, "invalid_request", "filename must be a string")
     name = os.path.basename(value.strip())
@@ -143,6 +164,25 @@ def _extract_so_arg(argv):
     return False, None
 
 
+def _extract_command_api(binname, argv):
+    """Return the target graphics API ('vulkan' or 'gles') for a phonefarm gray-layer command, or None if unspecified."""
+    if binname != "phonefarm" or not isinstance(argv, list) or not argv:
+        return None
+    sub = argv[0]
+    if sub in ("frame-audit", "eval"):
+        return DEFAULT_API
+    if sub != "gray-layer" or len(argv) < 2 or argv[1] in _NON_LAYER_GRAY_SUBS:
+        return None
+    for idx, arg in enumerate(argv):
+        if arg == "--api":
+            val = (argv[idx + 1] if idx + 1 < len(argv) else "").strip().lower()
+            return val if val in SUPPORTED_APIS else None
+        if arg.startswith("--api="):
+            val = arg[len("--api="):].strip().lower()
+            return val if val in SUPPORTED_APIS else None
+    return DEFAULT_API
+
+
 def _uses_layer_placeholder(argv):
     return any("@layer" in a for a in argv)
 
@@ -175,7 +215,8 @@ def validate_frozen_spec(value):
     if not isinstance(value, dict):
         raise ValueError("gray_layer must be a resolved layer object")
     required = {"layer_id", "source_commit", "sha256", "size_bytes", "filename", "selection"}
-    if set(value) != required:
+    allowed = required | {"api"}
+    if not required.issubset(value) or not set(value).issubset(allowed):
         raise ValueError("gray_layer object has invalid fields")
     lid = value["layer_id"]
     commit = value["source_commit"]
@@ -183,6 +224,7 @@ def validate_frozen_spec(value):
     size = value["size_bytes"]
     filename = value["filename"]
     selection = value["selection"]
+    api = value.get("api", DEFAULT_API)
     if not isinstance(lid, str) or not LAYER_ID_RE.fullmatch(lid):
         raise ValueError("gray_layer.layer_id is invalid")
     if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
@@ -195,8 +237,11 @@ def validate_frozen_spec(value):
         raise ValueError("gray_layer.filename is invalid")
     if selection not in ("default", "explicit"):
         raise ValueError("gray_layer.selection must be 'default' or 'explicit'")
+    if not isinstance(api, str) or api not in SUPPORTED_APIS:
+        raise ValueError("gray_layer.api must be 'vulkan' or 'gles'")
     return {
         "layer_id": lid,
+        "api": api,
         "source_commit": commit,
         "sha256": sha,
         "size_bytes": size,
@@ -329,7 +374,7 @@ def prepare_for_job(jobs, jid, layer_meta):
 
 
 class GrayLayers:
-    """Center-owned registry of Vulkan gray-layer binaries, default pointer, and durable audit history."""
+    """Center-owned registry of Vulkan/GLES gray-layer binaries, per-API defaults, and durable audit history."""
 
     def __init__(self, jobs):
         self.jobs = jobs
@@ -353,6 +398,7 @@ class GrayLayers:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS gray_layer_versions (
                 layer_id TEXT PRIMARY KEY,
+                api TEXT NOT NULL DEFAULT 'vulkan',
                 source_commit TEXT NOT NULL,
                 sha256 TEXT NOT NULL,
                 size_bytes INTEGER NOT NULL,
@@ -369,9 +415,17 @@ class GrayLayers:
                 updated_at REAL NOT NULL,
                 note TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS gray_layer_defaults (
+                api TEXT PRIMARY KEY,
+                layer_id TEXT,
+                updated_by TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                note TEXT NOT NULL DEFAULT ''
+            );
             CREATE TABLE IF NOT EXISTS gray_layer_audit (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 action TEXT NOT NULL,
+                api TEXT NOT NULL DEFAULT 'vulkan',
                 layer_id TEXT,
                 previous_layer_id TEXT,
                 source_commit TEXT,
@@ -381,15 +435,76 @@ class GrayLayers:
                 at REAL NOT NULL
             );
         """)
+        vcols = {r["name"] for r in conn.execute("PRAGMA table_info(gray_layer_versions)")}
+        if "api" not in vcols:
+            conn.execute("ALTER TABLE gray_layer_versions ADD COLUMN api TEXT NOT NULL DEFAULT 'vulkan'")
+        acols = {r["name"] for r in conn.execute("PRAGMA table_info(gray_layer_audit)")}
+        if "api" not in acols:
+            conn.execute("ALTER TABLE gray_layer_audit ADD COLUMN api TEXT NOT NULL DEFAULT 'vulkan'")
+        # Backfill per-API defaults table from legacy singleton table if present.
+        has_vk = conn.execute("SELECT 1 FROM gray_layer_defaults WHERE api = ?", (DEFAULT_API,)).fetchone()
+        if not has_vk:
+            legacy = conn.execute(
+                "SELECT layer_id, updated_by, updated_at, note FROM gray_layer_default WHERE singleton = 1"
+            ).fetchone()
+            if legacy is not None:
+                conn.execute(
+                    "INSERT INTO gray_layer_defaults (api, layer_id, updated_by, updated_at, note) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (DEFAULT_API, legacy["layer_id"], legacy["updated_by"], legacy["updated_at"], legacy["note"]),
+                )
         conn.commit()
 
-    def _row_to_dict(self, row, default_id):
+    def _row_api(self, row):
+        try:
+            api = row["api"]
+        except (IndexError, KeyError):
+            api = None
+        return api if api in SUPPORTED_APIS else DEFAULT_API
+
+    def _default_rows(self, conn):
+        rows = conn.execute(
+            "SELECT api, layer_id, updated_by, updated_at, note FROM gray_layer_defaults"
+        ).fetchall()
+        out = {}
+        for r in rows:
+            if r["api"] in SUPPORTED_APIS:
+                out[r["api"]] = r
+        return out
+
+    def _default_row(self, conn, api=DEFAULT_API):
+        return conn.execute(
+            "SELECT api, layer_id, updated_by, updated_at, note FROM gray_layer_defaults WHERE api = ?",
+            (api,),
+        ).fetchone()
+
+    def _write_default(self, conn, api, layer_id, actor, now, note):
+        conn.execute(
+            "INSERT INTO gray_layer_defaults (api, layer_id, updated_by, updated_at, note) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(api) DO UPDATE SET layer_id=excluded.layer_id, "
+            "updated_by=excluded.updated_by, updated_at=excluded.updated_at, note=excluded.note",
+            (api, layer_id, actor, now, note),
+        )
+        if api == DEFAULT_API:
+            conn.execute(
+                "INSERT INTO gray_layer_default (singleton, layer_id, updated_by, updated_at, note) "
+                "VALUES (1, ?, ?, ?, ?) "
+                "ON CONFLICT(singleton) DO UPDATE SET layer_id=excluded.layer_id, "
+                "updated_by=excluded.updated_by, updated_at=excluded.updated_at, note=excluded.note",
+                (layer_id, actor, now, note),
+            )
+
+    def _row_to_dict(self, row, default_ids):
         evidence = json.loads(row["evidence_jobs_json"] or "[]")
         sha = row["sha256"]
         size = int(row["size_bytes"])
+        api = self._row_api(row)
+        default_id = default_ids.get(api) if isinstance(default_ids, dict) else default_ids
         blob_present = os.path.isfile(_blob_path(self.data_root, sha))
         return {
             "layer_id": row["layer_id"],
+            "api": api,
             "source_commit": row["source_commit"],
             "sha256": sha,
             "size_bytes": size,
@@ -402,28 +517,50 @@ class GrayLayers:
             "blob_present": blob_present,
         }
 
-    def _default_row(self, conn):
-        return conn.execute(
-            "SELECT layer_id, updated_by, updated_at, note FROM gray_layer_default WHERE singleton = 1"
-        ).fetchone()
-
-    def list(self, *, audit_limit=50):
+    def list(self, *, audit_limit=50, api=None):
+        filter_api = _validate_api(api) if api is not None and str(api).strip() else None
         with self._lock, closing(self._connect()) as conn:
-            drow = self._default_row(conn)
-            default_id = drow["layer_id"] if drow else None
-            rows = conn.execute(
-                "SELECT * FROM gray_layer_versions ORDER BY registered_at DESC, layer_id ASC"
-            ).fetchall()
-            items = [self._row_to_dict(r, default_id) for r in rows]
-            audit_rows = conn.execute(
-                "SELECT id, action, layer_id, previous_layer_id, source_commit, sha256, actor, note, at "
-                "FROM gray_layer_audit ORDER BY id DESC LIMIT ?",
-                (max(1, min(int(audit_limit), 200)),),
-            ).fetchall()
+            drows = self._default_rows(conn)
+            default_ids = {k: (drows[k]["layer_id"] if k in drows else None) for k in SUPPORTED_APIS}
+            defaults_info = {
+                k: (
+                    {
+                        "api": k,
+                        "layer_id": drows[k]["layer_id"],
+                        "updated_by": drows[k]["updated_by"],
+                        "updated_at": float(drows[k]["updated_at"]),
+                        "note": drows[k]["note"] or "",
+                    }
+                    if k in drows
+                    else None
+                )
+                for k in SUPPORTED_APIS
+            }
+            if filter_api:
+                rows = conn.execute(
+                    "SELECT * FROM gray_layer_versions WHERE api = ? ORDER BY registered_at DESC, layer_id ASC",
+                    (filter_api,),
+                ).fetchall()
+                audit_rows = conn.execute(
+                    "SELECT id, action, api, layer_id, previous_layer_id, source_commit, sha256, actor, note, at "
+                    "FROM gray_layer_audit WHERE api = ? ORDER BY id DESC LIMIT ?",
+                    (filter_api, max(1, min(int(audit_limit), 200))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM gray_layer_versions ORDER BY registered_at DESC, layer_id ASC"
+                ).fetchall()
+                audit_rows = conn.execute(
+                    "SELECT id, action, api, layer_id, previous_layer_id, source_commit, sha256, actor, note, at "
+                    "FROM gray_layer_audit ORDER BY id DESC LIMIT ?",
+                    (max(1, min(int(audit_limit), 200)),),
+                ).fetchall()
+            items = [self._row_to_dict(r, default_ids) for r in rows]
             audit = [
                 {
                     "id": int(r["id"]),
                     "action": r["action"],
+                    "api": self._row_api(r),
                     "layer_id": r["layer_id"],
                     "previous_layer_id": r["previous_layer_id"],
                     "source_commit": r["source_commit"],
@@ -434,22 +571,17 @@ class GrayLayers:
                 }
                 for r in audit_rows
             ]
-            default_info = (
-                {
-                    "layer_id": drow["layer_id"],
-                    "updated_by": drow["updated_by"],
-                    "updated_at": float(drow["updated_at"]),
-                    "note": drow["note"] or "",
-                }
-                if drow
-                else None
-            )
+            primary_api = filter_api or DEFAULT_API
             return {
                 "schema_version": SCHEMA_VERSION,
                 "node_id": self.jobs.node_id,
-                "default_layer_id": default_id,
-                "default": default_info,
-                "fallback": "knobs/gray/build/out/libVkLayer_refknobs.so",
+                "apis": list(SUPPORTED_APIS),
+                "default_layer_id": default_ids[primary_api],
+                "default": defaults_info[primary_api],
+                "default_layer_ids": default_ids,
+                "defaults": defaults_info,
+                "fallback": FALLBACK_PATHS[primary_api],
+                "fallbacks": dict(FALLBACK_PATHS),
                 "items": items,
                 "audit": audit,
             }
@@ -458,18 +590,19 @@ class GrayLayers:
         if not isinstance(layer_id, str) or not LAYER_ID_RE.fullmatch(layer_id):
             raise GrayLayerError(404, "layer_not_found", f"no such gray layer: {layer_id!r}")
         with self._lock, closing(self._connect()) as conn:
-            drow = self._default_row(conn)
-            default_id = drow["layer_id"] if drow else None
+            drows = self._default_rows(conn)
+            default_ids = {k: (drows[k]["layer_id"] if k in drows else None) for k in SUPPORTED_APIS}
             row = conn.execute(
                 "SELECT * FROM gray_layer_versions WHERE layer_id = ?", (layer_id,)
             ).fetchone()
             if row is None:
                 raise GrayLayerError(404, "layer_not_found", f"no such gray layer: {layer_id}")
-            return self._row_to_dict(row, default_id)
+            return self._row_to_dict(row, default_ids)
 
-    def default(self):
+    def default(self, api=DEFAULT_API):
+        target_api = _validate_api(api)
         with self._lock, closing(self._connect()) as conn:
-            drow = self._default_row(conn)
+            drow = self._default_row(conn, target_api)
             if not drow or not drow["layer_id"]:
                 return None
             row = conn.execute(
@@ -477,7 +610,7 @@ class GrayLayers:
             ).fetchone()
             if row is None:
                 return None
-            return self._row_to_dict(row, drow["layer_id"])
+            return self._row_to_dict(row, {target_api: drow["layer_id"]})
 
     def register(
         self,
@@ -485,6 +618,7 @@ class GrayLayers:
         *,
         source_commit,
         layer_id=None,
+        api=DEFAULT_API,
         note="",
         evidence_jobs=None,
         filename=None,
@@ -492,11 +626,12 @@ class GrayLayers:
         actor="admin",
     ):
         data = _validate_so_bytes(so_bytes)
+        clean_api = _validate_api(api)
         commit = _validate_commit(source_commit)
         lid = _validate_layer_id(layer_id, commit)
         clean_note = _clean_text(note, "note", max_len=2000)
         evidence = _validate_evidence_jobs(evidence_jobs)
-        fname = _validate_filename(filename)
+        fname = _validate_filename(filename, api=clean_api)
         if not isinstance(set_default, bool):
             raise GrayLayerError(400, "invalid_request", "set_default must be a boolean")
         sha256 = hashlib.sha256(data).hexdigest()
@@ -510,7 +645,8 @@ class GrayLayers:
             created = False
             if existing is not None:
                 same_content = (
-                    existing["sha256"] == sha256
+                    self._row_api(existing) == clean_api
+                    and existing["sha256"] == sha256
                     and existing["source_commit"] == commit
                     and existing["filename"] == fname
                     and (existing["note"] or "") == clean_note
@@ -521,50 +657,49 @@ class GrayLayers:
                         409,
                         "layer_conflict",
                         f"gray layer {lid!r} already exists with different content; use a new layer_id",
-                        {"existing_sha256": existing["sha256"], "existing_source_commit": existing["source_commit"]},
+                        {
+                            "existing_api": self._row_api(existing),
+                            "existing_sha256": existing["sha256"],
+                            "existing_source_commit": existing["source_commit"],
+                        },
                     )
                 _install_blob_atomic(self.data_root, sha256, data)
             else:
                 _install_blob_atomic(self.data_root, sha256, data)
                 conn.execute(
                     "INSERT INTO gray_layer_versions "
-                    "(layer_id, source_commit, sha256, size_bytes, filename, note, evidence_jobs_json, registered_by, registered_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (lid, commit, sha256, size_bytes, fname, clean_note, json.dumps(evidence), actor, now),
+                    "(layer_id, api, source_commit, sha256, size_bytes, filename, note, evidence_jobs_json, registered_by, registered_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (lid, clean_api, commit, sha256, size_bytes, fname, clean_note, json.dumps(evidence), actor, now),
                 )
                 conn.execute(
                     "INSERT INTO gray_layer_audit "
-                    "(action, layer_id, previous_layer_id, source_commit, sha256, actor, note, at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    ("register", lid, None, commit, sha256, actor, clean_note, now),
+                    "(action, api, layer_id, previous_layer_id, source_commit, sha256, actor, note, at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("register", clean_api, lid, None, commit, sha256, actor, clean_note, now),
                 )
                 created = True
 
             if set_default:
-                drow = self._default_row(conn)
+                drow = self._default_row(conn, clean_api)
                 prev = drow["layer_id"] if drow else None
                 if prev != lid:
-                    conn.execute(
-                        "INSERT INTO gray_layer_default (singleton, layer_id, updated_by, updated_at, note) "
-                        "VALUES (1, ?, ?, ?, ?) "
-                        "ON CONFLICT(singleton) DO UPDATE SET layer_id=excluded.layer_id, "
-                        "updated_by=excluded.updated_by, updated_at=excluded.updated_at, note=excluded.note",
-                        (lid, actor, now, clean_note),
-                    )
+                    self._write_default(conn, clean_api, lid, actor, now, clean_note)
                     conn.execute(
                         "INSERT INTO gray_layer_audit "
-                        "(action, layer_id, previous_layer_id, source_commit, sha256, actor, note, at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        ("set_default", lid, prev, commit, sha256, actor, clean_note, now),
+                        "(action, api, layer_id, previous_layer_id, source_commit, sha256, actor, note, at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("set_default", clean_api, lid, prev, commit, sha256, actor, clean_note, now),
                     )
             conn.commit()
-            drow = self._default_row(conn)
-            default_id = drow["layer_id"] if drow else None
+            drows = self._default_rows(conn)
+            default_ids = {k: (drows[k]["layer_id"] if k in drows else None) for k in SUPPORTED_APIS}
             row = conn.execute("SELECT * FROM gray_layer_versions WHERE layer_id = ?", (lid,)).fetchone()
-            return self._row_to_dict(row, default_id), created
+            return self._row_to_dict(row, default_ids), created
 
-    def set_default(self, layer_id, *, note="", actor="admin"):
+    def set_default(self, layer_id, *, api=None, note="", actor="admin"):
         clean_note = _clean_text(note, "note", max_len=2000)
+        requested_api = _validate_api(api) if api is not None else None
         if layer_id is not None:
             if not isinstance(layer_id, str) or not LAYER_ID_RE.fullmatch(layer_id.strip()):
                 raise GrayLayerError(400, "invalid_request", "layer_id must be a valid layer ID or null")
@@ -578,26 +713,31 @@ class GrayLayers:
                 ).fetchone()
                 if target_row is None:
                     raise GrayLayerError(404, "layer_not_found", f"no such gray layer: {layer_id}")
+                row_api = self._row_api(target_row)
+                if requested_api is not None and requested_api != row_api:
+                    raise GrayLayerError(
+                        400,
+                        "api_mismatch",
+                        f"gray layer {layer_id} is registered for api={row_api}, not api={requested_api}",
+                    )
+                target_api = row_api
                 if not _verify_file(_blob_path(self.data_root, target_row["sha256"]),
                                     target_row["sha256"], int(target_row["size_bytes"])):
                     raise GrayLayerError(409, "layer_blob_missing",
                                          f"gray layer {layer_id} binary is missing or corrupted on center")
-            drow = self._default_row(conn)
+            else:
+                target_api = requested_api or DEFAULT_API
+            drow = self._default_row(conn, target_api)
             prev = drow["layer_id"] if drow else None
-            conn.execute(
-                "INSERT INTO gray_layer_default (singleton, layer_id, updated_by, updated_at, note) "
-                "VALUES (1, ?, ?, ?, ?) "
-                "ON CONFLICT(singleton) DO UPDATE SET layer_id=excluded.layer_id, "
-                "updated_by=excluded.updated_by, updated_at=excluded.updated_at, note=excluded.note",
-                (layer_id, actor, now, clean_note),
-            )
+            self._write_default(conn, target_api, layer_id, actor, now, clean_note)
             action = "set_default" if layer_id is not None else "clear_default"
             conn.execute(
                 "INSERT INTO gray_layer_audit "
-                "(action, layer_id, previous_layer_id, source_commit, sha256, actor, note, at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(action, api, layer_id, previous_layer_id, source_commit, sha256, actor, note, at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     action,
+                    target_api,
                     layer_id,
                     prev,
                     target_row["source_commit"] if target_row else None,
@@ -608,16 +748,20 @@ class GrayLayers:
                 ),
             )
             conn.commit()
+            drows = self._default_rows(conn)
+            default_ids = {k: (drows[k]["layer_id"] if k in drows else None) for k in SUPPORTED_APIS}
             return {
                 "schema_version": SCHEMA_VERSION,
                 "node_id": self.jobs.node_id,
+                "api": target_api,
                 "default_layer_id": layer_id,
                 "previous_layer_id": prev,
+                "default_layer_ids": default_ids,
                 "action": action,
                 "actor": actor,
                 "note": clean_note,
                 "at": now,
-                "layer": self._row_to_dict(target_row, layer_id) if target_row else None,
+                "layer": self._row_to_dict(target_row, default_ids) if target_row else None,
             }
 
     def open_blob(self, sha256):
@@ -632,7 +776,7 @@ class GrayLayers:
         return root, stream
 
     def resolve_for_spec(self, spec, *, resolve_default=True):
-        """Resolve explicit or default registered gray layer into a frozen metadata object on spec."""
+        """Resolve explicit or per-API default registered gray layer into a frozen metadata object on spec."""
         if not isinstance(spec, dict):
             return spec
         binname = spec.get("bin")
@@ -641,14 +785,18 @@ class GrayLayers:
         has_so, so_val = _extract_so_arg(argv)
         uses_placeholder = _uses_layer_placeholder(argv)
         explicit_custom_so = has_so and so_val != "@layer"
+        command_api = _extract_command_api(binname, argv)
+        default_api = command_api or DEFAULT_API
 
         if raw is None:
             if explicit_custom_so or not resolve_default or not _needs_default_gray_layer(binname, argv):
                 return spec
-            rec = self.default()
+            if binname == "phonefarm" and argv[:1] == ["gray-layer"] and command_api is None:
+                return spec
+            rec = self.default(api=default_api)
             if rec is None:
                 if uses_placeholder:
-                    raise ValueError("argv uses @layer, but no default gray layer version is configured")
+                    raise ValueError(f"argv uses @layer, but no default {default_api} gray layer version is configured")
                 return spec
             return {**spec, "gray_layer": self._freeze(rec, "default")}
 
@@ -663,15 +811,19 @@ class GrayLayers:
 
         requested = raw.strip()
         if requested.lower() == "default":
-            rec = self.default()
+            rec = self.default(api=default_api)
             if rec is None:
-                raise ValueError("no default gray layer version is configured")
+                raise ValueError(f"no default {default_api} gray layer version is configured")
             return {**spec, "gray_layer": self._freeze(rec, "default")}
 
         try:
             rec = self.get(requested)
         except GrayLayerError as error:
             raise ValueError(error.message) from None
+        if command_api is not None and rec["api"] != command_api:
+            raise ValueError(
+                f"gray layer {requested} is registered for api={rec['api']}, but command targets api={command_api}"
+            )
         if not _verify_file(_blob_path(self.data_root, rec["sha256"]), rec["sha256"], rec["size_bytes"]):
             raise ValueError(f"gray layer {requested} binary is missing or corrupted on center")
         return {**spec, "gray_layer": self._freeze(rec, "explicit")}
@@ -680,6 +832,7 @@ class GrayLayers:
     def _freeze(rec, selection):
         return {
             "layer_id": rec["layer_id"],
+            "api": rec.get("api", DEFAULT_API),
             "source_commit": rec["source_commit"],
             "sha256": rec["sha256"],
             "size_bytes": rec["size_bytes"],
@@ -698,7 +851,7 @@ def parse_register_request(headers, body):
             raise GrayLayerError(400, "invalid_request", f"invalid JSON body: {error}") from None
         if not isinstance(payload, dict):
             raise GrayLayerError(400, "invalid_request", "JSON body must be an object")
-        allowed = {"layer_id", "source_commit", "note", "evidence_jobs", "filename", "set_default", "so_base64"}
+        allowed = {"layer_id", "api", "source_commit", "note", "evidence_jobs", "filename", "set_default", "so_base64"}
         unknown = set(payload) - allowed
         if unknown:
             raise GrayLayerError(400, "invalid_request", "unsupported field(s): " + ", ".join(sorted(unknown)))
@@ -729,7 +882,7 @@ def parse_register_request(headers, body):
             raise GrayLayerError(400, "invalid_request", "binary upload requires X-Gray-Layer-Meta or X-Gray-Layer-Meta-B64")
         if not isinstance(meta, dict):
             raise GrayLayerError(400, "invalid_request", "gray layer metadata must be a JSON object")
-        allowed = {"layer_id", "source_commit", "note", "evidence_jobs", "filename", "set_default"}
+        allowed = {"layer_id", "api", "source_commit", "note", "evidence_jobs", "filename", "set_default"}
         unknown = set(meta) - allowed
         if unknown:
             raise GrayLayerError(400, "invalid_request", "unsupported metadata field(s): " + ", ".join(sorted(unknown)))

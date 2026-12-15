@@ -82,7 +82,9 @@
       if (!panel) return;
       const write = canWrite();
       const items = data?.items || [];
-      const defaultId = data?.default_layer_id || null;
+      const defaultIds = data?.default_layer_ids || { vulkan: data?.default_layer_id || null, gles: null };
+      const vkDefaultId = defaultIds.vulkan || null;
+      const glesDefaultId = defaultIds.gles || null;
       const audit = data?.audit || [];
 
       const countEl = $('gl-count');
@@ -96,20 +98,29 @@
         } else if (!data) {
           summaryEl.textContent = loading ? '正在读取灰层版本…' : '尚未加载灰层版本。';
           summaryEl.className = 'note';
-        } else if (defaultId) {
-          const defItem = items.find(i => i.layer_id === defaultId);
-          summaryEl.textContent = `当前默认版本：${defaultId}${defItem ? `（commit ${defItem.source_commit} · sha256 ${defItem.sha256.slice(0, 12)} · ${bytes(defItem.size_bytes)}）` : ''}。gray-layer 作业未指定 --so 时自动使用此版本并分发到执行机。`;
-          summaryEl.className = 'note';
         } else {
-          summaryEl.textContent = `未设置默认登记版本：gray-layer 作业回退到 deploy.py 构建的公开源码版本（${data.fallback || 'knobs/gray/build/out/libVkLayer_refknobs.so'}）。`;
+          const vkItem = vkDefaultId ? items.find(i => i.layer_id === vkDefaultId) : null;
+          const glesItem = glesDefaultId ? items.find(i => i.layer_id === glesDefaultId) : null;
+          const vkText = vkDefaultId
+            ? `当前默认版本：${vkDefaultId}${vkItem ? `（Vulkan · commit ${vkItem.source_commit} · sha256 ${vkItem.sha256.slice(0, 12)} · ${bytes(vkItem.size_bytes)}）` : ''}`
+            : `未设置 Vulkan 默认登记版本（回退 ${data.fallbacks?.vulkan || data.fallback || 'knobs/gray/build/out/libVkLayer_refknobs.so'}）`;
+          const glesText = glesDefaultId
+            ? `；GLES 默认：${glesDefaultId}${glesItem ? `（commit ${glesItem.source_commit} · sha256 ${glesItem.sha256.slice(0, 12)} · ${bytes(glesItem.size_bytes)}）` : ''}`
+            : '；GLES 默认：未设置（回退内置）';
+          summaryEl.textContent = `${vkText}${glesText}。gray-layer 作业未指定 --so 时按 --api 自动使用对应默认版本并分发到执行机。`;
           summaryEl.className = 'note';
         }
       }
 
       const clearBtn = $('gl-clear-default');
       if (clearBtn) {
-        clearBtn.hidden = !defaultId;
+        clearBtn.hidden = !vkDefaultId;
         clearBtn.disabled = !write;
+      }
+      const clearGlesBtn = $('gl-clear-default-gles');
+      if (clearGlesBtn) {
+        clearGlesBtn.hidden = !glesDefaultId;
+        clearGlesBtn.disabled = !write;
       }
 
       const regSubmit = $('gl-register-submit');
@@ -136,7 +147,8 @@
             const tr = el('tr', null, item.is_default ? 'gl-row-default' : '');
 
             const idTd = el('td', null, 'gl-cell-id');
-            idTd.append(el('strong', item.layer_id, 'gl-mono'));
+            const apiName = item.api || 'vulkan';
+            idTd.append(el('strong', item.layer_id, 'gl-mono'), document.createTextNode(' '), el('span', apiName, 'gl-sub'));
             if (item.is_default) {
               idTd.append(document.createTextNode(' '), el('span', '默认版本', 'gl-badge-default'));
             }
@@ -177,7 +189,7 @@
               btn.type = 'button';
               btn.disabled = !write || !item.blob_present;
               btn.dataset.layerId = item.layer_id;
-              btn.addEventListener('click', () => setDefault(item.layer_id));
+              btn.addEventListener('click', () => setDefault(item.layer_id, item.api || 'vulkan'));
               actTd.append(btn);
             }
 
@@ -201,7 +213,8 @@
               : entry.action === 'clear_default'
                 ? `${entry.previous_layer_id || '无'} → 内置兜底`
                 : `${entry.layer_id}（commit ${entry.source_commit || '—'} · ${(entry.sha256 || '').slice(0, 12)}）`;
-            li.textContent = `${time(entry.at)} · ${entry.actor} · ${label} · ${detail}${entry.note ? ` · ${entry.note}` : ''}`;
+            const apiTag = entry.api ? `[${entry.api}] ` : '';
+            li.textContent = `${time(entry.at)} · ${entry.actor} · ${apiTag}${label} · ${detail}${entry.note ? ` · ${entry.note}` : ''}`;
             return li;
           }));
         }
@@ -227,10 +240,10 @@
       }
     }
 
-    async function setDefault(layerId) {
+    async function setDefault(layerId, api = 'vulkan') {
       if (!canWrite()) return;
-      const label = layerId ? `将默认灰层切换为 ${layerId}` : '取消默认登记版本并回退到 deploy.py 内置版本';
-      if (!window.confirm(`确认${label}？后续未显式指定 --so 的 gray-layer 作业将受影响。`)) return;
+      const label = layerId ? `将 ${api} 默认灰层切换为 ${layerId}` : `取消 ${api} 默认登记版本并回退到内置版本`;
+      if (!window.confirm(`确认${label}？后续未显式指定 --so 的 ${api} gray-layer 作业将受影响。`)) return;
       busy = true;
       statusMessage = `正在${label}…`;
       statusIsError = false;
@@ -239,9 +252,9 @@
         await apiFetch(`${API}/gray-layers/default`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-HG': '1' },
-          body: JSON.stringify({ layer_id: layerId, note: '' }),
+          body: JSON.stringify({ layer_id: layerId, api, note: '' }),
         });
-        statusMessage = layerId ? `默认灰层已设为 ${layerId}。` : '已取消默认登记版本，回退到内置兜底。';
+        statusMessage = layerId ? `${api} 默认灰层已设为 ${layerId}。` : `已取消 ${api} 默认登记版本，回退到内置兜底。`;
         statusIsError = false;
         await load();
       } catch (error) {
@@ -265,6 +278,7 @@
         render();
         return;
       }
+      const api = ($('gl-api')?.value || 'vulkan').trim();
       const commit = ($('gl-commit')?.value || '').trim();
       const layerId = ($('gl-id')?.value || '').trim();
       const note = ($('gl-note')?.value || '').trim();
@@ -272,6 +286,7 @@
       const setDef = !!$('gl-set-default')?.checked;
       const evidence = evidenceRaw ? evidenceRaw.split(/[\s,;]+/).filter(Boolean) : [];
       const meta = {
+        api,
         source_commit: commit,
         note,
         evidence_jobs: evidence,
@@ -296,7 +311,7 @@
           body: rawBytes,
         });
         const rec = res.layer || {};
-        statusMessage = `${res.created ? '已登记灰层版本' : '已存在相同版本'} ${rec.layer_id || commit}（sha256 ${(rec.sha256 || '').slice(0, 12)}）${rec.is_default ? '，并已设为默认' : ''}。`;
+        statusMessage = `${res.created ? '已登记灰层版本' : '已存在相同版本'} ${rec.layer_id || commit}（${rec.api || api} · sha256 ${(rec.sha256 || '').slice(0, 12)}）${rec.is_default ? '，并已设为默认' : ''}。`;
         statusIsError = false;
         $('gl-register-form')?.reset();
         await load();
@@ -310,7 +325,8 @@
       }
     }
 
-    $('gl-clear-default')?.addEventListener('click', () => setDefault(null));
+    $('gl-clear-default')?.addEventListener('click', () => setDefault(null, 'vulkan'));
+    $('gl-clear-default-gles')?.addEventListener('click', () => setDefault(null, 'gles'));
     $('gl-register-form')?.addEventListener('submit', registerSubmit);
     $('gl-refresh')?.addEventListener('click', load);
 
