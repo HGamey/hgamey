@@ -457,6 +457,85 @@ class EndToEndRestartSurvivalTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(out_bytes.decode("utf-8"), "prepared-then-ran\n")
 
+    def test_sigterm_flushes_in_flight_response_without_waiting_on_idle_keepalive(self):
+        rev1 = "4" * 40
+        r1 = self.root / "releases/rev-flush"
+        node_dir = self._copy_release(r1, rev1)
+        prep_entered = self.root / "flush-prep-entered.flag"
+        prep_file = node_dir / "job_preparation.py"
+        prep_file.write_text(
+            prep_file.read_text(encoding="utf-8")
+            + f"\n_orig_prepare = prepare\n"
+            + f"def prepare(*args, **kwargs):\n"
+            + f"    import pathlib, time\n"
+            + f"    pathlib.Path({str(prep_entered)!r}).write_text('in-prep')\n"
+            + f"    time.sleep(0.3)\n"
+            + f"    return _orig_prepare(*args, **kwargs)\n",
+            encoding="utf-8",
+        )
+        # Delay between sending HTTP headers and writing the JSON body so main()'s
+        # drain_intake() wakes up before the HTTP handler finishes writing its reply.
+        ns_file = node_dir / "node_service.py"
+        ns_src = ns_file.read_text(encoding="utf-8")
+        needle = "self.end_headers()\n            self.wfile.write(data)"
+        self.assertIn(needle, ns_src)
+        ns_file.write_text(
+            ns_src.replace(
+                needle,
+                'self.end_headers()\n            if self.command == "POST" and self.path.startswith("/jobs"): time.sleep(0.25)\n            self.wfile.write(data)',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        cursor = self.root / "harness-ops-flush"
+        cursor.symlink_to(r1)
+
+        proc1, log1 = self._start_launcher(cursor, "flush1")
+        node1 = self._wait_ready(proc1, log1, expected_revision=rev1)
+        nid = node1["node_id"]
+
+        # Hold an idle HTTP/1.1 keep-alive connection open to verify shutdown does not
+        # block on idle sockets for the full 5s request-drain timeout.
+        idle = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            idle.request("GET", "/health", headers={"Connection": "keep-alive"})
+            resp = idle.getresponse()
+            self.assertEqual(resp.status, 200)
+            resp.read()
+
+            result = {}
+
+            def submit_worker():
+                spec = {"bin": "phonefarm", "argv": ["quick"], "label": "flush-test", "device_access": "none"}
+                try:
+                    st, raw = self._call("POST", "/jobs", b"", {"X-Job": json.dumps(spec), "X-Expected-Node-ID": nid}, timeout=20)
+                    result["status"] = st
+                    result["body"] = json.loads(raw)
+                except Exception as exc:
+                    result["error"] = repr(exc)
+
+            t = threading.Thread(target=submit_worker)
+            t.start()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not prep_entered.exists():
+                time.sleep(0.02)
+            self.assertTrue(prep_entered.exists(), "POST /jobs did not enter _prepare")
+
+            t0 = time.monotonic()
+            proc1.terminate()
+            rc = proc1.wait(timeout=15)
+            elapsed = time.monotonic() - t0
+            t.join(timeout=10)
+
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+            self.assertNotIn("error", result, result)
+            self.assertEqual(result.get("status"), 200, result)
+            self.assertIn("id", result.get("body") or {}, result)
+            # Should finish shortly after 0.3s prepare + 0.25s flush, nowhere near the 5s drain cap.
+            self.assertLess(elapsed, 4.0, f"shutdown waited too long ({elapsed:.2f}s), likely blocked on idle keep-alive")
+        finally:
+            idle.close()
+
 
 if __name__ == "__main__":
     unittest.main()

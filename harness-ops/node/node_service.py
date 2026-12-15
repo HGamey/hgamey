@@ -114,6 +114,37 @@ OUT_CHUNK_MAX = 16 << 20   # 分块下载单块上限
 MAX_UPLOAD = 512 << 20
 
 
+class GracefulThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that tracks actively executing HTTP requests so graceful shutdown
+    waits for in-flight responses to finish flushing without blocking on idle keep-alive sockets."""
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self._active_lock = threading.Condition()
+        self._active_requests = 0
+        self.shutting_down = threading.Event()
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def begin_request(self):
+        with self._active_lock:
+            self._active_requests += 1
+
+    def end_request(self):
+        with self._active_lock:
+            self._active_requests = max(0, self._active_requests - 1)
+            if self._active_requests == 0:
+                self._active_lock.notify_all()
+
+    def drain_active_requests(self, timeout=5.0):
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._active_lock:
+            while self._active_requests > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._active_lock.wait(timeout=remaining)
+            return True
+
+
 class UploadError(ValueError):
     def __init__(self, status, code, message):
         super().__init__(message)
@@ -1267,6 +1298,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
         protocol_version = "HTTP/1.1"
 
         def handle_one_request(self):
+            self._active_tracked = False
             try:
                 super().handle_one_request()
             finally:
@@ -1274,17 +1306,29 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     body, self.rfile = self.rfile, self.rfile.stream
                     if body.unread():
                         self.close_connection = True
+                if self._active_tracked:
+                    self._active_tracked = False
+                    end_request = getattr(self.server, "end_request", None)
+                    if end_request is not None:
+                        end_request()
 
         def end_headers(self):
             # A connection that ends after this response says so, or the client sends its next request into it. It
             # ends when the request body was not read to its end, or when the route chose to end it.
             unread = isinstance(self.rfile, RequestBody) and self.rfile.unread()
+            shutting_down = getattr(self.server, "shutting_down", None)
+            if shutting_down is not None and shutting_down.is_set():
+                self.close_connection = True
             if ((unread or self.close_connection)
                     and not any(line.lower().startswith(b"connection:") for line in getattr(self, "_headers_buffer", []))):
                 self.send_header("Connection", "close")
             super().end_headers()
 
         def parse_request(self):
+            begin_request = getattr(self.server, "begin_request", None)
+            if begin_request is not None and not getattr(self, "_active_tracked", False):
+                begin_request()
+                self._active_tracked = True
             self._target_continue = False
             if not super().parse_request():
                 return False
@@ -3598,8 +3642,8 @@ def main():
                 backend=owner_backend)
         except Exception as e:  # noqa: BLE001
             log(f"node_remote 起不来，/remote 不可用: {e!r}")
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(McpChild(root), jobs, token, board, fleet=fleet,
-                                                                  remote=remote, canonical_host=a.canonical_host))
+    srv = GracefulThreadingHTTPServer((a.host, a.port), make_handler(McpChild(root), jobs, token, board, fleet=fleet,
+                                                                     remote=remote, canonical_host=a.canonical_host))
     connector = None
     if jobs.connection:
         from node_connector import NodeConnector, LocalHTTP, just_joined
@@ -3609,12 +3653,11 @@ def main():
     log(f"节点服务 {a.host}:{srv.server_port}  /mcp({len(MCP_ALLOW)} 工具)  /jobs({', '.join(sorted(bins))})"
         f"  entry={os.path.abspath(__file__)}  phonefarm={root}"
         f"  data_root={jobs.data_root}  jobs_root={jobs.dir}  node_id={jobs.node_id}")
-    shutting_down = threading.Event()
 
     def handle_shutdown(signum, _frame):
-        if shutting_down.is_set():
+        if srv.shutting_down.is_set():
             return
-        shutting_down.set()
+        srv.shutting_down.set()
         log(f"收到信号 {signum}，停止接收新请求并等待准备中任务落盘…")
         threading.Thread(target=srv.shutdown, daemon=True, name="http-shutdown").start()
 
@@ -3623,8 +3666,11 @@ def main():
         srv.serve_forever()
     finally:
         signal.signal(signal.SIGTERM, old_sigterm)
+        srv.shutting_down.set()
         if not jobs.dispatch.drain_intake(timeout=25.0):
             log("警告：停机等待准备中任务超时（25s），继续退出")
+        if not srv.drain_active_requests(timeout=5.0):
+            log("警告：停机等待在途 HTTP 响应超时（5s），继续退出")
         jobs.dispatch.close()
         if connector:
             connector.close()
