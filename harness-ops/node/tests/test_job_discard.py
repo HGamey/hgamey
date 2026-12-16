@@ -3185,6 +3185,274 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(err_full_cold["code"], "job_referenced")
         self.assertTrue((full_cold_out / "full_copy.bin").is_file())
 
+    def test_review_regressions_same_dataset_refs_cold_promoted_source_and_queued_offload_race(self):
+        """Regression tests for all three review findings:
+        1) Same-dataset timing.source & qc.source are protected (never deleted as leftover);
+           unclassified job:<id>:<path> text refs in the same dataset's limitations/manifest fail closed.
+        2) A leftover file moved to cold and later registered as a result job_output source (cold is the
+           only copy) MUST be excluded from offloaded_job and blocked on scope='cold' discard (409).
+        3) A research note registered AFTER offload returns 202 and BEFORE the worker starts (or before
+           the worker removes center files) MUST abort the worker and preserve all center files."""
+        # --- Case 1: Same-dataset timing.source, qc.source, and unclassified limitations job: ref ---
+        j_timing_only = "d10000000001"
+        j_timing_mix = "d10000000002"
+        j_same_lim = "d10000000003"
+        j_same_dm_txt = "d10000000004"
+        j_man_c1 = "d100000000ff"
+        j_man_c1_txt = "d100000000fe"
+
+        idx_csv = b"frame,present_ns\n1,1000000\n"
+        qc_json = b'{"frame":1,"ok":true}'
+        lim_ev = b"UNIQUE-LIMITATION-EVIDENCE"
+        dm_ev = b"UNIQUE-MANIFEST-TEXT-EVIDENCE"
+        self._make_job(j_timing_only, {
+            "burst/index.csv": idx_csv,
+            "replay/b0_replay.json": qc_json,
+        }, label="仅剩timing.source与qc.source")
+        self._make_job(j_timing_mix, {
+            "burst/index.csv": idx_csv,
+            "replay/b0_replay.json": qc_json,
+            "replay/rejected_extra.raw": b"R" * 16000,
+        }, label="含timing.source+qc.source+拒收raw")
+        self._make_job(j_same_lim, {
+            "evidence/check.bin": lim_ev,
+            "replay/rejected.raw": b"L" * 16000,
+        }, label="同数据集limitations文本引用")
+        self._make_job(j_same_dm_txt, {
+            "evidence/dm_note.bin": dm_ev,
+            "replay/rejected.raw": b"M" * 16000,
+        }, label="同数据集manifest未知字段引用")
+
+        def _cmp_frame(jid, idx, with_qc=False):
+            fr = {
+                "frame": f"f{idx:04d}",
+                "job": jid,
+                "tiers": {
+                    "8x4": {
+                        "tonemapped": {
+                            "path": f"archive:frames/{jid[:8]}-{idx}/8x4/tonemapped.png",
+                            "bytes": 64,
+                            "raw": {"path": f"job:{jid}:capture/f{idx:04d}.raw", "bytes": 128},
+                        }
+                    }
+                },
+            }
+            if with_qc:
+                fr["qc"] = {"keep": True, "source": f"job:{jid}:replay/b0_replay.json"}
+            return fr
+
+        c1_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_timing_only, j_timing_mix, j_same_lim],
+            "timing": {
+                "source": [
+                    f"job:{j_timing_only}:burst/index.csv",
+                    f"job:{j_timing_mix}:burst/index.csv",
+                ],
+            },
+            "frames": [
+                _cmp_frame(j_timing_only, 1, with_qc=True),
+                _cmp_frame(j_timing_mix, 2, with_qc=True),
+                _cmp_frame(j_same_lim, 3),
+            ],
+        }
+        self._make_job(j_man_c1, {"dataset-manifest.json": json.dumps(c1_manifest)})
+        self._register_result(
+            "ds-c1-same-dataset", job_id=j_man_c1,
+            dataset={"name": "同集引用保护", "version": "1", "pairing": "real"},
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_c1,
+                      "path": "dataset-manifest.json"}],
+            limitations=[f"唯一核查证据见 job:{j_same_lim}:evidence/check.bin"],
+        )
+
+        c1_txt_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_same_dm_txt],
+            "limitations": [f"额外证据在 job:{j_same_dm_txt}:evidence/dm_note.bin"],
+            "frames": [_cmp_frame(j_same_dm_txt, 4)],
+        }
+        self._make_job(j_man_c1_txt, {"dataset-manifest.json": json.dumps(c1_txt_manifest)})
+        self._register_result(
+            "ds-c1-manifest-text", job_id=j_man_c1_txt,
+            dataset={"name": "清单文本引用保护", "version": "1", "pairing": "real"},
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_c1_txt,
+                      "path": "dataset-manifest.json"}],
+        )
+
+        code, lst1 = self.cli("GET", "/jobs/unreferenced-outputs?category=purged_capture_leftover")
+        self.assertEqual(code, 200, lst1)
+        by_id1 = {x["job_id"]: x for x in lst1["purged_leftover_items"]}
+        # Only j_timing_mix has non-protected leftovers (16000 B), with 2 protected files (index.csv + b0_replay.json).
+        self.assertEqual(set(by_id1), {j_timing_mix})
+        self.assertEqual(by_id1[j_timing_mix]["reclaimable_bytes"], 16000)
+        self.assertEqual(by_id1[j_timing_mix]["protected_files"], 2)
+
+        # j_timing_only has ONLY protected timing.source & qc.source -> discard refuses & preserves both!
+        code, err_to = self.cli("POST", f"/jobs/{j_timing_only}/discard-output", {"confirm_job_id": j_timing_only})
+        self.assertEqual(code, 409, err_to)
+        self.assertEqual(err_to["code"], "nothing_to_discard")
+        self.assertEqual((Path(self.jobs.dir) / j_timing_only / "out" / "burst" / "index.csv").read_bytes(), idx_csv)
+        self.assertEqual((Path(self.jobs.dir) / j_timing_only / "out" / "replay" / "b0_replay.json").read_bytes(), qc_json)
+
+        # j_same_lim and j_same_dm_txt have unclassified job: text refs in the SAME dataset -> 409 job_referenced!
+        for j_uncls in (j_same_lim, j_same_dm_txt):
+            code, err_u = self.cli("POST", f"/jobs/{j_uncls}/discard-output", {"confirm_job_id": j_uncls})
+            self.assertEqual(code, 409, (j_uncls, err_u))
+            self.assertEqual(err_u["code"], "job_referenced")
+            code, err_uo = self.cli("POST", f"/jobs/{j_uncls}/offload-output", {"confirm_job_id": j_uncls})
+            self.assertEqual(code, 409, (j_uncls, err_uo))
+            self.assertEqual(err_uo["code"], "job_referenced")
+        self.assertEqual((Path(self.jobs.dir) / j_same_lim / "out" / "evidence" / "check.bin").read_bytes(), lim_ev)
+        self.assertEqual((Path(self.jobs.dir) / j_same_dm_txt / "out" / "evidence" / "dm_note.bin").read_bytes(), dm_ev)
+
+        # Discarding j_timing_mix deletes ONLY rejected_extra.raw and preserves timing.source & qc.source!
+        code, ok_mix = self.cli("POST", f"/jobs/{j_timing_mix}/discard-output", {"confirm_job_id": j_timing_mix})
+        self.assertEqual(code, 200, ok_mix)
+        self.assertEqual(ok_mix["deleted_files"], 1)
+        self.assertEqual(ok_mix["protected_files"], 2)
+        self.assertEqual((Path(self.jobs.dir) / j_timing_mix / "out" / "burst" / "index.csv").read_bytes(), idx_csv)
+        self.assertEqual((Path(self.jobs.dir) / j_timing_mix / "out" / "replay" / "b0_replay.json").read_bytes(), qc_json)
+        self.assertFalse((Path(self.jobs.dir) / j_timing_mix / "out" / "replay" / "rejected_extra.raw").exists())
+
+        # --- Case 2: Leftover moved to cold, then registered as a dataset job_output source (cold is ONLY copy) ---
+        j_cold_src = "d20000000001"
+        j_man_c2a = "d200000000fa"
+        j_man_c2b = "d200000000fb"
+        only_copy_bytes = b"ONLY-COPY-NOW-ON-COLD" * 100
+        self._make_job(j_cold_src, {"extra/later_source.bin": only_copy_bytes}, label="冷端后来被登记为来源")
+        c2_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_cold_src],
+            "frames": [_cmp_frame(j_cold_src, 10)],
+        }
+        self._make_job(j_man_c2a, {"dataset-manifest.json": json.dumps(c2_manifest)})
+        self._register_result(
+            "ds-c2-v1", job_id=j_man_c2a,
+            dataset={"name": "冷源测试", "version": "1", "pairing": "real"},
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_c2a,
+                      "path": "dataset-manifest.json"}],
+        )
+        # Offload leftover to cold -> center file removed, cold holds the ONLY copy.
+        code, off2 = self.cli("POST", f"/jobs/{j_cold_src}/offload-output", {"confirm_job_id": j_cold_src})
+        self.assertEqual(code, 202, off2)
+        done2 = _wait_for_job(self.jobs, off2["job"]["id"])
+        self.assertEqual(done2.get("outcome"), "succeeded", done2)
+        self.assertFalse((Path(self.jobs.dir) / j_cold_src / "out" / "extra" / "later_source.bin").exists())
+        cold_only_file = self.cold_dir / "job-outputs" / j_cold_src / "out" / "extra" / "later_source.bin"
+        self.assertEqual(cold_only_file.read_bytes(), only_copy_bytes)
+
+        # Register a second valid dataset version referencing `extra/later_source.bin` as an explicit job_output source!
+        self._make_job(j_man_c2b, {"dataset-manifest.json": json.dumps(c2_manifest)})
+        self._register_result(
+            "ds-c2-v2", job_id=j_man_c2b,
+            dataset={"name": "冷源测试", "version": "2", "pairing": "real"},
+            supersedes=["ds-c2-v1"],
+            sources=[
+                {"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_c2b, "path": "dataset-manifest.json"},
+                {"kind": "job_output", "name": "extra-evidence", "job_id": j_cold_src, "path": "extra/later_source.bin"},
+            ],
+        )
+        # Listing MUST exclude j_cold_src from offloaded_job, and cold discard MUST refuse with 409 job_referenced!
+        code, off_lst2 = self.cli("GET", "/jobs/unreferenced-outputs?category=offloaded_job")
+        self.assertEqual(code, 200, off_lst2)
+        self.assertNotIn(j_cold_src, [x["job_id"] for x in off_lst2["cleanup_items"]])
+
+        code, err_c2 = self.cli("POST", f"/jobs/{j_cold_src}/discard-output", {
+            "confirm_job_id": j_cold_src, "scope": "cold", "target_id": "cold-share",
+        })
+        self.assertEqual(code, 409, err_c2)
+        self.assertEqual(err_c2["code"], "job_referenced")
+        self.assertEqual(cold_only_file.read_bytes(), only_copy_bytes)
+
+        # --- Case 3: Research note registered AFTER offload returns 202 and BEFORE worker runs ---
+        j_race_single = "d30000000001"
+        j_race_batch = "d30000000002"
+        j_man_c3 = "d300000000ff"
+        race_ev_single = b"QUEUED-RACE-SINGLE-EVIDENCE" * 50
+        race_ev_batch = b"QUEUED-RACE-BATCH-EVIDENCE" * 50
+        self._make_job(j_race_single, {"replay/evidence_single.raw": race_ev_single}, label="排队竞态单条")
+        self._make_job(j_race_batch, {"replay/evidence_batch.raw": race_ev_batch}, label="排队竞态批量")
+        c3_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_race_single, j_race_batch],
+            "frames": [_cmp_frame(j_race_single, 20), _cmp_frame(j_race_batch, 21)],
+        }
+        self._make_job(j_man_c3, {"dataset-manifest.json": json.dumps(c3_manifest)})
+        self._register_result(
+            "ds-c3-race", job_id=j_man_c3,
+            dataset={"name": "排队竞态测试", "version": "1", "pairing": "real"},
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_c3,
+                      "path": "dataset-manifest.json"}],
+        )
+
+        # Create research topic upfront.
+        code, r3 = self.cli("POST", "/research-state/research/rsh-queued-race", {
+            "schema": "phonefarm/research-write@1",
+            "operation_id": "op-qr-r1",
+            "base_revision": None,
+            "data": {"title": "排队期间新增研究引用", "objective": "验证 worker 复核"},
+        })
+        self.assertEqual(code, 201, r3)
+
+        # Pause dispatcher launch so 202 returns while job_offload is queued and has NOT started yet!
+        gate = threading.Event()
+        orig_launch = self.jobs.dispatch._launch
+
+        def gated_launch(row, *args, **kwargs):
+            if (row.get("spec") or {}).get("bin") == "job_offload":
+                gate.wait(10.0)
+            return orig_launch(row, *args, **kwargs)
+
+        with mock.patch.object(self.jobs.dispatch, "_launch", side_effect=gated_launch):
+            code, acc_s = self.cli("POST", f"/jobs/{j_race_single}/offload-output", {"confirm_job_id": j_race_single})
+            self.assertEqual(code, 202, acc_s)
+            code, acc_b = self.cli("POST", "/jobs/cleanup/batch", {
+                "action": "offload", "job_ids": [j_race_batch], "confirm_count": 1, "target_id": "cold-share",
+            })
+            self.assertEqual(code, 202, acc_b)
+
+            # While both workers are queued (not yet started), register research notes citing both jobs!
+            code, n3a = self.cli("POST", "/research-state/note/n-qr-single", {
+                "schema": "phonefarm/research-write@1",
+                "operation_id": "op-qr-n1",
+                "base_revision": None,
+                "data": {
+                    "research_id": "rsh-queued-race",
+                    "text": f"新增研究证据引用 {j_race_single}",
+                    "evidence_refs": [{"kind": "job", "node_id": self.node_id, "job_id": j_race_single}],
+                },
+            })
+            self.assertEqual(code, 201, n3a)
+            code, n3b = self.cli("POST", "/research-state/note/n-qr-batch", {
+                "schema": "phonefarm/research-write@1",
+                "operation_id": "op-qr-n2",
+                "base_revision": None,
+                "data": {
+                    "research_id": "rsh-queued-race",
+                    "text": f"新增研究证据引用 {j_race_batch}",
+                    "evidence_refs": [{"kind": "job", "node_id": self.node_id, "job_id": j_race_batch}],
+                },
+            })
+            self.assertEqual(code, 201, n3b)
+            gate.set()
+
+            done_s = _wait_for_job(self.jobs, acc_s["job"]["id"])
+            done_b = _wait_for_job(self.jobs, acc_b["job"]["id"])
+
+        self.assertEqual(done_s.get("outcome"), "failed", done_s)
+        self.assertEqual(done_b.get("outcome"), "failed", done_b)
+        # Center evidence files MUST remain completely intact and NOT offloaded!
+        self.assertEqual(
+            (Path(self.jobs.dir) / j_race_single / "out" / "replay" / "evidence_single.raw").read_bytes(),
+            race_ev_single,
+        )
+        self.assertEqual(
+            (Path(self.jobs.dir) / j_race_batch / "out" / "replay" / "evidence_batch.raw").read_bytes(),
+            race_ev_batch,
+        )
+        self.assertFalse((Path(self.jobs.dir) / j_race_single / "output_offloaded.json").exists())
+        self.assertFalse((Path(self.jobs.dir) / j_race_batch / "output_offloaded.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

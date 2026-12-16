@@ -697,10 +697,94 @@ def _delete_leftover_tree(out_dir, protected_set):
         os.close(fd)
 
 
+def _cold_copy_conflicts_with_refs_at(root_fd, jid, protected_set, raw_rel_paths):
+    """Walk `<jid>/out` strictly relative to an already-verified `job-outputs` directory fd (`root_fd`)
+    without following symlinks, checking whether ANY present file or directory matches current
+    `protected_set` or `raw_rel_paths`.
+    Returns `(conflicting_rel_or_None, io_error_or_None)` (fail-closed on any IO/symlink error)."""
+    if not protected_set and not raw_rel_paths:
+        return None, None
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        job_fd = os.open(jid, dir_flags, dir_fd=root_fd)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, str(exc)
+    try:
+        try:
+            out_fd = os.open("out", dir_flags, dir_fd=job_fd)
+        except FileNotFoundError:
+            return None, None
+        except OSError as exc:
+            return None, str(exc)
+    finally:
+        os.close(job_fd)
+    stack = [(out_fd, "")]
+    try:
+        while stack:
+            cur_fd, rel_prefix = stack.pop()
+            try:
+                with os.scandir(cur_fd) as it:
+                    entries = list(it)
+            except OSError as exc:
+                os.close(cur_fd)
+                return None, str(exc)
+            try:
+                for entry in entries:
+                    name = entry.name
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    if _is_protected_rel(rel, protected_set) or rel in raw_rel_paths:
+                        return rel, None
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        return None, str(exc)
+                    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                        try:
+                            sub_fd = os.open(name, dir_flags, dir_fd=cur_fd)
+                        except OSError as exc:
+                            return None, str(exc)
+                        stack.append((sub_fd, rel))
+                    elif stat.S_ISLNK(st.st_mode):
+                        prefix = rel + "/"
+                        if any(p.startswith(prefix) for p in protected_set) or any(
+                            p.startswith(prefix) for p in raw_rel_paths
+                        ):
+                            return rel, None
+            finally:
+                os.close(cur_fd)
+    finally:
+        for rem_fd, _ in stack:
+            try:
+                os.close(rem_fd)
+            except OSError:
+                pass
+    return None, None
+
+
+def _collect_unclassified_job_refs(obj, out_set):
+    """Recursively collect every 12-hex job ID referenced via `job:<id>:` inside `obj`."""
+    if isinstance(obj, str):
+        if "job:" in obj:
+            for jid in JOB_REF_RE.findall(obj):
+                out_set.add(jid)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and "job:" in k:
+                for jid in JOB_REF_RE.findall(k):
+                    out_set.add(jid)
+            _collect_unclassified_job_refs(v, out_set)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_unclassified_job_refs(item, out_set)
+
+
 def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, source_path=None):
     """Strictly parse a dataset-manifest or previews JSON document.
     Returns `(job_ids, dataset_raw_file_refs, preview_file_refs, archive_top_dirs,
-              compact_prov_refs, manifest_frame_jobs, manifest_clean, whole_protected_jobs)`."""
+              compact_prov_refs, manifest_frame_jobs, manifest_clean, whole_protected_jobs,
+              manifest_protected_files, unclassified_ref_jobs)`."""
     text = raw_bytes.decode("utf-8")
     doc = json.loads(text)
     if not isinstance(doc, dict):
@@ -712,7 +796,23 @@ def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, sou
     archive_tops = set()
     manifest_frame_jobs = set()
     whole_protected_jobs = set()
+    manifest_protected_files = set()
+    unclassified_ref_jobs = set()
     manifest_clean = True
+
+    def _record_manifest_protected(val):
+        nonlocal manifest_clean
+        if isinstance(val, str) and val.startswith("job:"):
+            m = JOB_PATH_REF_RE.match(val)
+            rel = _normalize_rel_path(m.group(2)) if m else None
+            if m and rel:
+                manifest_protected_files.add((m.group(1), rel))
+                found.add(m.group(1))
+            else:
+                manifest_clean = False
+                _collect_unclassified_job_refs(val, unclassified_ref_jobs)
+        else:
+            _collect_unclassified_job_refs(val, unclassified_ref_jobs)
 
     jobs_list = doc.get("jobs")
     if isinstance(jobs_list, list):
@@ -720,6 +820,10 @@ def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, sou
             if isinstance(jid, str) and JOB_ID_RE.fullmatch(jid):
                 found.add(jid)
                 manifest_frame_jobs.add(jid)
+            else:
+                _collect_unclassified_job_refs(jid, unclassified_ref_jobs)
+    else:
+        _collect_unclassified_job_refs(jobs_list, unclassified_ref_jobs)
 
     is_previews = source_name == "previews" or (
         isinstance(doc.get("files"), list) and "frames" not in doc
@@ -731,6 +835,7 @@ def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, sou
             if not isinstance(item, str):
                 if src_valid:
                     whole_protected_jobs.add(source_job_id)
+                _collect_unclassified_job_refs(item, unclassified_ref_jobs)
                 continue
             if item.startswith("job:"):
                 m = JOB_PATH_REF_RE.match(item)
@@ -742,6 +847,8 @@ def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, sou
                     else:
                         whole_protected_jobs.add(m.group(1))
                         found.add(m.group(1))
+                else:
+                    _collect_unclassified_job_refs(item, unclassified_ref_jobs)
             elif src_valid:
                 joined = posixpath.join(base_dir, item) if base_dir else item
                 rel = _normalize_rel_path(joined)
@@ -749,65 +856,112 @@ def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, sou
                     preview_file_refs.add((source_job_id, rel))
                 else:
                     whole_protected_jobs.add(source_job_id)
+        for k, v in doc.items():
+            if k != "files":
+                _collect_unclassified_job_refs(v, unclassified_ref_jobs)
     else:
         if not isinstance(doc.get("frames"), list):
             manifest_clean = False
+        timing = doc.get("timing")
+        if isinstance(timing, dict):
+            for tk, tv in timing.items():
+                if tk == "source":
+                    if isinstance(tv, list):
+                        for elem in tv:
+                            _record_manifest_protected(elem)
+                    else:
+                        _record_manifest_protected(tv)
+                else:
+                    _collect_unclassified_job_refs(tv, unclassified_ref_jobs)
+        elif timing is not None:
+            _collect_unclassified_job_refs(timing, unclassified_ref_jobs)
+
         for key in ("frames", "excluded_frames"):
             items = doc.get(key)
             if items is None:
                 continue
             if not isinstance(items, list):
                 manifest_clean = False
+                _collect_unclassified_job_refs(items, unclassified_ref_jobs)
                 continue
             for item in items:
                 if not isinstance(item, dict):
                     manifest_clean = False
+                    _collect_unclassified_job_refs(item, unclassified_ref_jobs)
                     continue
                 jid = item.get("job")
                 if isinstance(jid, str) and JOB_ID_RE.fullmatch(jid):
                     found.add(jid)
                     manifest_frame_jobs.add(jid)
-                tiers = item.get("tiers")
-                if not isinstance(tiers, dict):
-                    manifest_clean = False
-                    continue
-                for channels in tiers.values():
-                    if not isinstance(channels, dict):
-                        manifest_clean = False
-                        continue
-                    for ch_meta in channels.values():
-                        if not isinstance(ch_meta, dict):
+                for fk, fv in item.items():
+                    if fk == "tiers":
+                        if not isinstance(fv, dict):
                             manifest_clean = False
+                            _collect_unclassified_job_refs(fv, unclassified_ref_jobs)
                             continue
-                        p = ch_meta.get("path")
-                        if not isinstance(p, str):
-                            continue
-                        if p.startswith("job:"):
-                            m = JOB_PATH_REF_RE.match(p)
-                            rel = _normalize_rel_path(m.group(2)) if m else None
-                            if m and rel:
-                                raw_file_refs.add((m.group(1), rel))
-                                found.add(m.group(1))
-                                manifest_frame_jobs.add(m.group(1))
-                            else:
+                        for channels in fv.values():
+                            if not isinstance(channels, dict):
                                 manifest_clean = False
-                        elif p.startswith("archive:"):
-                            arch_rel = p[len("archive:"):].lstrip("/")
-                            top = arch_rel.split("/", 1)[0]
-                            if top:
-                                archive_tops.add(top)
-                            raw_obj = ch_meta.get("raw")
-                            if isinstance(raw_obj, dict):
-                                rp = raw_obj.get("path")
-                                if isinstance(rp, str) and rp.startswith("job:"):
-                                    m = JOB_PATH_REF_RE.match(rp)
+                                _collect_unclassified_job_refs(channels, unclassified_ref_jobs)
+                                continue
+                            for ch_meta in channels.values():
+                                if not isinstance(ch_meta, dict):
+                                    manifest_clean = False
+                                    _collect_unclassified_job_refs(ch_meta, unclassified_ref_jobs)
+                                    continue
+                                p = ch_meta.get("path")
+                                p_is_archive = isinstance(p, str) and p.startswith("archive:")
+                                if isinstance(p, str) and p.startswith("job:"):
+                                    m = JOB_PATH_REF_RE.match(p)
                                     rel = _normalize_rel_path(m.group(2)) if m else None
                                     if m and rel:
-                                        compact_prov_refs.add((m.group(1), rel))
+                                        raw_file_refs.add((m.group(1), rel))
                                         found.add(m.group(1))
                                         manifest_frame_jobs.add(m.group(1))
                                     else:
                                         manifest_clean = False
+                                        _collect_unclassified_job_refs(p, unclassified_ref_jobs)
+                                elif p_is_archive:
+                                    arch_rel = p[len("archive:"):].lstrip("/")
+                                    top = arch_rel.split("/", 1)[0]
+                                    if top:
+                                        archive_tops.add(top)
+                                else:
+                                    _collect_unclassified_job_refs(p, unclassified_ref_jobs)
+                                for mk, mv in ch_meta.items():
+                                    if mk == "path":
+                                        continue
+                                    if mk == "raw" and p_is_archive and isinstance(mv, dict):
+                                        rp = mv.get("path")
+                                        if isinstance(rp, str) and rp.startswith("job:"):
+                                            m = JOB_PATH_REF_RE.match(rp)
+                                            rel = _normalize_rel_path(m.group(2)) if m else None
+                                            if m and rel:
+                                                compact_prov_refs.add((m.group(1), rel))
+                                                found.add(m.group(1))
+                                                manifest_frame_jobs.add(m.group(1))
+                                            else:
+                                                manifest_clean = False
+                                                _collect_unclassified_job_refs(rp, unclassified_ref_jobs)
+                                        else:
+                                            _collect_unclassified_job_refs(rp, unclassified_ref_jobs)
+                                        for rk, rv in mv.items():
+                                            if rk != "path":
+                                                _collect_unclassified_job_refs(rv, unclassified_ref_jobs)
+                                    else:
+                                        _collect_unclassified_job_refs(mv, unclassified_ref_jobs)
+                    elif fk == "qc" and isinstance(fv, dict):
+                        for qk, qv in fv.items():
+                            if qk == "source":
+                                _record_manifest_protected(qv)
+                            else:
+                                _collect_unclassified_job_refs(qv, unclassified_ref_jobs)
+                    else:
+                        _collect_unclassified_job_refs(fv, unclassified_ref_jobs)
+
+        for k, v in doc.items():
+            if k not in ("frames", "excluded_frames", "timing", "jobs"):
+                _collect_unclassified_job_refs(v, unclassified_ref_jobs)
 
     for m in ARCHIVE_PATH_REF_RE.finditer(text):
         top = m.group(1).lstrip("/").split("/", 1)[0]
@@ -823,6 +977,8 @@ def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, sou
         frozenset(manifest_frame_jobs),
         manifest_clean,
         frozenset(whole_protected_jobs),
+        frozenset(manifest_protected_files),
+        frozenset(unclassified_ref_jobs),
     )
 
 
@@ -937,6 +1093,65 @@ class JobDiscard:
             offload_rows = db.execute("SELECT * FROM job_output_offloads ORDER BY at ASC").fetchall()
         self._discarded_by_id = {r["job_id"]: self._row_to_record(r) for r in rows}
         self._offload_cache = (self._db_stat_key(), self._build_active_offloads(offload_rows))
+
+    @classmethod
+    def for_worker(cls, data_root, jobs_dir):
+        """Build a lightweight read-only reference analyzer for the `job_offload` worker subprocess
+        reusing the exact same fail-closed reference & leftover classification methods as the server.
+        Caller MUST call `close()` when done to release the `SafeRoot` fd."""
+        inst = cls.__new__(cls)
+        safe_jobs = SafeRoot(jobs_dir)
+
+        class _WorkerArtifacts:
+            @staticmethod
+            def open_output(src_jid, src_path):
+                clean_jid = _validate_job_id(src_jid)
+                clean_rel = relative_path(src_path)
+                return safe_jobs.open_file(f"{clean_jid}/out/{clean_rel}")
+
+        class _WorkerCenter:
+            artifacts = _WorkerArtifacts()
+
+        class _WorkerJobs:
+            pass
+
+        wjobs = _WorkerJobs()
+        wjobs.data_root = data_root
+        wjobs.dir = jobs_dir
+        wjobs.center = _WorkerCenter()
+        wjobs.research = None
+
+        results_db_path = os.path.join(data_root, "_results", "index.sqlite3")
+
+        class _WorkerResults:
+            db_path = results_db_path
+            _optional_if_missing = True
+
+            @staticmethod
+            @contextmanager
+            def _db():
+                db = sqlite3.connect(results_db_path, timeout=10)
+                db.row_factory = sqlite3.Row
+                try:
+                    db.execute("PRAGMA busy_timeout=10000")
+                    yield db
+                finally:
+                    db.close()
+
+        inst.jobs = wjobs
+        inst.results = _WorkerResults()
+        inst.db_path = os.path.join(data_root, "_results", "dataset_ops.sqlite3")
+        inst._guard = threading.Lock()
+        inst._ref_cache = {}
+        inst._attachment_ref_cache = {}
+        inst._worker_safe_root = safe_jobs
+        return inst
+
+    def close(self):
+        sr = getattr(self, "_worker_safe_root", None)
+        if sr is not None:
+            sr.close()
+            self._worker_safe_root = None
 
     @contextmanager
     def _db(self, write=False):
@@ -1246,9 +1461,13 @@ class JobDiscard:
 
     def _read_manifest_source_details(self, rid, src_name, src_jid, src_path):
         """Return `((job_ids, raw_file_refs, preview_file_refs, archive_tops,
-                     compact_prov_refs, manifest_frame_jobs, manifest_clean, whole_protected_jobs),
+                     compact_prov_refs, manifest_frame_jobs, manifest_clean, whole_protected_jobs,
+                     manifest_protected_files, unclassified_ref_jobs),
                     error_reason_or_None)`. Never silently returns empty on error."""
-        empty = (frozenset(), frozenset(), frozenset(), frozenset(), frozenset(), frozenset(), False, frozenset())
+        empty = (
+            frozenset(), frozenset(), frozenset(), frozenset(), frozenset(),
+            frozenset(), False, frozenset(), frozenset(), frozenset(),
+        )
         try:
             with self.jobs.center.artifacts.open_output(src_jid, src_path) as stream:
                 st = os.fstat(stream.fileno())
@@ -1313,6 +1532,8 @@ class JobDiscard:
     def _collect_result_refs(self, add_ref, add_unknown, *, detail_out=None):
         if self.results is None:
             return
+        if getattr(self.results, "_optional_if_missing", False) and not os.path.exists(self.results.db_path):
+            return
         try:
             with self.results._db() as db:
                 rows = db.execute("SELECT result_id, job_id, manifest FROM results").fetchall()
@@ -1349,12 +1570,22 @@ class JobDiscard:
                 continue
             if doc.get("job_id"):
                 add_ref(doc["job_id"], kind="result", ref_id=rid, reason="结果产出作业")
+            if detail_out is not None:
+                for dk, dv in doc.items():
+                    if dk != "sources":
+                        _collect_unclassified_job_refs(dv, detail_out["unclassified_ref_jobs"])
             is_dataset = bool(doc.get("dataset"))
             has_valid_dm = False
             bad_dm = False
             for src in doc.get("sources") or []:
                 if not isinstance(src, dict) or src.get("kind") != "job_output":
+                    if detail_out is not None:
+                        _collect_unclassified_job_refs(src, detail_out["unclassified_ref_jobs"])
                     continue
+                if detail_out is not None:
+                    for sk, sv in src.items():
+                        if sk not in ("job_id", "path"):
+                            _collect_unclassified_job_refs(sv, detail_out["unclassified_ref_jobs"])
                 src_jid = src.get("job_id")
                 src_name = str(src.get("name") or "job_output")
                 src_path = str(src.get("path") or "")
@@ -1387,17 +1618,22 @@ class JobDiscard:
                             frame_jobs,
                             manifest_clean,
                             whole_prot,
+                            manifest_prot_files,
+                            unclassified_jids,
                         ) = details
                         for ref_jid in found_refs:
                             add_ref(ref_jid, kind="result", ref_id=rid, reason=f"清单 {src_name} 引用")
                         if detail_out is not None:
                             detail_out["archive_top_refs"].update(archive_tops)
                             detail_out["whole_source_protected_jobs"].update(whole_prot)
+                            detail_out["unclassified_ref_jobs"].update(unclassified_jids)
                             for ref_jid, rel in raw_file_refs:
                                 detail_out["dataset_raw_files"].setdefault(ref_jid, {}).setdefault(rid, set()).add(rel)
                             for ref_jid, rel in compact_prov_refs:
                                 detail_out["compact_prov_files"].setdefault(ref_jid, {}).setdefault(rid, set()).add(rel)
                             for ref_jid, rel in preview_file_refs:
+                                detail_out["protected_out_files"].setdefault(ref_jid, set()).add(rel)
+                            for ref_jid, rel in manifest_prot_files:
                                 detail_out["protected_out_files"].setdefault(ref_jid, set()).add(rel)
                             if is_dm_source and not is_pv_source:
                                 detail_out["manifest_frame_jobs"].setdefault(rid, set()).update(frame_jobs)
@@ -1672,6 +1908,7 @@ class JobDiscard:
             "manifest_frame_jobs": {},      # rid -> set[jid] appearing as frame/job sources in dataset-manifest
             "protected_out_files": {},      # jid -> set[rel_path]
             "whole_source_protected_jobs": set(),  # jids referenced with whole-dir or invalid source path
+            "unclassified_ref_jobs": set(),        # jids referenced by unclassified text/fields in manifests
             "archive_top_refs": set(),      # top-level archive dir names referenced by any manifest
         }
 
@@ -1941,14 +2178,22 @@ class JobDiscard:
         return modes_by_tid
 
     def _validate_cold_copies_for_discard(
-        self, jid, target_id=None, *, allow_already_discarded=False, leftover_only=False
+        self,
+        jid,
+        target_id=None,
+        *,
+        allow_already_discarded=False,
+        leftover_only=False,
+        protected_set=(),
+        raw_rel_paths=(),
     ):
         """Resolve and strictly validate the confirmed cold-storage copy for `jid` BEFORE any deletion.
         - If `target_id` is given, only that cold target is matched (fails closed if absent/already discarded).
         - If `target_id` is omitted and `jid` has copies on multiple cold targets, fails closed with
           `409 multiple_cold_copies` so no unconfirmed copy can be deleted.
-        - If `leftover_only` is True, only cold copies originating from a `leftover` offload are allowed;
-          any `full` cold copy raises `409 job_referenced` (fail-closed).
+        - If `leftover_only` is True, only cold copies originating from a `leftover` offload are allowed,
+          AND every file currently present inside the cold copy is checked against current `protected_set`
+          and `raw_rel_paths` (fail-closed `409 job_referenced` if a later-registered source lives on cold!).
         - Fails closed if the target is unconfigured/unmounted, if `job-outputs/` or `job-outputs/<jid>`
           is missing (including an empty unmounted mountpoint), or if any path is a symlink or escapes root."""
         if target_id is not None:
@@ -2039,6 +2284,20 @@ class JobDiscard:
                             409, "cold_copy_missing",
                             f"冷存储 {target['name']} 上未找到副本目录 job-outputs/{jid}（冷存储可能未挂载或副本已缺失），拒绝标记为已丢弃，已保留原迁移与取回记录",
                         )
+                    if leftover_only:
+                        conflict_rel, conflict_err = _cold_copy_conflicts_with_refs_at(
+                            root_fd, jid, protected_set, raw_rel_paths
+                        )
+                        if conflict_err is not None:
+                            raise DiscardError(
+                                503, "discard_storage_error",
+                                f"核验冷存储「{target['name']}」残留副本引用保护时发生 IO 错误，拒绝丢弃：{conflict_err}",
+                            )
+                        if conflict_rel is not None:
+                            raise DiscardError(
+                                409, "job_referenced",
+                                f"作业 {jid} 在冷存储「{target['name']}」的副本包含当前受引用文件（{conflict_rel}），拒绝丢弃",
+                            )
             finally:
                 os.close(root_fd)
             plan.append((target, rel_path, cold_jobs_root, cold_job_dir, active, incomplete, root_identity))
@@ -2102,6 +2361,7 @@ class JobDiscard:
             out_dir = job_dir / "out"
             leftover_mode = False
             protected_set = set()
+            raw_rel_paths = set()
             protected_files_count = 0
             if refs:
                 leftover_refs = self._check_purged_leftover_refs(jid, str(out_dir), refs_map, detail)
@@ -2114,6 +2374,7 @@ class JobDiscard:
                     )
                 leftover_mode = True
                 protected_set = set(leftover_refs["protected_set"])
+                raw_rel_paths = set(leftover_refs["raw_rel_paths"])
             discard_mode = "leftover" if leftover_mode else "full"
 
             # 3. Pre-validate confirmed deletion scope and targets BEFORE touching disk.
@@ -2172,6 +2433,8 @@ class JobDiscard:
                     target_id=target_id,
                     allow_already_discarded=(eff_scope == "all" and (has_center_deletable or incomplete_center is not None)),
                     leftover_only=leftover_mode,
+                    protected_set=protected_set,
+                    raw_rel_paths=raw_rel_paths,
                 )
                 if want_cold else []
             )
@@ -2320,6 +2583,20 @@ class JobDiscard:
                                     "cold_copy_missing",
                                     f"冷存储 {target['name']} 上未找到副本目录 job-outputs/{jid}，拒绝标记为已丢弃并保留原记录",
                                 )
+                            if leftover_mode:
+                                conflict_rel, conflict_err = _cold_copy_conflicts_with_refs_at(
+                                    root_fd, jid, protected_set, raw_rel_paths
+                                )
+                                if conflict_err is not None:
+                                    raise DiscardError(
+                                        503, "discard_storage_error",
+                                        f"续删前核验冷存储「{target['name']}」残留副本引用保护失败：{conflict_err}",
+                                    )
+                                if conflict_rel is not None:
+                                    raise DiscardError(
+                                        409, "job_referenced",
+                                        f"作业 {jid} 在冷存储「{target['name']}」的副本包含当前受引用文件（{conflict_rel}），拒绝丢弃",
+                                    )
                             with self._db(True) as db:
                                 db.execute(
                                     """UPDATE job_output_discards
@@ -2362,6 +2639,20 @@ class JobDiscard:
                                     "cold_copy_missing",
                                     f"冷存储 {target['name']} 上未找到副本目录 job-outputs/{jid}，拒绝标记为已丢弃并保留原迁移与取回记录",
                                 )
+                            if leftover_mode:
+                                conflict_rel, conflict_err = _cold_copy_conflicts_with_refs_at(
+                                    root_fd, jid, protected_set, raw_rel_paths
+                                )
+                                if conflict_err is not None:
+                                    raise DiscardError(
+                                        503, "discard_storage_error",
+                                        f"删除前核验冷存储「{target['name']}」残留副本引用保护失败：{conflict_err}",
+                                    )
+                                if conflict_rel is not None:
+                                    raise DiscardError(
+                                        409, "job_referenced",
+                                        f"作业 {jid} 在冷存储「{target['name']}」的副本包含当前受引用文件（{conflict_rel}），拒绝丢弃",
+                                    )
                             c_planned_bytes, c_planned_files, inv_exact, inv_err = _measure_dir_strict_at(root_fd, jid)
                             if not inv_exact:
                                 raise DiscardError(
@@ -2749,15 +3040,18 @@ class JobDiscard:
         }
 
     def _check_purged_leftover_refs(self, jid, out_path, refs, detail):
-        """Return `{"datasets": [...], "protected_set": set(...)}` if `jid` is strictly eligible
-        as a purged-capture leftover job (ONLY referenced by clean dataset-manifest results where it
-        appears as a frame/job source, zero research/requirement/gray-layer/non-dataset/active-raw
-        references, and ZERO manifested raw files remaining on center disk), else None (fail-closed)."""
+        """Return `{"datasets": [...], "protected_set": set(...), "raw_rel_paths": set(...)}` if `jid`
+        is strictly eligible as a purged-capture leftover job (ONLY referenced by clean dataset-manifest
+        results where it appears as a frame/job source, zero research/requirement/gray-layer/non-dataset/
+        active-raw/unclassified references, and ZERO manifested raw files remaining on center disk),
+        else None (fail-closed)."""
         raw_by_rid = detail["dataset_raw_files"].get(jid) or {}
         prov_by_rid = detail["compact_prov_files"].get(jid) or {}
         if not raw_by_rid and not prov_by_rid:
             return None
         if jid in detail["whole_source_protected_jobs"]:
+            return None
+        if jid in detail["unclassified_ref_jobs"]:
             return None
         superseded_ids = detail["superseded_ids"]
         for rid in raw_by_rid:
@@ -2773,6 +3067,10 @@ class JobDiscard:
                 return None
             if jid not in (manifest_frame_jobs.get(rid) or ()):
                 return None
+        raw_rel_paths = set()
+        for dmap in (raw_by_rid, prov_by_rid):
+            for rels in dmap.values():
+                raw_rel_paths.update(rels)
         # Confirm ZERO manifested raw files (direct OR compact raw.path provenance) remain on center disk.
         if out_path:
             try:
@@ -2782,18 +3080,17 @@ class JobDiscard:
             if out_st is not None:
                 if stat.S_ISLNK(out_st.st_mode) or not stat.S_ISDIR(out_st.st_mode):
                     return None
-                for dmap in (raw_by_rid, prov_by_rid):
-                    for rels in dmap.values():
-                        for rel in rels:
-                            p = os.path.join(out_path, *rel.split("/"))
-                            try:
-                                if _lstat_or_none(p) is not None:
-                                    return None
-                            except OSError:
-                                return None
+                for rel in raw_rel_paths:
+                    p = os.path.join(out_path, *rel.split("/"))
+                    try:
+                        if _lstat_or_none(p) is not None:
+                            return None
+                    except OSError:
+                        return None
         return {
             "datasets": sorted(raw_by_rid.keys() | prov_by_rid.keys()),
             "protected_set": set(detail["protected_out_files"].get(jid) or ()),
+            "raw_rel_paths": raw_rel_paths,
         }
 
     def _classify_purged_leftover(self, jid, out_path, refs, detail):
@@ -3381,6 +3678,7 @@ class JobDiscard:
             refs = refs_map.get(jid)
             leftover_mode = False
             protected_set = set()
+            raw_rel_paths = set()
             if refs:
                 leftover_refs = self._check_purged_leftover_refs(jid, str(out_dir), refs_map, detail)
                 if leftover_refs is None:
@@ -3392,6 +3690,7 @@ class JobDiscard:
                     )
                 leftover_mode = True
                 protected_set = set(leftover_refs["protected_set"])
+                raw_rel_paths = set(leftover_refs["raw_rel_paths"])
             want_cold = eff_scope in ("cold", "all")
             want_center = eff_scope in ("center", "all")
             has_center_files = False
@@ -3424,6 +3723,8 @@ class JobDiscard:
                     target_id=item_tid,
                     allow_already_discarded=(eff_scope == "all" and (has_center_files or inc_center is not None)),
                     leftover_only=leftover_mode,
+                    protected_set=protected_set,
+                    raw_rel_paths=raw_rel_paths,
                 )
                 if want_cold else []
             )
@@ -3506,9 +3807,11 @@ class JobDiscard:
         refs, unknown_refs, detail = self._analyze_references()
         lease_holders = self._lease_holder_jobs(refresh=False)
         active_offload_jobs, busy_offload_jids = self._active_offload_jobs()
+        raw_cold_targets = self._cold_targets()
+        cold_by_id = {c["id"]: c for c in raw_cold_targets}
         cold_targets = [
             {k: v for k, v in c.items() if not k.startswith("_")}
-            for c in self._cold_targets()
+            for c in raw_cold_targets
         ]
         cold_avail_by_id = {c["id"]: bool(c["available"]) for c in cold_targets}
         has_cold = any(c["available"] for c in cold_targets)
@@ -3703,12 +4006,30 @@ class JobDiscard:
                         omode = origin_modes.get(tid) or copy_rec.get("mode")
                         if omode != "leftover" and not (inc is not None and inc.get("mode") == "leftover"):
                             continue
+                        cold_avail = cold_avail_by_id.get(tid, False)
+                        # Fail-closed check: never list a cold leftover copy whose files now overlap
+                        # current protected_set or raw_rel_paths (e.g., later registered as a result source).
+                        if cold_avail and (inc is None or inc.get("status") != "unverified_deleted"):
+                            ct_cfg = cold_by_id.get(tid)
+                            if ct_cfg is None:
+                                continue
+                            try:
+                                c_root_fd, _ = _open_cold_jobs_root_fd(ct_cfg["_path"], ct_cfg["name"])
+                            except (OSError, DiscardError):
+                                continue
+                            try:
+                                conflict_rel, conflict_err = _cold_copy_conflicts_with_refs_at(
+                                    c_root_fd, jid, leftover_eligible["protected_set"], leftover_eligible["raw_rel_paths"]
+                                )
+                            finally:
+                                os.close(c_root_fd)
+                            if conflict_rel is not None or conflict_err is not None:
+                                continue
                         is_active_target = (off is not None and off.get("target_id") == tid)
                         c_bytes = int(copy_rec.get("offloaded_bytes") or 0)
                         c_files = int(copy_rec.get("offloaded_files") or 0)
                         if (include_empty or c_files > 0 or c_bytes > 0 or inc is not None) and c_bytes >= min_bytes:
                             if ended_before_ts is None or (job_ts is not None and job_ts < ended_before_ts):
-                                cold_avail = cold_avail_by_id.get(tid, False)
                                 c_state = (
                                     "active" if is_active_target
                                     else ("historical_copy" if off is not None else "restored_lingering")
@@ -4058,7 +4379,46 @@ def _inventory_offload_entry(entry, target, jobs_dir):
     return jid, mode, job_dir, out_dir, to_copy, protected_files, estimated_bytes
 
 
-def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_id, all_targets=None):
+def _revalidate_offload_entry_live(ref_checker, entry, jobs_dir, *, planned_copy_rels=None):
+    """Re-verify `entry` against CURRENT live platform references (results, gray layers, requirements,
+    research revisions/notes/operations/attachments) right before copying and right before removing center files.
+    Returns updated `(mode, protected_paths)` or raises `DiscardError(409)` fail-closed."""
+    jid = _validate_job_id(entry["job_id"])
+    out_dir = Path(jobs_dir) / jid / "out"
+    refs_map, unknown_refs, detail = ref_checker._analyze_references()
+    ref_checker._raise_if_unknown_refs(unknown_refs, f"迁移作业 {jid} 到冷存储")
+    refs = refs_map.get(jid)
+    existing_prot = set(entry.get("protected_paths") or ())
+    if not refs:
+        mode = entry.get("mode") or "full"
+        return mode, sorted(existing_prot)
+    leftover_refs = ref_checker._check_purged_leftover_refs(jid, str(out_dir), refs_map, detail)
+    if leftover_refs is None:
+        sample = ref_checker._format_ref_error(refs)
+        raise DiscardError(
+            409, "job_referenced",
+            f"迁移前复核发现作业 {jid} 已被平台记录引用，中止迁移并保留中心文件：{sample}",
+            extra={"job_id": jid, "references": refs[:20]},
+        )
+    fresh_prot = existing_prot | set(leftover_refs["protected_set"])
+    fresh_raws = set(leftover_refs["raw_rel_paths"])
+    if planned_copy_rels is not None:
+        for rel in planned_copy_rels:
+            if _is_protected_rel(rel, fresh_prot) or rel in fresh_raws:
+                raise DiscardError(
+                    409, "job_referenced",
+                    f"迁移前复核发现文件 {rel} 已被新增平台引用保护，中止删除中心文件",
+                    extra={"job_id": jid, "path": rel},
+                )
+    return "leftover", sorted(fresh_prot)
+
+
+def _offload_one_job(
+    entry, target, jobs_dir, db_path, actor, note, worker_job_id, all_targets=None, ref_checker=None
+):
+    if ref_checker is not None:
+        live_mode, live_prot = _revalidate_offload_entry_live(ref_checker, entry, jobs_dir)
+        entry = {**entry, "mode": live_mode, "protected_paths": live_prot}
     jid, mode, job_dir, out_dir, to_copy, protected_files, estimated_bytes = _inventory_offload_entry(
         entry, target, jobs_dir
     )
@@ -4111,6 +4471,7 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
 
     rel_path = f"job-outputs/{jid}/out"
     dst_root = Path(target["path"]) / "job-outputs" / jid
+    dst_root_existed_before = _lstat_or_none(dst_root) is not None
     dst_out = dst_root / "out"
     dst_out.mkdir(parents=True, exist_ok=True)
 
@@ -4134,6 +4495,22 @@ def _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_i
                 f"冷存储核对失败：作业 {jid} 文件 {rel} 大小不符（{dst_st.st_size} != {expected_bytes}）",
             )
         verified_bytes += expected_bytes
+
+    # 3.5 Re-verify live references right before removing ANY center file (catches references added while copying).
+    if ref_checker is not None:
+        try:
+            _revalidate_offload_entry_live(
+                ref_checker, entry, jobs_dir, planned_copy_rels=[rel for rel, _, _ in to_copy]
+            )
+        except DiscardError:
+            if not dst_root_existed_before:
+                try:
+                    st_rm = _lstat_or_none(dst_root)
+                    if st_rm is not None and stat.S_ISDIR(st_rm.st_mode) and not stat.S_ISLNK(st_rm.st_mode):
+                        shutil.rmtree(dst_root)
+                except OSError:
+                    pass
+            raise
 
     now = time.time()
     offload_id = "jo-" + secrets.token_hex(6)
@@ -4339,25 +4716,38 @@ def run_offload_worker(mode, target_id, plan_id, out_dir, data_root, jobs_dir, s
 
     results_list = []
     if mode == "offload-batch":
-        total_estimated = 0
-        for entry in entries:
-            _, _, _, _, _, _, est = _inventory_offload_entry(entry, target, jobs_dir)
-            total_estimated += est
+        ref_checker = JobDiscard.for_worker(data_root, jobs_dir)
         try:
-            dataset_storage.check_target_space(target, total_estimated)
-        except dataset_storage.TargetSpaceError as exc:
-            raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
-        print(f"开始批量迁移 {len(entries)} 个作业输出到冷存储 {target['name']} ({target_id})", flush=True)
-        all_target_list = list(targets.values())
-        for idx, entry in enumerate(entries, 1):
-            rec = _offload_one_job(entry, target, jobs_dir, db_path, actor, note, worker_job_id, all_targets=all_target_list)
-            results_list.append(rec)
-            print(
-                f"[{idx}/{len(entries)}] 已迁移并核对 {rec['job_id']} ({rec['mode']}): "
-                f"{rec['offloaded_files']} 文件 / {rec['offloaded_bytes']} B"
-                + (f"（保留受引用文件 {rec['protected_files']} 个）" if rec["protected_files"] else ""),
-                flush=True,
-            )
+            # Re-verify ALL entries against current live references before copying ANY job
+            # (catches research notes, results, requirements, or gray layers registered while queued).
+            live_entries = []
+            total_estimated = 0
+            for entry in entries:
+                live_mode, live_prot = _revalidate_offload_entry_live(ref_checker, entry, jobs_dir)
+                live_entry = {**entry, "mode": live_mode, "protected_paths": live_prot}
+                _, _, _, _, _, _, est = _inventory_offload_entry(live_entry, target, jobs_dir)
+                total_estimated += est
+                live_entries.append(live_entry)
+            try:
+                dataset_storage.check_target_space(target, total_estimated)
+            except dataset_storage.TargetSpaceError as exc:
+                raise DiscardError(409, "target_space_insufficient", str(exc), extra=exc.details) from exc
+            print(f"开始批量迁移 {len(live_entries)} 个作业输出到冷存储 {target['name']} ({target_id})", flush=True)
+            all_target_list = list(targets.values())
+            for idx, entry in enumerate(live_entries, 1):
+                rec = _offload_one_job(
+                    entry, target, jobs_dir, db_path, actor, note, worker_job_id,
+                    all_targets=all_target_list, ref_checker=ref_checker,
+                )
+                results_list.append(rec)
+                print(
+                    f"[{idx}/{len(live_entries)}] 已迁移并核对 {rec['job_id']} ({rec['mode']}): "
+                    f"{rec['offloaded_files']} 文件 / {rec['offloaded_bytes']} B"
+                    + (f"（保留受引用文件 {rec['protected_files']} 个）" if rec["protected_files"] else ""),
+                    flush=True,
+                )
+        finally:
+            ref_checker.close()
     elif mode == "restore":
         for idx, entry in enumerate(entries, 1):
             rec = _restore_one_job(entry, target, jobs_dir, db_path, actor, worker_job_id)
