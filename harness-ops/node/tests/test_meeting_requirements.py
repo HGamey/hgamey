@@ -343,6 +343,8 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
         self.assertEqual(auto["match_counts"], [1, 0])
         self.assertEqual([e["id"] for e in auto["items"]], ["a"])
         self.assertEqual(meeting_requirements.evidence_warnings("met", [], auto), ["auto_rule_empty"])
+        down = {"rules": [], "match_counts": [0], "total": 0, "items": [], "more": 0, "unavailable": True}
+        self.assertEqual(meeting_requirements.evidence_warnings("met", [], down), [])   # unreadable catalog: no verdict
         many = meeting_requirements.auto_evidence(
             [{"kind": "dataset", "game": "甲"}], [{**card, "result_id": f"x{i}"} for i in range(20)])[0]
         self.assertEqual((many["total"], len(many["items"]), many["more"]), (20, meeting_requirements.AUTO_SHOWN, 4))

@@ -300,9 +300,11 @@ def evidence_warnings(status, evidence, auto=None):
     """
     found = [ev for ev in evidence if (ev.get("resolved") or {}).get("exists")]
     out = []
-    if status == "met" and not found and not (auto or {}).get("total"):
+    # a catalog that could not be read says nothing about what the rules select: no verdict either way
+    unreadable = bool(auto and auto.get("unavailable"))
+    if status == "met" and not found and not (auto or {}).get("total") and not unreadable:
         out.append("no_evidence")
-    if auto and any(n == 0 for n in auto["match_counts"]):
+    if auto and not unreadable and any(n == 0 for n in auto["match_counts"]):
         out.append("auto_rule_empty")
     if status == "met":
         stale = [ev for ev in found if ev["kind"] in ("dataset", "result") and ev["resolved"].get("superseded")]
