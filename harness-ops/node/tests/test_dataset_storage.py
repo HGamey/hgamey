@@ -473,6 +473,36 @@ class DatasetStorageTests(unittest.TestCase):
         self.assertFalse(v["ok"])
         self.assertEqual(v["files_failed"], 1)
 
+    def test_auto_offload_policy_moves_then_drops_replica_and_backs_off(self):
+        import dataset_offload
+        self._register_compact_dataset("ds-compact")
+        code, st = self.cli("POST", "/results/ds-compact/storage/sync", {"target_id": "lan-replica"})
+        wait_for_job(self.jobs, st["job"]["id"])
+        svc = self.jobs.dataset_storage
+        # Above the low-water mark and nothing pending: idle, nothing touched.
+        quiet = dataset_offload.AutoOffload(svc, low_bytes=0, cold_id="cold-share", replica_id="lan-replica")
+        quiet.cleanup_pending = False
+        self.assertEqual(quiet.tick()["action"], "idle")
+        policy = dataset_offload.AutoOffload(svc, low_bytes=1 << 60, target_bytes=1 << 61,
+                                             cold_id="cold-share", replica_id="lan-replica")
+        first = policy.tick()
+        self.assertEqual((first["action"], first["result_id"]), ("move", "ds-compact"), first)
+        self.assertEqual(policy.tick()["action"], "busy")           # one storage job at a time
+        deadline = time.time() + 60
+        while policy._active() and time.time() < deadline:
+            time.sleep(0.2)
+        second = policy.tick()                                       # moved + replica copy -> drop the replica copy
+        self.assertEqual((second["action"], second["result_id"]), ("delete_replica", "ds-compact"), second)
+        while policy._active() and time.time() < deadline:
+            time.sleep(0.2)
+        code, st = self.cli("GET", "/results/ds-compact/storage")
+        by_id = {t["id"]: t for t in st["targets"]}
+        self.assertEqual(by_id["cold-share"]["status"], "moved")
+        self.assertEqual(by_id["lan-replica"]["status"], "deleted")
+        self.assertFalse((self.replica_dir / "ds-compact" / "dataset-manifest.json").exists())
+        # Nothing left to do: the dataset is on cold already, so nothing is planned and nothing starts.
+        self.assertIn(policy.tick()["action"], ("nothing_to_move", "idle"))
+
     def test_datasets_page_storage_sync_and_move_ui(self):
         self._register_compact_dataset("ds-store-ui")
         with self._browser_page() as page:
