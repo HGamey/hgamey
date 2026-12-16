@@ -3453,6 +3453,390 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertFalse((Path(self.jobs.dir) / j_race_single / "output_offloaded.json").exists())
         self.assertFalse((Path(self.jobs.dir) / j_race_batch / "output_offloaded.json").exists())
 
+    def test_review_r2_spaced_paths_worker_missing_db_and_cold_inventory_race(self):
+        """Regression tests for round-2 review findings:
+        1) Structured `job:` paths containing spaces (`timing.source`, `qc.source`, `raw.path`,
+           direct `tiers.*.path`, `previews.json`) are parsed in full without truncation, and
+           malformed/unparseable structured refs fail closed.
+        2) Production `job_offload` worker treats missing `_results/index.sqlite3` or `_research/state.sqlite3`
+           as `references_unknown` (fail-closed) without creating empty 0-byte DB files.
+        3) Concurrent HTTP `POST /results` during cold discard inventory (`_measure_dir_strict_at`)
+           or center leftover inventory (`_measure_leftover_strict`) is picked up before deletion."""
+        # --- Case 1: Spaced paths across timing.source, qc.source, previews.json, raw.path, tiers.*.path ---
+        j_sp_unpurged = "e10000000001"
+        j_sp_purged = "e10000000002"
+        j_sp_direct = "e10000000003"
+        j_sp_bad = "e10000000004"
+        j_man_e1 = "e100000000f1"
+        j_man_e1_dir = "e100000000f2"
+        j_man_e1_sup = "e100000000f3"
+        j_man_e1_bad = "e100000000f4"
+
+        idx_sp = b"frame,present_ns\n1,1000\n"
+        qc_sp = b'{"frame":2,"ok":true}'
+        prev_sp = b"JPEG-SPACED-PREVIEW" * 20
+        raw_sp = b"RAW-SPACED-BYTES" * 100
+
+        self._make_job(j_sp_unpurged, {
+            "take 1/burst/index.csv": idx_sp,
+            "take 1/capture/f0001.raw": raw_sp,
+            "take 1/replay/rejected.raw": b"X" * 16000,
+        }, label="带空格路径-未清原始帧")
+        self._make_job(j_sp_purged, {
+            "take 1/burst/index.csv": idx_sp,
+            "take 1/qc/b0 replay.json": qc_sp,
+            "take 1/previews/frame 01.jpg": prev_sp,
+            "take 1/replay/rejected.raw": b"Y" * 18000,
+        }, label="带空格路径-已清原始帧")
+        self._make_job(j_sp_direct, {
+            "take 1/raw dir/f0003.raw": raw_sp,
+            "take 1/replay/rejected.raw": b"Z" * 14000,
+        }, label="带空格路径-直引被取代原始版")
+        self._make_job(j_sp_bad, {
+            "take 1/replay/rejected.raw": b"B" * 12000,
+        }, label="非法路径引用")
+
+        e1_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_sp_unpurged, j_sp_purged],
+            "timing": {
+                "source": [
+                    f"job:{j_sp_unpurged}:take 1/burst/index.csv",
+                    f"job:{j_sp_purged}:take 1/burst/index.csv",
+                ],
+            },
+            "frames": [
+                {
+                    "frame": "f0001", "job": j_sp_unpurged,
+                    "tiers": {"8x4": {"tonemapped": {
+                        "path": f"archive:frames/{j_sp_unpurged[:8]}-1/8x4/tonemapped.png",
+                        "bytes": 64,
+                        "raw": {"path": f"job:{j_sp_unpurged}:take 1/capture/f0001.raw", "bytes": len(raw_sp)},
+                    }}},
+                },
+                {
+                    "frame": "f0002", "job": j_sp_purged,
+                    "qc": {"keep": True, "source": f"job:{j_sp_purged}:take 1/qc/b0 replay.json"},
+                    "tiers": {"8x4": {"tonemapped": {
+                        "path": f"archive:frames/{j_sp_purged[:8]}-2/8x4/tonemapped.png",
+                        "bytes": 64,
+                        "raw": {"path": f"job:{j_sp_purged}:take 1/capture/f0002.raw", "bytes": len(raw_sp)},
+                    }}},
+                },
+            ],
+        }
+        e1_previews = {
+            "schema": "hgamey/previews@1",
+            "files": [f"job:{j_sp_purged}:take 1/previews/frame 01.jpg"],
+        }
+        self._make_job(j_man_e1, {
+            "dataset-manifest.json": json.dumps(e1_manifest),
+            "previews.json": json.dumps(e1_previews),
+        })
+        self._register_result(
+            "ds-r2-spaced", job_id=j_man_e1,
+            dataset={"name": "空格路径保护", "version": "1", "pairing": "real"},
+            sources=[
+                {"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_e1, "path": "dataset-manifest.json"},
+                {"kind": "job_output", "name": "previews", "job_id": j_man_e1, "path": "previews.json"},
+            ],
+        )
+
+        # Superseded direct-raw manifest referencing spaced tiers.*.path
+        e1_dir_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_sp_direct],
+            "frames": [{
+                "frame": "f0003", "job": j_sp_direct,
+                "tiers": {"8x4": {"tonemapped": {
+                    "path": f"job:{j_sp_direct}:take 1/raw dir/f0003.raw",
+                    "bytes": len(raw_sp),
+                }}},
+            }],
+        }
+        self._make_job(j_man_e1_dir, {"dataset-manifest.json": json.dumps(e1_dir_manifest)})
+        self._register_result(
+            "ds-r2-spaced-raw-v1", job_id=j_man_e1_dir,
+            dataset={"name": "空格直引", "version": "1", "pairing": "real"},
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_e1_dir,
+                      "path": "dataset-manifest.json"}],
+        )
+        self._make_job(j_man_e1_sup, {"dataset-manifest.json": json.dumps({
+            "schema": "hgamey/dataset-manifest@1", "jobs": [], "frames": [],
+        })})
+        self._register_result(
+            "ds-r2-spaced-raw-v2", job_id=j_man_e1_sup,
+            dataset={"name": "空格直引", "version": "2", "pairing": "real"},
+            supersedes=["ds-r2-spaced-raw-v1"],
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_e1_sup,
+                      "path": "dataset-manifest.json"}],
+        )
+
+        # Unparseable traversal timing.source -> fail closed!
+        e1_bad_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_sp_bad],
+            "timing": {"source": f"job:{j_sp_bad}:../escape.csv"},
+            "frames": [{
+                "frame": "f0004", "job": j_sp_bad,
+                "tiers": {"8x4": {"tonemapped": {
+                    "path": f"archive:frames/{j_sp_bad[:8]}-4/8x4/tonemapped.png",
+                    "bytes": 64,
+                    "raw": {"path": f"job:{j_sp_bad}:capture/f0004.raw", "bytes": 128},
+                }}},
+            }],
+        }
+        self._make_job(j_man_e1_bad, {"dataset-manifest.json": json.dumps(e1_bad_manifest)})
+        self._register_result(
+            "ds-r2-bad-ref", job_id=j_man_e1_bad,
+            dataset={"name": "非法结构化引用", "version": "1", "pairing": "real"},
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_e1_bad,
+                      "path": "dataset-manifest.json"}],
+        )
+
+        code, sp_list = self.cli("GET", "/jobs/unreferenced-outputs?category=purged_capture_leftover")
+        self.assertEqual(code, 200, sp_list)
+        sp_by_id = {x["job_id"]: x for x in sp_list["purged_leftover_items"]}
+        self.assertEqual(set(sp_by_id), {j_sp_purged})
+        self.assertEqual(sp_by_id[j_sp_purged]["reclaimable_bytes"], 18000)
+        self.assertEqual(sp_by_id[j_sp_purged]["protected_files"], 3)
+
+        # Unpurged spaced raw, superseded direct spaced raw, and malformed ref MUST all return 409 job_referenced!
+        for j_blk in (j_sp_unpurged, j_sp_direct, j_sp_bad):
+            code, err_blk = self.cli("POST", f"/jobs/{j_blk}/discard-output", {"confirm_job_id": j_blk})
+            self.assertEqual(code, 409, (j_blk, err_blk))
+            self.assertEqual(err_blk["code"], "job_referenced")
+        self.assertEqual((Path(self.jobs.dir) / j_sp_unpurged / "out" / "take 1" / "burst" / "index.csv").read_bytes(), idx_sp)
+        self.assertEqual((Path(self.jobs.dir) / j_sp_unpurged / "out" / "take 1" / "capture" / "f0001.raw").read_bytes(), raw_sp)
+        self.assertEqual((Path(self.jobs.dir) / j_sp_direct / "out" / "take 1" / "raw dir" / "f0003.raw").read_bytes(), raw_sp)
+
+        # Discarding j_sp_purged removes ONLY rejected.raw and keeps all 3 spaced protected files intact!
+        code, ok_sp = self.cli("POST", f"/jobs/{j_sp_purged}/discard-output", {"confirm_job_id": j_sp_purged})
+        self.assertEqual(code, 200, ok_sp)
+        self.assertEqual(ok_sp["deleted_files"], 1)
+        self.assertEqual(ok_sp["deleted_bytes"], 18000)
+        self.assertEqual(ok_sp["protected_files"], 3)
+        self.assertEqual((Path(self.jobs.dir) / j_sp_purged / "out" / "take 1" / "burst" / "index.csv").read_bytes(), idx_sp)
+        self.assertEqual((Path(self.jobs.dir) / j_sp_purged / "out" / "take 1" / "qc" / "b0 replay.json").read_bytes(), qc_sp)
+        self.assertEqual((Path(self.jobs.dir) / j_sp_purged / "out" / "take 1" / "previews" / "frame 01.jpg").read_bytes(), prev_sp)
+        self.assertFalse((Path(self.jobs.dir) / j_sp_purged / "out" / "take 1" / "replay" / "rejected.raw").exists())
+
+        # --- Case 2: Worker fails closed when _results/index.sqlite3 or _research/state.sqlite3 is missing ---
+        j_wdb_res = "e20000000001"
+        j_wdb_rsh = "e20000000002"
+        keep_res = b"KEEP-WHEN-RESULTS-DB-MISSING" * 64
+        keep_rsh = b"KEEP-WHEN-RESEARCH-DB-MISSING" * 64
+        self._make_job(j_wdb_res, {"evidence/keep.bin": keep_res}, label="结果库缺失保护")
+        self._make_job(j_wdb_rsh, {"evidence/keep_rsh.bin": keep_rsh}, label="研究库缺失保护")
+
+        results_db = Path(self.jobs.data_root) / "_results" / "index.sqlite3"
+        results_bak = Path(self.jobs.data_root) / "_results" / "index.sqlite3.bak"
+        research_db = Path(self.jobs.data_root) / "_research" / "state.sqlite3"
+        research_bak = Path(self.jobs.data_root) / "_research" / "state.sqlite3.bak"
+
+        gate2 = threading.Event()
+        orig_launch2 = self.jobs.dispatch._launch
+
+        def gated_launch2(row, *args, **kwargs):
+            if (row.get("spec") or {}).get("bin") == "job_offload":
+                gate2.wait(10.0)
+            return orig_launch2(row, *args, **kwargs)
+
+        # 2a: Missing _results/index.sqlite3 after offload enqueued (and after a non-dataset result was registered!)
+        with mock.patch.object(self.jobs.dispatch, "_launch", side_effect=gated_launch2):
+            code, acc_w1 = self.cli("POST", f"/jobs/{j_wdb_res}/offload-output", {"confirm_job_id": j_wdb_res})
+            self.assertEqual(code, 202, acc_w1)
+            self._register_result(
+                "res-r2-after-enqueue", job_id=j_wdb_res,
+                sources=[{"kind": "job_output", "name": "ev", "job_id": j_wdb_res, "path": "evidence/keep.bin"}],
+            )
+            os.rename(results_db, results_bak)
+            try:
+                gate2.set()
+                done_w1 = _wait_for_job(self.jobs, acc_w1["job"]["id"])
+                self.assertEqual(done_w1.get("outcome"), "failed", done_w1)
+                self.assertFalse(results_db.exists(), "read-only worker must NEVER create an empty index.sqlite3")
+            finally:
+                os.rename(results_bak, results_db)
+        self.assertEqual((Path(self.jobs.dir) / j_wdb_res / "out" / "evidence" / "keep.bin").read_bytes(), keep_res)
+        self.assertFalse((self.cold_dir / "job-outputs" / j_wdb_res).exists())
+        self.assertFalse((Path(self.jobs.dir) / j_wdb_res / "output_offloaded.json").exists())
+
+        # 2b: Missing _research/state.sqlite3 after offload enqueued
+        gate2.clear()
+        with mock.patch.object(self.jobs.dispatch, "_launch", side_effect=gated_launch2):
+            code, acc_w2 = self.cli("POST", f"/jobs/{j_wdb_rsh}/offload-output", {"confirm_job_id": j_wdb_rsh})
+            self.assertEqual(code, 202, acc_w2)
+            os.rename(research_db, research_bak)
+            try:
+                gate2.set()
+                done_w2 = _wait_for_job(self.jobs, acc_w2["job"]["id"])
+                self.assertEqual(done_w2.get("outcome"), "failed", done_w2)
+                self.assertFalse(research_db.exists(), "read-only worker must NEVER create an empty state.sqlite3")
+            finally:
+                os.rename(research_bak, research_db)
+        self.assertEqual((Path(self.jobs.dir) / j_wdb_rsh / "out" / "evidence" / "keep_rsh.bin").read_bytes(), keep_rsh)
+        self.assertFalse((self.cold_dir / "job-outputs" / j_wdb_rsh).exists())
+        self.assertFalse((Path(self.jobs.dir) / j_wdb_rsh / "output_offloaded.json").exists())
+
+        # --- Case 3a: Concurrent HTTP POST /results during cold discard inventory (_measure_dir_strict_at) ---
+        j_cold_inv = "e30000000001"
+        j_man_e3a = "e300000000fa"
+        j_man_e3b = "e300000000fb"
+        cold_unique_bytes = b"COLD-ONLY-UNIQUE-INVENTORY-RACE" * 128
+        self._make_job(j_cold_inv, {"extra/only_cold.bin": cold_unique_bytes}, label="冷删盘点竞态")
+        e3_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_cold_inv],
+            "frames": [{
+                "frame": "f0010", "job": j_cold_inv,
+                "tiers": {"8x4": {"tonemapped": {
+                    "path": f"archive:frames/{j_cold_inv[:8]}-10/8x4/tonemapped.png",
+                    "bytes": 64,
+                    "raw": {"path": f"job:{j_cold_inv}:capture/f0010.raw", "bytes": 128},
+                }}},
+            }],
+        }
+        self._make_job(j_man_e3a, {"dataset-manifest.json": json.dumps(e3_manifest)})
+        self._register_result(
+            "ds-r2-e3-v1", job_id=j_man_e3a,
+            dataset={"name": "冷盘盘点竞态", "version": "1", "pairing": "real"},
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_e3a,
+                      "path": "dataset-manifest.json"}],
+        )
+        code, off3 = self.cli("POST", f"/jobs/{j_cold_inv}/offload-output", {"confirm_job_id": j_cold_inv})
+        self.assertEqual(code, 202, off3)
+        done3 = _wait_for_job(self.jobs, off3["job"]["id"])
+        self.assertEqual(done3.get("outcome"), "succeeded", done3)
+        cold_unique_path = self.cold_dir / "job-outputs" / j_cold_inv / "out" / "extra" / "only_cold.bin"
+        self.assertEqual(cold_unique_path.read_bytes(), cold_unique_bytes)
+        self.assertFalse((Path(self.jobs.dir) / j_cold_inv / "out" / "extra" / "only_cold.bin").exists())
+
+        self._make_job(j_man_e3b, {"dataset-manifest.json": json.dumps(e3_manifest)})
+        inv_entered = threading.Event()
+        inv_resume = threading.Event()
+        real_measure_at = job_discard._measure_dir_strict_at
+
+        def paused_measure_at(root_fd, name):
+            if name == j_cold_inv and not inv_entered.is_set():
+                inv_entered.set()
+                inv_resume.wait(10.0)
+            return real_measure_at(root_fd, name)
+
+        discard_out = {}
+
+        def run_cold_discard():
+            discard_out["res"] = self.cli("POST", f"/jobs/{j_cold_inv}/discard-output", {
+                "confirm_job_id": j_cold_inv, "scope": "cold", "target_id": "cold-share",
+            })
+
+        with mock.patch.object(job_discard, "_measure_dir_strict_at", side_effect=paused_measure_at):
+            t_disc = threading.Thread(target=run_cold_discard)
+            t_disc.start()
+            self.assertTrue(inv_entered.wait(10.0), "cold discard did not reach _measure_dir_strict_at")
+            # Register a new dataset version via real HTTP POST /results citing the cold-only file!
+            code, reg_res = self.cli("POST", "/results", {
+                "schema": "phonefarm/result@1",
+                "result_id": "ds-r2-e3-v2",
+                "title": "冷盘盘点期间新增来源",
+                "job_id": j_man_e3b,
+                "outcome": "gain",
+                "supersedes": ["ds-r2-e3-v1"],
+                "dataset": {"name": "冷盘盘点竞态", "version": "2", "pairing": "real"},
+                "sources": [
+                    {"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_e3b, "path": "dataset-manifest.json"},
+                    {"kind": "job_output", "name": "cold-only-evidence", "job_id": j_cold_inv, "path": "extra/only_cold.bin"},
+                ],
+            })
+            self.assertEqual(code, 201, reg_res)
+            inv_resume.set()
+            t_disc.join(10.0)
+
+        self.assertFalse(t_disc.is_alive())
+        disc_code, disc_body = discard_out["res"]
+        self.assertEqual(disc_code, 409, disc_body)
+        self.assertEqual(disc_body["code"], "job_referenced")
+        self.assertEqual(cold_unique_path.read_bytes(), cold_unique_bytes, "unique cold copy must survive!")
+        db_path = Path(self.jobs.data_root) / "_results" / "dataset_ops.sqlite3"
+        with sqlite3.connect(db_path) as db:
+            rows = db.execute("SELECT * FROM job_output_discards WHERE job_id=?", (j_cold_inv,)).fetchall()
+        self.assertEqual(rows, [], "refused cold discard must not leave an audit row")
+
+        # --- Case 3b: Concurrent HTTP POST /results during center leftover inventory (_measure_leftover_strict) ---
+        j_ctr_inv = "e30000000002"
+        j_man_e3c = "e300000000fc"
+        j_man_e3d = "e300000000fd"
+        ctr_prot_bytes = b"PROTECTED-MID-CENTER-INVENTORY" * 64
+        self._make_job(j_ctr_inv, {
+            "extra/become_protected.bin": ctr_prot_bytes,
+            "replay/trash.raw": b"T" * 16000,
+        }, label="中心盘点竞态")
+        e3c_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_ctr_inv],
+            "frames": [{
+                "frame": "f0020", "job": j_ctr_inv,
+                "tiers": {"8x4": {"tonemapped": {
+                    "path": f"archive:frames/{j_ctr_inv[:8]}-20/8x4/tonemapped.png",
+                    "bytes": 64,
+                    "raw": {"path": f"job:{j_ctr_inv}:capture/f0020.raw", "bytes": 128},
+                }}},
+            }],
+        }
+        self._make_job(j_man_e3c, {"dataset-manifest.json": json.dumps(e3c_manifest)})
+        self._make_job(j_man_e3d, {"dataset-manifest.json": json.dumps(e3c_manifest)})
+        self._register_result(
+            "ds-r2-e3c-v1", job_id=j_man_e3c,
+            dataset={"name": "中心盘点竞态", "version": "1", "pairing": "real"},
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_e3c,
+                      "path": "dataset-manifest.json"}],
+        )
+
+        ctr_entered = threading.Event()
+        ctr_resume = threading.Event()
+        real_measure_left = job_discard._measure_leftover_strict
+
+        def paused_measure_left(out_dir, protected_set):
+            if j_ctr_inv in str(out_dir) and not ctr_entered.is_set():
+                ctr_entered.set()
+                ctr_resume.wait(10.0)
+            return real_measure_left(out_dir, protected_set)
+
+        ctr_out = {}
+
+        def run_ctr_discard():
+            ctr_out["res"] = self.cli("POST", f"/jobs/{j_ctr_inv}/discard-output", {"confirm_job_id": j_ctr_inv})
+
+        with mock.patch.object(job_discard, "_measure_leftover_strict", side_effect=paused_measure_left):
+            t_ctr = threading.Thread(target=run_ctr_discard)
+            t_ctr.start()
+            self.assertTrue(ctr_entered.wait(10.0))
+            code, reg_ctr = self.cli("POST", "/results", {
+                "schema": "phonefarm/result@1",
+                "result_id": "ds-r2-e3c-v2",
+                "title": "中心盘点期间新增来源保护",
+                "job_id": j_man_e3d,
+                "outcome": "gain",
+                "supersedes": ["ds-r2-e3c-v1"],
+                "dataset": {"name": "中心盘点竞态", "version": "2", "pairing": "real"},
+                "sources": [
+                    {"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_e3d, "path": "dataset-manifest.json"},
+                    {"kind": "job_output", "name": "new-prot", "job_id": j_ctr_inv, "path": "extra/become_protected.bin"},
+                ],
+            })
+            self.assertEqual(code, 201, reg_ctr)
+            ctr_resume.set()
+            t_ctr.join(10.0)
+
+        self.assertFalse(t_ctr.is_alive())
+        ctr_code, ctr_body = ctr_out["res"]
+        self.assertEqual(ctr_code, 200, ctr_body)
+        self.assertEqual(ctr_body["deleted_files"], 1)
+        self.assertEqual(ctr_body["deleted_bytes"], 16000)
+        self.assertEqual(ctr_body["protected_files"], 1)
+        self.assertEqual((Path(self.jobs.dir) / j_ctr_inv / "out" / "extra" / "become_protected.bin").read_bytes(), ctr_prot_bytes)
+        self.assertFalse((Path(self.jobs.dir) / j_ctr_inv / "out" / "replay" / "trash.raw").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

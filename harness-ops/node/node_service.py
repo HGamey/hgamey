@@ -432,6 +432,7 @@ class Jobs:
         self.device_scopes = DeviceScope(self)
         self.dispatch = JobDispatch(self, max_running, host_capacity=host_capacity)
         self._out_guard, self._sha_cache = threading.Lock(), {}
+        self._ref_commit_lock = threading.RLock()
         self.gray_layers = None if self.connection else gray_layers.GrayLayers(self)
         self.center = JobCenter(self)
 

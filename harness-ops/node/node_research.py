@@ -420,6 +420,16 @@ class NodeResearch:
         self.watch_slots = threading.BoundedSemaphore(16)
 
     @contextmanager
+    def _ref_commit_lock_ctx(self):
+        jobs = getattr(self.results, "jobs", None)
+        lock = getattr(jobs, "_ref_commit_lock", None)
+        if lock is None:
+            yield
+            return
+        with lock:
+            yield
+
+    @contextmanager
     def _db(self, write=False):
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         db.row_factory = sqlite3.Row
@@ -903,7 +913,7 @@ class NodeResearch:
                     registry.get(value["owner"])
                 except ValueError:
                     raise ResearchError(404, "research_owner_unknown", "owner must be a registered agent") from None
-        with self._db(True) as db:
+        with self._ref_commit_lock_ctx(), self._db(True) as db:
             receipt = self._operation(db, operation_id, request)
             if receipt is not None:
                 return receipt

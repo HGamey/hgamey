@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import quote
 
 from artifact_io import SafeRoot, relative_path
 import dataset_storage
@@ -28,7 +29,6 @@ import node_lease
 
 JOB_ID_RE = re.compile(r"[0-9a-f]{12}\Z")
 JOB_REF_RE = re.compile(r"job:([0-9a-f]{12}):")
-JOB_PATH_REF_RE = re.compile(r"job:([0-9a-f]{12}):([^\s\"']+)")
 ARCHIVE_PATH_REF_RE = re.compile(r"archive:([^\s\"']+)")
 FREE_JOB_ID_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-f]{12})(?![0-9a-fA-F])")
 ATTACHMENT_META_RE = re.compile(r"([0-9a-f]{32})\.json\Z")
@@ -469,18 +469,55 @@ def _parse_ended_before(value):
 
 
 def _normalize_rel_path(rel):
-    if not isinstance(rel, str):
+    """Normalize a POSIX path relative to a job's `out/` directory using the exact component
+    semantics of `artifact_io.open_relative`. Preserves spaces and valid filename punctuation;
+    rejects empty strings, NUL bytes, absolute paths, and `..` traversal components."""
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
         return None
-    cleaned = rel.strip().replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    cleaned = cleaned.strip("/")
-    if not cleaned or cleaned in (".", ".."):
+    if os.path.isabs(rel) or rel.startswith("/"):
         return None
+    raw_parts = rel.split("/")
+    if ".." in raw_parts:
+        return None
+    parts = [p for p in raw_parts if p not in ("", ".")]
+    if not parts:
+        return None
+    norm = "/".join(parts)
     try:
-        return relative_path(cleaned)
+        return relative_path(norm)
     except ValueError:
         return None
+
+
+def _parse_structured_job_path(value):
+    """Parse an exact structured `job:<12hex>:<rel_path>` reference without truncating on spaces
+    or filename punctuation. Returns `(job_id, normalized_rel_path)` or `(None, None)` if malformed."""
+    if not isinstance(value, str) or not value.startswith("job:"):
+        return None, None
+    parts = value.split(":", 2)
+    if len(parts) != 3:
+        return None, None
+    _, jid, raw_rel = parts
+    if not JOB_ID_RE.fullmatch(jid):
+        return None, None
+    if JOB_REF_RE.search(raw_rel):
+        return None, None
+    rel = _normalize_rel_path(raw_rel)
+    if not rel:
+        return None, None
+    return jid, rel
+
+
+def _connect_sqlite_ro(db_path, timeout=10):
+    """Open an existing SQLite database strictly read-only without ever creating an empty file."""
+    abs_path = os.path.abspath(db_path)
+    if not os.path.isfile(abs_path):
+        raise FileNotFoundError(f"SQLite 数据库文件缺失：{abs_path}")
+    uri = "file:" + quote(abs_path, safe="/") + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True, timeout=timeout)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA busy_timeout=10000")
+    return db
 
 
 def _is_protected_rel(rel, protected_set):
@@ -803,16 +840,18 @@ def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, sou
     def _record_manifest_protected(val):
         nonlocal manifest_clean
         if isinstance(val, str) and val.startswith("job:"):
-            m = JOB_PATH_REF_RE.match(val)
-            rel = _normalize_rel_path(m.group(2)) if m else None
-            if m and rel:
-                manifest_protected_files.add((m.group(1), rel))
-                found.add(m.group(1))
+            ref_jid, rel = _parse_structured_job_path(val)
+            if ref_jid and rel:
+                manifest_protected_files.add((ref_jid, rel))
+                found.add(ref_jid)
             else:
                 manifest_clean = False
                 _collect_unclassified_job_refs(val, unclassified_ref_jobs)
         else:
+            before = len(unclassified_ref_jobs)
             _collect_unclassified_job_refs(val, unclassified_ref_jobs)
+            if len(unclassified_ref_jobs) > before:
+                manifest_clean = False
 
     jobs_list = doc.get("jobs")
     if isinstance(jobs_list, list):
@@ -831,31 +870,42 @@ def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, sou
     if is_previews:
         src_valid = isinstance(source_job_id, str) and bool(JOB_ID_RE.fullmatch(source_job_id))
         base_dir = posixpath.dirname(_normalize_rel_path(source_path) or "") if source_path else ""
-        for item in doc.get("files") or []:
+        files_val = doc.get("files")
+        if files_val is not None and not isinstance(files_val, list):
+            manifest_clean = False
+            if src_valid:
+                whole_protected_jobs.add(source_job_id)
+            _collect_unclassified_job_refs(files_val, unclassified_ref_jobs)
+            files_iter = ()
+        else:
+            files_iter = files_val or ()
+        for item in files_iter:
             if not isinstance(item, str):
+                manifest_clean = False
                 if src_valid:
                     whole_protected_jobs.add(source_job_id)
                 _collect_unclassified_job_refs(item, unclassified_ref_jobs)
                 continue
             if item.startswith("job:"):
-                m = JOB_PATH_REF_RE.match(item)
-                if m:
-                    rel = _normalize_rel_path(m.group(2))
-                    if rel:
-                        preview_file_refs.add((m.group(1), rel))
-                        found.add(m.group(1))
-                    else:
-                        whole_protected_jobs.add(m.group(1))
-                        found.add(m.group(1))
+                ref_jid, rel = _parse_structured_job_path(item)
+                if ref_jid and rel:
+                    preview_file_refs.add((ref_jid, rel))
+                    found.add(ref_jid)
                 else:
+                    manifest_clean = False
+                    if src_valid:
+                        whole_protected_jobs.add(source_job_id)
                     _collect_unclassified_job_refs(item, unclassified_ref_jobs)
-            elif src_valid:
-                joined = posixpath.join(base_dir, item) if base_dir else item
-                rel = _normalize_rel_path(joined)
-                if rel:
-                    preview_file_refs.add((source_job_id, rel))
-                else:
-                    whole_protected_jobs.add(source_job_id)
+            else:
+                _collect_unclassified_job_refs(item, unclassified_ref_jobs)
+                if src_valid:
+                    joined = posixpath.join(base_dir, item) if base_dir else item
+                    rel = _normalize_rel_path(joined)
+                    if rel:
+                        preview_file_refs.add((source_job_id, rel))
+                    else:
+                        manifest_clean = False
+                        whole_protected_jobs.add(source_job_id)
         for k, v in doc.items():
             if k != "files":
                 _collect_unclassified_job_refs(v, unclassified_ref_jobs)
@@ -912,12 +962,11 @@ def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, sou
                                 p = ch_meta.get("path")
                                 p_is_archive = isinstance(p, str) and p.startswith("archive:")
                                 if isinstance(p, str) and p.startswith("job:"):
-                                    m = JOB_PATH_REF_RE.match(p)
-                                    rel = _normalize_rel_path(m.group(2)) if m else None
-                                    if m and rel:
-                                        raw_file_refs.add((m.group(1), rel))
-                                        found.add(m.group(1))
-                                        manifest_frame_jobs.add(m.group(1))
+                                    ref_jid, rel = _parse_structured_job_path(p)
+                                    if ref_jid and rel:
+                                        raw_file_refs.add((ref_jid, rel))
+                                        found.add(ref_jid)
+                                        manifest_frame_jobs.add(ref_jid)
                                     else:
                                         manifest_clean = False
                                         _collect_unclassified_job_refs(p, unclassified_ref_jobs)
@@ -926,6 +975,7 @@ def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, sou
                                     top = arch_rel.split("/", 1)[0]
                                     if top:
                                         archive_tops.add(top)
+                                    _collect_unclassified_job_refs(p, unclassified_ref_jobs)
                                 else:
                                     _collect_unclassified_job_refs(p, unclassified_ref_jobs)
                                 for mk, mv in ch_meta.items():
@@ -934,12 +984,11 @@ def _extract_manifest_details(raw_bytes, source_name, *, source_job_id=None, sou
                                     if mk == "raw" and p_is_archive and isinstance(mv, dict):
                                         rp = mv.get("path")
                                         if isinstance(rp, str) and rp.startswith("job:"):
-                                            m = JOB_PATH_REF_RE.match(rp)
-                                            rel = _normalize_rel_path(m.group(2)) if m else None
-                                            if m and rel:
-                                                compact_prov_refs.add((m.group(1), rel))
-                                                found.add(m.group(1))
-                                                manifest_frame_jobs.add(m.group(1))
+                                            ref_jid, rel = _parse_structured_job_path(rp)
+                                            if ref_jid and rel:
+                                                compact_prov_refs.add((ref_jid, rel))
+                                                found.add(ref_jid)
+                                                manifest_frame_jobs.add(ref_jid)
                                             else:
                                                 manifest_clean = False
                                                 _collect_unclassified_job_refs(rp, unclassified_ref_jobs)
@@ -1119,21 +1168,20 @@ class JobDiscard:
         wjobs.data_root = data_root
         wjobs.dir = jobs_dir
         wjobs.center = _WorkerCenter()
-        wjobs.research = None
+        # Center nodes always initialize NodeResearch; treat missing/inaccessible research DB as unknown.
+        wjobs.research = True
 
         results_db_path = os.path.join(data_root, "_results", "index.sqlite3")
 
         class _WorkerResults:
+            path = results_db_path
             db_path = results_db_path
-            _optional_if_missing = True
 
             @staticmethod
             @contextmanager
             def _db():
-                db = sqlite3.connect(results_db_path, timeout=10)
-                db.row_factory = sqlite3.Row
+                db = _connect_sqlite_ro(results_db_path)
                 try:
-                    db.execute("PRAGMA busy_timeout=10000")
                     yield db
                 finally:
                     db.close()
@@ -1141,6 +1189,7 @@ class JobDiscard:
         inst.jobs = wjobs
         inst.results = _WorkerResults()
         inst.db_path = os.path.join(data_root, "_results", "dataset_ops.sqlite3")
+        inst._read_only_db = True
         inst._guard = threading.Lock()
         inst._ref_cache = {}
         inst._attachment_ref_cache = {}
@@ -1154,7 +1203,23 @@ class JobDiscard:
             self._worker_safe_root = None
 
     @contextmanager
+    def _ref_commit_lock_ctx(self):
+        lock = getattr(self.jobs, "_ref_commit_lock", None)
+        if lock is None:
+            yield
+            return
+        with lock:
+            yield
+
+    @contextmanager
     def _db(self, write=False):
+        if not write and getattr(self, "_read_only_db", False):
+            db = _connect_sqlite_ro(self.db_path)
+            try:
+                yield db
+            finally:
+                db.close()
+            return
         db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
@@ -1532,7 +1597,12 @@ class JobDiscard:
     def _collect_result_refs(self, add_ref, add_unknown, *, detail_out=None):
         if self.results is None:
             return
-        if getattr(self.results, "_optional_if_missing", False) and not os.path.exists(self.results.db_path):
+        rpath = getattr(self.results, "path", None) or getattr(self.results, "db_path", None)
+        if rpath and not os.path.isfile(rpath):
+            add_unknown(
+                kind="result", ref_id="results", source="results-db",
+                reason=f"结果数据库缺失或不可访问：{rpath}",
+            )
             return
         try:
             with self.results._db() as db:
@@ -1645,6 +1715,12 @@ class JobDiscard:
                 detail_out["manifest_dataset_rids"].add(rid)
 
     def _collect_gray_layer_refs(self, add_ref, add_unknown):
+        if not os.path.isfile(self.db_path):
+            add_unknown(
+                kind="gray_layer", ref_id="gray_layer_versions", source="dataset_ops.sqlite3",
+                reason=f"灰层版本数据库缺失或不可访问：{self.db_path}",
+            )
+            return
         try:
             with self._db() as db:
                 has_table = db.execute(
@@ -1682,6 +1758,12 @@ class JobDiscard:
                 add_ref(jid, kind="gray_layer", ref_id=lid, reason="灰层说明引用")
 
     def _collect_requirement_refs(self, add_ref, add_unknown):
+        if not os.path.isfile(self.db_path):
+            add_unknown(
+                kind="requirement", ref_id="requirements", source="dataset_ops.sqlite3",
+                reason=f"要求对照数据库缺失或不可访问：{self.db_path}",
+            )
+            return
         try:
             with self._db() as db:
                 tables = {
@@ -1759,8 +1841,7 @@ class JobDiscard:
 
         if os.path.exists(rdb_path) or getattr(self.jobs, "research", None) is not None:
             try:
-                db = sqlite3.connect(rdb_path, timeout=10)
-                db.row_factory = sqlite3.Row
+                db = _connect_sqlite_ro(rdb_path)
                 try:
                     rev_rows = db.execute(
                         "SELECT kind, id, revision, research_id, data, bindings, observations FROM revisions"
@@ -2313,6 +2394,65 @@ class JobDiscard:
             raise ValueError("scope must be 'center', 'cold', or 'all'")
         return scope
 
+    def _recheck_cold_discard_refs_at(self, jid, out_dir, root_fd, target, *, incomplete=None):
+        """Re-fetch live platform references AFTER cold inventory and BEFORE entering deletion,
+        verifying that neither a newly registered reference nor any file inside `root_fd/<jid>/out`
+        conflicts with current protected/raw paths. Returns effective cold discard mode (`'full'` or `'leftover'`)."""
+        fresh_refs_map, fresh_unknown, fresh_detail = self._analyze_references()
+        self._raise_if_unknown_refs(fresh_unknown, f"丢弃作业 {jid} 的冷存储副本")
+        fresh_refs = fresh_refs_map.get(jid)
+        if not fresh_refs:
+            return "full"
+        fresh_leftover = self._check_purged_leftover_refs(jid, str(out_dir), fresh_refs_map, fresh_detail)
+        if fresh_leftover is None:
+            sample = self._format_ref_error(fresh_refs)
+            raise DiscardError(
+                409, "job_referenced",
+                f"删除前复核发现作业 {jid} 已被平台记录引用，拒绝丢弃冷存储副本：{sample}",
+                extra={"references": fresh_refs[:20]},
+            )
+        origin_modes = self._cold_copy_origin_modes(jid)
+        omode = origin_modes.get(target["id"])
+        if omode != "leftover" and not (incomplete is not None and incomplete[0].get("mode") == "leftover"):
+            raise DiscardError(
+                409, "job_referenced",
+                f"删除前复核发现作业 {jid} 已被平台记录引用，且冷存储「{target['name']}」副本不是非引用采集残留（mode={omode or 'unknown'}），拒绝丢弃",
+                extra={"references": fresh_refs[:20]},
+            )
+        conflict_rel, conflict_err = _cold_copy_conflicts_with_refs_at(
+            root_fd, jid, fresh_leftover["protected_set"], fresh_leftover["raw_rel_paths"]
+        )
+        if conflict_err is not None:
+            raise DiscardError(
+                503, "discard_storage_error",
+                f"删除前复核冷存储「{target['name']}」残留副本引用保护失败：{conflict_err}",
+            )
+        if conflict_rel is not None:
+            raise DiscardError(
+                409, "job_referenced",
+                f"删除前复核发现作业 {jid} 在冷存储「{target['name']}」的副本包含当前受引用文件（{conflict_rel}），拒绝丢弃",
+                extra={"references": fresh_refs[:20], "path": conflict_rel},
+            )
+        return "leftover"
+
+    def _recheck_center_discard_refs(self, jid, out_dir):
+        """Re-fetch live platform references AFTER center inventory and BEFORE entering deletion.
+        Returns `(leftover_mode, protected_set)` or raises `DiscardError(409)` fail-closed."""
+        fresh_refs_map, fresh_unknown, fresh_detail = self._analyze_references()
+        self._raise_if_unknown_refs(fresh_unknown, f"丢弃作业 {jid}")
+        fresh_refs = fresh_refs_map.get(jid)
+        if not fresh_refs:
+            return False, set()
+        fresh_leftover = self._check_purged_leftover_refs(jid, str(out_dir), fresh_refs_map, fresh_detail)
+        if fresh_leftover is None:
+            sample = self._format_ref_error(fresh_refs)
+            raise DiscardError(
+                409, "job_referenced",
+                f"删除前复核发现作业 {jid} 已被平台记录引用，不能丢弃输出：{sample}",
+                extra={"references": fresh_refs[:20]},
+            )
+        return True, set(fresh_leftover["protected_set"])
+
     def discard(self, jid, confirm_job_id, *, note=None, actor="admin", scope=None, target_id=None):
         jid = _validate_job_id(jid)
         cleaned_note = _validate_note(note)
@@ -2583,48 +2723,6 @@ class JobDiscard:
                                     "cold_copy_missing",
                                     f"冷存储 {target['name']} 上未找到副本目录 job-outputs/{jid}，拒绝标记为已丢弃并保留原记录",
                                 )
-                            if leftover_mode:
-                                conflict_rel, conflict_err = _cold_copy_conflicts_with_refs_at(
-                                    root_fd, jid, protected_set, raw_rel_paths
-                                )
-                                if conflict_err is not None:
-                                    raise DiscardError(
-                                        503, "discard_storage_error",
-                                        f"续删前核验冷存储「{target['name']}」残留副本引用保护失败：{conflict_err}",
-                                    )
-                                if conflict_rel is not None:
-                                    raise DiscardError(
-                                        409, "job_referenced",
-                                        f"作业 {jid} 在冷存储「{target['name']}」的副本包含当前受引用文件（{conflict_rel}），拒绝丢弃",
-                                    )
-                            with self._db(True) as db:
-                                db.execute(
-                                    """UPDATE job_output_discards
-                                       SET at=?, actor=?, note=?, status='in_progress', error=NULL
-                                       WHERE discard_id=?""",
-                                    (start_now, actor_name, eff_note, cold_did),
-                                )
-                                if prev_off is not None:
-                                    offload_did = prev_off["offload_id"]
-                                    db.execute(
-                                        """UPDATE job_output_offloads
-                                           SET at=?, actor=?, mode='discard_pending', note=?
-                                           WHERE offload_id=?""",
-                                        (start_now, actor_name, eff_note, offload_did),
-                                    )
-                                else:
-                                    offload_did = "jd-" + secrets.token_hex(6)
-                                    db.execute(
-                                        """INSERT INTO job_output_offloads
-                                           (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
-                                            offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
-                                           VALUES (?, ?, ?, ?, ?, ?, ?, 'discard_pending', ?, ?, 0, ?, ?)""",
-                                        (
-                                            offload_did, jid, start_now, actor_name,
-                                            target["id"], target["name"], rel_path,
-                                            c_planned_files, c_planned_bytes, cold_did, eff_note,
-                                        ),
-                                    )
                         else:
                             if cur_root_id != root_identity:
                                 raise DiscardError(
@@ -2639,20 +2737,9 @@ class JobDiscard:
                                     "cold_copy_missing",
                                     f"冷存储 {target['name']} 上未找到副本目录 job-outputs/{jid}，拒绝标记为已丢弃并保留原迁移与取回记录",
                                 )
-                            if leftover_mode:
-                                conflict_rel, conflict_err = _cold_copy_conflicts_with_refs_at(
-                                    root_fd, jid, protected_set, raw_rel_paths
-                                )
-                                if conflict_err is not None:
-                                    raise DiscardError(
-                                        503, "discard_storage_error",
-                                        f"删除前核验冷存储「{target['name']}」残留副本引用保护失败：{conflict_err}",
-                                    )
-                                if conflict_rel is not None:
-                                    raise DiscardError(
-                                        409, "job_referenced",
-                                        f"作业 {jid} 在冷存储「{target['name']}」的副本包含当前受引用文件（{conflict_rel}），拒绝丢弃",
-                                    )
+                            # Run cold inventory OUTSIDE `_ref_commit_lock`; re-fetch live references and
+                            # re-check cold conflicts AFTER inventory, INSIDE `_ref_commit_lock`, right
+                            # before persisting `in_progress` and calling `_rmtree_at`.
                             c_planned_bytes, c_planned_files, inv_exact, inv_err = _measure_dir_strict_at(root_fd, jid)
                             if not inv_exact:
                                 raise DiscardError(
@@ -2663,45 +2750,86 @@ class JobDiscard:
                             eff_note = cleaned_note
                             cold_did = "jd-" + secrets.token_hex(6)
                             offload_did = "jd-" + secrets.token_hex(6)
-                            with self._db(True) as db:
-                                db.execute(
-                                    """INSERT INTO job_output_discards
-                                       (discard_id, job_id, at, actor, deleted_files, deleted_bytes, note,
-                                        cold_target_id, cold_target_name, cold_deleted_files, cold_deleted_bytes,
-                                        scope, status, planned_files, planned_bytes, error, cold_root_identity,
-                                        mode, protected_files)
-                                       VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, 0, 0, 'cold', 'in_progress', ?, ?, NULL, ?, ?, ?)""",
-                                    (
-                                        cold_did, jid, start_now, actor_name, eff_note,
-                                        target["id"], target["name"], c_planned_files, c_planned_bytes,
-                                        locked_root_id, discard_mode, protected_files_count,
-                                    ),
-                                )
-                                db.execute(
-                                    """INSERT INTO job_output_offloads
-                                       (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
-                                        offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
-                                       VALUES (?, ?, ?, ?, ?, ?, ?, 'discard_pending', ?, ?, 0, ?, ?)""",
-                                    (
-                                        offload_did, jid, start_now, actor_name,
-                                        target["id"], target["name"], rel_path,
-                                        c_planned_files, c_planned_bytes, cold_did, eff_note,
-                                    ),
-                                )
-                        with self._guard:
-                            self._offload_cache = None
 
                         rmtree_ok = False
-                        try:
-                            pre_st = _lstat_at_or_none(jid, root_fd)
-                            if pre_st is None:
-                                raise FileNotFoundError(str(cold_job_dir))
-                            _rmtree_at(jid, dir_fd=root_fd)
-                            rmtree_ok = True
-                            if _lstat_at_or_none(jid, root_fd) is not None:
-                                rmtree_ok = False
-                                raise OSError(f"删除后冷存储 {target['name']} 副本目录 {jid} 仍然存在")
-                        except OSError as exc:
+                        delete_exc = None
+                        with self._ref_commit_lock_ctx():
+                            cold_discard_mode = self._recheck_cold_discard_refs_at(
+                                jid, out_dir, root_fd, target, incomplete=incomplete
+                            )
+                            if cold_discard_mode == "leftover":
+                                discard_mode = "leftover"
+                            if incomplete is not None:
+                                with self._db(True) as db:
+                                    db.execute(
+                                        """UPDATE job_output_discards
+                                           SET at=?, actor=?, note=?, status='in_progress', error=NULL
+                                           WHERE discard_id=?""",
+                                        (start_now, actor_name, eff_note, cold_did),
+                                    )
+                                    if prev_off is not None:
+                                        offload_did = prev_off["offload_id"]
+                                        db.execute(
+                                            """UPDATE job_output_offloads
+                                               SET at=?, actor=?, mode='discard_pending', note=?
+                                               WHERE offload_id=?""",
+                                            (start_now, actor_name, eff_note, offload_did),
+                                        )
+                                    else:
+                                        offload_did = "jd-" + secrets.token_hex(6)
+                                        db.execute(
+                                            """INSERT INTO job_output_offloads
+                                               (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
+                                                offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
+                                               VALUES (?, ?, ?, ?, ?, ?, ?, 'discard_pending', ?, ?, 0, ?, ?)""",
+                                            (
+                                                offload_did, jid, start_now, actor_name,
+                                                target["id"], target["name"], rel_path,
+                                                c_planned_files, c_planned_bytes, cold_did, eff_note,
+                                            ),
+                                        )
+                            else:
+                                with self._db(True) as db:
+                                    db.execute(
+                                        """INSERT INTO job_output_discards
+                                           (discard_id, job_id, at, actor, deleted_files, deleted_bytes, note,
+                                            cold_target_id, cold_target_name, cold_deleted_files, cold_deleted_bytes,
+                                            scope, status, planned_files, planned_bytes, error, cold_root_identity,
+                                            mode, protected_files)
+                                           VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, 0, 0, 'cold', 'in_progress', ?, ?, NULL, ?, ?, ?)""",
+                                        (
+                                            cold_did, jid, start_now, actor_name, eff_note,
+                                            target["id"], target["name"], c_planned_files, c_planned_bytes,
+                                            locked_root_id, cold_discard_mode, protected_files_count,
+                                        ),
+                                    )
+                                    db.execute(
+                                        """INSERT INTO job_output_offloads
+                                           (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
+                                            offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
+                                           VALUES (?, ?, ?, ?, ?, ?, ?, 'discard_pending', ?, ?, 0, ?, ?)""",
+                                        (
+                                            offload_did, jid, start_now, actor_name,
+                                            target["id"], target["name"], rel_path,
+                                            c_planned_files, c_planned_bytes, cold_did, eff_note,
+                                        ),
+                                    )
+                            with self._guard:
+                                self._offload_cache = None
+
+                            try:
+                                pre_st = _lstat_at_or_none(jid, root_fd)
+                                if pre_st is None:
+                                    raise FileNotFoundError(str(cold_job_dir))
+                                _rmtree_at(jid, dir_fd=root_fd)
+                                rmtree_ok = True
+                                if _lstat_at_or_none(jid, root_fd) is not None:
+                                    rmtree_ok = False
+                                    raise OSError(f"删除后冷存储 {target['name']} 副本目录 {jid} 仍然存在")
+                            except OSError as exc:
+                                delete_exc = exc
+
+                        if delete_exc is not None:
                             fail_now = time.time()
                             if rmtree_ok:
                                 # `_rmtree_at(jid, dir_fd=root_fd)` already finished cleanly on the
@@ -2714,7 +2842,7 @@ class JobDiscard:
                             else:
                                 fail_status = "partial_failed"
                                 fail_off_mode = "discard_failed"
-                                if isinstance(exc, FileNotFoundError) and str(exc) == str(cold_job_dir):
+                                if isinstance(delete_exc, FileNotFoundError) and str(delete_exc) == str(cold_job_dir):
                                     gone_bytes = prev_gone_bytes
                                     gone_files = prev_gone_files
                                 else:
@@ -2736,7 +2864,7 @@ class JobDiscard:
                                         else:
                                             gone_bytes = prev_gone_bytes
                                             gone_files = prev_gone_files
-                            err_msg = str(exc)
+                            err_msg = str(delete_exc)
                             off_fail_note = (f"{eff_note} | " if eff_note else "") + f"{fail_status}: {err_msg}"
                             with self._db(True) as db:
                                 db.execute(
@@ -2781,7 +2909,7 @@ class JobDiscard:
                                     "cold_deleted_files": gone_files,
                                     "cold_deleted_bytes": gone_bytes,
                                 },
-                            ) from exc
+                            ) from delete_exc
                 finally:
                     os.close(root_fd)
 
@@ -2853,13 +2981,6 @@ class JobDiscard:
                         c_prev_files = int(incomplete_center.get("deleted_files") or 0)
                         c_prev_bytes = int(incomplete_center.get("deleted_bytes") or 0)
                         c_note = cleaned_note if cleaned_note is not None else incomplete_center.get("note")
-                        with self._db(True) as db:
-                            db.execute(
-                                """UPDATE job_output_discards
-                                   SET at=?, actor=?, note=?, status='in_progress', error=NULL
-                                   WHERE discard_id=?""",
-                                (c_start, actor_name, c_note, center_did),
-                            )
                     else:
                         if out_exists:
                             if leftover_mode:
@@ -2877,34 +2998,79 @@ class JobDiscard:
                         c_prev_files, c_prev_bytes = 0, 0
                         c_note = cleaned_note
                         center_did = "jd-" + secrets.token_hex(6)
-                        with self._db(True) as db:
-                            db.execute(
-                                """INSERT INTO job_output_discards
-                                   (discard_id, job_id, at, actor, deleted_files, deleted_bytes, note,
-                                    cold_target_id, cold_target_name, cold_deleted_files, cold_deleted_bytes,
-                                    scope, status, planned_files, planned_bytes, error, mode, protected_files)
-                                   VALUES (?, ?, ?, ?, 0, 0, ?, NULL, NULL, 0, 0, 'center', 'in_progress', ?, ?, NULL, ?, ?)""",
-                                (
-                                    center_did, jid, c_start, actor_name, c_note,
-                                    center_planned_files, center_planned_bytes, discard_mode, protected_files_count,
-                                ),
-                            )
 
-                    try:
-                        if out_exists:
-                            if leftover_mode:
-                                _delete_leftover_tree(out_dir, protected_set)
+                    skip_center = False
+                    center_delete_exc = None
+                    with self._ref_commit_lock_ctx():
+                        fresh_leftover_mode, fresh_protected_set = self._recheck_center_discard_refs(jid, out_dir)
+                        if fresh_leftover_mode and (not leftover_mode or fresh_protected_set != protected_set):
+                            leftover_mode = True
+                            discard_mode = "leftover"
+                            protected_set = fresh_protected_set
+                            if out_exists:
+                                (
+                                    l_bytes, l_files, l_non_reg, l_prot_files, _, l_exact, l_err,
+                                ) = _measure_leftover_strict(out_dir, protected_set)
+                                if not l_exact:
+                                    raise DiscardError(
+                                        503, "discard_storage_error",
+                                        f"删除前复核盘点中心采集残留目录失败，拒绝删除：{l_err}",
+                                    )
+                                protected_files_count = l_prot_files
+                                if incomplete_center is None:
+                                    center_planned_bytes = l_bytes
+                                    center_planned_files = l_files
+                                if l_files == 0 and l_non_reg == 0 and incomplete_center is None:
+                                    if not cold_discard_ids:
+                                        raise DiscardError(
+                                            409, "nothing_to_discard",
+                                            f"作业 {jid} 中心目录已没有可丢弃的非引用采集残留",
+                                        )
+                                    skip_center = True
+
+                        if not skip_center:
+                            if incomplete_center is not None:
+                                with self._db(True) as db:
+                                    db.execute(
+                                        """UPDATE job_output_discards
+                                           SET at=?, actor=?, note=?, status='in_progress', error=NULL
+                                           WHERE discard_id=?""",
+                                        (c_start, actor_name, c_note, center_did),
+                                    )
                             else:
-                                for entry in center_entries:
-                                    p = Path(entry.path)
-                                    est = os.lstat(p)
-                                    if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
-                                        shutil.rmtree(p)
+                                with self._db(True) as db:
+                                    db.execute(
+                                        """INSERT INTO job_output_discards
+                                           (discard_id, job_id, at, actor, deleted_files, deleted_bytes, note,
+                                            cold_target_id, cold_target_name, cold_deleted_files, cold_deleted_bytes,
+                                            scope, status, planned_files, planned_bytes, error, mode, protected_files)
+                                           VALUES (?, ?, ?, ?, 0, 0, ?, NULL, NULL, 0, 0, 'center', 'in_progress', ?, ?, NULL, ?, ?)""",
+                                        (
+                                            center_did, jid, c_start, actor_name, c_note,
+                                            center_planned_files, center_planned_bytes, discard_mode, protected_files_count,
+                                        ),
+                                    )
+
+                            try:
+                                if out_exists:
+                                    if leftover_mode:
+                                        _delete_leftover_tree(out_dir, protected_set)
                                     else:
-                                        os.unlink(p)
-                        else:
-                            out_dir.mkdir(mode=0o700, exist_ok=True)
-                    except OSError as exc:
+                                        for entry in list(os.scandir(out_dir)):
+                                            p = Path(entry.path)
+                                            est = os.lstat(p)
+                                            if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                                                shutil.rmtree(p)
+                                            else:
+                                                os.unlink(p)
+                                else:
+                                    out_dir.mkdir(mode=0o700, exist_ok=True)
+                            except OSError as exc:
+                                center_delete_exc = exc
+
+                    if skip_center:
+                        last_did, last_at = cold_discard_ids[-1]
+                    elif center_delete_exc is not None:
                         c_fail = time.time()
                         if out_exists:
                             if leftover_mode:
@@ -2918,7 +3084,7 @@ class JobDiscard:
                                 c_gone_b, c_gone_f = c_prev_bytes, c_prev_files
                         else:
                             c_gone_b, c_gone_f = center_planned_bytes, center_planned_files
-                        err_msg = str(exc)
+                        err_msg = str(center_delete_exc)
                         with self._db(True) as db:
                             db.execute(
                                 """UPDATE job_output_discards
@@ -2947,20 +3113,20 @@ class JobDiscard:
                                 "deleted_files": c_gone_f,
                                 "deleted_bytes": c_gone_b,
                             },
-                        ) from exc
-
-                    center_now = time.time()
-                    center_deleted_files = center_planned_files
-                    center_deleted_bytes = center_planned_bytes
-                    with self._db(True) as db:
-                        db.execute(
-                            """UPDATE job_output_discards
-                               SET at=?, actor=?, deleted_files=?, deleted_bytes=?, note=?,
-                                   status='completed', error=NULL
-                               WHERE discard_id=?""",
-                            (center_now, actor_name, center_deleted_files, center_deleted_bytes, c_note, center_did),
-                        )
-                    last_did, last_at = center_did, center_now
+                        ) from center_delete_exc
+                    else:
+                        center_now = time.time()
+                        center_deleted_files = center_planned_files
+                        center_deleted_bytes = center_planned_bytes
+                        with self._db(True) as db:
+                            db.execute(
+                                """UPDATE job_output_discards
+                                   SET at=?, actor=?, deleted_files=?, deleted_bytes=?, note=?,
+                                       status='completed', error=NULL
+                                   WHERE discard_id=?""",
+                                (center_now, actor_name, center_deleted_files, center_deleted_bytes, c_note, center_did),
+                            )
+                        last_did, last_at = center_did, center_now
                 else:
                     last_did, last_at = cold_discard_ids[-1]
             else:
@@ -3081,12 +3247,22 @@ class JobDiscard:
                 if stat.S_ISLNK(out_st.st_mode) or not stat.S_ISDIR(out_st.st_mode):
                     return None
                 for rel in raw_rel_paths:
-                    p = os.path.join(out_path, *rel.split("/"))
-                    try:
-                        if _lstat_or_none(p) is not None:
+                    parts = rel.split("/")
+                    cur = out_path
+                    for idx, part in enumerate(parts):
+                        cur = os.path.join(cur, part)
+                        try:
+                            st = _lstat_or_none(cur)
+                        except OSError:
                             return None
-                    except OSError:
-                        return None
+                        if st is None:
+                            break
+                        if stat.S_ISLNK(st.st_mode):
+                            return None
+                        if idx == len(parts) - 1:
+                            return None
+                        if not stat.S_ISDIR(st.st_mode):
+                            break
         return {
             "datasets": sorted(raw_by_rid.keys() | prov_by_rid.keys()),
             "protected_set": set(detail["protected_out_files"].get(jid) or ()),
@@ -3494,7 +3670,15 @@ class JobDiscard:
         if entry is None:
             raise DiscardError(409, "archive_tree_unavailable", f"归档目录 {tree_name} 当前不可丢弃")
 
-        shutil.rmtree(target)
+        with self._ref_commit_lock_ctx():
+            _, fresh_unknown, fresh_detail = self._analyze_references()
+            self._raise_if_unknown_refs(fresh_unknown, "丢弃遗留归档目录")
+            if tree_name in fresh_detail["archive_top_refs"]:
+                raise DiscardError(
+                    409, "archive_tree_referenced",
+                    f"归档目录 {tree_name} 仍被已登记数据集清单引用，拒绝丢弃",
+                )
+            shutil.rmtree(target)
         if _lstat_or_none(target) is not None:
             raise DiscardError(500, "archive_tree_delete_failed", f"删除后归档目录 {tree_name} 仍然存在")
 
@@ -4699,6 +4883,11 @@ def run_offload_worker(mode, target_id, plan_id, out_dir, data_root, jobs_dir, s
     except OSError:
         pass
     db_path = os.path.join(data_root, "_results", "dataset_ops.sqlite3")
+    if mode == "offload-batch" and not os.path.isfile(db_path):
+        raise DiscardError(
+            409, "references_unknown",
+            f"平台操作数据库缺失，无法核验灰层与要求对照引用，中止迁移：{db_path}",
+        )
     _init_ops_tables(db_path)
     targets = {t["id"]: t for t in dataset_storage.load_storage_config(storage_config_path)}
     target = targets.get(target_id)
