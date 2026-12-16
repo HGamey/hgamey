@@ -1,6 +1,7 @@
 """Explicit connection facts and one immutable target binding for CLI requests."""
 
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -21,6 +22,28 @@ class TargetError(ValueError):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def is_loopback(host):
+    """True for localhost and loopback addresses (127.0.0.0/8, ::1)."""
+    if not host:
+        return False
+    host = host.strip("[]").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def build_opener(target_url, *handlers):
+    """urllib opener for target_url. A center on this machine is never reached through
+    http_proxy/https_proxy: a proxy cannot reach our loopback and answers 502, which looks like a broken node
+    to anyone who set a proxy only to reach GitHub and forgot no_proxy."""
+    if is_loopback(urllib.parse.urlsplit(target_url).hostname):
+        handlers = (urllib.request.ProxyHandler({}),) + handlers
+    return urllib.request.build_opener(*handlers)
 
 
 def url(value):
@@ -96,7 +119,7 @@ class Target:
         self.expected_node_id = node_id(expected_node_id) if expected_node_id is not None else None
         self.credential_source = credential_source
         self.identity_path = identity_path
-        self.opener = urllib.request.build_opener(NoRedirect())
+        self.opener = build_opener(self.url, NoRedirect())
         self._identity = None
         self._announced = False
 

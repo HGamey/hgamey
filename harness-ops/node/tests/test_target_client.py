@@ -65,6 +65,28 @@ class TargetClient(unittest.TestCase):
         return subprocess.run([sys.executable, str(NODE / program), *args], env=environment,
                               capture_output=True, text=True, timeout=5)
 
+    def test_center_on_this_machine_ignores_http_proxy(self):
+        # A workstation that sets http_proxy only to reach GitHub, without no_proxy, must still talk to its own center.
+        # Port 9 (discard) has no listener: any request that goes through the proxy fails.
+        endpoint, calls = self.server(lambda _: (200, {}, self.identity()))
+        proxy = {"http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9",
+                 "https_proxy": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9"}
+        environment = {"PATH": os.defpath, "PF_NODE_URL": endpoint, "PF_NODE_ID": ID,
+                       "PF_NODE_TOKEN_FILE": str(self.credential), **proxy}
+        result = subprocess.run([sys.executable, str(NODE / "pf-node"), "node"], env=environment,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["node_id"], ID)
+        self.assertTrue(calls)
+
+    def test_loopback_detection(self):
+        sys.path.insert(0, str(NODE))
+        from target_client import is_loopback
+        for host in ["127.0.0.1", "127.1.2.3", "::1", "[::1]", "localhost", "a.localhost"]:
+            self.assertTrue(is_loopback(host), host)
+        for host in ["", None, "10.0.0.5", "example.com", "127.0.0.1.example.com", "localhost.example.com"]:
+            self.assertFalse(is_loopback(host), host)
+
     def test_help_and_explicit_credentials_never_fall_back(self):
         for program, args in [("pf-node", ["--help"]), ("pf-node", ["games", "--help"]),
                               ("pf-node", ["nodes", "--help"]), ("pf-remote", ["--help"])]:

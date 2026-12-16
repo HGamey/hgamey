@@ -8,7 +8,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from cli_time import utc
-from target_client import NoRedirect, url as target_url
+from target_client import NoRedirect, build_opener, url as target_url
 
 HELP = """新 agent：向管理员拿邀请码，只设 PF_NODE_URL 即可接入：
 pf-node join --invite CODE --name NAME --token-file PATH  # 自己登记，token 写进 0600 文件
@@ -107,7 +107,7 @@ def join_main(args, connection_url=None):
         # Check the destination before spending the code; don't truncate an old token on a rejected join.
         with os.fdopen(os.open(filename, os.O_WRONLY | os.O_CREAT, 0o600), "w", encoding="utf-8") as output:
             os.fchmod(output.fileno(), 0o600)
-            with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as response:
+            with build_opener(url, NoRedirect()).open(request, timeout=30) as response:
                 value = json.load(response)
             output.write(value["token"] + "\n")
             output.truncate()

@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -176,6 +177,15 @@ def join_node(center, invite, name, root, port, ref, fetch, *, home=None):
     return result
 
 
+def node_open(request, node_url, timeout):
+    """Open request to a node. A node on this machine is never reached through http_proxy: the proxy cannot see our
+    loopback and answers 502, which reads as a failed deploy. Other URLs keep the environment's proxy settings."""
+    host = (urllib.parse.urlsplit(node_url).hostname or '').lower()
+    if host == 'localhost' or host.startswith('127.') or host == '::1':
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
 def reports(config, wait):
     """What each configured node says it runs, read from GET /node."""
     found = []
@@ -186,7 +196,7 @@ def reports(config, wait):
         deadline = time.monotonic() + wait
         while True:
             try:
-                with urllib.request.urlopen(request, timeout=10) as response:
+                with node_open(request, node['url'], 10) as response:
                     value = json.load(response)
                 break
             except (OSError, ValueError) as error:
