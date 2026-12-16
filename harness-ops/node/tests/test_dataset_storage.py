@@ -503,6 +503,154 @@ class DatasetStorageTests(unittest.TestCase):
         # Nothing left to do: the dataset is on cold already, so nothing is planned and nothing starts.
         self.assertIn(policy.tick()["action"], ("nothing_to_move", "idle"))
 
+    def test_offload_and_move_account_for_external_hardlinks_in_legacy_datasets_tree(self):
+        import dataset_offload
+        total_bytes = self._register_compact_dataset("ds-4tier-compact")
+        # Simulate a legacy hardlink tree under compact/datasets/<old_rid>/ sharing inodes with frames/.
+        legacy_dir = self.archive / "datasets" / "ds-4tier-old"
+        linked_files = []
+        for src in (self.archive / "frames").rglob("tonemapped.png"):
+            rel = src.relative_to(self.archive / "frames")
+            dst = legacy_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.link(src, dst)
+            linked_files.append(dst)
+        self.assertEqual(len(linked_files), 4)
+
+        # Accounting must NOT report external-hardlink-pinned files as exclusive or freeable.
+        code, st = self.cli("GET", "/results/ds-4tier-compact/storage?refresh=1")
+        self.assertEqual(code, 200, st)
+        self.assertEqual(st["center"]["present_bytes"], total_bytes)
+        self.assertEqual(st["center"]["exclusive_bytes"], 0)
+        self.assertEqual(st["center"]["exclusive_active_bytes"], 0)
+        self.assertEqual(st["center"]["pinned_hardlink_files"], 4)
+        self.assertEqual(st["center"]["pinned_hardlink_bytes"], total_bytes)
+
+        # Offload plan & AutoOffload must skip a dataset pinned by external hardlinks (0 real bytes freed).
+        code, plan = self.cli("GET", "/datasets/storage/offload-plan?low_gib=100000000&cold=cold-share&refresh=1")
+        self.assertEqual(code, 200, plan)
+        self.assertEqual(plan["candidates"], [])
+        skip = next(s for s in plan["skipped"] if s["result_id"] == "ds-4tier-compact")
+        self.assertIn("hardlinks", skip["reason"])
+        self.assertEqual(skip["release_bytes"], 0)
+        self.assertEqual(skip["pinned_hardlink_bytes"], total_bytes)
+
+        policy = dataset_offload.AutoOffload(self.jobs.dataset_storage, low_bytes=1 << 60, cold_id="cold-share")
+        self.assertEqual(policy.tick()["action"], "nothing_to_move")
+
+        # Even if an admin explicitly runs move, removed_source_bytes must report 0 actually freed
+        # (since st_nlink dropped 2->1 and disk blocks stayed pinned by legacy_dir).
+        code, mv = self.cli("POST", "/results/ds-4tier-compact/storage/move",
+                            {"target_id": "cold-share", "confirm_result_id": "ds-4tier-compact"})
+        self.assertEqual(code, 202, mv)
+        self.assertEqual(wait_for_job(self.jobs, mv["job"]["id"]).get("outcome"), "succeeded")
+        code, st_after = self.cli("GET", "/results/ds-4tier-compact/storage?refresh=1")
+        cold_t = next(t for t in st_after["targets"] if t["id"] == "cold-share")
+        self.assertEqual(cold_t["status"], "moved")
+        self.assertEqual(cold_t["removed_source_files"], 4)
+        self.assertEqual(cold_t["removed_source_bytes"], 0)
+        report = json.loads(Path(self.jobs.path(mv["job"]["id"], "out", "storage-report.json")).read_text(encoding="utf-8"))
+        self.assertEqual(report["removed_source_bytes"], 0)
+        self.assertEqual(report["unlinked_source_bytes"], total_bytes)
+        self.assertEqual(report["freed_source_files"], 0)
+        self.assertEqual(report["still_linked_files"], 4)
+        self.assertEqual(report["still_linked_bytes"], total_bytes)
+
+        # Once a dataset has no external hardlinks (st_nlink == 1), offload-plan picks it with exact release_bytes.
+        shutil.rmtree(legacy_dir)
+        b2 = self._register_compact_dataset("ds-clean-compact", index_jid="d4d4d4d4d4d4", version="20261215")
+        code, plan2 = self.cli("GET", "/datasets/storage/offload-plan?low_gib=100000000&cold=cold-share&refresh=1")
+        self.assertEqual(code, 200, plan2)
+        self.assertEqual([c["result_id"] for c in plan2["candidates"]], ["ds-clean-compact"])
+        self.assertEqual(plan2["candidates"][0]["release_bytes"], b2)
+
+    def test_offload_plan_accounts_for_unmoved_superseded_versions_and_low_release_ratio(self):
+        # Reproduce 20261209b-compact (superseded, un-moved) sharing most frames with 20261209b-full-compact.
+        def _reg(rid, frame_list, jid, supersedes=None):
+            mframes = []
+            tot = 0
+            for fr in frame_list:
+                nm = f"{CAPTURE[:8]}-{fr}"
+                tiers = {}
+                for w, h in TIERS:
+                    rel = f"frames/{nm}/{w}x{h}/tonemapped.png"
+                    fp = self.archive / rel
+                    if not fp.exists():
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        raw = make_png_bytes(w, h, (5, 10, 15))
+                        if fr == FRAMES[0] and (w, h) == TIERS[0]:
+                            raw = raw + b"\x00" * 8192
+                        fp.write_bytes(raw)
+                    data = fp.read_bytes()
+                    tot += len(data)
+                    tiers[f"{w}x{h}"] = {"tonemapped": {
+                        "path": f"archive:{rel}", "size": [w, h], "format": "PNG 8 位 RGB",
+                        "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                    }}
+                mframes.append({"frame": fr, "job": CAPTURE, "scene": "meadow", "tiers": tiers})
+            mp = Path(self.jobs.path(jid, "out", f"{rid}-manifest.json"))
+            mp.parent.mkdir(parents=True, exist_ok=True)
+            mp.write_bytes(json.dumps({
+                "schema": "hgamey/dataset-manifest@1", "dataset": "测试集", "version": "20261209",
+                "game_id": "com.example.game", "pairing": "real", "scenes": ["meadow"],
+                "jobs": [CAPTURE], "frames": mframes, "size_bytes": tot,
+            }).encode("utf-8"))
+            self.jobs._write_meta(jid, {"id": jid, "bin": "custom", "argv": ["pub"], "started": 1, "exit": 0})
+            payload = {
+                "schema": "phonefarm/result@1", "result_id": rid, "title": "测试集", "job_id": jid,
+                "labels": {"game_id": "com.example.game", "device": "PhoneX"},
+                "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+                "sources": [
+                    {"name": "dataset-manifest", "kind": "job_output", "job_id": jid, "path": f"{rid}-manifest.json"},
+                ],
+                "dataset": {"name": "测试集", "version": "20261209", "pairing": "real",
+                            "frames": len(mframes), "scenes": 1, "size_bytes": tot},
+            }
+            if supersedes:
+                payload["supersedes"] = supersedes
+            code, res = self.cli("POST", "/results", payload)
+            self.assertEqual(code, 201, res)
+            return tot
+
+        tot_old = _reg("ds-09b-compact", [FRAMES[0]], "e6e6e6e6e6e6")
+        tot_full = _reg("ds-09b-full-compact", FRAMES, "f7f7f7f7f7f7", supersedes=["ds-09b-compact"])
+        excl_only = tot_full - tot_old
+        self.assertGreater(tot_old, excl_only * 2)
+
+        # While superseded ds-09b-compact is NOT moved to cold-share, moving ds-09b-full-compact would
+        # copy tot_full to cold while freeing only excl_only (<50%) on center -> MUST be skipped!
+        code, plan = self.cli("GET", "/datasets/storage/offload-plan?low_gib=100000000&cold=cold-share&refresh=1")
+        self.assertEqual(code, 200, plan)
+        self.assertNotIn("ds-09b-full-compact", [c["result_id"] for c in plan["candidates"]])
+        skip = next(s for s in plan["skipped"] if s["result_id"] == "ds-09b-full-compact")
+        self.assertIn("low center release", skip["reason"])
+        self.assertEqual(skip["release_bytes"], excl_only)
+        self.assertEqual(skip["protected_bytes"], tot_old)
+        self.assertIn("ds-09b-compact", skip["blocking_datasets"])
+
+        # After ds-09b-compact IS moved to cold-share, all shared files are already verified on cold-share
+        # and no longer protected -> ds-09b-full-compact becomes a valid candidate freeing tot_full while
+        # needing only excl_only new bytes on cold!
+        code, mv = self.cli("POST", "/results/ds-09b-compact/storage/move",
+                            {"target_id": "cold-share", "confirm_result_id": "ds-09b-compact"})
+        self.assertEqual(code, 202, mv)
+        self.assertEqual(wait_for_job(self.jobs, mv["job"]["id"]).get("outcome"), "succeeded")
+
+        code, plan2 = self.cli("GET", "/datasets/storage/offload-plan?low_gib=100000000&cold=cold-share&refresh=1")
+        self.assertEqual(code, 200, plan2)
+        cand = next(c for c in plan2["candidates"] if c["result_id"] == "ds-09b-full-compact")
+        self.assertEqual(cand["release_bytes"], tot_full)
+        self.assertEqual(cand["cold_bytes_upper"], excl_only)
+
+    def test_offload_plan_fails_closed_on_unreadable_unmoved_compact_manifest(self):
+        self._register_compact_dataset("ds-good-compact", index_jid="a2a2a2a2a2a2")
+        self._register_compact_dataset("ds-broken-compact", index_jid="b3b3b3b3b3b3", version="20261214")
+        # Corrupt the second compact dataset's local manifest.
+        Path(self.jobs.path("b3b3b3b3b3b3", "out", "ds-broken-compact-manifest.json")).write_text("{bad", encoding="utf-8")
+        code, res = self.cli("GET", "/datasets/storage/offload-plan?low_gib=100000000&cold=cold-share&refresh=1")
+        self.assertEqual(code, 409, res)
+        self.assertEqual(res["code"], "offload_plan_unreadable_manifest")
+
     def test_adopt_renames_replica_frames_into_cold_on_the_same_volume(self):
         self._register_compact_dataset("ds-adopt")
         ds = dataset_storage.dataset_download.Dataset(self.jobs.results, "ds-adopt")

@@ -17,12 +17,38 @@ GIB = 1 << 30
 MARGIN = 1.1  # same 10% margin as the #211 target-space precheck
 
 
-def plan(storage, *, low_bytes, target_bytes=None, cold_id="cold-500g", replica_id=None, limit=None):
+DEFAULT_MIN_RELEASE_RATIO = 0.5  # never copy >2x to cold compared to what moving truly frees on center
+
+
+def _fmt_gib(n):
+    return f"{n / GIB:.1f} GiB"
+
+
+def _pin_parts(est):
+    parts = []
+    blocking = est.get("blocking_datasets") or []
+    if blocking:
+        more = f" +{len(blocking) - 3}" if len(blocking) > 3 else ""
+        parts.append(f"{_fmt_gib(est['protected_bytes'])} shared with un-moved {', '.join(blocking[:3])}{more}")
+    if est.get("pinned_hardlink_bytes", 0) > 0:
+        parts.append(
+            f"{est['pinned_hardlink_files']} files / {_fmt_gib(est['pinned_hardlink_bytes'])} "
+            f"pinned by other center hardlinks"
+        )
+    return parts
+
+
+def plan(storage, *, low_bytes, target_bytes=None, cold_id="cold-500g", replica_id=None, limit=None,
+         refresh=False, min_release_ratio=DEFAULT_MIN_RELEASE_RATIO):
     """Candidates to move to `cold_id` while the center's free space is below `low_bytes`.
 
     Selection stops once the planned release brings center free space to `target_bytes` (default: `low_bytes`
     plus the planned release's own need, i.e. just back above `low_bytes`), or when cold storage cannot take
     the next one (`free - bytes*1.1 < min_free_bytes`).
+
+    `release_bytes` only counts bytes that moving to `cold_id` will TRULY free on center disk: files
+    protected by any other un-moved registered dataset (including superseded versions) or pinned by
+    external hardlinks (`st_nlink > own_links`, e.g. legacy `datasets/` trees) are excluded.
     """
     center_free = shutil.disk_usage(storage.jobs.dir).free
     cold = storage._by_id.get(cold_id)
@@ -38,7 +64,8 @@ def plan(storage, *, low_bytes, target_bytes=None, cold_id="cold-500g", replica_
            "candidates": [], "skipped": [], "planned_release_bytes": 0, "planned_cold_bytes": 0}
     if not out["triggered"]:
         return out
-    data = storage.all_datasets()
+    data = storage.all_datasets(refresh=refresh)
+    estimates = storage.estimate_move_release(cold_id, refresh=False)
     center = data["center_by_result"]
     rows = []
     for rid, targets in data["items"].items():
@@ -49,43 +76,77 @@ def plan(storage, *, low_bytes, target_bytes=None, cold_id="cold-500g", replica_
     cands = []
     for rid, targets in rows:
         c = center[rid]
+        est = estimates.get(rid)
         why = None
+        extra_skip = {}
         if c["kind"] != "archive":
             why = "not an archive dataset"
         elif c["superseded"]:
             why = "superseded"
         elif c["status"] != "present":
             why = f"center copy is {c['status']}"
-        elif c["exclusive_active_bytes"] <= 0:
-            why = "frees nothing (all files shared)"
         elif not _is_compact_result_manifest(rid, storage.results.manifest(rid)):
             why = "not a compact version"
         else:
             mine = {t["id"]: t for t in targets}
             if mine.get(cold_id, {}).get("status") in ("running", "moved", "synced"):
                 why = f"already {mine[cold_id]['status']} on {cold_id}"
+            elif est is None or est["release_bytes"] <= 0:
+                parts = _pin_parts(est or {})
+                why = f"frees nothing ({'; '.join(parts)})" if parts else "frees nothing (all files shared)"
+                if est is not None:
+                    extra_skip = {
+                        "release_bytes": 0,
+                        "cold_bytes_upper": est["cold_write_upper_bytes"],
+                        "protected_bytes": est["protected_bytes"],
+                        "pinned_hardlink_bytes": est["pinned_hardlink_bytes"],
+                        "blocking_datasets": est["blocking_datasets"],
+                    }
+            elif (
+                est["cold_write_upper_bytes"] > 0
+                and min_release_ratio > 0
+                and est["release_bytes"] < est["cold_write_upper_bytes"] * min_release_ratio
+            ):
+                parts = _pin_parts(est)
+                detail = f"; {'; '.join(parts)}" if parts else ""
+                why = (
+                    f"low center release ({_fmt_gib(est['release_bytes'])} freed vs "
+                    f"{_fmt_gib(est['cold_write_upper_bytes'])} cold write{detail})"
+                )
+                extra_skip = {
+                    "release_bytes": est["release_bytes"],
+                    "cold_bytes_upper": est["cold_write_upper_bytes"],
+                    "protected_bytes": est["protected_bytes"],
+                    "pinned_hardlink_bytes": est["pinned_hardlink_bytes"],
+                    "blocking_datasets": est["blocking_datasets"],
+                }
         if why:
-            out["skipped"].append({"result_id": rid, "reason": why})
+            out["skipped"].append({"result_id": rid, "reason": why, **extra_skip})
             continue
-        cands.append((storage.results.get(rid)["registered_at"], rid, c, {t["id"]: t for t in targets}))
+        cands.append((storage.results.get(rid)["registered_at"], rid, c, est, {t["id"]: t for t in targets}))
     cands.sort(key=lambda x: (x[0], x[1]))
     free_after, cold_left = center_free, cold_free
-    for registered_at, rid, c, mine in cands:
+    for registered_at, rid, c, est, mine in cands:
         if free_after >= goal or (limit is not None and len(out["candidates"]) >= limit):
             break
-        need = c["expected_bytes"]  # upper bound of what lands on cold (shared files already there are skipped)
+        release_bytes = est["release_bytes"]
+        need = est["cold_write_upper_bytes"]
         if cold_left - need * MARGIN < floor:
-            out["skipped"].append({"result_id": rid, "reason": "cold storage would fall below its floor"})
+            out["skipped"].append({"result_id": rid, "reason": "cold storage would fall below its floor",
+                                   "release_bytes": release_bytes, "cold_bytes_upper": need})
             continue
         rep = mine.get(replica_id) if replica_id else None
         out["candidates"].append({
             "result_id": rid, "registered_at": registered_at,
-            "release_bytes": c["exclusive_active_bytes"], "cold_bytes_upper": need,
+            "release_bytes": release_bytes, "cold_bytes_upper": need,
             "replica_copy": bool(rep and rep.get("status") == "synced"),
+            "protected_bytes": est["protected_bytes"],
+            "pinned_hardlink_bytes": est["pinned_hardlink_bytes"],
+            "blocking_datasets": est["blocking_datasets"],
         })
-        free_after += c["exclusive_active_bytes"]
+        free_after += release_bytes
         cold_left -= need
-        out["planned_release_bytes"] += c["exclusive_active_bytes"]
+        out["planned_release_bytes"] += release_bytes
         out["planned_cold_bytes"] += need
     out["center_free_after_bytes"] = free_after
     return out

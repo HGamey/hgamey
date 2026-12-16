@@ -70,6 +70,11 @@ def main(argv=None):
     for c in plan["candidates"]:
         print(f"  {c['result_id']}  frees {gib(c['release_bytes'])}  cold<= {gib(c['cold_bytes_upper'])}  "
               f"replica copy: {'yes' if c['replica_copy'] else 'no'}")
+    pinned = [s for s in plan.get("skipped", []) if s.get("pinned_hardlink_bytes") or s.get("blocking_datasets")]
+    if pinned:
+        print("skipped (pinned/shared on center):")
+        for s in pinned:
+            print(f"  {s['result_id']}  {s['reason']}")
     print(f"planned: {len(plan['candidates'])} datasets, center free after ~{gib(plan['center_free_after_bytes'])}")
     if not a.execute:
         print("dry run (add --execute to move)")

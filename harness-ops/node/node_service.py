@@ -1863,7 +1863,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         target_bytes=_gib("target_gib", None),
                         cold_id=(q.get("cold") or ["cold-500g"])[0],
                         replica_id=(q.get("replica") or [None])[0],
-                        limit=int(lim) if lim else None))
+                        limit=int(lim) if lim else None,
+                        refresh=q.get("refresh") == ["1"]))
                 if parts == ["requirements"]:
                     return self._send(200, requirements_svc.list(
                         group=(q.get("group") or [None])[0],
