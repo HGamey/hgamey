@@ -2145,9 +2145,14 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             self.end_headers()
             try:
                 archive.write(self.wfile, start, end)
-            except (OSError, ResultError):
+            except (OSError, ResultError) as exc:
                 # Content-Length was sent: end this response rather than leave the client waiting.
                 self.close_connection = True
+                # Say which side broke: the client/tunnel closing (BrokenPipe/ConnectionReset/timeout on the socket)
+                # or the source read failing (EIO and the like on the center disk or the cold share).
+                client_side = isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError))
+                log(f"dataset download aborted: {rid} {name or '*'} range {start}-{end} "
+                    f"{'client/transport' if client_side else 'source/other'} {type(exc).__name__}: {str(exc)[:120]}")
 
         def _result_source(self, source, q):
             blob, info = source
