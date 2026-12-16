@@ -27,6 +27,9 @@ pub struct ProviderCfg {
     /// 直连(不走本机http代理)。国内端点走代理反而抖(实测http 000多发自代理隧道)。
     #[serde(default)]
     pub direct: bool,
+    /// 只在被 `--provider <名>`(环境变量 PF_PROVIDER)点名时才参与, 不进默认 failover 链
+    #[serde(default)]
+    pub opt_in: bool,
 }
 
 pub struct CallOut {
@@ -64,6 +67,8 @@ pub(crate) fn b64(data: &[u8]) -> String {
 
 impl Brain {
     pub fn new(providers: Vec<ProviderCfg>, tmp: String) -> Self {
+        let pin = std::env::var("PF_PROVIDER").unwrap_or_default();
+        let providers = providers.into_iter().filter(|p| !p.opt_in || p.name == pin).collect();
         Brain { providers, calls: 0, tokens: 0, fails: Default::default(), tmp }
     }
 
@@ -238,6 +243,25 @@ impl Brain {
 mod tests {
     use super::*;
 
+    fn prov(name: &str, opt_in: bool) -> ProviderCfg {
+        ProviderCfg {
+            name: name.into(), url: "http://x".into(), model: "m".into(), key_env: "K".into(),
+            vision: true, timeout_s: None, thinking_disable: false, coord_norm: None,
+            extra: None, direct: true, opt_in,
+        }
+    }
+
+    #[test]
+    fn opt_in_provider_only_joins_when_pinned() {
+        std::env::remove_var("PF_PROVIDER");
+        let b = Brain::new(vec![prov("a", false), prov("q", true)], "/tmp".into());
+        assert_eq!(b.providers.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        std::env::set_var("PF_PROVIDER", "q");
+        let b = Brain::new(vec![prov("a", false), prov("q", true)], "/tmp".into());
+        assert_eq!(b.providers.len(), 2);
+        std::env::remove_var("PF_PROVIDER");
+    }
+
     #[test]
     fn test_openrouter_minimax_call() {
         if std::env::var("OPENROUTER_KEY").unwrap_or_default().is_empty() {
@@ -254,6 +278,7 @@ mod tests {
             coord_norm: Some(1000),
             extra: None,
             direct: true,
+            opt_in: false,
         };
         let mut brain = Brain::new(vec![cfg], "/tmp".into());
         let img_path = "/tmp/test_screen.jpg";
@@ -289,6 +314,7 @@ mod tests {
             coord_norm: Some(1000),
             extra: None,
             direct: true,
+            opt_in: false,
         };
         let mut brain = Brain::new(vec![cfg], "/tmp".into());
         let img_path = "/tmp/test_screen.jpg";
