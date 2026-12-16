@@ -100,6 +100,8 @@
     input.focus();
   }
 
+  const WARNING = {no_evidence: '已满足，但没有可查的证据', superseded_evidence: '证据里有已被取代的数据集'};
+
   function evidenceMeta(ev) {
     const r = ev.resolved || {};
     if (!r.exists) return '未找到';
@@ -110,7 +112,7 @@
       if (Array.isArray(r.tiers) && r.tiers.length) parts.push(r.tiers.join('/'));
       if (r.qc_verdict === 'passed') parts.push('QC通过');
       else if (r.qc_verdict === 'warn') parts.push('QC告警');
-      if (r.superseded) parts.push('已替代');
+      if (r.superseded) parts.push(r.superseded_by ? `已被 ${r.superseded_by} 替代` : '已替代');
       return parts.join(' · ');
     }
     if (ev.kind === 'job') {
@@ -237,6 +239,28 @@
     }
   }
 
+  function renderUnlinked(data) {
+    const box = $('req-unlinked');
+    if (!box) return;
+    box.replaceChildren();
+    if (!data || !data.total) { box.hidden = true; return; }
+    box.hidden = false;
+    box.append(el('h2', `未归属的现行数据集 ${data.total} 份`),
+      el('p', '这些数据集已登记并在交付目录里，但上面没有任何一项把它们列为证据。', 'note'));
+    for (const g of data.games) {
+      const list = el('div', null, 'req-ev-list');
+      for (const d of g.datasets) {
+        const a = el('a', null, 'req-ev');
+        a.href = HGTarget.url('/dash/datasets#result=' + encodeURIComponent(d.result_id));
+        a.append(el('span', d.name || d.result_id));
+        const meta = [d.version, d.frames != null ? `${d.frames}帧` : null].filter(Boolean).join(' · ');
+        if (meta) a.append(el('span', meta, 'req-ev-meta'));
+        list.append(a);
+      }
+      box.append(el('h3', `${g.game}（${g.datasets.length}）`), list);
+    }
+  }
+
   function render(data) {
     const board = $('req-board');
     renderSummary(data?.summary);
@@ -285,6 +309,9 @@
 
         const tdEv = el('td', null, 'req-evidence');
         tdEv.append(renderEvidence(item.evidence));
+        for (const w of item.warnings || []) {
+          if (WARNING[w]) tdEv.append(el('span', WARNING[w], 'tag warn req-warn'));
+        }
 
         const tdRerun = el('td', null, 'req-rerun');
         tdRerun.append(renderRerun(item));
@@ -381,6 +408,8 @@
     try {
       latestData = await getJson('/requirements');
       render(latestData);
+      // the catalog scan is slower than the table, so it fills in after the table is up
+      getJson('/requirements/unlinked-datasets').then(renderUnlinked, () => renderUnlinked(null));
     } catch (err) {
       showMessage(`加载失败：${err.message}`, true);
     }

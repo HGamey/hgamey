@@ -225,6 +225,48 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
             time.sleep(0.1)
         self.fail(f"rerun job {jid} did not finish in time")
 
+    def test_evidence_warnings_and_unlinked_datasets(self):
+        ev = lambda kind, exists, **kw: {"kind": kind, "resolved": {"exists": exists, **kw}}
+        self.assertEqual(meeting_requirements.evidence_warnings("met", []), ["no_evidence"])
+        self.assertEqual(meeting_requirements.evidence_warnings("met", [ev("dataset", False)]), ["no_evidence"])
+        self.assertEqual(meeting_requirements.evidence_warnings("research", []), [])
+        self.assertEqual(meeting_requirements.evidence_warnings("met", [ev("job", True)]), [])
+        self.assertEqual(
+            meeting_requirements.evidence_warnings("met", [ev("dataset", True, superseded=True)]), ["superseded_evidence"])
+        self.assertEqual(meeting_requirements.evidence_warnings("in_progress", [ev("dataset", True, superseded=True)]), [])
+        self.assertEqual(meeting_requirements._successor(["a", "b"]), "b")
+        self.assertIsNone(meeting_requirements._successor([]))
+
+        catalog = {"native": {"games": [
+            {"game": "甲", "datasets": [{"result_id": "a1", "name": "A1", "frames": 3}, {"result_id": "a2", "name": "A2"}]},
+            {"game": "乙", "datasets": [{"result_id": "b1"}]},
+        ]}, "history": {"games": [{"game": "丙", "datasets": [{"result_id": "h1"}]}]}}
+        out = meeting_requirements.unlinked_datasets(catalog, {"a1", "b1"})
+        self.assertEqual(out["total"], 1)
+        self.assertEqual([g["game"] for g in out["games"]], ["甲"])
+        self.assertEqual([d["result_id"] for d in out["games"][0]["datasets"]], ["a2"])
+
+    def test_api_reports_unlinked_datasets_and_row_warnings(self):
+        self._register_dataset("ds-cited-v1", "被引用集")
+        self._register_dataset("ds-orphan-v1", "无人引用集")
+        payload = {"items": [
+            {"id": "row-ok", "group": "g", "title": "有证据", "status": "met",
+             "evidence": [{"kind": "dataset", "id": "ds-cited-v1"}]},
+            {"id": "row-bare", "group": "g", "title": "无证据", "status": "met", "evidence": []},
+        ]}
+        code, saved = self.request("POST", "/requirements", payload, self.admin_headers)
+        self.assertEqual(code, 200, saved)
+        code, listed = self.request("GET", "/requirements", headers=self.admin_headers)
+        self.assertEqual(code, 200, listed)
+        by_id = {i["id"]: i for i in listed["items"]}
+        self.assertEqual(by_id["row-ok"]["warnings"], [])
+        self.assertEqual(by_id["row-bare"]["warnings"], ["no_evidence"])
+        code, unlinked = self.request("GET", "/requirements/unlinked-datasets", headers=self.admin_headers)
+        self.assertEqual(code, 200, unlinked)
+        listed_ids = [d["result_id"] for g in unlinked["games"] for d in g["datasets"]]
+        self.assertIn("ds-orphan-v1", listed_ids)
+        self.assertNotIn("ds-cited-v1", listed_ids)
+
     def test_crud_live_evidence_and_rerun_api(self):
         self._register_dataset("ds-format-v1", "格式样板集")
         seed_job = self._run_fixture_job("mv-check-seed")
