@@ -73,6 +73,26 @@ class ReportPageTests(unittest.TestCase):
             self.assertEqual(page.text_content("#report-kicker"), "交付报告推进中")
             self.assertEqual(errors, [])
 
+    def test_the_page_without_a_task_lists_every_delivered_report(self):
+        self.task("dir-old", "先交付的报告")
+        self.deliver("dir-old", FIRST)
+        self.task("dir-new", "后交付的报告")
+        self.deliver("dir-new", FINAL)
+        self.task("dir-open", "还在做的任务")
+        base = "http://%s:%d" % self.address
+        with self._browser_page() as page:
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            self.assertEqual(page.goto(base + "/dash/research/report").status, 200)
+            page.wait_for_selector("#report-directory:not([hidden])")
+            self.assertEqual(page.text_content("#report-title"), "交付报告总目录")
+            self.assertEqual(page.eval_on_selector_all("#report-directory a", "links => links.map(a => a.textContent)"),
+                             ["后交付的报告", "先交付的报告"])    # newest delivery first; the open task is not a report
+            self.assertIn("/dash/research/report?id=dir-new", page.get_attribute("#report-directory a", "href"))
+            self.assertIn("已交付 2 份报告", page.text_content("#report-kicker"))
+            self.assertTrue(page.is_hidden("#report"))
+            self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()
