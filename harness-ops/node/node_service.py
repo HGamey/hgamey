@@ -53,6 +53,7 @@ import center_import
 from node_results import NodeResults, ResultError, MAX_RECORD, MAX_IMPORT_BODY
 import dataset_compact
 import dataset_download
+import dataset_catalog
 import dataset_specs
 import dataset_storage
 import gray_layers
@@ -1638,7 +1639,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             # activate device metadata sampling; node/jobs reads stay host-only.
             if board and parts[:2] == ["dash", "api"] and (
                 parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["gray-layers"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"], ["dataset-storage"], ["requirements"], ["tethering"])
-                or parts[2:4] in (["datasets", "specs"], ["datasets", "storage"])
+                or parts[2:4] in (["datasets", "specs"], ["datasets", "storage"], ["datasets", "catalog"], ["datasets", "catalog.html"])
             ):
                 if not board.authed(self):
                     return self._send(401, {"code": "unauthorized", "error": "需要查看密码"})
@@ -1834,6 +1835,11 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(200, dataset_compact_svc.status(unquote(parts[1])))
                 if parts == ["datasets", "specs"]:
                     return self._send(200, dataset_specs_svc.all_datasets())
+                if parts in (["datasets", "catalog"], ["datasets", "catalog.html"]):
+                    catalog = dataset_catalog.collect(results, dataset_specs_svc, win_root=dataset_storage_svc.windows_root())
+                    if parts[1] == "catalog":
+                        return self._send(200, catalog)
+                    return self._send(200, dataset_catalog.render_html(catalog).encode(), ctype="text/html; charset=utf-8")
                 if parts == ["datasets", "storage"]:
                     return self._send(200, dataset_storage_svc.all_datasets(refresh=q.get("refresh") == ["1"]))
                 if parts == ["requirements"]:
@@ -2769,6 +2775,27 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             except (ValueError, TypeError, OverflowError) as e:
                 return self._send(400, {"code": "invalid_research", "error": str(e)})
 
+        def _dataset_index_post(self, dashboard):
+            """POST /dataset-storage/index {"target_id": ...}: write the delivery catalog to the Windows replica's INDEX.html."""
+            self.close_connection = True
+            if not self._upload_write_auth(dashboard):
+                return
+            try:
+                length = self._upload_length(4096, 0)
+                self.connection.settimeout(30)
+                payload = json.loads(self.rfile.read(length) if length else b"{}")
+                if not isinstance(payload, dict) or set(payload) - {"target_id"}:
+                    raise ValueError("body must be {\"target_id\": ...}")
+                if dataset_storage_svc is None:
+                    raise ResultError(404, "not_found", "dataset storage lives on the center")
+                return self._send(200, dataset_storage_svc.refresh_index(payload.get("target_id")))
+            except ResultError as e:
+                return self._send(e.status, {"code": e.code, "error": str(e)})
+            except dataset_storage.StorageError as e:
+                return self._send(502, {"code": "index_write_failed", "error": str(e)})
+            except (ValueError, TypeError, OverflowError) as e:
+                return self._send(400, {"code": "invalid_index_request", "error": str(e)})
+
         def _result_post(self, parts, dashboard):
             self.close_connection = True
             if not self._upload_write_auth(dashboard):
@@ -3382,6 +3409,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._research_post(parts, False)
             if board and parts[:3] == ["dash", "api", "research-state"]:
                 return self._research_post(parts[2:], True)
+            if parts == ["dataset-storage", "index"]:
+                return self._dataset_index_post(False)
+            if board and parts == ["dash", "api", "dataset-storage", "index"]:
+                return self._dataset_index_post(True)
             if parts[:1] in (["results"], ["result-imports"]):
                 return self._result_post(parts, False)
             if board and parts[:2] == ["dash", "api"] and parts[2:3] in (["results"], ["result-imports"]):

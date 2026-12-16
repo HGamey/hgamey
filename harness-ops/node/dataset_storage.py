@@ -1111,6 +1111,38 @@ def _sync_ssh_tar(ds, target):
     return _compare_manifest_files(expected, actual)
 
 
+def write_windows_index(target, payload, *, timeout_s=120):
+    """Replace <remote_dir>\\INDEX.html on a Windows ssh_tar replica with `payload` (bytes): temp file, then rename.
+
+    The index is derived from registered data, so a failure here never fails or un-verifies a dataset sync; the caller reports it."""
+    if target["kind"] != "ssh_tar" or target.get("verify_shell") != "powershell":
+        raise StorageError("INDEX.html 只写入 Windows ssh_tar 副本")
+    win_dir = target["remote_dir"].replace("/", "\\").rstrip("\\").replace("'", "''")
+    ps_script = (
+        f"$d = '{win_dir}'; $t = Join-Path $d 'INDEX.html.tmp'; $f = Join-Path $d 'INDEX.html'; "
+        "$ms = New-Object System.IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($ms); "
+        "[System.IO.File]::WriteAllBytes($t, $ms.ToArray()); "
+        "if ((Get-Item -LiteralPath $t).Length -ne $ms.Length) { Remove-Item -LiteralPath $t; exit 3 }; "
+        "Move-Item -LiteralPath $t -Destination $f -Force"
+    )
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    proc = subprocess.run([*_ssh_base_cmd(target), f"powershell -NoProfile -EncodedCommand {encoded}"],
+                          input=payload, capture_output=True, timeout=timeout_s)
+    if proc.returncode != 0:
+        tail = _format_stdio_tail(proc.stderr or b"", proc.stdout or b"")
+        raise StorageError(f"写 INDEX.html 失败（退出码 {proc.returncode}" + (f"；{tail}" if tail else "") + "）")
+
+
+def refresh_windows_index(target, results, jobs):
+    """Rebuild the delivery catalog from registered data and write it to the target's INDEX.html."""
+    import dataset_catalog
+    import dataset_specs
+    catalog = dataset_catalog.collect(results, dataset_specs.DatasetSpecs(jobs, results),
+                                      win_root=target["remote_dir"])
+    write_windows_index(target, dataset_catalog.render_html(catalog).encode("utf-8"))
+    return catalog["total"]
+
+
 def _safe_version_dirname(rid):
     """Validate that `rid` is a single safe directory name (never `.`, `..`, path separators, or shell chars)."""
     clean = identifier(rid)
@@ -3390,9 +3422,18 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
                     (job_id, now, rid, target_id),
                 )
 
+        index_note = None
+        if mode == "sync" and target["kind"] == "ssh_tar" and target.get("verify_shell") == "powershell":
+            try:
+                print(f"INDEX.html 已更新（{refresh_windows_index(target, results, worker_jobs)} 份现行数据集）", flush=True)
+            except Exception as exc:  # noqa: BLE001 - derived file; the verified sync stands
+                index_note = f"INDEX.html 未更新：{exc}"
+                print(index_note, flush=True)
+
         report = {
             "schema": "hgamey/dataset-storage-report@1",
             **{k: v for k, v in record.items() if k != "actor"},
+            "index_note": index_note,
             "frames": len(ds.frames),
             "duration_s": duration_s,
             "extra_files_count": res.get("extra_files_count", 0),
@@ -3681,6 +3722,20 @@ class DatasetStorage:
 
     def targets(self, *, refresh=False):
         return [public_target(t, space=self.probe_space(t, fresh=refresh)) for t in self._targets]
+
+    def refresh_index(self, target_id):
+        """Manual trigger: rebuild the delivery catalog and write INDEX.html to a Windows replica now."""
+        target = self._by_id.get(target_id)
+        if target is None:
+            raise StorageError(f"未找到存储目标 {target_id}")
+        return {"target_id": target_id, "datasets": refresh_windows_index(target, self.results, self.jobs)}
+
+    def windows_root(self):
+        """Folder on the requesters' Windows replica (config only; never in public_target), or None."""
+        for t in self._targets:
+            if t["kind"] == "ssh_tar" and t.get("verify_shell") == "powershell" and t["role"] == "replica":
+                return t["remote_dir"]
+        return None
 
     def has_archive_fallback(self):
         return any(t["kind"] == "directory" and t["layout"] == "archive_frames" for t in self._targets)
