@@ -199,6 +199,48 @@ def validate_item(raw):
     }
 
 
+def _successor(value):
+    """The result that replaced this one (the latest, when several did), or None."""
+    if isinstance(value, (list, tuple)):
+        return value[-1] if value else None
+    return value or None
+
+
+def evidence_warnings(status, evidence):
+    """Checks on a row's resolved evidence, so the page shows where it no longer matches what is delivered.
+
+    no_evidence: marked met, yet nothing it cites exists.
+    superseded_evidence: marked met on a dataset registration that a newer one has replaced.
+    superseded_result: marked met on a plain result that a newer one has replaced.
+    Which of the two applies follows the registered object (resolved.is_dataset), not the kind it was cited as.
+    """
+    found = [ev for ev in evidence if (ev.get("resolved") or {}).get("exists")]
+    out = []
+    if status == "met" and not found:
+        out.append("no_evidence")
+    if status == "met":
+        stale = [ev for ev in found if ev["kind"] in ("dataset", "result") and ev["resolved"].get("superseded")]
+        # the registered object decides the type, whichever kind the row cited it under
+        if any(ev["resolved"].get("is_dataset") for ev in stale):
+            out.append("superseded_evidence")
+        if any(not ev["resolved"].get("is_dataset") for ev in stale):
+            out.append("superseded_result")
+    return out
+
+
+def unlinked_datasets(catalog, cited_ids):
+    """Current native-at-every-tier datasets (from the dataset catalog) that no row cites, grouped by game."""
+    games, total = [], 0
+    for group in (catalog.get("native") or {}).get("games") or []:
+        rows = [{"result_id": d["result_id"], "name": d.get("name"), "version": d.get("version"),
+                 "frames": d.get("frames"), "scene_names": d.get("scene_names") or []}
+                for d in group.get("datasets") or [] if d["result_id"] not in cited_ids]
+        if rows:
+            games.append({"game": group["game"], "datasets": rows})
+            total += len(rows)
+    return {"schema_version": 1, "total": total, "games": games}
+
+
 class MeetingRequirements:
     """Durable requirements matrix backed by `_results/dataset_ops.sqlite3`."""
 
@@ -305,15 +347,18 @@ class MeetingRequirements:
             resolved = {"exists": False}
             try:
                 rec = self.results.get(ref_id)
-                ds = rec.get("dataset") or {}
+                manifest = rec.get("manifest") or {}
+                ds = manifest.get("dataset") or {}
                 resolved = {
                     "exists": True,
-                    "title": rec.get("title") or ds.get("name") or ref_id,
+                    "title": manifest.get("title") or ds.get("name") or ref_id,
                     "dataset_name": ds.get("name"),
                     "version": ds.get("version"),
                     "pairing": ds.get("pairing"),
                     "frames": ds.get("frames"),
                     "superseded": bool(rec.get("superseded_by")),
+                    "superseded_by": _successor(rec.get("superseded_by")),
+                    "is_dataset": bool(manifest.get("dataset")),
                 }
                 if specs_cache is not None:
                     spec_wrap = specs_cache.get(ref_id)
@@ -337,10 +382,12 @@ class MeetingRequirements:
                 rec = self.results.get(ref_id)
                 resolved = {
                     "exists": True,
-                    "title": rec.get("title") or ref_id,
+                    "title": (rec.get("manifest") or {}).get("title") or ref_id,
                     "outcome": (rec.get("manifest") or {}).get("outcome"),
                     "registered_at": rec.get("registered_at"),
                     "superseded": bool(rec.get("superseded_by")),
+                    "superseded_by": _successor(rec.get("superseded_by")),
+                    "is_dataset": bool((rec.get("manifest") or {}).get("dataset")),
                 }
             except (ResultError, KeyError, OSError, ValueError):
                 pass
@@ -423,6 +470,7 @@ class MeetingRequirements:
     def _row_to_item(self, row, specs_cache, latest_run=None):
         evidence_raw = json.loads(row["evidence_json"] or "[]")
         rerun_raw = json.loads(row["rerun_json"]) if row["rerun_json"] else None
+        evidence = [self._resolve_evidence(ev, specs_cache) for ev in evidence_raw]
         return {
             "id": row["id"],
             "group": row["group_name"],
@@ -431,7 +479,8 @@ class MeetingRequirements:
             "title": row["title"],
             "status": row["status"],
             "fact": row["fact"] or "",
-            "evidence": [self._resolve_evidence(ev, specs_cache) for ev in evidence_raw],
+            "evidence": evidence,
+            "warnings": evidence_warnings(row["status"], evidence),
             "rerun": self._enrich_rerun(rerun_raw),
             "last_run": self._enrich_run(latest_run),
             "updated_at": row["updated_at"],
@@ -456,6 +505,13 @@ class MeetingRequirements:
             except (ResultError, KeyError, OSError, ValueError):
                 pass
         return out
+
+    def cited_dataset_ids(self):
+        with self._db() as db:
+            rows = db.execute("SELECT evidence_json FROM requirements").fetchall()
+        # a dataset can be cited as kind "dataset" or as a "result" (a dataset is a registered result)
+        return {ev["id"] for row in rows for ev in json.loads(row["evidence_json"] or "[]")
+                if ev.get("kind") in ("dataset", "result") and ev.get("id")}
 
     def list(self, *, group=None, status=None):
         with self._db() as db:
