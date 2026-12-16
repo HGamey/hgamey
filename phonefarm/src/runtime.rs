@@ -3349,10 +3349,11 @@ pub fn episode(cfg: &Config, task: &str, goal: &str, serial: Option<String>,
         println!("      ⏱ 终止: {sr} (调用{}次)", brain.calls);
     }
 
-    // ── 时间点: done复核(终局一律复核, 不采信执行者自述) ──
+    // ── 时间点: done复核(终局一律复核, 不采信执行者自述; 大脑失联时跳过以免占设备空转) ──
+    let model_dead = stop_reason == Some("model_fail");
     let mut achieved = false;
-    let mut verdict_line = "(复核未执行)".to_string();
-    if let Some(h) = cfg.hook_for("done") {
+    let mut verdict_line = if model_dead { "(大脑失联,跳过复核)" } else { "(复核未执行)" }.to_string();
+    if let Some(h) = (!model_dead).then(|| cfg.hook_for("done")).flatten() {
         if let Some(p) = cfg.prompt_of(h) {
             let tail: Vec<String> = diffs_all.iter().rev().take(5).rev().cloned().collect();
             // 覆盖便签一并给复核:执行者的主张,复核仍须与最终画面/差异相互印证,不是照抄。
@@ -3417,7 +3418,7 @@ pub fn episode(cfg: &Config, task: &str, goal: &str, serial: Option<String>,
     }
 
     // ── 持续进化: T2 done复核未达 → 局末 hypothesize(提出竞争解释,检验登记给后续局 T3 执行) ──
-    if cfg.evolution.enabled && done_claim && !achieved && hyp_calls_left > 0 {
+    if !model_dead && cfg.evolution.enabled && done_claim && !achieved && hyp_calls_left > 0 {
         if let Some(pr) = cfg.prompts.get("hypothesize").map(|s| s.as_str()) {
             hyp_calls_left -= 1;
             println!("      [T2] done复核未达,局末hypothesize(本局余{hyp_calls_left}次)");
@@ -3435,8 +3436,8 @@ pub fn episode(cfg: &Config, task: &str, goal: &str, serial: Option<String>,
         if made > 0 { println!("(自动固化 {made} 条能力候选: 证据阈值 win>=3 且 lose==0 且跨>=2局)"); }
     }
 
-    // ── 时间点: 局末复盘 → lessons.jsonl ──
-    if let Some(h) = cfg.hook_for("episode_end") {
+    // ── 时间点: 局末复盘 → lessons.jsonl (大脑失联时跳过, 直接退出释放设备租约) ──
+    if let Some(h) = (!model_dead).then(|| cfg.hook_for("episode_end")).flatten() {
         if let Some(p) = cfg.prompt_of(h) {
             let mut u = format!("任务: {goal}\n本局序号: {ep_no}\n复核结论: {verdict_line}\n本局记录:\n{}\n现有经验:\n",
                 stream.join("\n"));
