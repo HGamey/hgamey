@@ -51,3 +51,6 @@
 .req-warn { display: inline-block; margin-top: 4px; }
 .req-unlinked { margin-top: 24px; }
 .req-unlinked h3 { margin: 12px 0 6px; font-size: var(--fs-sm); }
+.req-ev.auto { border-style: dashed; }
+.req-ev-more { color: var(--muted); }
+.req-auto-rule { display: block; margin-top: 4px; color: var(--muted); font-size: var(--fs-xs); }

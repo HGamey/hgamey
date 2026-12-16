@@ -1870,8 +1870,9 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         status=(q.get("status") or [None])[0],
                     ))
                 if parts == ["datasets", "unlinked"]:
+                    catalog = requirements_svc.catalog()
                     return self._send(200, meeting_requirements.unlinked_datasets(
-                        dataset_catalog.collect(results, dataset_specs_svc), requirements_svc.cited_dataset_ids()))
+                        catalog, requirements_svc.cited_dataset_ids(catalog)))
                 if len(parts) == 2 and parts[0] == "requirements":
                     return self._send(200, requirements_svc.get(unquote(parts[1])))
                 if parts == ["tethering"]:

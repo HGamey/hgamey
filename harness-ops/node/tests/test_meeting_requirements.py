@@ -255,9 +255,18 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
             {"game": "乙", "datasets": [{"result_id": "b1"}]},
         ]}, "history": {"games": [{"game": "丙", "datasets": [{"result_id": "h1"}]}]}}
         out = meeting_requirements.unlinked_datasets(catalog, {"a1", "b1"})
-        self.assertEqual(out["total"], 1)
+        self.assertEqual((out["total"], out["internal"]), (1, 0))
         self.assertEqual([g["game"] for g in out["games"]], ["甲"])
         self.assertEqual([d["result_id"] for d in out["games"][0]["datasets"]], ["a2"])
+
+    def test_unlinked_datasets_set_internal_samples_apart(self):
+        catalog = {"native": {"games": [
+            {"game": "Megacity", "datasets": [{"result_id": "m1"}, {"result_id": "m2"}]},
+            {"game": "甲", "datasets": [{"result_id": "a1"}]},
+        ]}}
+        out = meeting_requirements.unlinked_datasets(catalog, {"m2"})
+        self.assertEqual((out["total"], out["internal"]), (1, 1))
+        self.assertEqual([g["game"] for g in out["games"]], ["甲"])
 
     def test_api_reports_unlinked_datasets_and_row_warnings(self):
         self._register_dataset("ds-cited-v1", "被引用集")
@@ -307,6 +316,75 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
             self.assertEqual(by_id[rid]["warnings"], want, rid)
             resolved = by_id[rid]["evidence"][0]["resolved"]
             self.assertEqual(resolved["superseded_by"], target.replace("old-v1", "new-v2"), rid)
+
+    def test_auto_evidence_rules_validate_match_and_keep_across_edits(self):
+        v = meeting_requirements.validate_item
+        base = {"id": "r", "group": "g", "title": "t", "status": "met"}
+        self.assertIsNone(v(base)["auto_evidence"])                      # absent: stored rules are kept
+        self.assertEqual(v({**base, "auto_evidence": []})["auto_evidence"], [])
+        self.assertEqual(v({**base, "auto_evidence": [{"game": "甲", "tier": "2160p"}]})["auto_evidence"],
+                         [{"kind": "dataset", "game": "甲", "tier": "2160p"}])
+        for bad in ([{}], [{"kind": "job", "game": "甲"}], [{"colour": "x"}], [{"game": ""}], "x", [{"game": "甲"}] * 9):
+            with self.assertRaises(meeting_requirements.RequirementError):
+                v({**base, "auto_evidence": bad})
+
+        card = {"game": "甲", "name": "甲·雪原", "channels": ["彩色", "深度"], "tiers": ["540p (1x1)", "2160p (2x2)"],
+                "scene_names": ["雪原·夜晚"], "limitations": ["相机位姿逐帧导出"], "purpose": "", "capture_method": ""}
+        m = meeting_requirements.rule_matches
+        self.assertTrue(m({"game": "甲", "tier": "2160p", "channel": "深度", "scene_contains": "夜晚",
+                           "name_contains": "雪", "text_contains": "位姿"}, card))
+        for rule in ({"game": "乙"}, {"channel": "运动矢量"}, {"tier": "1080p"}, {"scene_contains": "白天"},
+                     {"name_contains": "海"}, {"text_contains": "无此字"}):
+            self.assertFalse(m(rule, card), rule)
+
+        cards = [{**card, "result_id": "a"}, {**card, "result_id": "b", "game": "乙"}]
+        auto, ids = meeting_requirements.auto_evidence([{"kind": "dataset", "game": "甲"}, {"kind": "dataset", "game": "丙"}], cards)
+        self.assertEqual(ids, {"a"})
+        self.assertEqual(auto["match_counts"], [1, 0])
+        self.assertEqual([e["id"] for e in auto["items"]], ["a"])
+        self.assertEqual(meeting_requirements.evidence_warnings("met", [], auto), ["auto_rule_empty"])
+        down = {"rules": [], "match_counts": [0], "total": 0, "items": [], "more": 0, "unavailable": True}
+        self.assertEqual(meeting_requirements.evidence_warnings("met", [], down), [])   # unreadable catalog: no verdict
+        many = meeting_requirements.auto_evidence(
+            [{"kind": "dataset", "game": "甲"}], [{**card, "result_id": f"x{i}"} for i in range(20)])[0]
+        self.assertEqual((many["total"], len(many["items"]), many["more"]), (20, meeting_requirements.AUTO_SHOWN, 4))
+
+    def test_api_auto_evidence_follows_the_catalog(self):
+        self.jobs.requirements.catalog_ttl = 0
+        self._register_dataset("auto-a-v1", "自动甲")
+        payload = {"items": [
+            {"id": "row-auto", "group": "g", "title": "自动", "status": "met", "evidence": [],
+             "auto_evidence": [{"name_contains": "自动"}]},
+            {"id": "row-none", "group": "g", "title": "没选到", "status": "research", "evidence": [],
+             "auto_evidence": [{"name_contains": "不存在的名字"}]},
+        ]}
+        code, saved = self.request("POST", "/requirements", payload, self.admin_headers)
+        self.assertEqual(code, 200, saved)
+        code, listed = self.request("GET", "/requirements", headers=self.admin_headers)
+        by_id = {i["id"]: i for i in listed["items"]}
+        auto = by_id["row-auto"]["auto_evidence"]
+        self.assertEqual([e["id"] for e in auto["items"]], ["auto-a-v1"])
+        self.assertTrue(auto["items"][0]["auto"])
+        self.assertEqual(by_id["row-auto"]["warnings"], [])           # met with only auto evidence is fine
+        self.assertEqual(by_id["row-auto"]["evidence"], [])            # pinned evidence is untouched
+        self.assertEqual(by_id["row-none"]["warnings"], ["auto_rule_empty"])
+
+        # a later edit that does not mention auto_evidence keeps the stored rules
+        code, _ = self.request("POST", "/requirements", {"id": "row-auto", "group": "g", "title": "自动改", "status": "met"},
+                               self.admin_headers)
+        self.assertEqual(code, 200)
+        code, one = self.request("GET", "/requirements/row-auto", headers=self.admin_headers)
+        self.assertEqual(one["title"], "自动改")
+        self.assertEqual([e["id"] for e in one["auto_evidence"]["items"]], ["auto-a-v1"])
+
+        # rule-selected datasets count as linked
+        code, unlinked = self.request("GET", "/datasets/unlinked", headers=self.admin_headers)
+        self.assertNotIn("auto-a-v1", [d["result_id"] for g in unlinked["games"] for d in g["datasets"]])
+
+        # a new dataset appears under the rule without anyone editing the row
+        self._register_dataset("auto-b-v1", "自动乙")
+        code, one = self.request("GET", "/requirements/row-auto", headers=self.admin_headers)
+        self.assertEqual(sorted(e["id"] for e in one["auto_evidence"]["items"]), ["auto-a-v1", "auto-b-v1"])
 
     def test_crud_live_evidence_and_rerun_api(self):
         self._register_dataset("ds-format-v1", "格式样板集")

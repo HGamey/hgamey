@@ -25,6 +25,13 @@ VALID_EVIDENCE_KINDS = ("dataset", "result", "job", "research", "game")
 VALID_RERUN_KINDS = ("job_clone", "job_spec", "compact", "storage", "link")
 MAX_ITEMS_BULK = 200
 MAX_EVIDENCE_PER_ITEM = 32
+MAX_AUTO_RULES = 8
+AUTO_SHOWN = 16          # matched datasets listed per row; the rest are counted
+CATALOG_TTL = 60.0       # seconds a catalog scan is reused between page loads
+# Games whose datasets are our own non-retail validation samples, not something a requester asked for:
+# they stay in the delivery catalog but do not count as unlinked.
+INTERNAL_GAMES = frozenset({"Megacity"})
+RULE_FIELDS = ("game", "tier", "channel", "scene_contains", "name_contains", "text_contains")
 MAX_BODY_BYTES = 256 << 10
 CLONE_FIELDS = (
     "bin",
@@ -117,6 +124,80 @@ def _validate_evidence(raw):
     return out
 
 
+def _validate_auto_evidence(raw):
+    """Rules that pick current datasets out of the delivery catalog. All fields of a rule must match
+    (game/channel exactly, the others as substrings); a row's rules are alternatives."""
+    if raw is None:
+        return None            # key absent: keep what is stored
+    if not isinstance(raw, list) or len(raw) > MAX_AUTO_RULES:
+        raise RequirementError(400, "invalid_requirement", f"auto_evidence must be a list of at most {MAX_AUTO_RULES} rules")
+    out = []
+    for rule in raw:
+        if not isinstance(rule, dict):
+            raise RequirementError(400, "invalid_requirement", "each auto_evidence rule must be an object")
+        unknown = set(rule) - set(RULE_FIELDS) - {"kind"}
+        if unknown:
+            raise RequirementError(400, "invalid_requirement", f"unknown auto_evidence field: {sorted(unknown)[0]}")
+        if rule.get("kind", "dataset") != "dataset":
+            raise RequirementError(400, "invalid_requirement", "auto_evidence rules only select datasets")
+        clean = {"kind": "dataset"}
+        for field in RULE_FIELDS:
+            if rule.get(field) is not None:
+                clean[field] = _clean_str(rule[field], f"auto_evidence.{field}", max_len=80, required=True)
+        if len(clean) == 1:
+            raise RequirementError(400, "invalid_requirement", "an auto_evidence rule needs at least one condition")
+        out.append(clean)
+    return out
+
+
+def rule_matches(rule, card):
+    """Does one catalog card satisfy every condition of the rule?"""
+    if "game" in rule and card.get("game") != rule["game"]:
+        return False
+    if "channel" in rule and rule["channel"] not in (card.get("channels") or []):
+        return False
+    if "tier" in rule and not any(rule["tier"] in t for t in card.get("tiers") or []):
+        return False
+    if "scene_contains" in rule and not any(rule["scene_contains"] in n for n in card.get("scene_names") or []):
+        return False
+    if "name_contains" in rule and rule["name_contains"] not in (card.get("name") or ""):
+        return False
+    if "text_contains" in rule:
+        text = " ".join([card.get("name") or "", card.get("purpose") or "", card.get("capture_method") or ""]
+                        + list(card.get("limitations") or []))
+        if rule["text_contains"] not in text:
+            return False
+    return True
+
+
+def catalog_cards(catalog):
+    """Current native-at-every-tier cards, with their game name filled in."""
+    return [{**d, "game": g["game"]} for g in (catalog.get("native") or {}).get("games") or []
+            for d in g.get("datasets") or []]
+
+
+def auto_evidence(rules, cards):
+    """Evidence for one row from its rules: one entry per matching dataset, plus per-rule match counts."""
+    matched, counts, seen = [], [], set()
+    for rule in rules:
+        hits = [c for c in cards if rule_matches(rule, c)]
+        counts.append(len(hits))
+        for card in hits:
+            if card["result_id"] not in seen:
+                seen.add(card["result_id"])
+                matched.append(card)
+    entries = [{
+        "kind": "dataset", "id": c["result_id"], "label": c.get("name") or c["result_id"], "auto": True,
+        "href": "/dash/datasets#result=" + quote(c["result_id"], safe=""),
+        "resolved": {"exists": True, "title": c.get("name"), "dataset_name": c.get("name"),
+                     "version": c.get("version"), "frames": c.get("frames"),
+                     "tiers": [t.split(" ")[0] for t in c.get("tiers") or []],
+                     "channels": c.get("channels") or [], "superseded": False, "is_dataset": True},
+    } for c in matched]
+    return {"rules": rules, "match_counts": counts, "total": len(entries),
+            "items": entries[:AUTO_SHOWN], "more": max(0, len(entries) - AUTO_SHOWN)}, {c["result_id"] for c in matched}
+
+
 def _validate_rerun(raw):
     if raw is None or raw == {}:
         return None
@@ -186,7 +267,9 @@ def validate_item(raw):
     item_order = _clean_int(raw.get("item_order"), "item_order", 0)
     evidence = _validate_evidence(raw.get("evidence"))
     rerun = _validate_rerun(raw.get("rerun"))
+    auto = _validate_auto_evidence(raw.get("auto_evidence"))
     return {
+        "auto_evidence": auto,
         "id": item_id,
         "group": group,
         "group_order": group_order,
@@ -206,18 +289,23 @@ def _successor(value):
     return value or None
 
 
-def evidence_warnings(status, evidence):
+def evidence_warnings(status, evidence, auto=None):
     """Checks on a row's resolved evidence, so the page shows where it no longer matches what is delivered.
 
-    no_evidence: marked met, yet nothing it cites exists.
+    no_evidence: marked met, yet nothing it cites exists and no rule selects a dataset for it.
+    auto_rule_empty: an evidence rule matches no dataset in the delivery catalog.
     superseded_evidence: marked met on a dataset registration that a newer one has replaced.
     superseded_result: marked met on a plain result that a newer one has replaced.
     Which of the two applies follows the registered object (resolved.is_dataset), not the kind it was cited as.
     """
     found = [ev for ev in evidence if (ev.get("resolved") or {}).get("exists")]
     out = []
-    if status == "met" and not found:
+    # a catalog that could not be read says nothing about what the rules select: no verdict either way
+    unreadable = bool(auto and auto.get("unavailable"))
+    if status == "met" and not found and not (auto or {}).get("total") and not unreadable:
         out.append("no_evidence")
+    if auto and not unreadable and any(n == 0 for n in auto["match_counts"]):
+        out.append("auto_rule_empty")
     if status == "met":
         stale = [ev for ev in found if ev["kind"] in ("dataset", "result") and ev["resolved"].get("superseded")]
         # the registered object decides the type, whichever kind the row cited it under
@@ -229,16 +317,19 @@ def evidence_warnings(status, evidence):
 
 
 def unlinked_datasets(catalog, cited_ids):
-    """Current native-at-every-tier datasets (from the dataset catalog) that no row cites, grouped by game."""
-    games, total = [], 0
+    """Current native-at-every-tier datasets (from the dataset catalog) that no row cites, grouped by game.
+    Internal validation samples are counted apart (`internal`) instead of being listed as unlinked."""
+    games, total, internal = [], 0, 0
     for group in (catalog.get("native") or {}).get("games") or []:
         rows = [{"result_id": d["result_id"], "name": d.get("name"), "version": d.get("version"),
                  "frames": d.get("frames"), "scene_names": d.get("scene_names") or []}
                 for d in group.get("datasets") or [] if d["result_id"] not in cited_ids]
-        if rows:
+        if group["game"] in INTERNAL_GAMES:
+            internal += len(rows)
+        elif rows:
             games.append({"game": group["game"], "datasets": rows})
             total += len(rows)
-    return {"schema_version": 1, "total": total, "games": games}
+    return {"schema_version": 1, "total": total, "internal": internal, "games": games}
 
 
 class MeetingRequirements:
@@ -249,6 +340,9 @@ class MeetingRequirements:
         self.results = results
         self.db_path = os.path.join(jobs.data_root, "_results", "dataset_ops.sqlite3")
         self._lock = threading.RLock()
+        self.catalog_ttl = CATALOG_TTL
+        self._catalog_cache = (0.0, None)
+        self._catalog_lock = threading.Lock()
         self._init_db()
 
     @contextmanager
@@ -291,6 +385,8 @@ class MeetingRequirements:
                 )
                 """
             )
+            if "auto_evidence_json" not in {r["name"] for r in db.execute("PRAGMA table_info(requirements)")}:
+                db.execute("ALTER TABLE requirements ADD COLUMN auto_evidence_json TEXT")
             db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS requirement_runs (
@@ -467,10 +563,11 @@ class MeetingRequirements:
             "phase": live.get("phase"),
         }
 
-    def _row_to_item(self, row, specs_cache, latest_run=None):
+    def _row_to_item(self, row, specs_cache, latest_run=None, cards=None):
         evidence_raw = json.loads(row["evidence_json"] or "[]")
         rerun_raw = json.loads(row["rerun_json"]) if row["rerun_json"] else None
         evidence = [self._resolve_evidence(ev, specs_cache) for ev in evidence_raw]
+        auto, _ = self._auto_for(row, cards)
         return {
             "id": row["id"],
             "group": row["group_name"],
@@ -480,7 +577,8 @@ class MeetingRequirements:
             "status": row["status"],
             "fact": row["fact"] or "",
             "evidence": evidence,
-            "warnings": evidence_warnings(row["status"], evidence),
+            "auto_evidence": auto,
+            "warnings": evidence_warnings(row["status"], evidence, auto),
             "rerun": self._enrich_rerun(rerun_raw),
             "last_run": self._enrich_run(latest_run),
             "updated_at": row["updated_at"],
@@ -506,12 +604,46 @@ class MeetingRequirements:
                 pass
         return out
 
-    def cited_dataset_ids(self):
+    def catalog(self):
+        """The delivery catalog (what the page's rules select from), reused for a few seconds."""
+        import dataset_catalog  # local: the catalog module reads the same services this one is built on
+        with self._catalog_lock:
+            stamp, value = self._catalog_cache
+            if value is not None and time.monotonic() - stamp < self.catalog_ttl:
+                return value
+            value = dataset_catalog.collect(self.results, getattr(self.jobs, "dataset_specs", None))
+            self._catalog_cache = (time.monotonic(), value)
+            return value
+
+    def _auto_for(self, row, catalog_cards_):
+        rules = json.loads(row["auto_evidence_json"] or "[]")
+        if not rules:
+            return None, set()
+        if catalog_cards_ is None:
+            return {"rules": rules, "match_counts": [0] * len(rules), "total": 0, "items": [], "more": 0,
+                    "unavailable": True}, set()
+        return auto_evidence(rules, catalog_cards_)
+
+    def _cards_if_needed(self, rows):
+        if not any(row["auto_evidence_json"] and row["auto_evidence_json"] != "[]" for row in rows):
+            return []
+        try:
+            return catalog_cards(self.catalog())
+        except Exception:  # noqa: BLE001 - a catalog failure must not hide the whole matrix
+            return None
+
+    def cited_dataset_ids(self, catalog=None):
         with self._db() as db:
-            rows = db.execute("SELECT evidence_json FROM requirements").fetchall()
+            rows = db.execute("SELECT evidence_json, auto_evidence_json FROM requirements").fetchall()
         # a dataset can be cited as kind "dataset" or as a "result" (a dataset is a registered result)
-        return {ev["id"] for row in rows for ev in json.loads(row["evidence_json"] or "[]")
-                if ev.get("kind") in ("dataset", "result") and ev.get("id")}
+        ids = {ev["id"] for row in rows for ev in json.loads(row["evidence_json"] or "[]")
+               if ev.get("kind") in ("dataset", "result") and ev.get("id")}
+        if catalog is not None:
+            cards = catalog_cards(catalog)
+            for row in rows:
+                if row["auto_evidence_json"]:
+                    ids |= auto_evidence(json.loads(row["auto_evidence_json"]), cards)[1]
+        return ids
 
     def list(self, *, group=None, status=None):
         with self._db() as db:
@@ -534,7 +666,8 @@ class MeetingRequirements:
                 latest_runs[r["requirement_id"]] = r
 
         specs_cache = self._specs_index(rows)
-        all_items = [self._row_to_item(row, specs_cache, latest_runs.get(row["id"])) for row in rows]
+        cards = self._cards_if_needed(rows)
+        all_items = [self._row_to_item(row, specs_cache, latest_runs.get(row["id"]), cards) for row in rows]
         summary = {"total": len(all_items), **{s: 0 for s in VALID_STATUSES}}
         for item in all_items:
             if item["status"] in summary:
@@ -585,7 +718,7 @@ class MeetingRequirements:
                 (item_id,),
             ).fetchall()
         specs_cache = self._specs_index([row])
-        item = self._row_to_item(row, specs_cache, run_rows[0] if run_rows else None)
+        item = self._row_to_item(row, specs_cache, run_rows[0] if run_rows else None, self._cards_if_needed([row]))
         item["runs"] = [self._enrich_run(r) for r in run_rows]
         return item
 
@@ -627,8 +760,8 @@ class MeetingRequirements:
                         """
                         INSERT INTO requirements
                             (id, group_name, group_order, item_order, title, status, fact,
-                             evidence_json, rerun_json, updated_at, updated_by)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             evidence_json, rerun_json, updated_at, updated_by, auto_evidence_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO UPDATE SET
                             group_name=excluded.group_name,
                             group_order=excluded.group_order,
@@ -639,7 +772,8 @@ class MeetingRequirements:
                             evidence_json=excluded.evidence_json,
                             rerun_json=excluded.rerun_json,
                             updated_at=excluded.updated_at,
-                            updated_by=excluded.updated_by
+                            updated_by=excluded.updated_by,
+                            auto_evidence_json=COALESCE(excluded.auto_evidence_json, requirements.auto_evidence_json)
                         """,
                         (
                             item["id"],
@@ -654,6 +788,8 @@ class MeetingRequirements:
                              if item["rerun"] is not None else None),
                             now,
                             actor,
+                            (json.dumps(item["auto_evidence"], ensure_ascii=False, separators=(",", ":"))
+                             if item["auto_evidence"] is not None else None),
                         ),
                     )
                 db.execute("COMMIT")
