@@ -34,8 +34,12 @@ jobs:
     steps:
       - name: 前置条件（照 README「部署」→「前置条件」，不多装）
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git python3 build-essential zsh procps
+          # 镜像刚更新时 apt 偶尔 404（索引比包新）：重试，并在重试前重新 update。
+          for attempt in 1 2 3; do
+            apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git python3 build-essential zsh procps && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 20
+          done
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
       - uses: actions/checkout@v4
         with:
