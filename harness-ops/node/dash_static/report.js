@@ -63,8 +63,36 @@
   // A version's reason says what changed in it; the plain 交付 adds nothing.
   const label = (revision, n) => [`第 ${n} 版`, when(revision.updated_at), by(revision), revision.audit?.reason !== '交付' && revision.audit?.reason].filter(Boolean).join(' · ');
 
+  // With no task named the page is the directory of every delivered report, newest delivery first.
+  async function directory() {
+    document.title = '交付报告总目录 · HGamey';
+    $('report-back').style.display = 'none';
+    $('report-title').textContent = '交付报告总目录';
+    const all = [];
+    for (let cursor = null; ;) {
+      const page = await U.api(`/research-state/research?state=delivered&limit=100${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`);
+      all.push(...page.items);
+      cursor = page.next_cursor;
+      if (!cursor) break;
+    }
+    all.sort((a, b) => b.updated_at - a.updated_at);
+    const catalog = el('a', '数据集交付总目录', null);
+    catalog.href = HGTarget.url('/dash/api/datasets/catalog.html');
+    $('report-kicker').replaceChildren(el('span', `已交付 ${all.length} 份报告`), el('span', '数据集见'), catalog);
+    if (!all.length) { $('message').textContent = '还没有交付的报告。'; return; }
+    const list = $('report-directory');
+    list.replaceChildren(...all.map(record => {
+      const item = el('li', null, 'report-dir-item'), link = el('a', record.title || record.id);
+      link.href = HGTarget.url(`/dash/research/report?id=${encodeURIComponent(record.id)}`);
+      item.append(link, el('span', [when(record.updated_at), record.owner].filter(Boolean).join(' · '), 'report-dir-meta'));
+      return item;
+    }));
+    list.hidden = false;
+    $('message').hidden = true;
+  }
+
   async function load() {
-    if (!id) { $('message').textContent = '没有指定任务。'; return; }
+    if (!id) return directory();
     const [record, delivered] = await Promise.all([U.api(`/research-state/research/${task}`), versions()]);
     const back = $('report-back');
     back.href = HGTarget.url(`/dash/research?kind=research&id=${task}`);
