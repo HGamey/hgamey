@@ -226,6 +226,7 @@
         'ds-size-primary'));
       const sub = [`表观 ${size(c.present_bytes)}`];
       if (useActive) sub.push(`全版独占 ${size(c.exclusive_bytes)}`);
+      if (c.pinned_hardlink_bytes > 0) sub.push(`硬链接占用 ${size(c.pinned_hardlink_bytes)}`);
       box.append(el('span', sub.join(' · '), 'ds-size-apparent'));
     } else {
       box.append(el('span', `独占 ${size(c.exclusive_bytes)}`, 'ds-size-primary'));
@@ -233,6 +234,7 @@
       if (c.superseded_only_bytes > c.exclusive_bytes) {
         sub.push(`仅旧版 ${size(c.superseded_only_bytes)}`);
       }
+      if (c.pinned_hardlink_bytes > 0) sub.push(`硬链接占用 ${size(c.pinned_hardlink_bytes)}`);
       box.append(el('span', sub.join(' · '), 'ds-size-apparent'));
     }
     cell.append(box);
@@ -1597,8 +1599,11 @@
             cParts.push(`仅旧版占用 ${size(c.superseded_only_bytes)}`);
           }
           cParts.push(`表观 ${size(c.present_bytes)}（${count(c.present_files)}/${count(c.expected_files)} 个数据文件）`);
+          if (c.pinned_hardlink_bytes > 0) {
+            cParts.push(`外部硬链接占用 ${size(c.pinned_hardlink_bytes)}`);
+          }
           if (c.shared_present_bytes > 0) {
-            cParts.push(`与其他版本共享 ${size(c.shared_present_bytes)}`);
+            cParts.push(`与其他版本/硬链接共享 ${size(c.shared_present_bytes)}`);
           }
         } else {
           cParts.push(`${count(c.present_files)}/${count(c.expected_files)} 个数据文件，表观 ${size(c.present_bytes)}`);

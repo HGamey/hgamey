@@ -1536,11 +1536,21 @@ def _move_coverage(ds, target, jobs_dir, archive_root):
     }
 
 
-def _remove_moved_sources(ds, results, jobs_dir, archive_root, *, db_path=None, target_id=None):
-    """After verified move, remove center source files of `ds` not referenced by any other un-moved dataset."""
+def _remove_moved_sources(ds, results, jobs_dir, archive_root, *, db_path=None, target_id=None, stats=None):
+    """After verified move, remove center source files of `ds` not referenced by any other un-moved dataset.
+
+    Returns `(removed_files, freed_bytes, protected_files)` where `freed_bytes` counts ONLY files whose
+    `st_nlink` was 1 right before unlink (so disk blocks were actually released on center, not kept pinned
+    by another hardlink such as a legacy `datasets/` tree). When `stats` dict is provided, it is populated
+    with `unlinked_files`, `unlinked_bytes`, `freed_files`, `freed_bytes`, `still_linked_files`, and
+    `still_linked_bytes`.
+    """
     protected = _protected_source_items(results, ds.rid, db_path=db_path, target_id=target_id)
     removed_files = 0
-    removed_bytes = 0
+    unlinked_bytes = 0
+    freed_files = 0
+    freed_bytes = 0
+    still_linked_inodes = {}
     protected_files = 0
     touched_archive_frames = set()
     jobs_root = Path(jobs_dir).resolve()
@@ -1572,9 +1582,17 @@ def _remove_moved_sources(ds, results, jobs_dir, archive_root, *, db_path=None, 
                 continue
             if base not in target.resolve().parents:
                 continue
+            ino_key = (st.st_dev, st.st_ino)
+            was_last_link = st.st_nlink <= 1
             os.unlink(target)
             removed_files += 1
-            removed_bytes += f["bytes"]
+            unlinked_bytes += f["bytes"]
+            if was_last_link:
+                still_linked_inodes.pop(ino_key, None)
+                freed_files += 1
+                freed_bytes += f["bytes"]
+            else:
+                still_linked_inodes[ino_key] = f["bytes"]
         if frame_had_archive and not frame_had_protected:
             touched_archive_frames.add(name)
 
@@ -1592,7 +1610,18 @@ def _remove_moved_sources(ds, results, jobs_dir, archive_root, *, db_path=None, 
             if not remaining_data:
                 shutil.rmtree(frame_dir, ignore_errors=True)
 
-    return removed_files, removed_bytes, protected_files
+    still_linked_files = len(still_linked_inodes)
+    still_linked_bytes = sum(still_linked_inodes.values())
+    if stats is not None:
+        stats.update({
+            "unlinked_files": removed_files,
+            "unlinked_bytes": unlinked_bytes,
+            "freed_files": freed_files,
+            "freed_bytes": freed_bytes,
+            "still_linked_files": still_linked_files,
+            "still_linked_bytes": still_linked_bytes,
+        })
+    return removed_files, freed_bytes, protected_files
 
 
 @contextmanager
@@ -3478,6 +3507,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
 
         now = time.time()
         removed_files, removed_bytes, protected_files = 0, 0, 0
+        rm_stats = {}
         if not res["verified"]:
             parts = [
                 f"清单核对不一致：匹配 {res['actual_files']}/{res['expected_files']} 文件，"
@@ -3509,13 +3539,24 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
 
         if mode == "move":
             removed_files, removed_bytes, protected_files = _remove_moved_sources(
-                ds, results, jobs_dir, archive_root, db_path=db_path, target_id=target_id
+                ds, results, jobs_dir, archive_root, db_path=db_path, target_id=target_id, stats=rm_stats
             )
-            print(
-                f"挪动校验通过，已清理中心源文件 {removed_files} 个（释放 {_human_bytes(removed_bytes)}），"
-                f"保留共享文件 {protected_files} 个",
-                flush=True,
-            )
+            still_f = rm_stats.get("still_linked_files", 0)
+            still_b = rm_stats.get("still_linked_bytes", 0)
+            if still_f:
+                print(
+                    f"挪动校验通过，已取消链接中心源文件 {removed_files} 个"
+                    f"（实际释放 {_human_bytes(removed_bytes)}；另有 {still_f} 个 / {_human_bytes(still_b)} "
+                    f"仍被中心其他硬链接占用，需清理对应硬链接后才释放磁盘空间），"
+                    f"保留共享文件 {protected_files} 个",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"挪动校验通过，已清理中心源文件 {removed_files} 个（释放 {_human_bytes(removed_bytes)}），"
+                    f"保留共享文件 {protected_files} 个",
+                    flush=True,
+                )
 
         status = "moved" if mode == "move" else "synced"
         duration_s = round(time.monotonic() - start_all, 3)
@@ -3540,6 +3581,10 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
         report = {
             "schema": "hgamey/dataset-storage-report@1",
             **{k: v for k, v in record.items() if k != "actor"},
+            "unlinked_source_bytes": rm_stats.get("unlinked_bytes", removed_bytes),
+            "freed_source_files": rm_stats.get("freed_files", removed_files),
+            "still_linked_files": rm_stats.get("still_linked_files", 0),
+            "still_linked_bytes": rm_stats.get("still_linked_bytes", 0),
             "frames": len(ds.frames),
             "duration_s": duration_s,
             "extra_files_count": res.get("extra_files_count", 0),
@@ -3948,20 +3993,29 @@ class DatasetStorage:
                 rp_cnt, rp_at = 0, 0
         return (r_cnt, r_seq, s_cnt, op_cnt, op_at, rp_cnt, rp_at, int(time.monotonic() // 30))
 
-    def _dedup_accounting(self, *, force=False):
-        """Compute deduplicated center disk accounting across all registered datasets (cached)."""
+    def _dedup_accounting_full(self, *, force=False):
+        """Compute deduplicated center disk accounting (inode + hardlink aware) across all registered datasets.
+
+        Returns `(public_result, index)` where `index` carries internal path/inode maps used by
+        `estimate_move_release()` so move planning shares the exact same scan without extra disk I/O.
+        """
         key = self._dedup_cache_key()
         with self._dedup_lock:
             if not force and self._dedup_cache is not None and self._dedup_cache[0] == key:
-                return self._dedup_cache[1]
+                return self._dedup_cache[1], self._dedup_cache[2]
 
         jobs_root = Path(self.jobs.dir)
         arch_root = Path(self.jobs.dataset_archive.path) if self.jobs.dataset_archive else None
 
-        refs_all = {}      # (job_or_none, path) -> set[rid]
-        refs_active = {}   # (job_or_none, path) -> set[rid]
-        file_present = {}  # (job_or_none, path) -> bytes if present on center disk else None
-        ds_entries = {}    # rid -> {"superseded": bool, "kind": str, "expected_files": int, "expected_bytes": int, "present_keys": list[(key, bytes)]}
+        refs_all = {}          # (job_or_none, path) -> set[rid]
+        refs_active = {}       # (job_or_none, path) -> set[rid]
+        file_meta = {}         # (job_or_none, path) -> (bytes, (dev, ino), nlink) if present on center else None
+        inode_refs_all = {}    # (dev, ino) -> set[rid]
+        inode_refs_active = {} # (dev, ino) -> set[rid]
+        inode_info = {}        # (dev, ino) -> (bytes, nlink)
+        inode_kinds = {}       # (dev, ino) -> set["archive"|"job_output"]
+        ds_entries = {}        # rid -> {...}
+        unreadable_datasets = []
 
         cursor = None
         while True:
@@ -3973,19 +4027,44 @@ class DatasetStorage:
                 rid = item["result_id"]
                 is_sup = bool(item.get("superseded_by"))
                 try:
+                    res_manifest = self.results.manifest(rid)
+                except ResultError as exc:
+                    if exc.code != "result_not_found":
+                        unreadable_datasets.append((rid, str(exc)))
+                    continue
+                sources = res_manifest.get("sources") or []
+                dm_src = next(
+                    (s for s in sources if isinstance(s, dict) and s.get("name") == dataset_download.SOURCE),
+                    None,
+                )
+                if dm_src is None or dm_src.get("kind") == "external_reference":
+                    if _is_compact_result_manifest(rid, res_manifest):
+                        unreadable_datasets.append((rid, "缺少可读的本地 dataset-manifest"))
+                    else:
+                        for src in sources:
+                            if isinstance(src, dict) and src.get("kind") == "job_output" and src.get("job_id") and src.get("path"):
+                                try:
+                                    refs_all.setdefault((src["job_id"], relative_path(src["path"])), set()).add(rid)
+                                except ValueError:
+                                    pass
+                    continue
+                try:
                     ds = dataset_download.Dataset(self.results, rid)
-                except ResultError:
+                except (ResultError, OSError) as exc:
+                    unreadable_datasets.append((rid, str(exc)))
                     continue
                 exp_files = 0
                 exp_bytes = 0
                 has_job = False
                 has_arch = False
                 present_keys = []
+                all_keys = []
                 for _, files in ds.frames.values():
                     for f in files:
                         exp_files += 1
                         exp_bytes += f["bytes"]
                         fkey = (f["job"], f["path"])
+                        all_keys.append((fkey, f["bytes"]))
                         if f["job"] is None:
                             has_arch = True
                         else:
@@ -3993,17 +4072,29 @@ class DatasetStorage:
                         refs_all.setdefault(fkey, set()).add(rid)
                         if not is_sup:
                             refs_active.setdefault(fkey, set()).add(rid)
-                        if fkey not in file_present:
+                        if fkey not in file_meta:
                             if f["job"] is None:
                                 p = (arch_root / f["path"]) if arch_root else None
                             else:
                                 p = jobs_root / f["job"] / "out" / f["path"]
-                            if p is not None and p.is_file() and not p.is_symlink() and p.stat().st_size == f["bytes"]:
-                                file_present[fkey] = f["bytes"]
-                            else:
-                                file_present[fkey] = None
-                        if file_present[fkey] is not None:
-                            present_keys.append((fkey, f["bytes"]))
+                            meta = None
+                            if p is not None:
+                                try:
+                                    st = os.lstat(p)
+                                    if stat.S_ISREG(st.st_mode) and st.st_size == f["bytes"]:
+                                        meta = (f["bytes"], (st.st_dev, st.st_ino), int(st.st_nlink))
+                                except OSError:
+                                    meta = None
+                            file_meta[fkey] = meta
+                        meta = file_meta[fkey]
+                        if meta is not None:
+                            sz, ino, nlink = meta
+                            present_keys.append((fkey, sz))
+                            inode_info[ino] = (sz, nlink)
+                            inode_refs_all.setdefault(ino, set()).add(rid)
+                            if not is_sup:
+                                inode_refs_active.setdefault(ino, set()).add(rid)
+                            inode_kinds.setdefault(ino, set()).add("archive" if f["job"] is None else "job_output")
                 kind = "archive" if (has_arch and not has_job) else "mixed" if (has_arch and has_job) else "job_output"
                 ds_entries[rid] = {
                     "superseded": is_sup,
@@ -4011,6 +4102,7 @@ class DatasetStorage:
                     "expected_files": exp_files,
                     "expected_bytes": exp_bytes,
                     "present_keys": present_keys,
+                    "all_keys": all_keys,
                 }
             cursor = page.get("next_cursor")
             if not cursor:
@@ -4033,12 +4125,15 @@ class DatasetStorage:
         sum_job = _bucket()
         sum_total = _bucket()
 
-        for fkey, sz in file_present.items():
-            if sz is None:
-                continue
-            target_b = sum_arch if fkey[0] is None else sum_job
-            is_act = bool(refs_active.get(fkey))
-            for b in (target_b, sum_total):
+        for ino, (sz, _nlink) in inode_info.items():
+            is_act = bool(inode_refs_active.get(ino))
+            kinds = inode_kinds.get(ino, ())
+            buckets = [sum_total]
+            if "archive" in kinds:
+                buckets.append(sum_arch)
+            if "job_output" in kinds:
+                buckets.append(sum_job)
+            for b in buckets:
                 b["unique_present_files"] += 1
                 b["unique_present_bytes"] += sz
                 if is_act:
@@ -4065,22 +4160,42 @@ class DatasetStorage:
             else:
                 status = "absent"
 
+            # Group this dataset's present paths by inode so hardlinks (including external
+            # hardlinks outside registered manifests such as legacy `datasets/` trees) are
+            # accounted for accurately.
+            rid_inodes = {}  # ino -> [sz, nlink, set[fkey], file_count]
+            for fkey, sz in pkeys:
+                _, ino, nlink = file_meta[fkey]
+                rec = rid_inodes.get(ino)
+                if rec is None:
+                    rid_inodes[ino] = [sz, nlink, {fkey}, 1]
+                else:
+                    rec[2].add(fkey)
+                    rec[3] += 1
+
             excl_files = 0
             excl_bytes = 0
             excl_act_files = 0
             excl_act_bytes = 0
             sup_only_files = 0
             sup_only_bytes = 0
-            for fkey, sz in pkeys:
-                if len(refs_all.get(fkey, ())) == 1:
-                    excl_files += 1
+            pinned_hl_files = 0
+            pinned_hl_bytes = 0
+            for ino, (sz, nlink, fkey_set, fcount) in rid_inodes.items():
+                own_links = len(fkey_set)
+                external_hl = nlink > own_links
+                if external_hl:
+                    pinned_hl_files += fcount
+                    pinned_hl_bytes += sz
+                if len(inode_refs_all.get(ino, ())) == 1 and not external_hl:
+                    excl_files += fcount
                     excl_bytes += sz
-                act_set = refs_active.get(fkey)
+                act_set = inode_refs_active.get(ino)
                 if not act_set:
-                    sup_only_files += 1
+                    sup_only_files += fcount
                     sup_only_bytes += sz
-                elif (not is_sup) and len(act_set) == 1:
-                    excl_act_files += 1
+                elif (not is_sup) and len(act_set) == 1 and not external_hl:
+                    excl_act_files += fcount
                     excl_act_bytes += sz
 
             per_dataset[rid] = {
@@ -4098,7 +4213,9 @@ class DatasetStorage:
                 "exclusive_active_bytes": excl_act_bytes,
                 "superseded_only_files": sup_only_files,
                 "superseded_only_bytes": sup_only_bytes,
-                "shared_present_bytes": pres_bytes - excl_bytes,
+                "pinned_hardlink_files": pinned_hl_files,
+                "pinned_hardlink_bytes": pinned_hl_bytes,
+                "shared_present_bytes": max(0, pres_bytes - excl_bytes),
             }
 
             if info["kind"] == "archive":
@@ -4127,9 +4244,107 @@ class DatasetStorage:
                 "total": sum_total,
             },
         }
+        index = {
+            "refs_all": refs_all,
+            "file_meta": file_meta,
+            "ds_entries": ds_entries,
+            "unreadable_datasets": unreadable_datasets,
+        }
         with self._dedup_lock:
-            self._dedup_cache = (key, result)
+            self._dedup_cache = (key, result, index)
+        return result, index
+
+    def _dedup_accounting(self, *, force=False):
+        """Compute deduplicated center disk accounting across all registered datasets (cached)."""
+        result, _ = self._dedup_accounting_full(force=force)
         return result
+
+    def estimate_move_release(self, target_id, *, refresh=False):
+        """Estimate the TRUE center disk bytes freed by moving each dataset to `target_id`.
+
+        Matches `_remove_moved_sources` + OS unlink semantics:
+        - Any file referenced by ANOTHER registered dataset (including superseded versions) that is NOT
+          verified as `moved` on `target_id` is protected and will not be unlinked.
+        - Any unprotected file whose `st_nlink` exceeds the number of distinct paths in `rid` that will
+          be unlinked remains pinned on center disk by another hardlink (e.g. a legacy `datasets/` tree)
+          and frees 0 bytes.
+        - Fails closed if another un-moved dataset's local `dataset-manifest` is unreadable.
+        """
+        _, idx = self._dedup_accounting_full(force=refresh)
+        target = self._by_id.get(target_id)
+        is_archive_frames = bool(target and target.get("layout") == "archive_frames")
+        moved_on_target = _verified_moved_results(self.db_path, target_id)
+
+        unreadable_unmoved = [(rid, err) for rid, err in idx["unreadable_datasets"] if rid not in moved_on_target]
+        if unreadable_unmoved:
+            sample = "; ".join(f"{rid}: {err}" for rid, err in unreadable_unmoved[:3])
+            raise ResultError(
+                409,
+                "offload_plan_unreadable_manifest",
+                f"存在无法读取本地清单的未迁移数据集，无法准确评估释放空间：{sample}",
+            )
+
+        refs_all = idx["refs_all"]
+        file_meta = idx["file_meta"]
+        out = {}
+        for rid, info in idx["ds_entries"].items():
+            blocking = set()
+            protected_files = 0
+            protected_inodes = {}
+            unprotected_inodes = {}  # ino -> [sz, nlink, set[fkey], file_count]
+
+            for fkey, sz in info["present_keys"]:
+                other_unmoved = [o for o in refs_all.get(fkey, ()) if o != rid and o not in moved_on_target]
+                meta = file_meta.get(fkey)
+                if meta is None:
+                    continue
+                _, ino, nlink = meta
+                if other_unmoved:
+                    protected_files += 1
+                    protected_inodes[ino] = sz
+                    blocking.update(other_unmoved)
+                    continue
+                rec = unprotected_inodes.get(ino)
+                if rec is None:
+                    unprotected_inodes[ino] = [sz, nlink, {fkey}, 1]
+                else:
+                    rec[2].add(fkey)
+                    rec[3] += 1
+
+            release_files = 0
+            release_bytes = 0
+            pinned_hl_files = 0
+            pinned_hl_bytes = 0
+            for ino, (sz, nlink, fkey_set, fcount) in unprotected_inodes.items():
+                if nlink <= len(fkey_set):
+                    release_files += fcount
+                    release_bytes += sz
+                else:
+                    pinned_hl_files += fcount
+                    pinned_hl_bytes += sz
+
+            cold_write_upper = 0
+            seen_cold_fkeys = set()
+            for fkey, sz in info["all_keys"]:
+                if fkey in seen_cold_fkeys:
+                    continue
+                seen_cold_fkeys.add(fkey)
+                if is_archive_frames and fkey[0] is None:
+                    if any(o in moved_on_target for o in refs_all.get(fkey, ())):
+                        continue
+                cold_write_upper += sz
+
+            out[rid] = {
+                "release_files": release_files,
+                "release_bytes": release_bytes,
+                "protected_files": protected_files,
+                "protected_bytes": sum(protected_inodes.values()),
+                "blocking_datasets": sorted(blocking),
+                "pinned_hardlink_files": pinned_hl_files,
+                "pinned_hardlink_bytes": pinned_hl_bytes,
+                "cold_write_upper_bytes": cold_write_upper,
+            }
+        return out
 
     def status(self, rid, *, refresh=False):
         rid = identifier(rid)
@@ -4160,6 +4375,8 @@ class DatasetStorage:
                     "exclusive_active_bytes": entry["exclusive_active_bytes"],
                     "superseded_only_files": entry["superseded_only_files"],
                     "superseded_only_bytes": entry["superseded_only_bytes"],
+                    "pinned_hardlink_files": entry["pinned_hardlink_files"],
+                    "pinned_hardlink_bytes": entry["pinned_hardlink_bytes"],
                     "shared_present_bytes": entry["shared_present_bytes"],
                 })
 
