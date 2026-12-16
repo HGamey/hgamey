@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -3836,6 +3837,357 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(ctr_body["protected_files"], 1)
         self.assertEqual((Path(self.jobs.dir) / j_ctr_inv / "out" / "extra" / "become_protected.bin").read_bytes(), ctr_prot_bytes)
         self.assertFalse((Path(self.jobs.dir) / j_ctr_inv / "out" / "replay" / "trash.raw").exists())
+
+    def test_review_r3_requirement_post_recheck_and_worker_cross_process_ref_lock(self):
+        """Regression tests for round-3 review findings:
+        1) `POST /requirements` shares `RefCommitLock` with cold discard:
+           (a) registering a requirement during cold inventory blocks cold discard (`409 job_referenced`);
+           (b) once cold discard passes its locked re-check and pauses immediately before `_rmtree_at`,
+               concurrent `POST /requirements` MUST block until deletion completes (never returning 200
+               while the cold file is still readable and about to be deleted).
+        2) Cross-process `RefCommitLock` (`fcntl.flock`) coordinates the real `job_offload` worker
+           subprocess with `POST /research-state/note/...`:
+           (a) pausing the separate worker subprocess after its final re-check while writing
+               `offload-meta.json` blocks concurrent `POST /research-state/note/...` until center unlink
+               completes, after which the note sees the file absent (`404 research_reference_not_found`);
+           (b) committing the note during copy (before Step 3.5 lock) causes the worker subprocess to
+               reject offload and preserve the center file intact."""
+        def _cmp_frame(jid, idx):
+            return {
+                "frame": f"f{idx:04d}", "job": jid,
+                "tiers": {"8x4": {"tonemapped": {
+                    "path": f"archive:frames/{jid[:8]}-{idx}/8x4/tonemapped.png",
+                    "bytes": 64,
+                    "raw": {"path": f"job:{jid}:capture/f{idx:04d}.raw", "bytes": 128},
+                }}},
+            }
+
+        # --- Case 1a: POST /requirements during cold inventory blocks cold discard ---
+        j_req_inv = "f10000000001"
+        j_req_lock = "f10000000002"
+        j_man_f1 = "f100000000ff"
+        req_inv_bytes = b"REQ-INVENTORY-COLD-ONLY" * 64
+        req_lock_bytes = b"REQ-LOCK-COLD-ONLY" * 64
+        self._make_job(j_req_inv, {"extra/req_only_cold.bin": req_inv_bytes}, label="要求盘点期冷删竞态")
+        self._make_job(j_req_lock, {"extra/req_lock_cold.bin": req_lock_bytes}, label="要求复核后冷删竞态")
+        f1_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_req_inv, j_req_lock],
+            "frames": [_cmp_frame(j_req_inv, 1), _cmp_frame(j_req_lock, 2)],
+        }
+        self._make_job(j_man_f1, {"dataset-manifest.json": json.dumps(f1_manifest)})
+        self._register_result(
+            "ds-r3-req", job_id=j_man_f1,
+            dataset={"name": "要求竞态", "version": "1", "pairing": "real"},
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_f1,
+                      "path": "dataset-manifest.json"}],
+        )
+        for jid in (j_req_inv, j_req_lock):
+            code, off = self.cli("POST", f"/jobs/{jid}/offload-output", {"confirm_job_id": jid})
+            self.assertEqual(code, 202, off)
+            self.assertEqual(_wait_for_job(self.jobs, off["job"]["id"]).get("outcome"), "succeeded")
+
+        cold_inv_file = self.cold_dir / "job-outputs" / j_req_inv / "out" / "extra" / "req_only_cold.bin"
+        cold_lock_file = self.cold_dir / "job-outputs" / j_req_lock / "out" / "extra" / "req_lock_cold.bin"
+        self.assertEqual(cold_inv_file.read_bytes(), req_inv_bytes)
+        self.assertEqual(cold_lock_file.read_bytes(), req_lock_bytes)
+
+        inv_entered = threading.Event()
+        inv_resume = threading.Event()
+        real_measure_at = job_discard._measure_dir_strict_at
+
+        def paused_measure_at(root_fd, name):
+            if name == j_req_inv and not inv_entered.is_set():
+                inv_entered.set()
+                inv_resume.wait(10.0)
+            return real_measure_at(root_fd, name)
+
+        disc1_out = {}
+
+        def run_disc1():
+            disc1_out["res"] = self.cli("POST", f"/jobs/{j_req_inv}/discard-output", {
+                "confirm_job_id": j_req_inv, "scope": "cold", "target_id": "cold-share",
+            })
+
+        with mock.patch.object(job_discard, "_measure_dir_strict_at", side_effect=paused_measure_at):
+            t1 = threading.Thread(target=run_disc1)
+            t1.start()
+            self.assertTrue(inv_entered.wait(10.0))
+            code, r_ok = self.cli("POST", "/requirements", {
+                "id": "req-r3-inv",
+                "group": "测试要求",
+                "title": "冷盘盘点期登记要求",
+                "status": "met",
+                "fact": f"证据来自 {j_req_inv}",
+                "evidence": [{"kind": "job", "id": j_req_inv, "label": "冷端唯一文件"}],
+            })
+            self.assertEqual(code, 200, r_ok)
+            inv_resume.set()
+            t1.join(10.0)
+
+        self.assertFalse(t1.is_alive())
+        self.assertEqual(disc1_out["res"][0], 409, disc1_out["res"])
+        self.assertEqual(disc1_out["res"][1]["code"], "job_referenced")
+        self.assertEqual(cold_inv_file.read_bytes(), req_inv_bytes, "unique cold copy must survive requirement registration")
+
+        # --- Case 1b: Cold discard passed locked re-check, paused immediately before `_rmtree_at` ---
+        pre_rmtree = threading.Event()
+        allow_rmtree = threading.Event()
+        rmtree_done_ts = {}
+        real_rmtree_at = job_discard._rmtree_at
+
+        def paused_rmtree_at(name, *, dir_fd):
+            if name == j_req_lock and not pre_rmtree.is_set():
+                pre_rmtree.set()
+                allow_rmtree.wait(10.0)
+            try:
+                return real_rmtree_at(name, dir_fd=dir_fd)
+            finally:
+                if name == j_req_lock:
+                    rmtree_done_ts["t"] = time.monotonic()
+
+        disc2_out = {}
+        req2_out = {}
+        req2_done = threading.Event()
+
+        def run_disc2():
+            disc2_out["res"] = self.cli("POST", f"/jobs/{j_req_lock}/discard-output", {
+                "confirm_job_id": j_req_lock, "scope": "cold", "target_id": "cold-share",
+            })
+
+        def run_req2():
+            req2_out["res"] = self.cli("POST", "/requirements", {
+                "id": "req-r3-post-recheck",
+                "group": "测试要求",
+                "title": "冷删复核后登记要求",
+                "status": "met",
+                "fact": f"证据来自 {j_req_lock}",
+                "evidence": [{"kind": "job", "id": j_req_lock, "label": "冷端文件"}],
+            })
+            req2_out["t"] = time.monotonic()
+            req2_out["cold_exists_after"] = cold_lock_file.exists()
+            req2_done.set()
+
+        with mock.patch.object(job_discard, "_rmtree_at", side_effect=paused_rmtree_at):
+            t_disc2 = threading.Thread(target=run_disc2)
+            t_disc2.start()
+            self.assertTrue(pre_rmtree.wait(10.0), "cold discard did not reach _rmtree_at")
+            # Cold file is still readable right now, and cold discard holds RefCommitLock.
+            self.assertTrue(cold_lock_file.is_file())
+            t_req2 = threading.Thread(target=run_req2)
+            t_req2.start()
+            # POST /requirements MUST block on RefCommitLock and NEVER return 200 before _rmtree_at runs!
+            self.assertFalse(req2_done.wait(0.4), f"POST /requirements bypassed RefCommitLock: {req2_out}")
+            self.assertTrue(t_req2.is_alive())
+            allow_rmtree.set()
+            t_disc2.join(10.0)
+            t_req2.join(10.0)
+
+        self.assertFalse(t_disc2.is_alive())
+        self.assertFalse(t_req2.is_alive())
+        self.assertEqual(disc2_out["res"][0], 200, disc2_out["res"])
+        self.assertEqual(req2_out["res"][0], 200, req2_out["res"])
+        self.assertFalse(req2_out["cold_exists_after"], "POST /requirements must only complete after _rmtree_at finished")
+        self.assertGreaterEqual(req2_out["t"], rmtree_done_ts["t"])
+
+        # --- Case 2: Cross-process RefCommitLock between real job_offload worker subprocess & POST /research-state ---
+        j_xp_after = "f20000000001"
+        j_xp_before = "f20000000002"
+        j_man_f2 = "f200000000ff"
+        xp_after_bytes = b"XP-WORKER-LOCK-AFTER-RECHECK" * 64
+        xp_before_bytes = b"XP-WORKER-NOTE-BEFORE-LOCK" * 64
+        self._make_job(j_xp_after, {"evidence/xp_center.bin": xp_after_bytes}, label="跨进程worker锁-写meta暂停")
+        self._make_job(j_xp_before, {"evidence/xp_center_2.bin": xp_before_bytes}, label="跨进程worker锁-拷贝期新增")
+        f2_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_xp_after, j_xp_before],
+            "frames": [_cmp_frame(j_xp_after, 10), _cmp_frame(j_xp_before, 11)],
+        }
+        self._make_job(j_man_f2, {"dataset-manifest.json": json.dumps(f2_manifest)})
+        self._register_result(
+            "ds-r3-xp", job_id=j_man_f2,
+            dataset={"name": "跨进程锁测试", "version": "1", "pairing": "real"},
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_f2,
+                      "path": "dataset-manifest.json"}],
+        )
+        code, r_xp = self.cli("POST", "/research-state/research/rsh-r3-xp", {
+            "schema": "phonefarm/research-write@1",
+            "operation_id": "op-r3-xp-r1",
+            "base_revision": None,
+            "data": {"title": "跨进程迁移锁验证", "objective": "验证 worker 与研究写入互斥"},
+        })
+        self.assertEqual(code, 201, r_xp)
+
+        node_dir = str(Path(job_discard.__file__).resolve().parent)
+
+        # 2a: Separate OS worker subprocess pauses AFTER final re-check while writing `offload-meta.json`.
+        #     Concurrent HTTP POST /research-state/note/... citing center file MUST block on flock,
+        #     and after worker finishes unlinking center file, note MUST get 404 (NEVER 201 + vanished file!).
+        plan_2a = self.jobs.job_discard._write_offload_plan({
+            "schema": job_discard.OFFLOAD_SCHEMA,
+            "mode": "offload-batch", "target_id": "cold-share", "target_name": "冷存储",
+            "actor": "admin", "note": "xp-2a",
+            "jobs": [{
+                "job_id": j_xp_after, "mode": "leftover", "protected_paths": [],
+                "apparent_bytes": len(xp_after_bytes), "reclaimable_bytes": len(xp_after_bytes), "files": 1,
+            }],
+        })
+        ready_2a = self.tmp / "xp_2a.ready"
+        go_2a = self.tmp / "xp_2a.go"
+        script_2a = (
+            "import pathlib, sys, time\n"
+            f"sys.path.insert(0, {node_dir!r})\n"
+            "import job_discard\n"
+            "orig_write = job_discard._write_json_atomic\n"
+            f"ready = pathlib.Path({str(ready_2a)!r})\n"
+            f"go = pathlib.Path({str(go_2a)!r})\n"
+            "def hook_write(path, obj):\n"
+            "    if str(path).endswith('offload-meta.json'):\n"
+            "        ready.write_text('1')\n"
+            "        deadline = time.monotonic() + 15.0\n"
+            "        while not go.exists() and time.monotonic() < deadline:\n"
+            "            time.sleep(0.02)\n"
+            "    return orig_write(path, obj)\n"
+            "job_discard._write_json_atomic = hook_write\n"
+            "job_discard.run_offload_worker(\n"
+            f"    'offload-batch', 'cold-share', {plan_2a!r}, {str(self.tmp / 'xp2a_out')!r},\n"
+            f"    {self.jobs.data_root!r}, {self.jobs.dir!r}, {str(self.storage_config)!r}, 'ff3300000001',\n"
+            ")\n"
+        )
+        proc_2a = subprocess.Popen(
+            [sys.executable, "-c", script_2a],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready_2a.exists() and time.monotonic() < deadline:
+                if proc_2a.poll() is not None:
+                    self.fail(f"worker exited early ({proc_2a.returncode}): {proc_2a.communicate()}")
+                time.sleep(0.02)
+            self.assertTrue(ready_2a.exists(), "worker subprocess did not reach offload-meta.json")
+            center_2a = Path(self.jobs.dir) / j_xp_after / "out" / "evidence" / "xp_center.bin"
+            self.assertTrue(center_2a.is_file(), "center file still exists while paused before unlink")
+
+            note_2a_out = {}
+            note_2a_done = threading.Event()
+
+            def post_note_2a():
+                note_2a_out["res"] = self.cli("POST", "/research-state/note/n-r3-xp-after", {
+                    "schema": "phonefarm/research-write@1",
+                    "operation_id": "op-r3-xp-n2a",
+                    "base_revision": None,
+                    "data": {
+                        "research_id": "rsh-r3-xp",
+                        "text": f"尝试引用即将被移走的中心文件 {j_xp_after}",
+                        "evidence_refs": [{
+                            "kind": "job", "node_id": self.node_id,
+                            "job_id": j_xp_after, "path": "evidence/xp_center.bin",
+                        }],
+                    },
+                })
+                note_2a_done.set()
+
+            t_n2a = threading.Thread(target=post_note_2a)
+            t_n2a.start()
+            # Server MUST block on cross-process flock while worker holds RefCommitLock!
+            self.assertFalse(note_2a_done.wait(0.4), f"research write bypassed cross-process flock: {note_2a_out}")
+            self.assertTrue(t_n2a.is_alive())
+            go_2a.write_text("1")
+            out_2a, err_2a = proc_2a.communicate(timeout=15)
+            t_n2a.join(10.0)
+        finally:
+            if proc_2a.poll() is None:
+                proc_2a.kill()
+                proc_2a.wait(5)
+
+        self.assertEqual(proc_2a.returncode, 0, (out_2a, err_2a))
+        self.assertFalse(t_n2a.is_alive())
+        self.assertEqual(note_2a_out["res"][0], 404, note_2a_out["res"])
+        self.assertEqual(note_2a_out["res"][1]["code"], "research_reference_not_found")
+        self.assertFalse(center_2a.exists())
+        self.assertEqual(
+            (self.cold_dir / "job-outputs" / j_xp_after / "out" / "evidence" / "xp_center.bin").read_bytes(),
+            xp_after_bytes,
+        )
+
+        # 2b: Reverse ordering — separate worker subprocess pauses during copy (BEFORE RefCommitLock).
+        #     POST /research-state/note/... commits 201 immediately -> worker resumes -> acquires flock ->
+        #     Step 3.5 sees the new research note, aborts offload, cleans cold copy, preserves center file!
+        plan_2b = self.jobs.job_discard._write_offload_plan({
+            "schema": job_discard.OFFLOAD_SCHEMA,
+            "mode": "offload-batch", "target_id": "cold-share", "target_name": "冷存储",
+            "actor": "admin", "note": "xp-2b",
+            "jobs": [{
+                "job_id": j_xp_before, "mode": "leftover", "protected_paths": [],
+                "apparent_bytes": len(xp_before_bytes), "reclaimable_bytes": len(xp_before_bytes), "files": 1,
+            }],
+        })
+        ready_2b = self.tmp / "xp_2b.ready"
+        go_2b = self.tmp / "xp_2b.go"
+        script_2b = (
+            "import pathlib, sys, time\n"
+            f"sys.path.insert(0, {node_dir!r})\n"
+            "import job_discard\n"
+            "orig_copy = job_discard._copy_file_atomic\n"
+            f"ready = pathlib.Path({str(ready_2b)!r})\n"
+            f"go = pathlib.Path({str(go_2b)!r})\n"
+            "def hook_copy(*a, **kw):\n"
+            "    res = orig_copy(*a, **kw)\n"
+            "    ready.write_text('1')\n"
+            "    deadline = time.monotonic() + 15.0\n"
+            "    while not go.exists() and time.monotonic() < deadline:\n"
+            "        time.sleep(0.02)\n"
+            "    return res\n"
+            "job_discard._copy_file_atomic = hook_copy\n"
+            "try:\n"
+            "    job_discard.run_offload_worker(\n"
+            f"        'offload-batch', 'cold-share', {plan_2b!r}, {str(self.tmp / 'xp2b_out')!r},\n"
+            f"        {self.jobs.data_root!r}, {self.jobs.dir!r}, {str(self.storage_config)!r}, 'ff3300000002',\n"
+            "    )\n"
+            "except job_discard.DiscardError as exc:\n"
+            "    print(exc.code, file=sys.stderr)\n"
+            "    raise SystemExit(2)\n"
+        )
+        proc_2b = subprocess.Popen(
+            [sys.executable, "-c", script_2b],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready_2b.exists() and time.monotonic() < deadline:
+                if proc_2b.poll() is not None:
+                    self.fail(f"worker exited early ({proc_2b.returncode}): {proc_2b.communicate()}")
+                time.sleep(0.02)
+            self.assertTrue(ready_2b.exists(), "worker subprocess did not reach copy hook")
+            code, note_2b = self.cli("POST", "/research-state/note/n-r3-xp-before", {
+                "schema": "phonefarm/research-write@1",
+                "operation_id": "op-r3-xp-n2b",
+                "base_revision": None,
+                "data": {
+                    "research_id": "rsh-r3-xp",
+                    "text": f"拷贝期间新增研究证据引用 {j_xp_before}",
+                    "evidence_refs": [{
+                        "kind": "job", "node_id": self.node_id,
+                        "job_id": j_xp_before, "path": "evidence/xp_center_2.bin",
+                    }],
+                },
+            })
+            self.assertEqual(code, 201, note_2b)
+            go_2b.write_text("1")
+            out_2b, err_2b = proc_2b.communicate(timeout=15)
+        finally:
+            if proc_2b.poll() is None:
+                proc_2b.kill()
+                proc_2b.wait(5)
+
+        self.assertEqual(proc_2b.returncode, 2, (out_2b, err_2b))
+        self.assertIn("job_referenced", err_2b)
+        self.assertEqual(
+            (Path(self.jobs.dir) / j_xp_before / "out" / "evidence" / "xp_center_2.bin").read_bytes(),
+            xp_before_bytes,
+        )
+        self.assertFalse((self.cold_dir / "job-outputs" / j_xp_before).exists())
+        self.assertFalse((Path(self.jobs.dir) / j_xp_before / "output_offloaded.json").exists())
 
 
 if __name__ == "__main__":

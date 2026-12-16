@@ -3,7 +3,7 @@ archive trees: cold-storage offload with per-file verification and restore, purg
 offload with source-file protection, batch actions, strict fail-closed reference/lease guards,
 and durable per-item audit logging."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import errno
 import hashlib
@@ -22,7 +22,7 @@ import threading
 import time
 from urllib.parse import quote
 
-from artifact_io import SafeRoot, relative_path
+from artifact_io import RefCommitLock, SafeRoot, relative_path
 import dataset_storage
 import job_runtime
 import node_lease
@@ -1170,6 +1170,7 @@ class JobDiscard:
         wjobs.center = _WorkerCenter()
         # Center nodes always initialize NodeResearch; treat missing/inaccessible research DB as unknown.
         wjobs.research = True
+        wjobs._ref_commit_lock = RefCommitLock(data_root)
 
         results_db_path = os.path.join(data_root, "_results", "index.sqlite3")
 
@@ -4680,84 +4681,89 @@ def _offload_one_job(
             )
         verified_bytes += expected_bytes
 
-    # 3.5 Re-verify live references right before removing ANY center file (catches references added while copying).
-    if ref_checker is not None:
+    # 3.5–5. Hold cross-process `RefCommitLock` across final live reference re-verification,
+    #        cold metadata publication, center unlink, center marker, and SQLite offload commit so no
+    #        concurrent registration (results/research/requirements/gray-layers) can commit a new
+    #        reference between the final check and center file removal.
+    ref_lock_ctx = ref_checker._ref_commit_lock_ctx() if ref_checker is not None else nullcontext()
+    with ref_lock_ctx:
+        if ref_checker is not None:
+            try:
+                _revalidate_offload_entry_live(
+                    ref_checker, entry, jobs_dir, planned_copy_rels=[rel for rel, _, _ in to_copy]
+                )
+            except DiscardError:
+                if not dst_root_existed_before:
+                    try:
+                        st_rm = _lstat_or_none(dst_root)
+                        if st_rm is not None and stat.S_ISDIR(st_rm.st_mode) and not stat.S_ISLNK(st_rm.st_mode):
+                            shutil.rmtree(dst_root)
+                    except OSError:
+                        pass
+                raise
+
+        now = time.time()
+        offload_id = "jo-" + secrets.token_hex(6)
+        record = {
+            "schema": OFFLOAD_SCHEMA,
+            "offload_id": offload_id,
+            "job_id": jid,
+            "at": now,
+            "actor": actor or "admin",
+            "target_id": target["id"],
+            "target_name": target["name"],
+            "rel_path": rel_path,
+            "mode": mode,
+            "offloaded_files": len(to_copy),
+            "offloaded_bytes": verified_bytes,
+            "protected_files": protected_files,
+            "worker_job_id": worker_job_id,
+            "note": note,
+            "files": file_checksums,
+        }
+        meta_src = job_dir / "meta.json"
+        cold_meta = dict(record)
+        if meta_src.is_file() and not meta_src.is_symlink():
+            try:
+                cold_meta["job_meta"] = json.loads(meta_src.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        _write_json_atomic(dst_root / "offload-meta.json", cold_meta)
+
+        # 4. Verification passed -> now remove ONLY the verified files from center `_jobs/<jid>/out/`.
+        for rel, full_path, expected_bytes in to_copy:
+            try:
+                cur_st = os.lstat(full_path)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(cur_st.st_mode) and not stat.S_ISLNK(cur_st.st_mode) and cur_st.st_size == expected_bytes:
+                os.unlink(full_path)
+        _prune_empty_dirs(out_dir)
+
+        # 5. Write center marker (with authoritative per-file sha256) + per-job SQLite audit row.
+        _write_json_atomic(job_dir / "output_offloaded.json", record)
+        db = sqlite3.connect(db_path, timeout=10, isolation_level=None)
         try:
-            _revalidate_offload_entry_live(
-                ref_checker, entry, jobs_dir, planned_copy_rels=[rel for rel, _, _ in to_copy]
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """INSERT INTO job_output_offloads
+                   (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
+                    offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    offload_id, jid, now, record["actor"], target["id"], target["name"],
+                    rel_path, mode, record["offloaded_files"], record["offloaded_bytes"],
+                    protected_files, worker_job_id, note,
+                ),
             )
-        except DiscardError:
-            if not dst_root_existed_before:
-                try:
-                    st_rm = _lstat_or_none(dst_root)
-                    if st_rm is not None and stat.S_ISDIR(st_rm.st_mode) and not stat.S_ISLNK(st_rm.st_mode):
-                        shutil.rmtree(dst_root)
-                except OSError:
-                    pass
+            db.commit()
+        except BaseException:
+            db.rollback()
             raise
-
-    now = time.time()
-    offload_id = "jo-" + secrets.token_hex(6)
-    record = {
-        "schema": OFFLOAD_SCHEMA,
-        "offload_id": offload_id,
-        "job_id": jid,
-        "at": now,
-        "actor": actor or "admin",
-        "target_id": target["id"],
-        "target_name": target["name"],
-        "rel_path": rel_path,
-        "mode": mode,
-        "offloaded_files": len(to_copy),
-        "offloaded_bytes": verified_bytes,
-        "protected_files": protected_files,
-        "worker_job_id": worker_job_id,
-        "note": note,
-        "files": file_checksums,
-    }
-    meta_src = job_dir / "meta.json"
-    cold_meta = dict(record)
-    if meta_src.is_file() and not meta_src.is_symlink():
-        try:
-            cold_meta["job_meta"] = json.loads(meta_src.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-    _write_json_atomic(dst_root / "offload-meta.json", cold_meta)
-
-    # 4. Verification passed -> now remove ONLY the verified files from center `_jobs/<jid>/out/`.
-    for rel, full_path, expected_bytes in to_copy:
-        try:
-            cur_st = os.lstat(full_path)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISREG(cur_st.st_mode) and not stat.S_ISLNK(cur_st.st_mode) and cur_st.st_size == expected_bytes:
-            os.unlink(full_path)
-    _prune_empty_dirs(out_dir)
-
-    # 5. Write center marker (with authoritative per-file sha256) + per-job SQLite audit row.
-    _write_json_atomic(job_dir / "output_offloaded.json", record)
-    db = sqlite3.connect(db_path, timeout=10, isolation_level=None)
-    try:
-        db.execute("PRAGMA busy_timeout=10000")
-        db.execute("PRAGMA synchronous=FULL")
-        db.execute("BEGIN IMMEDIATE")
-        db.execute(
-            """INSERT INTO job_output_offloads
-               (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
-                offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                offload_id, jid, now, record["actor"], target["id"], target["name"],
-                rel_path, mode, record["offloaded_files"], record["offloaded_bytes"],
-                protected_files, worker_job_id, note,
-            ),
-        )
-        db.commit()
-    except BaseException:
-        db.rollback()
-        raise
-    finally:
-        db.close()
+        finally:
+            db.close()
     return {k: v for k, v in record.items() if k not in ("schema", "files")}
 
 

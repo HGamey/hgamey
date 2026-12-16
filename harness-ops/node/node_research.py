@@ -534,27 +534,28 @@ class NodeResearch:
                     "filename": filename, "content_type": content_type, "size": len(raw),
                     "sha256": hashlib.sha256(raw).hexdigest()}
         path = "_research/attachments/" + attachment_id
-        root = SafeRoot(self.results.jobs.data_root)
-        try:
-            root.mkdir("_research/attachments")
+        with self._ref_commit_lock_ctx():
+            root = SafeRoot(self.results.jobs.data_root)
             try:
-                if root.read_json(path + ".json", 64 << 10) == metadata and root.read_bytes(path, maximum) == raw:
-                    return metadata
-                raise ResearchError(409, "research_operation_conflict", "attachment ID already has different content")
-            except FileNotFoundError:
-                pass
-            with root.create_file(path) as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
-            root.sync(path)
-            if not root.publish_json_once(path + ".json", metadata):
-                if root.read_json(path + ".json", 64 << 10) != metadata or root.read_bytes(path, maximum) != raw:
+                root.mkdir("_research/attachments")
+                try:
+                    if root.read_json(path + ".json", 64 << 10) == metadata and root.read_bytes(path, maximum) == raw:
+                        return metadata
                     raise ResearchError(409, "research_operation_conflict", "attachment ID already has different content")
-            root.sync("_research/attachments", directory=True)
-            return metadata
-        finally:
-            root.close()
+                except FileNotFoundError:
+                    pass
+                with root.create_file(path) as stream:
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                root.sync(path)
+                if not root.publish_json_once(path + ".json", metadata):
+                    if root.read_json(path + ".json", 64 << 10) != metadata or root.read_bytes(path, maximum) != raw:
+                        raise ResearchError(409, "research_operation_conflict", "attachment ID already has different content")
+                root.sync("_research/attachments", directory=True)
+                return metadata
+            finally:
+                root.close()
 
     def attachment(self, attachment_id):
         if not re.fullmatch(r"[0-9a-f]{32}", attachment_id or ""):
@@ -893,73 +894,74 @@ class NodeResearch:
         value = normalize(kind, patch)
         changed_fields = sorted(key for key in patch_fields if base_value is not None and value.get(key) != base_value.get(key))
         request = encoded({"kind": kind, "id": oid, "base_revision": base, "data": value, "actor_label": actor, "reason": reason})
-        with self._db() as db:
-            receipt = self._operation(db, operation_id, request)
-            if receipt is not None:
-                return receipt
-            previous = self._latest(db, kind, oid)
-        bindings = (json.loads(previous["bindings"]) if previous and json.loads(previous["data"])["evidence_refs"] == value["evidence_refs"]
-                    else self._bindings(value))
-        if kind == "request" and "evaluation" in value:
-            self._evaluation_sources(value, bindings)
-        criteria_bindings = self._criteria_bindings(value, previous) if kind == "research" else None
-        deliverable_bindings = None
-        if kind == "research" and value["deliverable"] is not None:
-            deliverable_bindings = self._bindings({"evidence_refs": value["deliverable"]["artifacts"]})
-        if kind == "research" and value["owner"] is not None:
-            registry = getattr(self.results.jobs, "agents", None)
-            if registry is not None:
-                try:
-                    registry.get(value["owner"])
-                except ValueError:
-                    raise ResearchError(404, "research_owner_unknown", "owner must be a registered agent") from None
-        with self._ref_commit_lock_ctx(), self._db(True) as db:
-            receipt = self._operation(db, operation_id, request)
-            if receipt is not None:
-                return receipt
-            old = self._latest(db, kind, oid)
-            current = old["revision"] if old else None
-            if current != base:
-                raise ResearchError(409, "research_revision_conflict", "object revision changed; keep the draft and merge explicitly", current_revision=current)
-            if kind in ("feedback", "note") and old:
-                raise ResearchError(409, "research_immutable", kind + " is immutable; append a correction with a new ID")
-            if kind == "research" and agent is not None:
-                before = json.loads(old["data"]).get("owner") if old else None
-                if value["owner"] != before and before not in (None, agent):
-                    raise ResearchError(409, "research_owned", f"this research belongs to {before}; a human reassigns it",
-                                        owner=before)
-            rid, observations = self._validate_links(db, kind, oid, value, old)
-            if agent is not None and kind in ("research", "direction"):
-                research = self._latest(db, "research", rid)
-                owner = json.loads(research["data"]).get("owner") if research else None
-                if owner is not None and owner != agent:
-                    raise ResearchError(409, "research_owned",
-                                        f"this research belongs to {owner}; use a note instead", owner=owner)
-            if (agent is not None and value.get("state") in CONCLUDING.get(kind, ())
-                    and (json.loads(old["data"])["state"] if old else None) != value["state"]):
-                waiting = self._unanswered_guidance(db, rid, agent)
-                if waiting:
-                    raise ResearchError(409, "research_guidance_unanswered",
-                                        "answer the human notes in this research before concluding it", notes=waiting)
-            if criteria_bindings is not None:
-                observations["criteria_bindings"] = criteria_bindings
-            if deliverable_bindings is not None:
-                observations["deliverable_bindings"] = deliverable_bindings
-            now = time.time()
-            self._auto_reopen(db, kind, oid, rid, auth_channel, agent, actor, now)
-            revision = (current or 0) + 1
-            audit = {"actor_label": actor, "auth_channel": auth_channel, "reason": reason, "at": now}
-            sequence = db.execute("INSERT INTO events (research_id,kind,object_id,revision,operation_id,at) VALUES (?,?,?,?,?,?)",
-                                  (rid, kind, oid, revision, operation_id, now)).lastrowid
-            db.execute("INSERT INTO revisions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (sequence, kind, oid, revision, rid,
-                       value.get("title"), value.get("state"), value.get("request_id"), encoded(value), encoded(audit),
-                       encoded(bindings), encoded(observations), now))
-            db.execute("INSERT INTO objects VALUES (?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at",
-                       (kind, oid, rid, revision, now, now))
-            receipt = {"schema_version": 1, "node_id": self.node_id, "operation_id": operation_id,
-                       "object": {"kind": kind, "id": oid, "revision": revision}, "event_seq": sequence, "committed_at": now,
-                       **({"changed_fields": changed_fields} if base is not None else {})}
-            db.execute("INSERT INTO operations VALUES (?,?,?)", (operation_id, request, encoded(receipt)))
+        with self._ref_commit_lock_ctx():
+            with self._db() as db:
+                receipt = self._operation(db, operation_id, request)
+                if receipt is not None:
+                    return receipt
+                previous = self._latest(db, kind, oid)
+            bindings = (json.loads(previous["bindings"]) if previous and json.loads(previous["data"])["evidence_refs"] == value["evidence_refs"]
+                        else self._bindings(value))
+            if kind == "request" and "evaluation" in value:
+                self._evaluation_sources(value, bindings)
+            criteria_bindings = self._criteria_bindings(value, previous) if kind == "research" else None
+            deliverable_bindings = None
+            if kind == "research" and value["deliverable"] is not None:
+                deliverable_bindings = self._bindings({"evidence_refs": value["deliverable"]["artifacts"]})
+            if kind == "research" and value["owner"] is not None:
+                registry = getattr(self.results.jobs, "agents", None)
+                if registry is not None:
+                    try:
+                        registry.get(value["owner"])
+                    except ValueError:
+                        raise ResearchError(404, "research_owner_unknown", "owner must be a registered agent") from None
+            with self._db(True) as db:
+                receipt = self._operation(db, operation_id, request)
+                if receipt is not None:
+                    return receipt
+                old = self._latest(db, kind, oid)
+                current = old["revision"] if old else None
+                if current != base:
+                    raise ResearchError(409, "research_revision_conflict", "object revision changed; keep the draft and merge explicitly", current_revision=current)
+                if kind in ("feedback", "note") and old:
+                    raise ResearchError(409, "research_immutable", kind + " is immutable; append a correction with a new ID")
+                if kind == "research" and agent is not None:
+                    before = json.loads(old["data"]).get("owner") if old else None
+                    if value["owner"] != before and before not in (None, agent):
+                        raise ResearchError(409, "research_owned", f"this research belongs to {before}; a human reassigns it",
+                                            owner=before)
+                rid, observations = self._validate_links(db, kind, oid, value, old)
+                if agent is not None and kind in ("research", "direction"):
+                    research = self._latest(db, "research", rid)
+                    owner = json.loads(research["data"]).get("owner") if research else None
+                    if owner is not None and owner != agent:
+                        raise ResearchError(409, "research_owned",
+                                            f"this research belongs to {owner}; use a note instead", owner=owner)
+                if (agent is not None and value.get("state") in CONCLUDING.get(kind, ())
+                        and (json.loads(old["data"])["state"] if old else None) != value["state"]):
+                    waiting = self._unanswered_guidance(db, rid, agent)
+                    if waiting:
+                        raise ResearchError(409, "research_guidance_unanswered",
+                                            "answer the human notes in this research before concluding it", notes=waiting)
+                if criteria_bindings is not None:
+                    observations["criteria_bindings"] = criteria_bindings
+                if deliverable_bindings is not None:
+                    observations["deliverable_bindings"] = deliverable_bindings
+                now = time.time()
+                self._auto_reopen(db, kind, oid, rid, auth_channel, agent, actor, now)
+                revision = (current or 0) + 1
+                audit = {"actor_label": actor, "auth_channel": auth_channel, "reason": reason, "at": now}
+                sequence = db.execute("INSERT INTO events (research_id,kind,object_id,revision,operation_id,at) VALUES (?,?,?,?,?,?)",
+                                      (rid, kind, oid, revision, operation_id, now)).lastrowid
+                db.execute("INSERT INTO revisions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (sequence, kind, oid, revision, rid,
+                           value.get("title"), value.get("state"), value.get("request_id"), encoded(value), encoded(audit),
+                           encoded(bindings), encoded(observations), now))
+                db.execute("INSERT INTO objects VALUES (?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at",
+                           (kind, oid, rid, revision, now, now))
+                receipt = {"schema_version": 1, "node_id": self.node_id, "operation_id": operation_id,
+                           "object": {"kind": kind, "id": oid, "revision": revision}, "event_seq": sequence, "committed_at": now,
+                           **({"changed_fields": changed_fields} if base is not None else {})}
+                db.execute("INSERT INTO operations VALUES (?,?,?)", (operation_id, request, encoded(receipt)))
         # Commit precedes notification. Readers hold this condition across their final
         # empty read and wait registration, so a concurrent commit cannot be missed.
         with self.event_changed:
