@@ -220,7 +220,7 @@ impl Brain {
             return Err(format!("空响应(http {code})"));
         }
         let resp: serde_json::Value =
-            serde_json::from_str(&resp_text).map_err(|e| format!("非JSON响应: {e}"))?;
+            serde_json::from_str(&resp_text).map_err(|e| format!("非JSON http{code} {}B {}: {e}", resp_text.len(), clip(&resp_text.replace('\n', " "), 60)))?;
         // 内容安全审核(输入侧): 确定性拒绝,换 provider/重试都不过,调用方只能换画面
         if resp["error"]["code"].as_str() == Some("1301") || resp.to_string().contains("contentFilter") {
             return Err("内容过滤1301:输入被安全审核拒绝".into());
