@@ -309,7 +309,8 @@ timeout_s = 35
 thinking_disable = true
 
 # 自有 Qwen4(本机集群, 不限量, 看图≤32张/次)。不在默认链里: 用 `phonefarm run --provider qwen4` 显式选用。
-# 推理开关 reasoning_effort: off|low|high|xhigh(无 medium); 以速度为主先用 off。
+# 不传 reasoning_effort: 网关默认不开思考(实测 reasoning_tokens=0, ~1s)。reasoning_effort=off 会被网关入口校验 400
+# (只收 none/minimal/low/medium/high/xhigh/max), 传 none 又被后端 400(只收 xhigh/high/low/off), 两道校验互相矛盾, 12-16 实测。
 [[providers]]
 name = "qwen4"
 url = "https://elevatia.cn/openai/v1/chat/completions"
@@ -319,4 +320,3 @@ direct = true
 opt_in = true
 vision = true
 timeout_s = 60
-extra = { reasoning_effort = "off" }
