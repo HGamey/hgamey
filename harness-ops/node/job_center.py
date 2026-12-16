@@ -79,7 +79,7 @@ class JobCenter:
             infer_access=infer_access,
         )
 
-    def start(self, spec, body, request_id=None, *, admit=None, selection=None):
+    def start(self, spec, body, request_id=None, *, admit=None, selection=None, internal=False, job_id=None):
         key = self.local.dispatch.request_key(request_id or uuid.uuid4().hex)
         previous = self.targets.by_request(key)
         fingerprint = request_fingerprint(spec, body)
@@ -112,7 +112,11 @@ class JobCenter:
         node_id, request, phone = selection or self.select_request(
             effective_spec, infer_access=prior_local is None, resolve_default_layer=resolve_default_layer)
         if node_id == self.local.node_id and phone is None:
-            return self.local.accept(request, body, key, job_id=secrets.token_hex(6), admit=admit)
+            return self.local.accept(
+                request, body, key, job_id=job_id or secrets.token_hex(6), admit=admit, internal=internal
+            )
+        if spec.get('bin') == 'dataset_storage':
+            raise ValueError('dataset_storage jobs can only run locally on the center')
         # The center's queue never reserves the worker's CPU or phone.
         if self.local.dispatch.queue.by_request(key):
             raise RequestConflict('request ID already belongs to a local job')

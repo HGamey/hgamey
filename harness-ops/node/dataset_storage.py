@@ -577,6 +577,13 @@ def _open_ops_db(data_root):
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS dataset_storage_cold_delete_grants (
+            job_id TEXT PRIMARY KEY,
+            result_id TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )""")
     return db_path
 
 
@@ -1439,6 +1446,74 @@ class _ColdDeletePartialError(StorageError):
         self.protected_files = int(protected_files)
 
 
+ADMIN_ACTORS = ("admin", "dashboard")
+
+
+def _record_cold_delete_grant(db_path, job_id, rid, target_id, actor):
+    """Persist an admin-confirmed authorization grant for a cold dataset deletion job."""
+    with _db_tx(db_path, write=True) as db:
+        db.execute(
+            """INSERT OR REPLACE INTO dataset_storage_cold_delete_grants
+               (job_id, result_id, target_id, actor, created_at) VALUES (?, ?, ?, ?, ?)""",
+            (job_id, rid, target_id, actor, time.time()),
+        )
+
+
+def _has_cold_delete_grant(db_path, job_id, rid, target_id, actor):
+    """Verify `job_id` has an exact matching admin-confirmed cold delete grant in SQLite."""
+    if not job_id or actor not in ADMIN_ACTORS:
+        return False
+    with _db_tx(db_path, write=False) as db:
+        try:
+            row = db.execute(
+                "SELECT 1 FROM dataset_storage_cold_delete_grants "
+                "WHERE job_id=? AND result_id=? AND target_id=? AND actor=?",
+                (job_id, rid, target_id, actor),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+    return row is not None
+
+
+def _consume_cold_delete_grant(db_path, job_id):
+    if not job_id:
+        return
+    with _db_tx(db_path, write=True) as db:
+        db.execute("DELETE FROM dataset_storage_cold_delete_grants WHERE job_id=?", (job_id,))
+
+
+def _cold_resume_key(rid, target_id):
+    return f"cold_delete_resume:{rid}:{target_id}"
+
+
+def _save_cold_delete_resume(db_path, rid, target_id, payload):
+    with _db_tx(db_path, write=True) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO dataset_storage_meta (key, value) VALUES (?, ?)",
+            (_cold_resume_key(rid, target_id), json.dumps(payload, ensure_ascii=False)),
+        )
+
+
+def _load_cold_delete_resume(db_path, rid, target_id):
+    with _db_tx(db_path, write=False) as db:
+        row = db.execute(
+            "SELECT value FROM dataset_storage_meta WHERE key=?",
+            (_cold_resume_key(rid, target_id),),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        doc = json.loads(row["value"])
+    except ValueError:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _clear_cold_delete_resume(db_path, rid, target_id):
+    with _db_tx(db_path, write=True) as db:
+        db.execute("DELETE FROM dataset_storage_meta WHERE key=?", (_cold_resume_key(rid, target_id),))
+
+
 def _record_storage_op_only(db_path, record):
     """Insert an audit row into dataset_storage_ops without mutating dataset_storage_locations."""
     rt_files = int(record.get("removed_target_files") or 0)
@@ -1627,13 +1702,15 @@ def _terminal_replacements(results, rid):
         return False, [], "cold_delete_not_superseded", "该版本尚未被新版本取代，不能从冷存储删除"
 
     # 3-color DFS: 0=unvisited, 1=visiting (on stack), 2=done. Setting rid=1 catches cycles back to rid.
+    # Every intermediate and terminal node on every reachable path MUST be a registered dataset.
     color = {rid: 1}
     terminals = set()
     cycle_found = [False]
     missing = [None]
+    non_dataset = [None]
 
     def dfs(node):
-        if cycle_found[0] or missing[0] is not None:
+        if cycle_found[0] or missing[0] is not None or non_dataset[0] is not None:
             return
         st = color.get(node, 0)
         if st == 1:
@@ -1642,9 +1719,12 @@ def _terminal_replacements(results, rid):
         if st == 2:
             return
         try:
-            results.manifest(node)
+            node_manifest = results.manifest(node)
         except ResultError:
             missing[0] = node
+            return
+        if not node_manifest.get("dataset"):
+            non_dataset[0] = node
             return
         color[node] = 1
         nxts = sup_by.get(node) or []
@@ -1662,9 +1742,299 @@ def _terminal_replacements(results, rid):
         return True, [], "cold_delete_replacement_invalid", "取代链存在循环，无法确认有效替代版本"
     if missing[0] is not None:
         return True, [], "cold_delete_replacement_invalid", f"取代链中的替代版本 {missing[0]} 不存在，无法确认替代关系"
+    if non_dataset[0] is not None:
+        return True, [], "cold_delete_replacement_invalid", f"取代链中的节点 {non_dataset[0]} 不是数据集，无法确认有效替代关系"
     if not terminals:
         return True, [], "cold_delete_replacement_invalid", "未能找到最终生效的替代版本"
     return True, sorted(terminals), None, None
+
+
+def _verify_replica_live(ds, target, *, ssh_timeout_s=30):
+    """Actively verify that `ds` is currently present and size-verified on replica `target`.
+    Returns `(ok, detail_message)`. Always fails closed on missing files, symlinks, size mismatches,
+    or probe/SSH errors, and never leaks internal paths, hostnames, or credentials."""
+    available, reason = _target_availability(target)
+    if not available:
+        return False, reason or f"副本目标 {target['name']} 当前不可用"
+
+    rid = ds.rid
+    kind = target["kind"]
+    layout = target["layout"]
+
+    if kind == "directory":
+        if layout == "dataset_tar":
+            expected = _expected_dataset_tar_map(ds)
+            if not expected:
+                return False, f"替代版本 {rid} 清单为空"
+            safe_root = None
+            try:
+                safe_root = SafeRoot(target["path"])
+                for rel, exp_size in expected.items():
+                    try:
+                        stream = safe_root.open_file(f"{rid}/{rel}")
+                    except (FileNotFoundError, OSError, ValueError):
+                        return False, f"替代版本 {rid} 在副本 {target['name']} 上缺少或无法读取文件（如 {rel}）"
+                    try:
+                        actual_size = os.fstat(stream.fileno()).st_size
+                    finally:
+                        stream.close()
+                    if actual_size != exp_size:
+                        return False, f"替代版本 {rid} 在副本 {target['name']} 上文件大小不符（{rel}）"
+                return True, None
+            except (OSError, ValueError):
+                return False, f"无法读取副本 {target['name']} 目录以核对替代版本 {rid}"
+            finally:
+                if safe_root is not None:
+                    safe_root.close()
+
+        if layout == "archive_frames":
+            root_fd = None
+            try:
+                root_fd, _ = _open_cold_target_root(target["path"], target["name"])
+                _read_cold_frames_txt_verified(root_fd, rid, ds)
+                frames_fd = _open_dir_nofollow(root_fd, "frames")
+                try:
+                    for name, (_, files) in ds.frames.items():
+                        _safe_component(name, "帧目录名")
+                        frame_fd = _open_dir_nofollow(frames_fd, name)
+                        try:
+                            fj_st = os.lstat("frame.json", dir_fd=frame_fd)
+                            if not stat.S_ISREG(fj_st.st_mode) or fj_st.st_size <= 0:
+                                return False, f"替代版本 {rid} 在副本 {target['name']} 上缺少有效 frame.json"
+                            for f in files:
+                                parts = f["file"].split("/")
+                                if len(parts) != 2:
+                                    return False, f"替代版本 {rid} 清单文件路径非法"
+                                tier_fd = _open_dir_nofollow(frame_fd, parts[0])
+                                try:
+                                    st = os.lstat(parts[1], dir_fd=tier_fd)
+                                finally:
+                                    os.close(tier_fd)
+                                if not stat.S_ISREG(st.st_mode) or st.st_size != f["bytes"]:
+                                    return False, f"替代版本 {rid} 在副本 {target['name']} 上文件缺失或大小不符"
+                        finally:
+                            os.close(frame_fd)
+                finally:
+                    os.close(frames_fd)
+                return True, None
+            except (FileNotFoundError, StorageError, OSError, ValueError):
+                return False, f"替代版本 {rid} 在副本 {target['name']} 上未通过当前在盘核对"
+            finally:
+                if root_fd is not None:
+                    os.close(root_fd)
+
+        return False, f"副本目标 {target['name']} 布局 {layout} 不支持在线核对"
+
+    if kind == "ssh_tar":
+        expected = _expected_dataset_tar_map(ds)
+        if not expected:
+            return False, f"替代版本 {rid} 清单为空"
+        clean_rid = _safe_version_dirname(rid)
+        ssh_cmd = _ssh_base_cmd(target)
+        remote_dir = target["remote_dir"]
+        if target["verify_shell"] == "powershell":
+            win_dir = (remote_dir.replace("/", "\\").rstrip("\\") + "\\" + clean_rid).replace("'", "''")
+            ps_script = (
+                "$ErrorActionPreference = 'Stop'; "
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                f"$item = Get-Item -LiteralPath '{win_dir}' -Force; "
+                "if (-not $item.PSIsContainer -or $item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { exit 3 }; "
+                "$r = $item.FullName.TrimEnd('\\'); "
+                "$q = [System.Collections.Generic.Queue[string]]::new(); $q.Enqueue($r); "
+                "while ($q.Count -gt 0) { "
+                "$d = $q.Dequeue(); "
+                "Get-ChildItem -LiteralPath $d -Force | ForEach-Object { "
+                "if ($_.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { return }; "
+                "if ($_.PSIsContainer) { $q.Enqueue($_.FullName) } "
+                "else { $rel = $_.FullName.Substring($r.Length + 1).Replace('\\', '/'); "
+                "[Console]::Out.WriteLine(\"$($_.Length)`t$rel\") } } }"
+            )
+            encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+            verify_cmd = f"powershell -NoProfile -EncodedCommand {encoded}"
+        else:
+            remote_target = remote_dir.rstrip("/") + "/" + clean_rid
+            py_verify = (
+                "import os, sys; root=sys.argv[1]\n"
+                "if os.path.islink(root) or not os.path.isdir(root): sys.exit(3)\n"
+                "for r, ds, fs in os.walk(root, followlinks=False):\n"
+                " ds[:] = [d for d in ds if not os.path.islink(os.path.join(r, d))]\n"
+                " for f in fs:\n"
+                "  p=os.path.join(r, f)\n"
+                "  if os.path.islink(p) or not os.path.isfile(p): continue\n"
+                "  rel=os.path.relpath(p, root).replace(os.sep, '/')\n"
+                "  print(f'{os.path.getsize(p)}\\t{rel}')\n"
+            )
+            verify_cmd = f"python3 -c {shlex.quote(py_verify)} {shlex.quote(remote_target)}"
+        try:
+            check = subprocess.run(
+                [*ssh_cmd, verify_cmd],
+                capture_output=True, text=True, timeout=ssh_timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"在线核对副本 {target['name']} 上的替代版本 {rid} 超时，为防误删拒绝清理冷存储"
+        except OSError:
+            return False, f"无法连接副本 {target['name']} 核对替代版本 {rid}，为防误删拒绝清理冷存储"
+        if check.returncode != 0:
+            return False, f"替代版本 {rid} 在副本 {target['name']} 上不存在或无法完成在线核对（退出码 {check.returncode}）"
+        try:
+            actual = _parse_remote_inventory(check.stdout)
+        except StorageError:
+            return False, f"副本 {target['name']} 在线核对返回格式异常，拒绝清理冷存储"
+        res = _compare_manifest_files(expected, actual)
+        if not res["verified"]:
+            return False, (
+                f"替代版本 {rid} 在副本 {target['name']} 上文件不完整"
+                f"（匹配 {res['actual_files']}/{res['expected_files']}，缺失 {res['missing_count']}，大小不符 {res['size_mismatch_count']}）"
+            )
+        return True, None
+
+    return False, f"不支持在线核对副本类型 {kind}"
+
+
+def _read_cold_frames_txt_verified(root_fd, rid, ds):
+    """Verify `<root>/datasets/<rid>/frames.txt` exists as a regular non-symlink file whose frame list matches `ds.frames`.
+    Returns `marker_stat` (`os.stat_result`) or raises StorageError."""
+    _safe_component(rid, "版本 ID")
+    ds_fd = None
+    rid_fd = None
+    try:
+        try:
+            ds_fd = _open_dir_nofollow(root_fd, "datasets")
+            rid_fd = _open_dir_nofollow(ds_fd, rid)
+            st = os.lstat("frames.txt", dir_fd=rid_fd)
+        except FileNotFoundError as exc:
+            raise StorageError(
+                f"冷存储目标上未找到版本 {rid} 的登记文件 datasets/{rid}/frames.txt（可能冷盘未挂载或卷不匹配），拒绝继续"
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise StorageError(f"冷存储登记文件 datasets/{rid}/frames.txt 不是普通文件，拒绝继续")
+        if st.st_size > (16 << 20):
+            raise StorageError(f"冷存储登记文件 datasets/{rid}/frames.txt 超过 16 MiB，拒绝继续")
+        ff = os.open("frames.txt", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=rid_fd)
+        with os.fdopen(ff, "rb") as fh:
+            mst = os.fstat(fh.fileno())
+            if not os.path.samestat(st, mst):
+                raise StorageError(f"冷存储登记文件 datasets/{rid}/frames.txt 在读取期间被替换，拒绝继续")
+            raw = fh.read()
+        try:
+            marker_frames = {ln.strip() for ln in raw.decode("utf-8").splitlines() if ln.strip()}
+        except UnicodeDecodeError as exc:
+            raise StorageError(f"冷存储登记文件 datasets/{rid}/frames.txt 无法按 UTF-8 解析，拒绝继续") from exc
+        if marker_frames != set(ds.frames.keys()):
+            raise StorageError(f"冷存储登记文件 datasets/{rid}/frames.txt 的帧集合与版本清单不一致，拒绝继续")
+        return mst
+    finally:
+        if rid_fd is not None:
+            os.close(rid_fd)
+        if ds_fd is not None:
+            os.close(ds_fd)
+
+
+def _check_cold_file_matches(frames_fd, name, rel_in_frame, expected_bytes):
+    """Verify `<frames>/<name>/<tier>/<file>` exists as regular non-symlink with exact `expected_bytes`."""
+    _safe_component(name, "帧目录名")
+    parts = rel_in_frame.split("/")
+    if len(parts) != 2:
+        raise StorageError(f"非法的冷存储帧文件路径：{rel_in_frame!r}")
+    tier, filename = _safe_component(parts[0], "档位目录名"), _safe_component(parts[1], "文件名")
+    frame_fd = None
+    tier_fd = None
+    try:
+        try:
+            frame_fd = _open_dir_nofollow(frames_fd, name)
+            tier_fd = _open_dir_nofollow(frame_fd, tier)
+            st = os.lstat(filename, dir_fd=tier_fd)
+        except FileNotFoundError as exc:
+            raise StorageError(
+                f"冷存储卷缺少预期文件 frames/{name}/{tier}/{filename}（可能冷盘未挂载或卷内容不一致），拒绝继续"
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise StorageError(
+                f"冷存储路径 frames/{name}/{tier}/{filename} 不是普通文件（符号链接或特殊文件），拒绝继续"
+            )
+        if st.st_size != expected_bytes:
+            raise StorageError(
+                f"冷存储文件 frames/{name}/{tier}/{filename} 大小不符"
+                f"（实际 {st.st_size} B，清单声明 {expected_bytes} B），拒绝继续"
+            )
+    finally:
+        if tier_fd is not None:
+            os.close(tier_fd)
+        if frame_fd is not None:
+            os.close(frame_fd)
+
+
+def _verify_cold_version_on_disk(root_fd, root_stat, db_path, target, rid, ds, cold_loc):
+    """Verify the mounted cold volume actually holds version `rid` (distinguishing a genuine copy or
+    same-volume partial-delete resume from an unmounted / swapped empty mountpoint).
+    Returns `{"marker_stat": ..., "is_resume": bool}`. Raises StorageError fail-closed on any mismatch."""
+    marker_stat = _read_cold_frames_txt_verified(root_fd, rid, ds)
+    try:
+        frames_fd = _open_dir_nofollow(root_fd, "frames")
+    except FileNotFoundError as exc:
+        raise StorageError(
+            f"冷存储目标 {target['name']} 缺少 frames 目录（可能冷盘未挂载或挂载点为空），拒绝标记已删除"
+        ) from exc
+    try:
+        is_resume = bool(cold_loc and cold_loc.get("status") == "failed" and cold_loc.get("mode") == "delete")
+        if is_resume:
+            resume_meta = _load_cold_delete_resume(db_path, rid, target["id"])
+            if not resume_meta:
+                raise StorageError(
+                    f"冷存储版本 {rid} 缺少中断续删的卷身份记录，无法确认是否在同一冷盘上，拒绝继续"
+                )
+            if (
+                resume_meta.get("root_dev") != root_stat.st_dev
+                or resume_meta.get("root_ino") != root_stat.st_ino
+                or resume_meta.get("marker_dev") != marker_stat.st_dev
+                or resume_meta.get("marker_ino") != marker_stat.st_ino
+            ):
+                raise StorageError(
+                    f"冷存储目标 {target['name']} 的卷或登记文件身份与中断前不一致（可能冷盘已掉挂载或换卷），拒绝继续"
+                )
+            remaining = resume_meta.get("remaining_files")
+            if not isinstance(remaining, list):
+                raise StorageError(f"冷存储版本 {rid} 的续删状态损坏，拒绝继续")
+            by_rel = {}
+            for name, (_, files) in ds.frames.items():
+                for f in files:
+                    by_rel[f"frames/{name}/{f['file']}"] = (name, f["file"], f["bytes"])
+            for rel in remaining:
+                item = by_rel.get(rel)
+                if item is None:
+                    raise StorageError(f"冷存储版本 {rid} 的续删清单包含未知路径 {rel}，拒绝继续")
+                _check_cold_file_matches(frames_fd, item[0], item[1], item[2])
+            return {"marker_stat": marker_stat, "is_resume": True}
+
+        if cold_loc and cold_loc.get("status") in ("synced", "moved") and bool(cold_loc.get("verified")):
+            # Fresh verified copy on cold: EVERY declared file must exist on the mounted volume.
+            for name, (_, files) in ds.frames.items():
+                for f in files:
+                    _check_cold_file_matches(frames_fd, name, f["file"], f["bytes"])
+            return {"marker_stat": marker_stat, "is_resume": False}
+
+        # Untracked on-disk copy (datasets/<rid>/frames.txt present) or prior failed sync/move:
+        # require at least one manifest file actually present on this volume (never an empty frames/ stub).
+        found_any = False
+        for name, (_, files) in ds.frames.items():
+            for f in files:
+                try:
+                    _check_cold_file_matches(frames_fd, name, f["file"], f["bytes"])
+                    found_any = True
+                    break
+                except StorageError as exc:
+                    if "缺少预期文件" in str(exc):
+                        continue
+                    raise
+            if found_any:
+                break
+        if not found_any:
+            raise StorageError(
+                f"冷存储目标 {target['name']} 上未找到版本 {rid} 的任何帧文件（可能冷盘未挂载或卷不匹配），拒绝标记已删除"
+            )
+        return {"marker_stat": marker_stat, "is_resume": False}
+    finally:
+        os.close(frames_fd)
 
 
 def _center_presence_strict(ds, jobs_dir, archive_root):
@@ -1756,10 +2126,11 @@ def _center_archive_files_complete_strict(ds, archive_root):
 def _evaluate_cold_delete_preconditions(
     results, db_path, targets, target, rid, jobs_dir, archive_root, *,
     active_jobs=None, exclude_job_id=None, dedup_per_dataset=None, strict_disk=True,
-    locations_by_pair=None,
+    locations_by_pair=None, verify_cold_disk=False, verify_replica_live=False,
+    verify_replica_live_local_only=False, ssh_timeout_s=30, root_fd=None, root_stat=None,
 ):
     """Evaluate ALL fail-closed preconditions for deleting dataset version `rid` from cold `archive_frames` target.
-    Returns dict with keys: eligible, code, reason, replacements, required_replicas."""
+    Returns dict with keys: eligible, code, reason, replacements, required_replicas, cold_disk_state."""
     def _deny(code, reason, replacements=()):
         return {
             "eligible": False,
@@ -1767,6 +2138,7 @@ def _evaluate_cold_delete_preconditions(
             "reason": reason,
             "replacements": list(replacements),
             "required_replicas": [],
+            "cold_disk_state": None,
         }
 
     if not _is_cold_archive_delete_target(target):
@@ -1782,7 +2154,8 @@ def _evaluate_cold_delete_preconditions(
     if not src_manifest.get("dataset"):
         return _deny("not_a_dataset", "该结果不是数据集")
 
-    if strict_disk:
+    ds = None
+    if strict_disk or verify_cold_disk:
         try:
             ds = dataset_download.Dataset(results, rid)
             counts = _expected_counts(ds)
@@ -1813,6 +2186,22 @@ def _evaluate_cold_delete_preconditions(
     if not (loc_present or disk_present):
         return _deny("cold_delete_not_present", f"版本 {rid} 当前不在冷存储目标 {target['name']} 上")
 
+    cold_disk_state = None
+    if verify_cold_disk:
+        own_root = root_fd is None
+        cur_root_fd, cur_root_stat = root_fd, root_stat
+        try:
+            if own_root:
+                cur_root_fd, cur_root_stat = _open_cold_target_root(target["path"], target["name"])
+            cold_disk_state = _verify_cold_version_on_disk(
+                cur_root_fd, cur_root_stat, db_path, target, rid, ds, cold_loc
+            )
+        except StorageError as exc:
+            return _deny("cold_delete_target_unverified", str(exc))
+        finally:
+            if own_root and cur_root_fd is not None:
+                os.close(cur_root_fd)
+
     is_sup, replacements, sup_code, sup_err = _terminal_replacements(results, rid)
     if not is_sup or sup_code is not None:
         return _deny(sup_code or "cold_delete_not_superseded", sup_err or "该版本尚未被新版本取代")
@@ -1839,6 +2228,7 @@ def _evaluate_cold_delete_preconditions(
         if not rep_manifest.get("dataset"):
             return _deny("cold_delete_replacement_invalid", f"替代结果 {rep} 不是数据集", replacements)
 
+        rep_ds = None
         if strict_disk:
             try:
                 rep_ds = dataset_download.Dataset(results, rep)
@@ -1921,6 +2311,20 @@ def _evaluate_cold_delete_preconditions(
                         f"替代版本 {rep} 在副本 {rt['name']} 的核对记录与当前清单不一致",
                         replacements,
                     )
+            should_live_check = verify_replica_live or (verify_replica_live_local_only and rt["kind"] == "directory")
+            if should_live_check:
+                if rep_ds is None:
+                    try:
+                        rep_ds = dataset_download.Dataset(results, rep)
+                    except (ResultError, OSError, ValueError) as exc:
+                        return _deny("cold_delete_replacement_invalid", f"无法读取替代版本 {rep} 的清单：{exc}", replacements)
+                live_ok, live_err = _verify_replica_live(rep_ds, rt, ssh_timeout_s=ssh_timeout_s)
+                if not live_ok:
+                    return _deny(
+                        "cold_delete_replacement_unverified_replica",
+                        live_err or f"替代版本 {rep} 在副本 {rt['name']} 上未通过当前在盘核对",
+                        replacements,
+                    )
 
     return {
         "eligible": True,
@@ -1928,6 +2332,7 @@ def _evaluate_cold_delete_preconditions(
         "reason": None,
         "replacements": replacements,
         "required_replicas": [rt["id"] for rt in required_replicas],
+        "cold_disk_state": cold_disk_state,
     }
 
 
@@ -2201,29 +2606,62 @@ def _delete_directory_cold_archive_frames(
     removed_files = 0
     removed_bytes = 0
     protected_files = 0
+    marker_stat = None
+    unlinked_rels = set()
+    already_absent_rels = set()
+    protected_rel_paths = set()
+    protected_frames = set()
     try:
-        # 1. Authoritative pre-delete check & protected-file snapshot under RefCommitLock.
-        with ref_lock:
+        # 1. Live-verify ALL preconditions (including SSH replicas outside RefCommitLock),
+        #    then take authoritative snapshot under RefCommitLock. Retry if replacements changed mid-check.
+        pre = None
+        for _ in range(3):
             _verify_cold_root_unchanged(target["path"], root_stat, target["name"])
-            active_jobs = _active_storage_jobs_from_queue(jobs_dir, exclude_job_id=job_id)
-            pre = _evaluate_cold_delete_preconditions(
+            active_jobs_outer = _active_storage_jobs_from_queue(jobs_dir, exclude_job_id=job_id)
+            pre_live = _evaluate_cold_delete_preconditions(
                 results, db_path, targets, target, rid, jobs_dir, archive_root,
-                active_jobs=active_jobs, exclude_job_id=job_id, strict_disk=True,
+                active_jobs=active_jobs_outer, exclude_job_id=job_id, strict_disk=True,
+                verify_cold_disk=True, verify_replica_live=True, ssh_timeout_s=120,
+                root_fd=root_fd, root_stat=root_stat,
             )
-            if not pre["eligible"]:
-                raise StorageError(pre["reason"] or "冷存储删除前提不满足，拒绝删除")
-            protected_rel_paths, protected_frames = _protected_cold_items(
-                results, db_path, target, rid, jobs_dir, archive_root,
-                active_jobs=active_jobs, root_fd=root_fd,
-            )
-            gen = _cold_delete_generation(results, db_path, jobs_dir, exclude_job_id=job_id)
+            if not pre_live["eligible"]:
+                raise StorageError(pre_live["reason"] or "冷存储删除前提不满足，拒绝删除")
+
+            with ref_lock:
+                _verify_cold_root_unchanged(target["path"], root_stat, target["name"])
+                active_jobs = _active_storage_jobs_from_queue(jobs_dir, exclude_job_id=job_id)
+                pre = _evaluate_cold_delete_preconditions(
+                    results, db_path, targets, target, rid, jobs_dir, archive_root,
+                    active_jobs=active_jobs, exclude_job_id=job_id, strict_disk=True,
+                    verify_cold_disk=True, verify_replica_live_local_only=True,
+                    root_fd=root_fd, root_stat=root_stat,
+                )
+                if not pre["eligible"]:
+                    raise StorageError(pre["reason"] or "冷存储删除前提不满足，拒绝删除")
+                if (
+                    pre["replacements"] == pre_live["replacements"]
+                    and pre["required_replicas"] == pre_live["required_replicas"]
+                ):
+                    marker_stat = (pre.get("cold_disk_state") or {}).get("marker_stat")
+                    protected_rel_paths, protected_frames = _protected_cold_items(
+                        results, db_path, target, rid, jobs_dir, archive_root,
+                        active_jobs=active_jobs, root_fd=root_fd,
+                    )
+                    gen = _cold_delete_generation(results, db_path, jobs_dir, exclude_job_id=job_id)
+                    break
+        else:
+            raise StorageError("冷存储删除前替代关系连续变动，无法稳定核验副本，请重试")
 
         try:
             frames_fd = _open_dir_nofollow(root_fd, "frames")
-        except FileNotFoundError:
-            frames_fd = None
+        except FileNotFoundError as exc:
+            raise StorageError(f"冷存储目标 {target['name']} 缺少 frames 目录，拒绝继续") from exc
 
         # 2. Frame-by-frame deletion, holding RefCommitLock only briefly per frame.
+        has_ssh_replica = any(
+            t["kind"] == "ssh_tar" and t["id"] in set(pre["required_replicas"])
+            for t in targets
+        )
         for name, (_, files) in ds.frames.items():
             _safe_component(name, "帧目录名")
             with ref_lock:
@@ -2231,12 +2669,16 @@ def _delete_directory_cold_archive_frames(
                 cur_gen = _cold_delete_generation(results, db_path, jobs_dir, exclude_job_id=job_id)
                 if cur_gen != gen:
                     active_jobs = _active_storage_jobs_from_queue(jobs_dir, exclude_job_id=job_id)
+                    prev_reps = pre["replacements"]
                     pre = _evaluate_cold_delete_preconditions(
                         results, db_path, targets, target, rid, jobs_dir, archive_root,
                         active_jobs=active_jobs, exclude_job_id=job_id, strict_disk=True,
+                        verify_cold_disk=False, verify_replica_live_local_only=True,
                     )
                     if not pre["eligible"]:
                         raise StorageError(f"删除中途前提变化，已停止：{pre['reason']}")
+                    if has_ssh_replica and pre["replacements"] != prev_reps:
+                        raise StorageError("删除中途替代版本发生变化，需重新在线核对远端副本后继续")
                     protected_rel_paths, protected_frames = _protected_cold_items(
                         results, db_path, target, rid, jobs_dir, archive_root,
                         active_jobs=active_jobs, root_fd=root_fd,
@@ -2245,83 +2687,89 @@ def _delete_directory_cold_archive_frames(
 
                 frame_had_protected = name in protected_frames
                 touched_frame = False
-                if frames_fd is not None:
-                    frame_fd = None
+                frame_fd = None
+                try:
                     try:
-                        try:
-                            frame_fd = _open_dir_nofollow(frames_fd, name)
-                        except FileNotFoundError:
-                            frame_fd = None
+                        frame_fd = _open_dir_nofollow(frames_fd, name)
+                    except FileNotFoundError:
+                        frame_fd = None
 
-                        for f in files:
-                            rel = f"frames/{name}/{f['file']}"
-                            if rel in protected_rel_paths or name in protected_frames:
-                                protected_files += 1
-                                frame_had_protected = True
-                                continue
-                            if frame_fd is None:
-                                continue
-                            parts = f["file"].split("/")
-                            if len(parts) != 2:
-                                raise StorageError(f"非法的冷存储帧文件路径：{f['file']!r}")
-                            tier, filename = _safe_component(parts[0], "档位目录名"), _safe_component(parts[1], "文件名")
-                            tier_fd = None
-                            try:
-                                try:
-                                    tier_fd = _open_dir_nofollow(frame_fd, tier)
-                                except FileNotFoundError:
-                                    continue
-                                try:
-                                    st = os.lstat(filename, dir_fd=tier_fd)
-                                except FileNotFoundError:
-                                    continue
-                                if not stat.S_ISREG(st.st_mode):
-                                    raise StorageError(
-                                        f"冷存储路径 frames/{name}/{tier}/{filename} 不是普通文件（符号链接或特殊文件），拒绝删除"
-                                    )
-                                if st.st_size != f["bytes"]:
-                                    raise StorageError(
-                                        f"冷存储文件 frames/{name}/{tier}/{filename} 大小不符"
-                                        f"（实际 {st.st_size} B，清单声明 {f['bytes']} B），拒绝删除"
-                                    )
-                                os.unlink(filename, dir_fd=tier_fd)
-                                removed_files += 1
-                                removed_bytes += f["bytes"]
-                                touched_frame = True
-                            finally:
-                                if tier_fd is not None:
-                                    os.close(tier_fd)
-                            try:
-                                os.rmdir(tier, dir_fd=frame_fd)
-                            except OSError as exc:
-                                if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY):
-                                    raise
-                    finally:
-                        if frame_fd is not None:
-                            os.close(frame_fd)
-
-                    if touched_frame and not frame_had_protected and name not in protected_frames:
-                        _prune_empty_cold_frame_dir(frames_fd, name)
-                else:
                     for f in files:
                         rel = f"frames/{name}/{f['file']}"
                         if rel in protected_rel_paths or name in protected_frames:
                             protected_files += 1
+                            frame_had_protected = True
+                            continue
+                        if frame_fd is None:
+                            already_absent_rels.add(rel)
+                            continue
+                        parts = f["file"].split("/")
+                        if len(parts) != 2:
+                            raise StorageError(f"非法的冷存储帧文件路径：{f['file']!r}")
+                        tier, filename = _safe_component(parts[0], "档位目录名"), _safe_component(parts[1], "文件名")
+                        tier_fd = None
+                        try:
+                            try:
+                                tier_fd = _open_dir_nofollow(frame_fd, tier)
+                            except FileNotFoundError:
+                                already_absent_rels.add(rel)
+                                continue
+                            try:
+                                st = os.lstat(filename, dir_fd=tier_fd)
+                            except FileNotFoundError:
+                                already_absent_rels.add(rel)
+                                continue
+                            if not stat.S_ISREG(st.st_mode):
+                                raise StorageError(
+                                    f"冷存储路径 frames/{name}/{tier}/{filename} 不是普通文件（符号链接或特殊文件），拒绝删除"
+                                )
+                            if st.st_size != f["bytes"]:
+                                raise StorageError(
+                                    f"冷存储文件 frames/{name}/{tier}/{filename} 大小不符"
+                                    f"（实际 {st.st_size} B，清单声明 {f['bytes']} B），拒绝删除"
+                                )
+                            os.unlink(filename, dir_fd=tier_fd)
+                            unlinked_rels.add(rel)
+                            removed_files += 1
+                            removed_bytes += f["bytes"]
+                            touched_frame = True
+                        finally:
+                            if tier_fd is not None:
+                                os.close(tier_fd)
+                        try:
+                            os.rmdir(tier, dir_fd=frame_fd)
+                        except OSError as exc:
+                            if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                                raise
+                finally:
+                    if frame_fd is not None:
+                        os.close(frame_fd)
 
-        # 3. Finalize: remove datasets/<rid>/frames.txt and persist deleted status + audit under RefCommitLock.
+                if touched_frame and not frame_had_protected and name not in protected_frames:
+                    _prune_empty_cold_frame_dir(frames_fd, name)
+
+        # 3. Finalize: remove datasets/<rid>/frames.txt, clear resume state, and persist deleted status + audit under RefCommitLock.
         with ref_lock:
             _verify_cold_root_unchanged(target["path"], root_stat, target["name"])
             if removed_files == 0:
                 cur_gen = _cold_delete_generation(results, db_path, jobs_dir, exclude_job_id=job_id)
                 if cur_gen != gen:
                     active_jobs = _active_storage_jobs_from_queue(jobs_dir, exclude_job_id=job_id)
+                    prev_reps = pre["replacements"]
                     pre = _evaluate_cold_delete_preconditions(
                         results, db_path, targets, target, rid, jobs_dir, archive_root,
                         active_jobs=active_jobs, exclude_job_id=job_id, strict_disk=True,
+                        verify_cold_disk=False, verify_replica_live_local_only=True,
                     )
                     if not pre["eligible"]:
                         raise StorageError(f"解除冷存储登记前前提变化，已停止：{pre['reason']}")
+                    if has_ssh_replica and pre["replacements"] != prev_reps:
+                        raise StorageError("解除冷存储登记前替代版本发生变化，需重新在线核对远端副本后继续")
             removed_marker = _remove_cold_frames_txt(root_fd, rid)
+            if not removed_marker:
+                raise StorageError(f"冷存储登记文件 datasets/{rid}/frames.txt 在完成前意外消失，拒绝标记已删除")
+            _clear_cold_delete_resume(db_path, rid, target_id)
+            _consume_cold_delete_grant(db_path, job_id)
             now = time.time()
             record = {
                 "result_id": rid, "target_id": target_id, "target_name": target["name"],
@@ -2342,12 +2790,33 @@ def _delete_directory_cold_archive_frames(
             "removed_files": removed_files,
             "removed_bytes": removed_bytes,
             "protected_files": protected_files,
-            "already_absent": removed_files == 0 and protected_files == 0 and not removed_marker,
+            "already_absent": False,
             "replacements": pre["replacements"],
             "required_replicas": pre["required_replicas"],
             "duration_s": duration_s,
         }
     except Exception as exc:
+        if removed_files > 0 and marker_stat is not None:
+            remaining = []
+            for name, (_, files) in ds.frames.items():
+                if name in protected_frames:
+                    continue
+                for f in files:
+                    rel = f"frames/{name}/{f['file']}"
+                    if rel in unlinked_rels or rel in already_absent_rels or rel in protected_rel_paths:
+                        continue
+                    remaining.append(rel)
+            try:
+                _save_cold_delete_resume(db_path, rid, target_id, {
+                    "root_dev": root_stat.st_dev,
+                    "root_ino": root_stat.st_ino,
+                    "marker_dev": marker_stat.st_dev,
+                    "marker_ino": marker_stat.st_ino,
+                    "remaining_files": remaining,
+                    "updated_at": time.time(),
+                })
+            except sqlite3.Error:
+                pass
         raise _ColdDeletePartialError(
             str(exc),
             removed_files=removed_files,
@@ -2393,6 +2862,8 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
         results = NodeResults(worker_jobs, node_id)
         if mode == "delete":
             if is_cold_delete:
+                if actor not in ADMIN_ACTORS or not _has_cold_delete_grant(db_path, job_id, rid, target_id, actor):
+                    raise StorageError("冷存储删除任务缺少管理员确认授权记录，拒绝执行")
                 print(
                     f"存储任务 {job_id}: delete {rid} @ {target['name']} ({target_id}, cold/{target['layout']})",
                     flush=True,
@@ -3237,7 +3708,7 @@ class DatasetStorage:
                 if present_on_cold and effective_status != "running":
                     pre = _evaluate_cold_delete_preconditions(
                         self.results, self.db_path, self._targets, t, rid, self.jobs.dir, arch_root,
-                        strict_disk=True,
+                        strict_disk=True, verify_cold_disk=True, verify_replica_live_local_only=True,
                     )
                     entry_can_delete = bool(pre["eligible"])
                     delete_eligible = bool(pre["eligible"])
@@ -3903,10 +4374,14 @@ class DatasetStorage:
             if active:
                 raise ResultError(409, "storage_job_running", f"该版本到 {target['name']} 已有存储作业进行中：{active[0]['job_id']}")
             is_cold_del = _is_cold_archive_delete_target(target)
+            cold_job_id = None
+            admit_cb = None
             if is_cold_del:
+                if actor not in ADMIN_ACTORS:
+                    raise ResultError(403, "admin_required", "冷存储删除需要管理员权限")
                 pre = _evaluate_cold_delete_preconditions(
                     self.results, self.db_path, self._targets, target, rid, self.jobs.dir, arch_root,
-                    strict_disk=True,
+                    strict_disk=True, verify_cold_disk=True, verify_replica_live=True, ssh_timeout_s=25,
                 )
                 if not pre["eligible"]:
                     raise ResultError(
@@ -3917,6 +4392,8 @@ class DatasetStorage:
                 resources = [f"dataset-storage:{rid}:{target_id}", f"storage-write:{disk_key}"] + [
                     f"dataset-storage-guard:{rep}" for rep in pre["replacements"]
                 ]
+                cold_job_id = secrets.token_hex(6)
+                admit_cb = lambda: _record_cold_delete_grant(self.db_path, cold_job_id, rid, target_id, actor)
             else:
                 resources = [f"dataset-storage:{rid}:{target_id}", f"dataset-storage-guard:{rid}"]
             label = f"从{target['name']}删除数据集：{rid}"
@@ -3929,7 +4406,9 @@ class DatasetStorage:
                 "resources": resources,
                 **({"actor_id": actor} if actor else {}),
             }
-            job = self.jobs.start(spec, b"", request_id=request_id)
+            job = self.jobs.start(
+                spec, b"", request_id=request_id, admit=admit_cb, internal=True, job_id=cold_job_id
+            )
         else:
             with self._space_lock:
                 active = [
@@ -3955,7 +4434,7 @@ class DatasetStorage:
                     "resources": resources,
                     **({"actor_id": actor} if actor else {}),
                 }
-                job = self.jobs.start(spec, b"", request_id=request_id)
+                job = self.jobs.start(spec, b"", request_id=request_id, internal=True)
                 if job.get("state") != "finished":
                     self.record_space_reservation(job["id"], target_id, required_bytes)
         return {
