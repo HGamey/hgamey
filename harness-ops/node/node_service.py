@@ -53,6 +53,8 @@ import center_import
 from node_results import NodeResults, ResultError, MAX_RECORD, MAX_IMPORT_BODY
 import dataset_compact
 import dataset_download
+import dataset_catalog
+import download_log
 import dataset_specs
 import dataset_storage
 import gray_layers
@@ -1376,6 +1378,9 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
     if not hasattr(jobs, "dataset_specs"):
         jobs.dataset_specs = None if jobs.connection else dataset_specs.DatasetSpecs(jobs, results)
     dataset_specs_svc = jobs.dataset_specs
+    if not hasattr(jobs, "download_log"):
+        jobs.download_log = None if jobs.connection else download_log.DownloadLog(jobs.data_root)
+    download_log_svc = jobs.download_log
     if not hasattr(jobs, "job_discard"):
         jobs.job_discard = None if jobs.connection else job_discard.JobDiscard(jobs, results)
     job_discard_svc = jobs.job_discard
@@ -1638,7 +1643,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             # activate device metadata sampling; node/jobs reads stay host-only.
             if board and parts[:2] == ["dash", "api"] and (
                 parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["gray-layers"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"], ["dataset-storage"], ["requirements"], ["tethering"])
-                or parts[2:4] in (["datasets", "specs"], ["datasets", "storage"])
+                or parts[2:4] in (["datasets", "specs"], ["datasets", "storage"], ["datasets", "catalog"], ["datasets", "catalog.html"], ["datasets", "downloads"])
             ):
                 if not board.authed(self):
                     return self._send(401, {"code": "unauthorized", "error": "需要查看密码"})
@@ -1829,11 +1834,18 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if len(parts) == 4 and parts[0] == "results" and parts[2] == "sources":
                     return self._result_source(results.source(unquote(parts[1]), unquote(parts[3])), q)
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "download":
-                    return self._dataset_download(unquote(parts[1]), q)
+                    return self._dataset_download(unquote(parts[1]), q, dashboard)
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "compact":
                     return self._send(200, dataset_compact_svc.status(unquote(parts[1])))
                 if parts == ["datasets", "specs"]:
                     return self._send(200, dataset_specs_svc.all_datasets())
+                if parts in (["datasets", "catalog"], ["datasets", "catalog.html"]):
+                    catalog = dataset_catalog.collect(results, dataset_specs_svc)
+                    if parts[1] == "catalog":
+                        return self._send(200, catalog)
+                    return self._send(200, dataset_catalog.render_html(catalog).encode(), ctype="text/html; charset=utf-8")
+                if parts == ["datasets", "downloads"] and download_log_svc is not None:
+                    return self._send(200, download_log_svc.summary())
                 if parts == ["datasets", "storage"]:
                     return self._send(200, dataset_storage_svc.all_datasets(refresh=q.get("refresh") == ["1"]))
                 if parts == ["requirements"]:
@@ -2112,13 +2124,17 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
 
         # A dataset version's raw files (dataset_download): list=1 says what there is; frame=<name>&tier=…&channel=…
         # sends one raw file; frame=<name> that frame, and nothing the whole version, each as a tar that resumes.
-        def _dataset_download(self, rid, q):
+        def _dataset_download(self, rid, q, dashboard=False):
             dataset = dataset_download.Dataset(results, rid)
             name = (q.get("frame") or [None])[0]
             if "list" in q:
                 return self._send(200, dataset.listing())
+            caller = self.agent or ("dashboard" if dashboard else "admin")
             if name is not None and ("tier" in q or "channel" in q):
                 item, filename = dataset.raw(name, (q.get("tier") or [""])[0], (q.get("channel") or [""])[0])
+                if download_log_svc is not None:
+                    download_log_svc.record(rid, "file", caller, self.headers, frame=name, tier=(q.get("tier") or [""])[0],
+                                            channel=(q.get("channel") or [""])[0], size=item.get("bytes"))
                 with dataset.open(item) as blob:
                     info = {"kind": "file", **describe_file(blob, jobs._sha_cache, jobs._out_guard)}
                     return self._stream_out(blob, info, q, filename=filename)
@@ -2132,6 +2148,9 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(416, b"", extra={"Content-Range": f"bytes */{size}"})
                 status = 206
             archive.check()
+            if download_log_svc is not None:
+                download_log_svc.record(rid, "frame" if name is not None else "version", caller, self.headers,
+                                        frame=name, range_start=start, size=size)
             self.send_response(status)
             self.send_header("Content-Type", "application/x-tar")
             self.send_header("Content-Length", str(end - start))
