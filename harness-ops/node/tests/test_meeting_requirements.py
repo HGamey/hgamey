@@ -255,9 +255,18 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
             {"game": "乙", "datasets": [{"result_id": "b1"}]},
         ]}, "history": {"games": [{"game": "丙", "datasets": [{"result_id": "h1"}]}]}}
         out = meeting_requirements.unlinked_datasets(catalog, {"a1", "b1"})
-        self.assertEqual(out["total"], 1)
+        self.assertEqual((out["total"], out["internal"]), (1, 0))
         self.assertEqual([g["game"] for g in out["games"]], ["甲"])
         self.assertEqual([d["result_id"] for d in out["games"][0]["datasets"]], ["a2"])
+
+    def test_unlinked_datasets_set_internal_samples_apart(self):
+        catalog = {"native": {"games": [
+            {"game": "Megacity", "datasets": [{"result_id": "m1"}, {"result_id": "m2"}]},
+            {"game": "甲", "datasets": [{"result_id": "a1"}]},
+        ]}}
+        out = meeting_requirements.unlinked_datasets(catalog, {"m2"})
+        self.assertEqual((out["total"], out["internal"]), (1, 1))
+        self.assertEqual([g["game"] for g in out["games"]], ["甲"])
 
     def test_api_reports_unlinked_datasets_and_row_warnings(self):
         self._register_dataset("ds-cited-v1", "被引用集")

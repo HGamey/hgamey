@@ -255,10 +255,13 @@
     const box = $('req-unlinked');
     if (!box) return;
     box.replaceChildren();
-    if (!data || !data.total) { box.hidden = true; return; }
+    if (!data || !(data.total || data.internal)) { box.hidden = true; return; }
     box.hidden = false;
-    box.append(el('h2', `未归属的现行数据集 ${data.total} 份`),
-      el('p', '这些数据集已登记并在交付目录里，但上面没有任何一项把它们列为证据。', 'note'));
+    if (data.total) {
+      box.append(el('h2', `未归属的现行数据集 ${data.total} 份`),
+        el('p', '这些数据集已登记并在交付目录里，但上面没有任何一项把它们列为证据。', 'note'));
+    }
+    if (data.internal) box.append(el('p', `另有 ${data.internal} 份内部验证样例（非需求方要的数据），不计入未归属。`, 'note'));
     for (const g of data.games) {
       const list = el('div', null, 'req-ev-list');
       for (const d of g.datasets) {

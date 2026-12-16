@@ -28,6 +28,9 @@ MAX_EVIDENCE_PER_ITEM = 32
 MAX_AUTO_RULES = 8
 AUTO_SHOWN = 16          # matched datasets listed per row; the rest are counted
 CATALOG_TTL = 60.0       # seconds a catalog scan is reused between page loads
+# Games whose datasets are our own non-retail validation samples, not something a requester asked for:
+# they stay in the delivery catalog but do not count as unlinked.
+INTERNAL_GAMES = frozenset({"Megacity"})
 RULE_FIELDS = ("game", "tier", "channel", "scene_contains", "name_contains", "text_contains")
 MAX_BODY_BYTES = 256 << 10
 CLONE_FIELDS = (
@@ -312,16 +315,19 @@ def evidence_warnings(status, evidence, auto=None):
 
 
 def unlinked_datasets(catalog, cited_ids):
-    """Current native-at-every-tier datasets (from the dataset catalog) that no row cites, grouped by game."""
-    games, total = [], 0
+    """Current native-at-every-tier datasets (from the dataset catalog) that no row cites, grouped by game.
+    Internal validation samples are counted apart (`internal`) instead of being listed as unlinked."""
+    games, total, internal = [], 0, 0
     for group in (catalog.get("native") or {}).get("games") or []:
         rows = [{"result_id": d["result_id"], "name": d.get("name"), "version": d.get("version"),
                  "frames": d.get("frames"), "scene_names": d.get("scene_names") or []}
                 for d in group.get("datasets") or [] if d["result_id"] not in cited_ids]
-        if rows:
+        if group["game"] in INTERNAL_GAMES:
+            internal += len(rows)
+        elif rows:
             games.append({"game": group["game"], "datasets": rows})
             total += len(rows)
-    return {"schema_version": 1, "total": total, "games": games}
+    return {"schema_version": 1, "total": total, "internal": internal, "games": games}
 
 
 class MeetingRequirements:
