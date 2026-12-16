@@ -136,6 +136,22 @@ class DatasetDownloadTests(unittest.TestCase):
         self.assertEqual((status, again), (200, whole), "a changed version starts over")
         self.assertEqual(self.get(headers={"Range": f"bytes={len(whole)}-"})[0], 416)
 
+    def test_downloads_are_logged_by_caller_and_readable_on_the_dashboard(self):
+        self.register()
+        self.get("?list=1")                                  # a listing is not a download
+        self.get(headers={"CF-Connecting-IP": "203.0.113.9"})
+        self.get(headers={"Range": "bytes=100-"})            # a resume is recorded but not counted as a start
+        self.get(f"?frame={NAMES[0]}&tier=8x4&channel=depth")
+        connection = http.client.HTTPConnection(*self.address, timeout=10)
+        connection.request("GET", "/dash/api/datasets/downloads", headers={"Cookie": self.view_cookie})
+        response = connection.getresponse()
+        report = json.loads(response.read())
+        self.assertEqual(response.status, 200)
+        self.assertEqual((report["downloads_started"], report["by_caller"]), (2, {"dashboard": 2}))
+        kinds = sorted((r["kind"], r["range_start"]) for r in report["recent"])
+        self.assertEqual(kinds, [("file", 0), ("version", 0), ("version", 100)])
+        self.assertTrue(any("203.0.113.9" in (r["client_hint"] or "") for r in report["recent"]))
+
     def test_a_frame_comes_as_its_own_tar_and_a_raw_file_on_its_own(self):
         self.register()
         status, headers, body = self.get(f"?frame={NAMES[1]}")

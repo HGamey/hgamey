@@ -89,5 +89,21 @@ class WindowsIndexWriteTests(unittest.TestCase):
             self.run_write(0, dict(self.TARGET, verify_shell="posix"))
 
 
+class DownloadLogTests(unittest.TestCase):
+    def test_rows_summary_and_a_broken_log_never_raises(self):
+        import tempfile
+        import download_log
+        with tempfile.TemporaryDirectory() as root:
+            log = download_log.DownloadLog(root)
+            log.record("r1", "version", "dashboard", {"CF-Connecting-IP": "1.2.3.4", "User-Agent": "ua"}, size=10)
+            log.record("r1", "version", "dashboard", {}, range_start=5, size=10)
+            log.record("r1", "file", "neon-gi", {}, frame="f", tier="t", channel="c")
+            s = log.summary()
+            self.assertEqual((s["downloads_started"], s["by_caller"]), (2, {"dashboard": 1, "neon-gi": 1}))
+            self.assertIn("1.2.3.4", s["recent"][-1]["client_hint"])
+            log.path = root + "/missing/x.sqlite3"
+            log.record("r1", "version", "admin")   # must not raise
+
+
 if __name__ == "__main__":
     unittest.main()
