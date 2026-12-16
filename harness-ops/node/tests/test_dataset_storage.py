@@ -551,6 +551,13 @@ class DatasetStorageTests(unittest.TestCase):
                 dup = dataset_storage._adopt_replica_frames(ds, cold, replica, "x")
             self.assertEqual(dup["dedup"], 1, dup)
             self.assertFalse((remote_dir / "ds-adopt" / NAMES[1]).exists())
+            # A symlink anywhere inside a frame is refused, not followed.
+            (remote_dir / "ds-adopt" / NAMES[0]).mkdir(parents=True, exist_ok=True)
+            os.symlink(str(self.tmp), str(remote_dir / "ds-adopt" / NAMES[0] / "inner-link"))
+            with mock.patch.object(dataset_storage, "_db_tx", return_value=synced):
+                with self.assertRaises(dataset_storage.StorageError):
+                    dataset_storage._adopt_replica_frames(ds, cold, replica, "x")
+            self.assertTrue((remote_dir / "ds-adopt" / NAMES[0] / "inner-link").is_symlink())
             # ssh failure aborts instead of silently falling back to a copy.
             with mock.patch.dict(os.environ, {"FAKE_SSH_FAIL": "1"}), mock.patch.object(dataset_storage, "_db_tx", return_value=synced):
                 with self.assertRaises(dataset_storage.StorageError):
