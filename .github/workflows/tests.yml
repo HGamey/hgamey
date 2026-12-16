@@ -19,6 +19,12 @@ jobs:
           - name: harness-ops node tests
             command: python3 -m unittest discover -s harness-ops/node/tests
             playwright: '1.64.1'
+            python: '3.12'
+          # 中心机跑 Python 3.10：只有 3.11+ 才有的 API（如 shutil.rmtree(dir_fd=...)）要在这一路变红。
+          - name: harness-ops node tests (py3.10)
+            command: python3 -m unittest discover -s harness-ops/node/tests
+            playwright: '1.64.1'
+            python: '3.10'
           - name: refbench tests
             command: (cd refbench && python3 -m unittest discover -s tests -p 'test_*.py')
           - name: phonefarm tests
@@ -32,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install node test tools
-        if: matrix.name == 'harness-ops node tests'
+        if: matrix.playwright
         run: sudo apt-get update && sudo apt-get install -y zsh
       - name: Install phonefarm test tools
         if: matrix.name == 'phonefarm tests'
@@ -41,12 +47,12 @@ jobs:
         if: matrix.playwright
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python }}
       - name: Install Playwright
         if: matrix.playwright
         run: python3 -m pip install playwright==${{ matrix.playwright }}
       - name: Install Pillow
-        if: matrix.name == 'harness-ops node tests'
+        if: matrix.playwright
         run: python3 -m pip install pillow==11.3.0 cryptography numpy OpenEXR
       - name: Cache Playwright browsers
         if: matrix.playwright
