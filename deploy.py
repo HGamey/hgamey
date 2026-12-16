@@ -20,6 +20,7 @@ import argparse
 from contextlib import contextmanager, ExitStack
 import fcntl
 import filecmp
+import ipaddress
 import json
 import os
 import plistlib
@@ -177,11 +178,18 @@ def join_node(center, invite, name, root, port, ref, fetch, *, home=None):
     return result
 
 
+def _is_loopback_address(host):
+    try:
+        return ipaddress.ip_address(host.strip('[]')).is_loopback
+    except ValueError:
+        return False
+
+
 def node_open(request, node_url, timeout):
     """Open request to a node. A node on this machine is never reached through http_proxy: the proxy cannot see our
     loopback and answers 502, which reads as a failed deploy. Other URLs keep the environment's proxy settings."""
     host = (urllib.parse.urlsplit(node_url).hostname or '').lower()
-    if host == 'localhost' or host.startswith('127.') or host == '::1':
+    if host == 'localhost' or host.endswith('.localhost') or _is_loopback_address(host):
         return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout)
     return urllib.request.urlopen(request, timeout=timeout)
 
