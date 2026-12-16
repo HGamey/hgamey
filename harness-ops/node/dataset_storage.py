@@ -8,6 +8,7 @@ repository, echoed in public API responses, or placed in job argv.
 from contextlib import contextmanager
 import argparse
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -23,7 +24,7 @@ import threading
 import time
 from pathlib import Path
 
-from artifact_io import SafeRoot, relative_path
+from artifact_io import RefCommitLock, SafeRoot, open_child, relative_path
 import dataset_download
 from node_results import NodeResults, ResultError, identifier
 
@@ -200,6 +201,20 @@ def _target_availability(target):
     return False, "不支持的存储目标类型"
 
 
+def _is_cold_archive_delete_target(target):
+    """True when `target` is a local cold `archive_frames` target eligible for guarded per-version deletion."""
+    return (
+        isinstance(target, dict)
+        and target.get("role") == "cold"
+        and target.get("kind") == "directory"
+        and target.get("layout") == "archive_frames"
+    )
+
+
+def _target_supports_delete(target):
+    return target.get("layout") == "dataset_tar" or _is_cold_archive_delete_target(target)
+
+
 def public_target(target, *, space=None):
     """Sanitized target description safe for API responses and web UI (never exposes paths/hosts/keys)."""
     available, reason = _target_availability(target)
@@ -212,7 +227,7 @@ def public_target(target, *, space=None):
         "modes": list(target["modes"]),
         "auto_sync": bool(target.get("auto_sync")),
         "min_free_bytes": int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES)),
-        "can_delete": target["layout"] == "dataset_tar",
+        "can_delete": _target_supports_delete(target),
         "available": available,
         "unavailable_reason": reason,
     }
@@ -1415,6 +1430,936 @@ def _remove_moved_sources(ds, results, jobs_dir, archive_root, *, db_path=None, 
     return removed_files, removed_bytes, protected_files
 
 
+class _ColdDeletePartialError(StorageError):
+    """Raised when cold-target deletion fails after removing zero or more files."""
+    def __init__(self, message, *, removed_files=0, removed_bytes=0, protected_files=0):
+        super().__init__(message)
+        self.removed_files = int(removed_files)
+        self.removed_bytes = int(removed_bytes)
+        self.protected_files = int(protected_files)
+
+
+def _record_storage_op_only(db_path, record):
+    """Insert an audit row into dataset_storage_ops without mutating dataset_storage_locations."""
+    rt_files = int(record.get("removed_target_files") or 0)
+    rt_bytes = int(record.get("removed_target_bytes") or 0)
+    with _db_tx(db_path, write=True) as db:
+        db.execute(
+            """INSERT INTO dataset_storage_ops (
+                   op_id, result_id, target_id, target_name, mode, at, actor, job_id, status, verified,
+                   actual_files, expected_files, actual_bytes, expected_bytes,
+                   removed_source_files, removed_source_bytes, protected_files,
+                   removed_target_files, removed_target_bytes, error
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                secrets.token_hex(8), record["result_id"], record["target_id"], record["target_name"],
+                record["mode"], record["updated_at"], record.get("actor") or "admin",
+                record.get("job_id") or "", record["status"], 1 if record["verified"] else 0,
+                record["actual_files"], record["expected_files"], record["actual_bytes"], record["expected_bytes"],
+                record["removed_source_files"], record["removed_source_bytes"], record["protected_files"],
+                rt_files, rt_bytes, record["error"],
+            ),
+        )
+
+
+def _safe_component(name, label="路径段"):
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or "\x00" in name or name in (".", ".."):
+        raise StorageError(f"非法的{label}：{name!r}")
+    return name
+
+
+def _open_dir_nofollow(parent_fd, name):
+    """Open child directory `name` under `parent_fd` with O_NOFOLLOW and verify inode stability (Python 3.10 safe)."""
+    _safe_component(name, "目录名")
+    st = os.lstat(name, dir_fd=parent_fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise StorageError(f"路径 {name} 不是普通目录（发现符号链接或非常规文件），拒绝继续")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        if not os.path.samestat(st, os.fstat(fd)):
+            raise StorageError(f"目录 {name} 在打开期间被替换，拒绝继续")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_cold_target_root(target_path, target_name):
+    """Open configured cold target directory and return `(root_fd, root_stat)`."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(target_path), flags)
+    except OSError as exc:
+        raise StorageError(f"冷存储目标 {target_name} 根目录不可访问（{exc.strerror or exc}）") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise StorageError(f"冷存储目标 {target_name} 根路径不是目录")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
+def _verify_cold_root_unchanged(target_path, root_stat, target_name):
+    try:
+        cur = os.stat(str(target_path))
+    except OSError as exc:
+        raise StorageError(f"冷存储目标 {target_name} 根目录状态不可读（{exc.strerror or exc}）") from exc
+    if not os.path.samestat(root_stat, cur):
+        raise StorageError(f"冷存储目标 {target_name} 根目录在操作期间被替换或重新挂载，拒绝继续")
+
+
+def _cold_frames_txt_present(target_path, rid):
+    """Return True if `<target_path>/datasets/<rid>/frames.txt` exists as a regular non-symlink file.
+    Raises StorageError if any component along the path is a symlink or unexpected file type."""
+    _safe_component(rid, "版本 ID")
+    root_fd = None
+    ds_fd = None
+    rid_fd = None
+    try:
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+        try:
+            root_fd = os.open(str(target_path), flags)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise StorageError(f"无法检查冷存储目录：{exc.strerror or exc}") from exc
+        try:
+            ds_fd = _open_dir_nofollow(root_fd, "datasets")
+        except FileNotFoundError:
+            return False
+        try:
+            rid_fd = _open_dir_nofollow(ds_fd, rid)
+        except FileNotFoundError:
+            return False
+        try:
+            st = os.lstat("frames.txt", dir_fd=rid_fd)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            raise StorageError(f"冷存储登记文件 datasets/{rid}/frames.txt 不是普通文件，拒绝继续")
+        return True
+    finally:
+        for fd in (rid_fd, ds_fd, root_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def _storage_arg(argv, flag):
+    for i, v in enumerate(argv or ()):
+        if v == flag and i + 1 < len(argv):
+            return argv[i + 1]
+    return None
+
+
+def _active_storage_jobs_from_queue(jobs_dir, *, exclude_job_id=None):
+    """Read active dataset_storage jobs directly from `<jobs_dir>/.queue.sqlite3` (read-only, fail-closed)."""
+    qpath = os.path.join(str(jobs_dir), ".queue.sqlite3")
+    if not os.path.isfile(qpath):
+        raise StorageError("无法读取中心作业队列数据库，为防并发冲突拒绝清理冷存储")
+    uri = Path(qpath).resolve().as_uri() + "?mode=ro"
+    try:
+        db = sqlite3.connect(uri, uri=True, timeout=5)
+        db.row_factory = sqlite3.Row
+    except sqlite3.Error as exc:
+        raise StorageError(f"无法打开中心作业队列数据库（{exc}），拒绝清理冷存储") from exc
+    try:
+        placeholders = ",".join("?" for _ in ACTIVE_STATES)
+        rows = db.execute(
+            f"SELECT job_id, state, spec FROM jobs WHERE state IN ({placeholders})",
+            ACTIVE_STATES,
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise StorageError(f"无法读取中心作业队列（{exc}），拒绝清理冷存储") from exc
+    finally:
+        db.close()
+
+    out = []
+    for row in rows:
+        jid = row["job_id"]
+        if exclude_job_id is not None and jid == exclude_job_id:
+            continue
+        try:
+            spec = json.loads(row["spec"]) if isinstance(row["spec"], str) else {}
+        except ValueError as exc:
+            raise StorageError(f"作业队列记录 {jid} 无法解析，拒绝清理冷存储") from exc
+        if spec.get("bin") != "dataset_storage":
+            continue
+        argv = spec.get("argv") or []
+        out.append({
+            "job_id": jid,
+            "queue_state": row["state"],
+            "result_id": _storage_arg(argv, "--result-id"),
+            "target_id": _storage_arg(argv, "--target-id"),
+            "mode": _storage_arg(argv, "--mode"),
+        })
+    return out
+
+
+def _required_replica_targets(targets):
+    """Return required `role='replica'` targets that replacement versions must be synced+verified on.
+    Prefers `auto_sync=True` replica targets when any are configured; otherwise requires all replica targets."""
+    replicas = [t for t in (targets or ()) if t.get("role") == "replica"]
+    auto_replicas = [t for t in replicas if t.get("auto_sync")]
+    return auto_replicas or replicas
+
+
+def _terminal_replacements(results, rid):
+    """Walk the supersession DAG forward from `rid` using 3-color DFS.
+    Returns `(is_superseded, terminal_ids, err_code, err_msg)`. Fails closed on cycles or missing results."""
+    with results._db() as db:
+        rows = db.execute(
+            "SELECT result_id, superseded_id FROM supersessions ORDER BY added_at, result_id"
+        ).fetchall()
+    sup_by = {}
+    for new_id, old_id in rows:
+        lst = sup_by.setdefault(old_id, [])
+        if new_id not in lst:
+            lst.append(new_id)
+
+    direct = sup_by.get(rid) or []
+    if not direct:
+        return False, [], "cold_delete_not_superseded", "该版本尚未被新版本取代，不能从冷存储删除"
+
+    # 3-color DFS: 0=unvisited, 1=visiting (on stack), 2=done. Setting rid=1 catches cycles back to rid.
+    color = {rid: 1}
+    terminals = set()
+    cycle_found = [False]
+    missing = [None]
+
+    def dfs(node):
+        if cycle_found[0] or missing[0] is not None:
+            return
+        st = color.get(node, 0)
+        if st == 1:
+            cycle_found[0] = True
+            return
+        if st == 2:
+            return
+        try:
+            results.manifest(node)
+        except ResultError:
+            missing[0] = node
+            return
+        color[node] = 1
+        nxts = sup_by.get(node) or []
+        if not nxts:
+            terminals.add(node)
+        else:
+            for nxt in nxts:
+                dfs(nxt)
+        color[node] = 2
+
+    for nxt in direct:
+        dfs(nxt)
+
+    if cycle_found[0]:
+        return True, [], "cold_delete_replacement_invalid", "取代链存在循环，无法确认有效替代版本"
+    if missing[0] is not None:
+        return True, [], "cold_delete_replacement_invalid", f"取代链中的替代版本 {missing[0]} 不存在，无法确认替代关系"
+    if not terminals:
+        return True, [], "cold_delete_replacement_invalid", "未能找到最终生效的替代版本"
+    return True, sorted(terminals), None, None
+
+
+def _center_presence_strict(ds, jobs_dir, archive_root):
+    """Strict on-disk center verification via SafeRoot (O_NOFOLLOW + S_ISREG + exact bytes, NEVER cold fallback)."""
+    expected_files = 0
+    expected_bytes = 0
+    present_files = 0
+    present_bytes = 0
+    arch_safe = SafeRoot(archive_root) if (archive_root and os.path.isdir(archive_root)) else None
+    jobs_safe = SafeRoot(jobs_dir) if (jobs_dir and os.path.isdir(jobs_dir)) else None
+    try:
+        for _, files in ds.frames.values():
+            for f in files:
+                expected_files += 1
+                expected_bytes += f["bytes"]
+                try:
+                    if f["job"] is None:
+                        if arch_safe is None:
+                            continue
+                        stream = arch_safe.open_file(f["path"])
+                    else:
+                        if jobs_safe is None:
+                            continue
+                        stream = jobs_safe.open_file(f"{f['job']}/out/{f['path']}")
+                except (FileNotFoundError, OSError, ValueError):
+                    continue
+                try:
+                    if os.fstat(stream.fileno()).st_size == f["bytes"]:
+                        present_files += 1
+                        present_bytes += f["bytes"]
+                finally:
+                    stream.close()
+    finally:
+        if arch_safe is not None:
+            arch_safe.close()
+        if jobs_safe is not None:
+            jobs_safe.close()
+
+    if expected_files == 0:
+        status = "absent"
+    elif present_files == expected_files and present_bytes == expected_bytes:
+        status = "present"
+    elif present_files > 0:
+        status = "partial"
+    else:
+        status = "absent"
+    return {
+        "status": status,
+        "verified": status == "present",
+        "present_files": present_files,
+        "expected_files": expected_files,
+        "present_bytes": present_bytes,
+        "expected_bytes": expected_bytes,
+    }
+
+
+def _center_archive_files_complete_strict(ds, archive_root):
+    """Return `(has_archive_files, all_present_on_center)` using SafeRoot (O_NOFOLLOW + S_ISREG + exact size)."""
+    archive_items = []
+    for _, files in ds.frames.values():
+        for f in files:
+            if f["job"] is None:
+                archive_items.append(f)
+    if not archive_items:
+        return False, True
+    if not archive_root or not os.path.isdir(archive_root):
+        return True, False
+    arch_safe = None
+    try:
+        arch_safe = SafeRoot(archive_root)
+    except OSError:
+        return True, False
+    try:
+        for f in archive_items:
+            try:
+                stream = arch_safe.open_file(f["path"])
+            except (FileNotFoundError, OSError, ValueError):
+                return True, False
+            try:
+                if os.fstat(stream.fileno()).st_size != f["bytes"]:
+                    return True, False
+            finally:
+                stream.close()
+        return True, True
+    finally:
+        arch_safe.close()
+
+
+def _evaluate_cold_delete_preconditions(
+    results, db_path, targets, target, rid, jobs_dir, archive_root, *,
+    active_jobs=None, exclude_job_id=None, dedup_per_dataset=None, strict_disk=True,
+    locations_by_pair=None,
+):
+    """Evaluate ALL fail-closed preconditions for deleting dataset version `rid` from cold `archive_frames` target.
+    Returns dict with keys: eligible, code, reason, replacements, required_replicas."""
+    def _deny(code, reason, replacements=()):
+        return {
+            "eligible": False,
+            "code": code,
+            "reason": reason,
+            "replacements": list(replacements),
+            "required_replicas": [],
+        }
+
+    if not _is_cold_archive_delete_target(target):
+        return _deny("storage_delete_unsupported", f"存储目标 {target['name']} 不支持冷存储按版本删除")
+    available, unavail_reason = _target_availability(target)
+    if not available:
+        return _deny("storage_target_unavailable", unavail_reason or f"存储目标 {target['name']} 当前不可用")
+
+    try:
+        src_manifest = results.manifest(rid)
+    except ResultError as exc:
+        return _deny(exc.code, str(exc))
+    if not src_manifest.get("dataset"):
+        return _deny("not_a_dataset", "该结果不是数据集")
+
+    if strict_disk:
+        try:
+            ds = dataset_download.Dataset(results, rid)
+            counts = _expected_counts(ds)
+        except (ResultError, OSError, ValueError) as exc:
+            return _deny("cold_delete_manifest_unreadable", f"无法读取待删版本 {rid} 的数据集清单：{exc}")
+        if counts["data_files"] <= 0:
+            return _deny("cold_delete_manifest_unreadable", f"待删版本 {rid} 的数据集清单没有有效数据文件")
+
+    def _get_loc(result_id, target_id):
+        if locations_by_pair is not None:
+            return locations_by_pair.get((result_id, target_id))
+        with _db_tx(db_path, write=False) as db:
+            row = db.execute(
+                "SELECT * FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
+                (result_id, target_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    cold_loc = _get_loc(rid, target["id"])
+    loc_present = bool(cold_loc and cold_loc["status"] in ("synced", "moved", "failed"))
+    if strict_disk or not loc_present:
+        try:
+            disk_present = _cold_frames_txt_present(target["path"], rid)
+        except StorageError as exc:
+            return _deny("cold_delete_target_invalid", str(exc))
+    else:
+        disk_present = False
+    if not (loc_present or disk_present):
+        return _deny("cold_delete_not_present", f"版本 {rid} 当前不在冷存储目标 {target['name']} 上")
+
+    is_sup, replacements, sup_code, sup_err = _terminal_replacements(results, rid)
+    if not is_sup or sup_code is not None:
+        return _deny(sup_code or "cold_delete_not_superseded", sup_err or "该版本尚未被新版本取代")
+
+    required_replicas = _required_replica_targets(targets)
+    if not required_replicas:
+        return _deny(
+            "cold_delete_no_replica_target",
+            "中心未配置任何副本目标（role=replica），无法确认替代版本已有独立副本，拒绝删除冷存储",
+            replacements,
+        )
+
+    if active_jobs is None:
+        try:
+            active_jobs = _active_storage_jobs_from_queue(jobs_dir, exclude_job_id=exclude_job_id)
+        except StorageError as exc:
+            return _deny("cold_delete_queue_unreadable", str(exc), replacements)
+
+    for rep in replacements:
+        try:
+            rep_manifest = results.manifest(rep)
+        except ResultError as exc:
+            return _deny("cold_delete_replacement_invalid", f"无法读取替代版本 {rep}：{exc}", replacements)
+        if not rep_manifest.get("dataset"):
+            return _deny("cold_delete_replacement_invalid", f"替代结果 {rep} 不是数据集", replacements)
+
+        if strict_disk:
+            try:
+                rep_ds = dataset_download.Dataset(results, rep)
+                rep_counts = _expected_counts(rep_ds)
+            except (ResultError, OSError, ValueError) as exc:
+                return _deny("cold_delete_replacement_invalid", f"无法读取替代版本 {rep} 的清单：{exc}", replacements)
+            if rep_counts["data_files"] <= 0:
+                return _deny("cold_delete_replacement_invalid", f"替代版本 {rep} 没有有效数据文件", replacements)
+            center_state = _center_presence_strict(rep_ds, jobs_dir, archive_root)
+            if not center_state["verified"]:
+                return _deny(
+                    "cold_delete_replacement_unverified_center",
+                    f"替代版本 {rep} 在中心未完成在盘校验（当前 {center_state['present_files']}/{center_state['expected_files']}）",
+                    replacements,
+                )
+            rep_expected_bytes = rep_counts["data_bytes"]
+        else:
+            entry = (dedup_per_dataset or {}).get(rep)
+            if (
+                not entry
+                or entry.get("status") != "present"
+                or (entry.get("expected_files") or 0) <= 0
+                or entry.get("present_files") != entry.get("expected_files")
+                or entry.get("present_bytes") != entry.get("expected_bytes")
+            ):
+                return _deny(
+                    "cold_delete_replacement_unverified_center",
+                    f"替代版本 {rep} 在中心未完成在盘校验",
+                    replacements,
+                )
+            rep_counts = None
+            rep_expected_bytes = entry["expected_bytes"]
+
+        # Fail closed if replacement is currently being moved off center.
+        for aj in active_jobs:
+            if aj.get("result_id") == rep and aj.get("mode") == "move":
+                return _deny(
+                    "cold_delete_replacement_replica_busy",
+                    f"替代版本 {rep} 正在执行挪动作业 {aj.get('job_id') or ''}，暂不能删除冷存储旧版",
+                    replacements,
+                )
+
+        for rt in required_replicas:
+            for aj in active_jobs:
+                if aj.get("result_id") == rep and aj.get("target_id") == rt["id"] and aj.get("mode") == "delete":
+                    return _deny(
+                        "cold_delete_replacement_replica_busy",
+                        f"替代版本 {rep} 正在从副本 {rt['name']} 删除（作业 {aj.get('job_id') or ''}），暂不能删除冷存储旧版",
+                        replacements,
+                    )
+            rloc = _get_loc(rep, rt["id"])
+            if not rloc or rloc.get("status") != "synced" or not bool(rloc.get("verified")):
+                return _deny(
+                    "cold_delete_replacement_unverified_replica",
+                    f"替代版本 {rep} 在副本 {rt['name']} 尚未完成同步核对（当前状态：{(rloc or {}).get('status') or 'none'}）",
+                    replacements,
+                )
+            if rep_counts is not None:
+                exp_files = rep_counts["total_files"] if rt["layout"] == "dataset_tar" else rep_counts["archive_frame_files"]
+                if (
+                    rloc.get("actual_files") != exp_files
+                    or rloc.get("expected_files") != exp_files
+                    or rloc.get("actual_bytes") != rep_expected_bytes
+                    or rloc.get("expected_bytes") != rep_expected_bytes
+                ):
+                    return _deny(
+                        "cold_delete_replacement_unverified_replica",
+                        f"替代版本 {rep} 在副本 {rt['name']} 的核对记录与当前清单不一致，拒绝删除冷存储",
+                        replacements,
+                    )
+            else:
+                if (
+                    rloc.get("expected_files") is None
+                    or rloc.get("actual_files") != rloc.get("expected_files")
+                    or rloc.get("actual_bytes") != rloc.get("expected_bytes")
+                    or rloc.get("expected_bytes") != rep_expected_bytes
+                ):
+                    return _deny(
+                        "cold_delete_replacement_unverified_replica",
+                        f"替代版本 {rep} 在副本 {rt['name']} 的核对记录与当前清单不一致",
+                        replacements,
+                    )
+
+    return {
+        "eligible": True,
+        "code": None,
+        "reason": None,
+        "replacements": replacements,
+        "required_replicas": [rt["id"] for rt in required_replicas],
+    }
+
+
+def _cold_delete_generation(results, db_path, jobs_dir, *, exclude_job_id=None):
+    """Cheap consistency stamp across results, supersessions, storage DB, raw_purges, and active storage jobs."""
+    with results._db() as rdb:
+        r_cnt, r_seq = rdb.execute("SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM results").fetchone()
+        s_cnt = rdb.execute("SELECT COUNT(*) FROM supersessions").fetchone()[0]
+    with _db_tx(db_path, write=False) as db:
+        op_cnt, op_at = db.execute(
+            "SELECT COUNT(*), COALESCE(MAX(at), 0) FROM dataset_storage_ops"
+        ).fetchone()
+        loc_cnt, loc_at = db.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0) FROM dataset_storage_locations"
+        ).fetchone()
+        try:
+            rp_cnt = db.execute("SELECT COUNT(*) FROM raw_purges").fetchone()[0]
+        except sqlite3.OperationalError:
+            rp_cnt = 0
+    active = _active_storage_jobs_from_queue(jobs_dir, exclude_job_id=exclude_job_id)
+    active_key = tuple(sorted((j["job_id"], j["result_id"], j["target_id"], j["mode"]) for j in active))
+    return (r_cnt, r_seq, s_cnt, op_cnt, op_at, loc_cnt, loc_at, rp_cnt, active_key)
+
+
+def _protected_cold_items(results, db_path, target, exclude_rid, jobs_dir, archive_root, *, active_jobs, root_fd):
+    """Compute `(protected_rel_paths, protected_frames)` on cold target `target` (`archive_frames`).
+    Fail-closed on any unreadable manifest/result, symlink under `datasets/`, or unreadable unknown `frames.txt`.
+
+    Protects files referenced by:
+    1. Any other registered dataset with a non-deleted presence on `target` (SQLite status != deleted/none/skipped,
+       or on-disk `datasets/<other>/`, or an active storage job on `target`) — including other superseded versions;
+    2. Any other registered dataset with `archive:` files not completely present/verified on center disk
+       (which could fall back to `target` via `open_archive_fallback`), unless it is already superseded and
+       verified-deleted on `target` with no on-disk `datasets/<other>/` and no active job;
+    3. Any unregistered directory under `<target>/datasets/<unknown>/` via its `frames.txt` (fails closed if missing/unreadable).
+    """
+    tid = target["id"]
+    with _db_tx(db_path, write=False) as db:
+        loc_rows = db.execute(
+            "SELECT result_id, status, verified FROM dataset_storage_locations WHERE target_id=?",
+            (tid,),
+        ).fetchall()
+    loc_by_rid = {r["result_id"]: dict(r) for r in loc_rows}
+
+    with results._db() as rdb:
+        superseded_ids = {r[0] for r in rdb.execute("SELECT DISTINCT superseded_id FROM supersessions").fetchall()}
+
+    active_on_target = {
+        j["result_id"] for j in (active_jobs or ())
+        if j.get("target_id") == tid and j.get("result_id") and j.get("result_id") != exclude_rid
+    }
+
+    disk_dataset_ids = set()
+    datasets_fd = None
+    try:
+        try:
+            datasets_fd = _open_dir_nofollow(root_fd, "datasets")
+        except FileNotFoundError:
+            datasets_fd = None
+        if datasets_fd is not None:
+            with os.scandir(datasets_fd) as it:
+                entries = list(it)
+            for ent in entries:
+                ename = ent.name
+                try:
+                    est = os.lstat(ename, dir_fd=datasets_fd)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(est.st_mode):
+                    raise StorageError(f"冷存储 datasets/{ename} 是符号链接，为防误删拒绝清理")
+                if stat.S_ISDIR(est.st_mode):
+                    if ename != exclude_rid:
+                        disk_dataset_ids.add(ename)
+                elif not stat.S_ISREG(est.st_mode):
+                    raise StorageError(f"冷存储 datasets/{ename} 是非常规条目，拒绝清理")
+
+        protected_rel_paths = set()
+        protected_frames = set()
+        registered_datasets = set()
+        cursor = None
+        while True:
+            query = {"datasets": ["1"], "limit": ["100"]}
+            if cursor:
+                query["cursor"] = [cursor]
+            page = results.list(query)
+            for item in page["items"]:
+                other = item["result_id"]
+                registered_datasets.add(other)
+                if other == exclude_rid:
+                    continue
+                loc = loc_by_rid.get(other)
+                on_disk = other in disk_dataset_ids
+                has_active = other in active_on_target
+                loc_deleted = bool(loc and loc["status"] == "deleted" and loc["verified"])
+                loc_present = bool(loc and loc["status"] not in ("deleted", "none", "skipped_superseded"))
+                present_on_target = loc_present or on_disk or has_active
+
+                if not present_on_target and loc_deleted and other in superseded_ids:
+                    continue
+
+                try:
+                    res_manifest = results.manifest(other)
+                except ResultError as exc:
+                    if exc.code == "result_not_found" and not present_on_target:
+                        continue
+                    raise StorageError(
+                        f"无法读取已登记数据集 {other} 的结果记录（{exc}），为防误删共享文件拒绝清理冷存储"
+                    ) from exc
+
+                sources = res_manifest.get("sources") or []
+                dm_src = next(
+                    (s for s in sources if isinstance(s, dict) and s.get("name") == dataset_download.SOURCE),
+                    None,
+                )
+                if dm_src is None or dm_src.get("kind") == "external_reference":
+                    if present_on_target or _is_compact_result_manifest(other, res_manifest):
+                        raise StorageError(
+                            f"数据集 {other} 缺少可读的本地 dataset-manifest，为防误删冷存储共享文件拒绝清理"
+                        )
+                    continue
+
+                try:
+                    other_ds = dataset_download.Dataset(results, other)
+                except (ResultError, OSError, ValueError) as exc:
+                    raise StorageError(
+                        f"无法读取已登记数据集 {other} 的清单（{exc}），为防误删冷存储共享文件拒绝清理"
+                    ) from exc
+
+                if present_on_target:
+                    for name, (_, files) in other_ds.frames.items():
+                        for f in files:
+                            protected_rel_paths.add(f"frames/{name}/{f['file']}")
+                            if f["job"] is None:
+                                protected_rel_paths.add(f["path"])
+                else:
+                    has_arch, center_ok = _center_archive_files_complete_strict(other_ds, archive_root)
+                    if has_arch and not center_ok:
+                        for name, (_, files) in other_ds.frames.items():
+                            for f in files:
+                                if f["job"] is None:
+                                    protected_rel_paths.add(f"frames/{name}/{f['file']}")
+                                    protected_rel_paths.add(f["path"])
+
+            cursor = page.get("next_cursor")
+            if not cursor:
+                break
+
+        # Protect frames referenced by any unregistered/orphan `datasets/<unknown>/frames.txt` on disk (fail-closed!).
+        if datasets_fd is not None:
+            unknown_dirs = sorted(disk_dataset_ids - registered_datasets)
+            for udir in unknown_dirs:
+                ufd = None
+                try:
+                    ufd = _open_dir_nofollow(datasets_fd, udir)
+                    st = os.lstat("frames.txt", dir_fd=ufd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise StorageError(f"冷存储未登记目录 datasets/{udir}/frames.txt 不是普通文件，拒绝清理")
+                    if st.st_size > (16 << 20):
+                        raise StorageError(f"冷存储未登记目录 datasets/{udir}/frames.txt 超过 16 MiB，拒绝清理")
+                    ff = os.open("frames.txt", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=ufd)
+                    with os.fdopen(ff, "rb") as fh:
+                        raw = fh.read()
+                    text = raw.decode("utf-8")
+                    for line in text.splitlines():
+                        fn = line.strip()
+                        if fn:
+                            _safe_component(fn, "帧目录名")
+                            protected_frames.add(fn)
+                except FileNotFoundError as exc:
+                    raise StorageError(
+                        f"冷存储存在未登记目录 datasets/{udir} 且缺少 frames.txt，无法确认引用范围，拒绝清理"
+                    ) from exc
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise StorageError(
+                        f"无法读取冷存储目录 datasets/{udir}/frames.txt（{exc}），为防误删拒绝清理"
+                    ) from exc
+                finally:
+                    if ufd is not None:
+                        os.close(ufd)
+
+        return protected_rel_paths, protected_frames
+    finally:
+        if datasets_fd is not None:
+            os.close(datasets_fd)
+
+
+def _remove_cold_frames_txt(root_fd, rid):
+    """Remove `<root>/datasets/<rid>/frames.txt` and empty `<root>/datasets/<rid>` via dir_fd (O_NOFOLLOW)."""
+    _safe_component(rid, "版本 ID")
+    removed = False
+    ds_fd = None
+    rid_fd = None
+    try:
+        try:
+            ds_fd = _open_dir_nofollow(root_fd, "datasets")
+        except FileNotFoundError:
+            return False
+        try:
+            rid_fd = _open_dir_nofollow(ds_fd, rid)
+        except FileNotFoundError:
+            return False
+        try:
+            st = os.lstat("frames.txt", dir_fd=rid_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise StorageError(f"冷存储登记文件 datasets/{rid}/frames.txt 不是普通文件，拒绝删除")
+            os.unlink("frames.txt", dir_fd=rid_fd)
+            removed = True
+        except FileNotFoundError:
+            pass
+        os.close(rid_fd)
+        rid_fd = None
+        try:
+            os.rmdir(rid, dir_fd=ds_fd)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                raise
+        return removed
+    finally:
+        if rid_fd is not None:
+            os.close(rid_fd)
+        if ds_fd is not None:
+            os.close(ds_fd)
+
+
+def _prune_empty_cold_frame_dir(frames_fd, name):
+    """Remove `frame.json` and `<name>/` under `frames_fd` ONLY if no other entries remain in `<name>/`."""
+    frame_fd = None
+    try:
+        try:
+            frame_fd = _open_dir_nofollow(frames_fd, name)
+        except FileNotFoundError:
+            return
+        with os.scandir(frame_fd) as it:
+            entries = [e.name for e in it]
+        if not entries:
+            os.close(frame_fd)
+            frame_fd = None
+            try:
+                os.rmdir(name, dir_fd=frames_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                    raise
+            return
+        if entries == ["frame.json"]:
+            st = os.lstat("frame.json", dir_fd=frame_fd)
+            if stat.S_ISREG(st.st_mode):
+                os.unlink("frame.json", dir_fd=frame_fd)
+                os.close(frame_fd)
+                frame_fd = None
+                try:
+                    os.rmdir(name, dir_fd=frames_fd)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                        raise
+    finally:
+        if frame_fd is not None:
+            os.close(frame_fd)
+
+
+def _delete_directory_cold_archive_frames(
+    ds, target, results, db_path, targets, data_root, jobs_dir, archive_root, job_id, actor, start_all
+):
+    """Fail-closed, FD-safe, Python 3.10-compatible deletion of a superseded dataset version on a cold
+    `archive_frames` target. Coordinates with RefCommitLock per frame so concurrent registrations,
+    supersessions, or replica deletions can never cause a TOCTOU data loss."""
+    rid = ds.rid
+    target_id = target["id"]
+    ref_lock = RefCommitLock(data_root)
+    root_fd, root_stat = _open_cold_target_root(target["path"], target["name"])
+    frames_fd = None
+    removed_files = 0
+    removed_bytes = 0
+    protected_files = 0
+    try:
+        # 1. Authoritative pre-delete check & protected-file snapshot under RefCommitLock.
+        with ref_lock:
+            _verify_cold_root_unchanged(target["path"], root_stat, target["name"])
+            active_jobs = _active_storage_jobs_from_queue(jobs_dir, exclude_job_id=job_id)
+            pre = _evaluate_cold_delete_preconditions(
+                results, db_path, targets, target, rid, jobs_dir, archive_root,
+                active_jobs=active_jobs, exclude_job_id=job_id, strict_disk=True,
+            )
+            if not pre["eligible"]:
+                raise StorageError(pre["reason"] or "冷存储删除前提不满足，拒绝删除")
+            protected_rel_paths, protected_frames = _protected_cold_items(
+                results, db_path, target, rid, jobs_dir, archive_root,
+                active_jobs=active_jobs, root_fd=root_fd,
+            )
+            gen = _cold_delete_generation(results, db_path, jobs_dir, exclude_job_id=job_id)
+
+        try:
+            frames_fd = _open_dir_nofollow(root_fd, "frames")
+        except FileNotFoundError:
+            frames_fd = None
+
+        # 2. Frame-by-frame deletion, holding RefCommitLock only briefly per frame.
+        for name, (_, files) in ds.frames.items():
+            _safe_component(name, "帧目录名")
+            with ref_lock:
+                _verify_cold_root_unchanged(target["path"], root_stat, target["name"])
+                cur_gen = _cold_delete_generation(results, db_path, jobs_dir, exclude_job_id=job_id)
+                if cur_gen != gen:
+                    active_jobs = _active_storage_jobs_from_queue(jobs_dir, exclude_job_id=job_id)
+                    pre = _evaluate_cold_delete_preconditions(
+                        results, db_path, targets, target, rid, jobs_dir, archive_root,
+                        active_jobs=active_jobs, exclude_job_id=job_id, strict_disk=True,
+                    )
+                    if not pre["eligible"]:
+                        raise StorageError(f"删除中途前提变化，已停止：{pre['reason']}")
+                    protected_rel_paths, protected_frames = _protected_cold_items(
+                        results, db_path, target, rid, jobs_dir, archive_root,
+                        active_jobs=active_jobs, root_fd=root_fd,
+                    )
+                    gen = cur_gen
+
+                frame_had_protected = name in protected_frames
+                touched_frame = False
+                if frames_fd is not None:
+                    frame_fd = None
+                    try:
+                        try:
+                            frame_fd = _open_dir_nofollow(frames_fd, name)
+                        except FileNotFoundError:
+                            frame_fd = None
+
+                        for f in files:
+                            rel = f"frames/{name}/{f['file']}"
+                            if rel in protected_rel_paths or name in protected_frames:
+                                protected_files += 1
+                                frame_had_protected = True
+                                continue
+                            if frame_fd is None:
+                                continue
+                            parts = f["file"].split("/")
+                            if len(parts) != 2:
+                                raise StorageError(f"非法的冷存储帧文件路径：{f['file']!r}")
+                            tier, filename = _safe_component(parts[0], "档位目录名"), _safe_component(parts[1], "文件名")
+                            tier_fd = None
+                            try:
+                                try:
+                                    tier_fd = _open_dir_nofollow(frame_fd, tier)
+                                except FileNotFoundError:
+                                    continue
+                                try:
+                                    st = os.lstat(filename, dir_fd=tier_fd)
+                                except FileNotFoundError:
+                                    continue
+                                if not stat.S_ISREG(st.st_mode):
+                                    raise StorageError(
+                                        f"冷存储路径 frames/{name}/{tier}/{filename} 不是普通文件（符号链接或特殊文件），拒绝删除"
+                                    )
+                                if st.st_size != f["bytes"]:
+                                    raise StorageError(
+                                        f"冷存储文件 frames/{name}/{tier}/{filename} 大小不符"
+                                        f"（实际 {st.st_size} B，清单声明 {f['bytes']} B），拒绝删除"
+                                    )
+                                os.unlink(filename, dir_fd=tier_fd)
+                                removed_files += 1
+                                removed_bytes += f["bytes"]
+                                touched_frame = True
+                            finally:
+                                if tier_fd is not None:
+                                    os.close(tier_fd)
+                            try:
+                                os.rmdir(tier, dir_fd=frame_fd)
+                            except OSError as exc:
+                                if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                                    raise
+                    finally:
+                        if frame_fd is not None:
+                            os.close(frame_fd)
+
+                    if touched_frame and not frame_had_protected and name not in protected_frames:
+                        _prune_empty_cold_frame_dir(frames_fd, name)
+                else:
+                    for f in files:
+                        rel = f"frames/{name}/{f['file']}"
+                        if rel in protected_rel_paths or name in protected_frames:
+                            protected_files += 1
+
+        # 3. Finalize: remove datasets/<rid>/frames.txt and persist deleted status + audit under RefCommitLock.
+        with ref_lock:
+            _verify_cold_root_unchanged(target["path"], root_stat, target["name"])
+            if removed_files == 0:
+                cur_gen = _cold_delete_generation(results, db_path, jobs_dir, exclude_job_id=job_id)
+                if cur_gen != gen:
+                    active_jobs = _active_storage_jobs_from_queue(jobs_dir, exclude_job_id=job_id)
+                    pre = _evaluate_cold_delete_preconditions(
+                        results, db_path, targets, target, rid, jobs_dir, archive_root,
+                        active_jobs=active_jobs, exclude_job_id=job_id, strict_disk=True,
+                    )
+                    if not pre["eligible"]:
+                        raise StorageError(f"解除冷存储登记前前提变化，已停止：{pre['reason']}")
+            removed_marker = _remove_cold_frames_txt(root_fd, rid)
+            now = time.time()
+            record = {
+                "result_id": rid, "target_id": target_id, "target_name": target["name"],
+                "target_role": target["role"], "status": "deleted", "mode": "delete", "verified": True,
+                "verified_at": now, "actual_files": 0, "expected_files": 0,
+                "actual_bytes": 0, "expected_bytes": 0,
+                "job_id": job_id, "removed_source_files": 0, "removed_source_bytes": 0,
+                "protected_files": protected_files,
+                "removed_target_files": removed_files,
+                "removed_target_bytes": removed_bytes,
+                "error": None, "updated_at": now, "actor": actor,
+            }
+            _record_storage_result(db_path, record)
+
+        duration_s = round(time.monotonic() - start_all, 3)
+        return {
+            "record": record,
+            "removed_files": removed_files,
+            "removed_bytes": removed_bytes,
+            "protected_files": protected_files,
+            "already_absent": removed_files == 0 and protected_files == 0 and not removed_marker,
+            "replacements": pre["replacements"],
+            "required_replicas": pre["required_replicas"],
+            "duration_s": duration_s,
+        }
+    except Exception as exc:
+        raise _ColdDeletePartialError(
+            str(exc),
+            removed_files=removed_files,
+            removed_bytes=removed_bytes,
+            protected_files=protected_files,
+        ) from exc
+    finally:
+        if frames_fd is not None:
+            os.close(frames_fd)
+        os.close(root_fd)
+
+
 def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_root,
                     storage_config_path, node_id, job_id, actor, history_dirs=()):
     """Execute a sync, move, or delete storage platform job and persist verification/audit results."""
@@ -1423,21 +2368,62 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
     except OSError:
         pass
     start_all = time.monotonic()
-    db_path = _open_ops_db(data_root)
-    targets = {t["id"]: t for t in load_storage_config(storage_config_path)}
+    targets_list = load_storage_config(storage_config_path)
+    targets = {t["id"]: t for t in targets_list}
     target = targets.get(target_id)
     if target is None:
         raise StorageError(f"未找到存储目标 {target_id}")
+    is_cold_delete = mode == "delete" and _is_cold_archive_delete_target(target)
     if mode == "delete":
-        if target["layout"] != "dataset_tar":
-            raise StorageError(f"存储目标 {target['name']} 使用 {target['layout']} 布局，不支持按版本目录删除")
+        if not _target_supports_delete(target):
+            raise StorageError(f"存储目标 {target['name']} 使用 {target['layout']} 布局，不支持按版本删除")
     elif mode not in target["modes"]:
         raise StorageError(f"存储目标 {target['name']} 不支持 {mode} 模式")
+
+    if is_cold_delete:
+        # Fail closed if results/ops DBs are temporarily missing rather than initializing empty databases.
+        results_db_path = os.path.join(data_root, "_results", "index.sqlite3")
+        ops_db_path = os.path.join(data_root, "_results", "dataset_ops.sqlite3")
+        if not os.path.isfile(results_db_path) or not os.path.isfile(ops_db_path):
+            raise StorageError("中心结果或存储数据库缺失，为防误删拒绝清理冷存储")
+    db_path = _open_ops_db(data_root)
 
     worker_jobs = _WorkerJobs(data_root, jobs_dir, history_dirs, archive_root)
     try:
         results = NodeResults(worker_jobs, node_id)
         if mode == "delete":
+            if is_cold_delete:
+                print(
+                    f"存储任务 {job_id}: delete {rid} @ {target['name']} ({target_id}, cold/{target['layout']})",
+                    flush=True,
+                )
+                ds = dataset_download.Dataset(results, rid)
+                res = _delete_directory_cold_archive_frames(
+                    ds, target, results, db_path, targets_list,
+                    data_root, jobs_dir, archive_root, job_id, actor, start_all,
+                )
+                record = res["record"]
+                report = {
+                    "schema": "hgamey/dataset-storage-report@1",
+                    **{k: v for k, v in record.items() if k != "actor"},
+                    "already_absent": bool(res.get("already_absent")),
+                    "replacements": res["replacements"],
+                    "required_replicas": res["required_replicas"],
+                    "duration_s": res["duration_s"],
+                }
+                out_path = Path(out_dir)
+                out_path.mkdir(parents=True, exist_ok=True)
+                (out_path / "storage-report.json").write_text(
+                    json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+                print(
+                    f"完成从冷存储 {target['name']} 删除 {rid}：已删除 {res['removed_files']} 个文件"
+                    f"（释放 {_human_bytes(res['removed_bytes'])}），保留共享 {res['protected_files']} 个，"
+                    f"耗时 {res['duration_s']:.1f}s",
+                    flush=True,
+                )
+                return report
+
             results.manifest(rid)
             print(
                 f"存储任务 {job_id}: delete {rid} @ {target['name']} ({target_id}, {target['kind']}/{target['layout']})",
@@ -1601,6 +2587,24 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
                            at=excluded.at, status='deferred_space', job_id=excluded.job_id, error=excluded.error""",
                     (rid, target_id, now, job_id, err_text),
                 )
+        elif is_cold_delete:
+            now = time.time()
+            removed_f = exc.removed_files if isinstance(exc, _ColdDeletePartialError) else 0
+            removed_b = exc.removed_bytes if isinstance(exc, _ColdDeletePartialError) else 0
+            prot_f = exc.protected_files if isinstance(exc, _ColdDeletePartialError) else 0
+            fail_record = {
+                "result_id": rid, "target_id": target_id, "target_name": target["name"],
+                "target_role": target["role"], "status": "failed", "mode": mode, "verified": False,
+                "verified_at": None, "actual_files": None, "expected_files": None,
+                "actual_bytes": None, "expected_bytes": None, "job_id": job_id,
+                "removed_source_files": 0, "removed_source_bytes": 0, "protected_files": prot_f,
+                "removed_target_files": removed_f, "removed_target_bytes": removed_b,
+                "error": str(exc)[:500], "updated_at": now, "actor": actor,
+            }
+            if removed_f > 0:
+                _record_storage_result(db_path, fail_record)
+            else:
+                _record_storage_op_only(db_path, fail_record)
         elif not isinstance(exc, StorageError) or "核对不一致" not in str(exc):
             now = time.time()
             _record_storage_result(db_path, {
@@ -2141,7 +3145,7 @@ class DatasetStorage:
             center = None
 
         if center is not None:
-            dedup = self._dedup_accounting()
+            dedup = self._dedup_accounting(force=refresh)
             entry = dedup["per_dataset"].get(rid)
             if entry is None or entry["present_bytes"] != center["present_bytes"] or entry["present_files"] != center["present_files"]:
                 dedup = self._dedup_accounting(force=True)
@@ -2219,8 +3223,35 @@ class DatasetStorage:
                 saved["error"] if (saved and saved.get("error"))
                 else (auto_rec["error"] if (auto_rec and effective_status == "deferred_space") else None)
             )
+            entry_can_delete = pub["can_delete"]
+            delete_eligible = pub["can_delete"]
+            delete_blocked_reason = None
+            delete_replacements = []
+            if _is_cold_archive_delete_target(t):
+                present_on_cold = saved_status in ("synced", "moved", "failed")
+                if not present_on_cold and pub["available"]:
+                    try:
+                        present_on_cold = _cold_frames_txt_present(t["path"], rid)
+                    except StorageError:
+                        present_on_cold = True
+                if present_on_cold and effective_status != "running":
+                    pre = _evaluate_cold_delete_preconditions(
+                        self.results, self.db_path, self._targets, t, rid, self.jobs.dir, arch_root,
+                        strict_disk=True,
+                    )
+                    entry_can_delete = bool(pre["eligible"])
+                    delete_eligible = bool(pre["eligible"])
+                    delete_blocked_reason = pre["reason"]
+                    delete_replacements = pre["replacements"]
+                else:
+                    entry_can_delete = False
+                    delete_eligible = False
             merged.append({
                 **pub,
+                "can_delete": entry_can_delete,
+                "delete_eligible": delete_eligible,
+                "delete_blocked_reason": delete_blocked_reason,
+                "delete_replacements": delete_replacements,
                 "status": effective_status,
                 "mode": active["mode"] if active else (saved["mode"] if saved else ("sync" if effective_status == "deferred_space" else None)),
                 "actor": effective_actor,
@@ -2330,6 +3361,7 @@ class DatasetStorage:
             superseded_ids = {r[0] for r in rdb.execute("SELECT DISTINCT superseded_id FROM supersessions").fetchall()}
 
         active_map = {}
+        active_list = []
         queue = self.jobs.dispatch.queue
         with queue._transaction() as db:
             qrows = db.execute("SELECT * FROM jobs ORDER BY sequence DESC").fetchall()
@@ -2344,6 +3376,13 @@ class DatasetStorage:
             j_rid = self._arg(argv, "--result-id")
             j_tid = self._arg(argv, "--target-id")
             j_mode = self._arg(argv, "--mode")
+            active_list.append({
+                "job_id": row["job_id"],
+                "queue_state": row["state"],
+                "result_id": j_rid,
+                "target_id": j_tid,
+                "mode": j_mode,
+            })
             if j_rid and j_tid and (j_rid, j_tid) not in active_map:
                 active_map[(j_rid, j_tid)] = {
                     "job_id": row["job_id"],
@@ -2352,6 +3391,9 @@ class DatasetStorage:
                     "queue_state": row["state"],
                 }
 
+        dedup = self._dedup_accounting(force=refresh)
+        arch_root = self.jobs.dataset_archive.path if self.jobs.dataset_archive else None
+        locations_by_pair = {(r["result_id"], r["target_id"]): dict(r) for r in rows}
         pub_by_id = {t["id"]: public_target(t, space=self.probe_space(t, fresh=refresh)) for t in self._targets}
         deferred_counts = {t["id"]: 0 for t in self._targets}
         items = {}
@@ -2364,6 +3406,7 @@ class DatasetStorage:
             if r["status"] == "synced" and r["verified"]:
                 synced_pairs.add((rid, tid))
             pub = pub_by_id.get(tid)
+            t_cfg = self._by_id.get(tid)
             active = active_map.get((rid, tid))
             eff_status = "running" if active else r["status"]
             if eff_status == "deferred_space" and rid in superseded_ids:
@@ -2374,6 +3417,24 @@ class DatasetStorage:
                 active["actor"] if active
                 else ("auto" if eff_status == "deferred_space" else op_actors.get((rid, tid)))
             )
+            entry_can_delete = pub["can_delete"] if pub else False
+            delete_eligible = entry_can_delete
+            delete_blocked_reason = None
+            delete_replacements = []
+            if t_cfg is not None and _is_cold_archive_delete_target(t_cfg):
+                if r["status"] in ("synced", "moved", "failed") and eff_status != "running":
+                    pre = _evaluate_cold_delete_preconditions(
+                        self.results, self.db_path, self._targets, t_cfg, rid, self.jobs.dir, arch_root,
+                        active_jobs=active_list, dedup_per_dataset=dedup["per_dataset"],
+                        strict_disk=False, locations_by_pair=locations_by_pair,
+                    )
+                    entry_can_delete = bool(pre["eligible"])
+                    delete_eligible = bool(pre["eligible"])
+                    delete_blocked_reason = pre["reason"]
+                    delete_replacements = pre["replacements"]
+                else:
+                    entry_can_delete = False
+                    delete_eligible = False
             items.setdefault(rid, []).append({
                 "id": tid,
                 "name": pub["name"] if pub else r["target_name"],
@@ -2382,7 +3443,10 @@ class DatasetStorage:
                 "layout": pub["layout"] if pub else None,
                 "auto_sync": pub["auto_sync"] if pub else False,
                 "min_free_bytes": pub["min_free_bytes"] if pub else None,
-                "can_delete": pub["can_delete"] if pub else False,
+                "can_delete": entry_can_delete,
+                "delete_eligible": delete_eligible,
+                "delete_blocked_reason": delete_blocked_reason,
+                "delete_replacements": delete_replacements,
                 "available": pub["available"] if pub else False,
                 "unavailable_reason": pub["unavailable_reason"] if pub else "该存储目标已不在当前中心配置中",
                 "status": eff_status,
@@ -2394,6 +3458,7 @@ class DatasetStorage:
                 "expected_files": r["expected_files"],
                 "actual_bytes": r["actual_bytes"],
                 "expected_bytes": r["expected_bytes"],
+                "protected_files": r["protected_files"],
                 "removed_target_files": r["removed_target_files"],
                 "removed_target_bytes": r["removed_target_bytes"],
                 "job_id": active["job_id"] if active else r["job_id"],
@@ -2480,7 +3545,6 @@ class DatasetStorage:
             t_entry["deferred_auto_sync_count"] = deferred_counts.get(tid, 0)
             targets_out.append(t_entry)
 
-        dedup = self._dedup_accounting()
         return {
             "schema_version": 1,
             "targets": targets_out,
@@ -2793,10 +3857,10 @@ class DatasetStorage:
         if target is None:
             raise ResultError(404, "storage_target_not_found", f"中心未配置存储目标 {target_id}")
         if mode == "delete":
-            if target["layout"] != "dataset_tar":
+            if not _target_supports_delete(target):
                 raise ResultError(
                     409, "storage_delete_unsupported",
-                    f"存储目标 {target['name']} 使用共享帧目录布局（{target['layout']}），不支持按版本目录删除",
+                    f"存储目标 {target['name']} 使用 {target['layout']} 布局，不支持按版本删除",
                 )
         elif mode not in target["modes"]:
             raise ResultError(409, "storage_mode_unsupported", f"存储目标 {target['name']} 不支持 {mode}")
@@ -2838,6 +3902,23 @@ class DatasetStorage:
             ]
             if active:
                 raise ResultError(409, "storage_job_running", f"该版本到 {target['name']} 已有存储作业进行中：{active[0]['job_id']}")
+            is_cold_del = _is_cold_archive_delete_target(target)
+            if is_cold_del:
+                pre = _evaluate_cold_delete_preconditions(
+                    self.results, self.db_path, self._targets, target, rid, self.jobs.dir, arch_root,
+                    strict_disk=True,
+                )
+                if not pre["eligible"]:
+                    raise ResultError(
+                        409, pre["code"] or "cold_delete_blocked",
+                        pre["reason"] or "冷存储删除前提不满足，拒绝删除",
+                    )
+                disk_key = self.disk_resource_key(target)
+                resources = [f"dataset-storage:{rid}:{target_id}", f"storage-write:{disk_key}"] + [
+                    f"dataset-storage-guard:{rep}" for rep in pre["replacements"]
+                ]
+            else:
+                resources = [f"dataset-storage:{rid}:{target_id}", f"dataset-storage-guard:{rid}"]
             label = f"从{target['name']}删除数据集：{rid}"
             argv = ["--result-id", rid, "--target-id", target_id, "--mode", mode, "--out", "@out"]
             spec = {
@@ -2845,7 +3926,7 @@ class DatasetStorage:
                 "argv": argv,
                 "label": label,
                 "device_access": "none",
-                "resources": [f"dataset-storage:{rid}:{target_id}"],
+                "resources": resources,
                 **({"actor_id": actor} if actor else {}),
             }
             job = self.jobs.start(spec, b"", request_id=request_id)
@@ -2863,12 +3944,15 @@ class DatasetStorage:
                 label = f"{verb}数据集：{rid} → {target['name']}"
                 argv = ["--result-id", rid, "--target-id", target_id, "--mode", mode, "--out", "@out"]
                 disk_key = self.disk_resource_key(target)
+                resources = [f"dataset-storage:{rid}:{target_id}", f"storage-write:{disk_key}"]
+                if mode == "move":
+                    resources.append(f"dataset-storage-guard:{rid}")
                 spec = {
                     "bin": "dataset_storage",
                     "argv": argv,
                     "label": label,
                     "device_access": "none",
-                    "resources": [f"dataset-storage:{rid}:{target_id}", f"storage-write:{disk_key}"],
+                    "resources": resources,
                     **({"actor_id": actor} if actor else {}),
                 }
                 job = self.jobs.start(spec, b"", request_id=request_id)

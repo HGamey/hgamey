@@ -1,5 +1,6 @@
 """End-to-end tests for extra dataset storage targets (LAN replica sync, cold storage move,
 file/byte verification, shared-frame protection, secret/path redaction, and /dash/datasets UI)."""
+import errno
 import hashlib
 import http.client
 import io
@@ -79,6 +80,13 @@ class DatasetStorageConfigUnitTests(unittest.TestCase):
             self.assertEqual(targets[1]["min_free_bytes"], dataset_storage.DEFAULT_MIN_FREE_BYTES)
             public_list = [dataset_storage.public_target(t) for t in targets]
             self.assertEqual(public_list[0]["min_free_bytes"], dataset_storage.DEFAULT_MIN_FREE_BYTES)
+            self.assertTrue(public_list[0]["can_delete"])
+            self.assertTrue(public_list[1]["can_delete"])
+            non_cold_arch = dataset_storage.public_target({
+                "id": "arch-ro", "name": "归档", "role": "archive", "kind": "directory",
+                "modes": ["sync"], "layout": "archive_frames", "path": str(local_dir),
+            })
+            self.assertFalse(non_cold_arch["can_delete"])
             public_json = json.dumps(public_list)
             # Private addresses, paths and key paths must NEVER appear in public target output.
             for secret in ("198.51.100.10", "user@", str(fake_key), "D:/Datasets", str(local_dir)):
@@ -1916,6 +1924,527 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
         self.assertIsNotNone(race_out, retried)
         self.assertEqual(race_out["status"], "started")
         self.assertEqual(wait_for_job(self.jobs, race_out["job_id"]).get("outcome"), "succeeded")
+
+
+class DatasetColdSupersededDeleteTests(unittest.TestCase):
+    """End-to-end fail-closed tests for deleting superseded dataset versions from cold `archive_frames` targets."""
+    cli = DatasetStorageTests.cli
+    _browser_page = DatasetStorageTests._browser_page
+    request = DatasetStorageTests.request
+    _raw_get = DatasetStorageTests._raw_get
+    _raw_post = DatasetStorageTests._raw_post
+    setUp = DatasetStorageTests.setUp
+
+    def _register_shared_frame_dataset(self, rid, frames, *, index_jid, version="20261213", supersedes=None):
+        """Register a compact archive dataset where each frame name always gets identical deterministic bytes."""
+        manifest_frames = []
+        total_bytes = 0
+        for frame in frames:
+            name = f"{CAPTURE[:8]}-{frame}"
+            seed = sum(ord(ch) for ch in frame) % 200
+            tiers = {}
+            frame_json_tiers = {}
+            for ti, (w, h) in enumerate(TIERS):
+                rel_in_frame = f"{w}x{h}/tonemapped.png"
+                arch_rel = f"frames/{name}/{rel_in_frame}"
+                full = self.archive / arch_rel
+                if full.is_file():
+                    png_data = full.read_bytes()
+                else:
+                    png_data = make_png_bytes(w, h, (seed + 10, (40 * ti + 20) % 250, (seed * 3 + 50) % 250))
+                    full.parent.mkdir(parents=True, exist_ok=True)
+                    full.write_bytes(png_data)
+                sha = hashlib.sha256(png_data).hexdigest()
+                total_bytes += len(png_data)
+                tiers[f"{w}x{h}"] = {
+                    "tonemapped": {
+                        "path": f"archive:{arch_rel}", "size": [w, h], "format": "PNG 8 位 RGB",
+                        "bytes": len(png_data), "sha256": sha,
+                    }
+                }
+                frame_json_tiers[f"{w}x{h}"] = {
+                    "tonemapped": {
+                        "file": rel_in_frame, "size": [w, h], "format": "PNG 8 位 RGB",
+                        "bytes": len(png_data), "sha256": sha,
+                    }
+                }
+            fj = self.archive / "frames" / name / "frame.json"
+            if not fj.is_file():
+                fj.write_text(
+                    json.dumps({"name": name, "frame": frame, "job": CAPTURE, "scene": "meadow", "tiers": frame_json_tiers}),
+                    encoding="utf-8",
+                )
+            manifest_frames.append({"frame": frame, "job": CAPTURE, "scene": "meadow", "tiers": tiers})
+
+        manifest_bytes = json.dumps({
+            "schema": "hgamey/dataset-manifest@1",
+            "dataset": "冷存测试集", "version": version, "game_id": "com.example.game",
+            "pairing": "real", "scenes": ["meadow"], "jobs": [CAPTURE],
+            "frames": manifest_frames, "size_bytes": total_bytes,
+        }, ensure_ascii=False).encode("utf-8")
+        mp = Path(self.jobs.path(index_jid, "out", f"{rid}-manifest.json"))
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_bytes(manifest_bytes)
+        self.jobs._write_meta(index_jid, {"id": index_jid, "bin": "custom", "argv": ["pub"], "started": 1, "exit": 0})
+        payload = {
+            "schema": "phonefarm/result@1", "result_id": rid, "title": "冷存测试集",
+            "job_id": index_jid, "labels": {"game_id": "com.example.game", "device": "PhoneX"},
+            "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+            "sources": [{"name": "dataset-manifest", "kind": "job_output", "job_id": index_jid,
+                         "path": f"{rid}-manifest.json"}],
+            "dataset": {"name": "冷存测试集", "version": version, "pairing": "real",
+                        "frames": len(manifest_frames), "scenes": 1, "size_bytes": total_bytes},
+        }
+        if supersedes:
+            payload["supersedes"] = supersedes
+        code, body = self.cli("POST", "/results", payload)
+        self.assertEqual(code, 201, body)
+        return total_bytes
+
+    def _run_storage(self, rid, mode, target_id, *, confirm=False):
+        body = {"target_id": target_id}
+        if confirm:
+            body["confirm_result_id"] = rid
+        code, resp = self.cli("POST", f"/results/{rid}/storage/{mode}", body)
+        self.assertEqual(code, 202, resp)
+        done = wait_for_job(self.jobs, resp["job"]["id"])
+        self.assertEqual(done.get("outcome"), "succeeded", done)
+        return done
+
+    def test_cold_delete_preconditions_fail_closed_and_chain_shared_protection(self):
+        # Chain: v1 [f0001, f0002] -> v2 [f0001, f0002, f0003] -> v3 [f0001, f0003] (active on center + replica)
+        # Plus v_keep [f0001] synced to cold-share (must protect f0001 on cold when v1 & v2 are deleted!).
+        # Plus v_active [f0004] moved to cold-share (not superseded -> must NEVER be deletable!).
+        self._register_shared_frame_dataset("cd-v1", ["f0001", "f0002"], index_jid="111100000001", version="20261210")
+        self._register_shared_frame_dataset("cd-v2", ["f0001", "f0002", "f0003"], index_jid="111100000002", version="20261212", supersedes=["cd-v1"])
+        self._register_shared_frame_dataset("cd-v3", ["f0001", "f0003"], index_jid="111100000003", version="20261214", supersedes=["cd-v2"])
+        self._register_shared_frame_dataset("cd-keep", ["f0001"], index_jid="111100000004", version="20261215")
+        self._register_shared_frame_dataset("cd-active", ["f0004"], index_jid="111100000005", version="20261216")
+
+        # Move v1, v2, active to cold-share; sync v_keep to cold-share.
+        self._run_storage("cd-v1", "move", "cold-share", confirm=True)
+        self._run_storage("cd-v2", "move", "cold-share", confirm=True)
+        self._run_storage("cd-keep", "sync", "cold-share")
+        self._run_storage("cd-active", "move", "cold-share", confirm=True)
+
+        # Target-level /dataset-storage/targets exposes can_delete=True for cold-share.
+        code, tlist = self.cli("GET", "/dataset-storage/targets")
+        self.assertEqual(code, 200, tlist)
+        cold_pub = next(t for t in tlist["targets"] if t["id"] == "cold-share")
+        self.assertTrue(cold_pub["can_delete"])
+
+        # 1. Fail-closed: non-admin agent -> 403; missing confirm -> 400; not on cold -> 409; not superseded -> 409.
+        self.jobs.agents.create({"name": "cold-agent"})
+        agent_tok = self.jobs.agents.issue_token("cold-agent")["token"]
+        code, _, body = self._raw_post(
+            "/results/cd-v1/storage/delete",
+            body=json.dumps({"target_id": "cold-share", "confirm_result_id": "cd-v1"}).encode(),
+            headers={"Authorization": f"Bearer {agent_tok}", "Content-Type": "application/json"},
+        )
+        self.assertEqual(code, 403, body)
+
+        code, err = self.cli("POST", "/results/cd-v1/storage/delete", {"target_id": "cold-share"})
+        self.assertEqual(code, 400, err)
+
+        code, err = self.cli("POST", "/results/cd-v3/storage/delete",
+                             {"target_id": "cold-share", "confirm_result_id": "cd-v3"})
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "cold_delete_not_present")
+
+        code, err = self.cli("POST", "/results/cd-active/storage/delete",
+                             {"target_id": "cold-share", "confirm_result_id": "cd-active"})
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "cold_delete_not_superseded")
+
+        # 2. Fail-closed: cd-v3 (terminal replacement of cd-v1 & cd-v2) NOT YET synced to lan-replica -> 409!
+        for rid in ("cd-v1", "cd-v2"):
+            code, err = self.cli("POST", f"/results/{rid}/storage/delete",
+                                 {"target_id": "cold-share", "confirm_result_id": rid})
+            self.assertEqual(code, 409, err)
+            self.assertEqual(err["code"], "cold_delete_replacement_unverified_replica")
+            code, st = self.cli("GET", f"/results/{rid}/storage")
+            self.assertEqual(code, 200, st)
+            ct = next(t for t in st["targets"] if t["id"] == "cold-share")
+            self.assertFalse(ct["can_delete"])
+            self.assertIn("cd-v3", ct["delete_blocked_reason"] or "")
+
+        # 3. Sync cd-v3 to lan-replica (verified!), then tamper 1 center file of cd-v3 -> 409 unverified center!
+        self._run_storage("cd-v3", "sync", "lan-replica")
+        f3_center = self.archive / "frames" / f"{CAPTURE[:8]}-f0003" / "8x4" / "tonemapped.png"
+        saved_f3 = f3_center.read_bytes()
+        f3_center.unlink()
+        try:
+            code, err = self.cli("POST", "/results/cd-v2/storage/delete",
+                                 {"target_id": "cold-share", "confirm_result_id": "cd-v2"})
+            self.assertEqual(code, 409, err)
+            self.assertEqual(err["code"], "cold_delete_replacement_unverified_center")
+        finally:
+            f3_center.write_bytes(saved_f3)
+
+        # 4. Fail-closed: multi-branch supersession requires ALL terminal replacements verified on center + replica.
+        self._register_shared_frame_dataset("mb-old", ["f0005"], index_jid="111100000010", version="20261210")
+        self._register_shared_frame_dataset("mb-a", ["f0005"], index_jid="111100000011", version="20261214a", supersedes=["mb-old"])
+        self._register_shared_frame_dataset("mb-b", ["f0005"], index_jid="111100000012", version="20261214b", supersedes=["mb-old"])
+        self._run_storage("mb-old", "move", "cold-share", confirm=True)
+        self._run_storage("mb-a", "sync", "lan-replica")
+        code, err = self.cli("POST", "/results/mb-old/storage/delete",
+                             {"target_id": "cold-share", "confirm_result_id": "mb-old"})
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "cold_delete_replacement_unverified_replica")
+        self.assertIn("mb-b", err["error"])
+        self._run_storage("mb-b", "sync", "lan-replica")
+        self._run_storage("mb-old", "delete", "cold-share", confirm=True)
+        self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0005").exists())
+        self.assertTrue((self.archive / "frames" / f"{CAPTURE[:8]}-f0005" / "8x4" / "tonemapped.png").is_file())
+
+        # 5. Fail-closed: supersession cycle rejected cleanly.
+        self._register_shared_frame_dataset("cyc-a", ["f0006"], index_jid="111100000013", version="20261210")
+        self._register_shared_frame_dataset("cyc-b", ["f0006"], index_jid="111100000014", version="20261211", supersedes=["cyc-a"])
+        self._run_storage("cyc-a", "move", "cold-share", confirm=True)
+        with self.jobs.results._db(True) as rdb:
+            rdb.execute("INSERT OR IGNORE INTO supersessions VALUES (?,?,?)", ("cyc-a", "cyc-b", time.time()))
+        code, err = self.cli("POST", "/results/cyc-a/storage/delete",
+                             {"target_id": "cold-share", "confirm_result_id": "cyc-a"})
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "cold_delete_replacement_invalid")
+        with self.jobs.results._db(True) as rdb:
+            rdb.execute("DELETE FROM supersessions WHERE result_id='cyc-a' AND superseded_id='cyc-b'")
+
+        # 6. Fail-closed: when NO role="replica" target exists, cold delete is rejected.
+        orig_targets = list(self.jobs.dataset_storage._targets)
+        self.jobs.dataset_storage._targets = [t for t in orig_targets if t["role"] != "replica"]
+        try:
+            code, err = self.cli("POST", "/results/cd-v1/storage/delete",
+                                 {"target_id": "cold-share", "confirm_result_id": "cd-v1"})
+            self.assertEqual(code, 409, err)
+            self.assertEqual(err["code"], "cold_delete_no_replica_target")
+        finally:
+            self.jobs.dataset_storage._targets = orig_targets
+
+        # 6b. Fail-closed: non-cold archive_frames target (role="archive") returns 409 storage_delete_unsupported.
+        arch_target = {
+            "id": "arch-shared", "name": "共享归档", "role": "archive", "kind": "directory",
+            "modes": ["sync"], "layout": "archive_frames", "path": str(self.cold_dir),
+            "min_free_bytes": 0, "auto_sync": False,
+        }
+        self.jobs.dataset_storage._by_id["arch-shared"] = arch_target
+        try:
+            code, err = self.cli("POST", "/results/cd-v1/storage/delete",
+                                 {"target_id": "arch-shared", "confirm_result_id": "cd-v1"})
+            self.assertEqual(code, 409, err)
+            self.assertEqual(err["code"], "storage_delete_unsupported")
+        finally:
+            self.jobs.dataset_storage._by_id.pop("arch-shared", None)
+
+        # 7. Delete cd-v1 first: cd-v2 is STILL on cold-share -> ALL 4 files of cd-v1 MUST be protected!
+        self._run_storage("cd-v1", "delete", "cold-share", confirm=True)
+        self.assertFalse((self.cold_dir / "datasets" / "cd-v1").exists())
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0001" / "8x4" / "tonemapped.png").is_file())
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0002" / "8x4" / "tonemapped.png").is_file())
+        code, st1 = self.cli("GET", "/results/cd-v1/storage")
+        self.assertEqual(code, 200, st1)
+        ct1 = next(t for t in st1["targets"] if t["id"] == "cold-share")
+        self.assertEqual(ct1["status"], "deleted")
+        self.assertEqual(ct1["removed_target_files"], 0)
+        self.assertEqual(ct1["protected_files"], 4)
+        self.assertEqual(st1["history"][0]["mode"], "delete")
+        self.assertEqual(st1["history"][0]["protected_files"], 4)
+
+        # 8. Delete cd-v2 next: cd-v1 is deleted, cd-v3 is on center+replica (not cold), cd-keep holds f0001 on cold!
+        #    -> f0002 and f0003 MUST be deleted from cold (including frame.json/empty dirs),
+        #       while f0001 MUST remain intact on cold for cd-keep, and cd-v3 remains 100% intact on center + replica!
+        self._run_storage("cd-v2", "delete", "cold-share", confirm=True)
+        self.assertFalse((self.cold_dir / "datasets" / "cd-v2").exists())
+        self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0002").exists())
+        self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0003").exists())
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0001" / "8x4" / "tonemapped.png").is_file())
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0001" / "frame.json").is_file())
+        code, st2 = self.cli("GET", "/results/cd-v2/storage")
+        self.assertEqual(code, 200, st2)
+        ct2 = next(t for t in st2["targets"] if t["id"] == "cold-share")
+        self.assertEqual(ct2["status"], "deleted")
+        self.assertEqual(ct2["removed_target_files"], 4)
+        self.assertGreater(ct2["removed_target_bytes"], 0)
+        self.assertEqual(ct2["protected_files"], 2)
+        # Verify cd-v3 still downloads cleanly from center!
+        dl_code, _, dl_bytes = self._raw_get("/results/cd-v3/download", headers={"Authorization": f"Bearer {core.ADMIN}"})
+        self.assertEqual(dl_code, 200)
+        self.assertGreater(len(dl_bytes), 0)
+
+        # 9. Center-missing archive fallback protection: active dataset `fb-active` (NOT on cold, missing f0007 on center)
+        #    MUST protect f0007 on cold when superseded `fb-old` ([f0007, f0008]) is deleted!
+        self._register_shared_frame_dataset("fb-old", ["f0007", "f0008"], index_jid="111100000020", version="20261210")
+        self._register_shared_frame_dataset("fb-rep", ["f0008"], index_jid="111100000021", version="20261214", supersedes=["fb-old"])
+        self._register_shared_frame_dataset("fb-active", ["f0007"], index_jid="111100000022", version="20261215")
+        self._run_storage("fb-old", "move", "cold-share", confirm=True)
+        self._run_storage("fb-rep", "sync", "lan-replica")
+        # Remove f0007 from center archive so fb-active depends on cold-share via open_archive_fallback!
+        shutil.rmtree(self.archive / "frames" / f"{CAPTURE[:8]}-f0007")
+        self._run_storage("fb-old", "delete", "cold-share", confirm=True)
+        self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0008").exists())
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0007" / "8x4" / "tonemapped.png").is_file())
+        dl_fb, _, fb_tar = self._raw_get("/results/fb-active/download", headers={"Authorization": f"Bearer {core.ADMIN}"})
+        self.assertEqual(dl_fb, 200)
+        self.assertGreater(len(fb_tar), 0)
+
+    def test_cold_delete_fail_closed_manifest_unreadable_symlinks_unknown_dir_and_wrong_size(self):
+        self._register_shared_frame_dataset("fc-old", ["f0010", "f0011"], index_jid="222200000001", version="20261210")
+        self._register_shared_frame_dataset("fc-new", ["f0010"], index_jid="222200000002", version="20261214", supersedes=["fc-old"])
+        self._register_shared_frame_dataset("fc-other", ["f0012"], index_jid="222200000003", version="20261215")
+        self._run_storage("fc-old", "move", "cold-share", confirm=True)
+        self._run_storage("fc-new", "sync", "lan-replica")
+
+        f10_cold = self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0010" / "8x4" / "tonemapped.png"
+        f11_cold = self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0011" / "8x4" / "tonemapped.png"
+        saved_f10 = f10_cold.read_bytes()
+
+        # 1. Unregistered directory under <cold>/datasets/mystery without frames.txt -> fails closed!
+        mystery = self.cold_dir / "datasets" / "mystery-untracked"
+        mystery.mkdir(parents=True)
+        code, start = self.cli("POST", "/results/fc-old/storage/delete",
+                               {"target_id": "cold-share", "confirm_result_id": "fc-old"})
+        self.assertEqual(code, 202, start)
+        done = wait_for_job(self.jobs, start["job"]["id"])
+        self.assertEqual(done.get("outcome"), "failed", done)
+        self.assertTrue(f10_cold.is_file())
+        self.assertTrue(f11_cold.is_file())
+        mystery.rmdir()
+
+        # 2. Wrong-size file on cold -> fails closed without unlinking it!
+        f10_cold.write_bytes(saved_f10 + b"corrupt")
+        try:
+            code, start = self.cli("POST", "/results/fc-old/storage/delete",
+                                   {"target_id": "cold-share", "confirm_result_id": "fc-old"})
+            self.assertEqual(code, 202, start)
+            done = wait_for_job(self.jobs, start["job"]["id"])
+            self.assertEqual(done.get("outcome"), "failed", done)
+            self.assertEqual(f10_cold.read_bytes(), saved_f10 + b"corrupt")
+        finally:
+            f10_cold.write_bytes(saved_f10)
+
+        # 3. Symlink on cold -> fails closed and NEVER touches symlink target outside cold!
+        outside = self.tmp / "outside_target.png"
+        outside.write_bytes(saved_f10)
+        f10_cold.unlink()
+        os.symlink(outside, f10_cold)
+        try:
+            code, start = self.cli("POST", "/results/fc-old/storage/delete",
+                                   {"target_id": "cold-share", "confirm_result_id": "fc-old"})
+            self.assertEqual(code, 202, start)
+            done = wait_for_job(self.jobs, start["job"]["id"])
+            self.assertEqual(done.get("outcome"), "failed", done)
+            self.assertTrue(outside.is_file())
+            self.assertTrue(f10_cold.is_symlink())
+        finally:
+            f10_cold.unlink()
+            f10_cold.write_bytes(saved_f10)
+
+        # 4. Unregistered directory WITH valid frames.txt listing f0010 -> protects f0010, deletes ONLY f0011!
+        mystery.mkdir(parents=True)
+        (mystery / "frames.txt").write_text(f"{CAPTURE[:8]}-f0010\n", encoding="utf-8")
+        self._run_storage("fc-old", "delete", "cold-share", confirm=True)
+        self.assertTrue(f10_cold.is_file())
+        self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0011").exists())
+        shutil.rmtree(mystery)
+
+        # 5. Another compact dataset's manifest is unreadable -> worker MUST fail closed with 0 files deleted
+        #    and MUST keep the candidate's verified moved location intact!
+        self._register_shared_frame_dataset("fc-old-2", ["f0013", "f0014"], index_jid="222200000004", version="20261210")
+        self._register_shared_frame_dataset("fc-new-2", ["f0013"], index_jid="222200000005", version="20261214", supersedes=["fc-old-2"])
+        self._run_storage("fc-old-2", "move", "cold-share", confirm=True)
+        self._run_storage("fc-new-2", "sync", "lan-replica")
+        f13_cold = self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0013" / "8x4" / "tonemapped.png"
+        f14_cold = self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0014" / "8x4" / "tonemapped.png"
+        other_mf = Path(self.jobs.path("222200000003", "out", "fc-other-manifest.json"))
+        other_mf.unlink()
+        code, start = self.cli("POST", "/results/fc-old-2/storage/delete",
+                               {"target_id": "cold-share", "confirm_result_id": "fc-old-2"})
+        self.assertEqual(code, 202, start)
+        done = wait_for_job(self.jobs, start["job"]["id"])
+        self.assertEqual(done.get("outcome"), "failed", done)
+        self.assertTrue(f13_cold.is_file())
+        self.assertTrue(f14_cold.is_file())
+        code, st = self.cli("GET", "/results/fc-old-2/storage")
+        ct = next(t for t in st["targets"] if t["id"] == "cold-share")
+        self.assertEqual(ct["status"], "moved")
+        self.assertTrue(ct["verified"])
+        self.assertEqual(st["history"][0]["mode"], "delete")
+        self.assertEqual(st["history"][0]["status"], "failed")
+
+    def test_cold_delete_worker_toctou_races_partial_eio_resume_and_low_space_unblock(self):
+        # A. Worker-side TOCTOU: replica deleted between start() and worker run -> worker fails closed, 0 files deleted!
+        self._register_shared_frame_dataset("rc-old", ["f0020", "f0021"], index_jid="333300000001", version="20261210")
+        self._register_shared_frame_dataset("rc-new", ["f0020"], index_jid="333300000002", version="20261214", supersedes=["rc-old"])
+        self._run_storage("rc-old", "move", "cold-share", confirm=True)
+        self._run_storage("rc-new", "sync", "lan-replica")
+        # Now delete rc-new from lan-replica, then invoke run_storage_job directly (simulating post-submit TOCTOU).
+        self._run_storage("rc-new", "delete", "lan-replica", confirm=True)
+        with self.assertRaises(dataset_storage.StorageError):
+            dataset_storage.run_storage_job(
+                "rc-old", "cold-share", "delete", str(self.tmp / "toctou_out"),
+                self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                self.node_id, "aa3300000001", "admin",
+            )
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0020" / "8x4" / "tonemapped.png").is_file())
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0021" / "8x4" / "tonemapped.png").is_file())
+        self.assertTrue((self.cold_dir / "datasets" / "rc-old" / "frames.txt").is_file())
+
+        # B. Mid-delete concurrent POST /results registering a new dataset relying on cold fallback for f0021!
+        self._run_storage("rc-new", "sync", "lan-replica")
+        # Prepare f0021 to be absent from center (it already was moved off center by rc-old move!),
+        # and inject a concurrent HTTP registration of `rc-late` referencing f0021 right after f0020 is deleted!
+        f21_bytes = (self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0021" / "8x4" / "tonemapped.png").stat().st_size
+        f21_bytes2 = (self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0021" / "16x8" / "tonemapped.png").stat().st_size
+        late_manifest = json.dumps({
+            "schema": "hgamey/dataset-manifest@1", "dataset": "并发登记", "version": "20261216",
+            "game_id": "com.example.game", "pairing": "real", "scenes": ["meadow"], "jobs": [CAPTURE],
+            "frames": [{
+                "frame": "f0021", "job": CAPTURE, "scene": "meadow",
+                "tiers": {
+                    "8x4": {"tonemapped": {"path": f"archive:frames/{CAPTURE[:8]}-f0021/8x4/tonemapped.png", "size": [8, 4], "bytes": f21_bytes, "sha256": "0" * 64}},
+                    "16x8": {"tonemapped": {"path": f"archive:frames/{CAPTURE[:8]}-f0021/16x8/tonemapped.png", "size": [16, 8], "bytes": f21_bytes2, "sha256": "0" * 64}},
+                },
+            }],
+            "size_bytes": f21_bytes + f21_bytes2,
+        }).encode("utf-8")
+        late_mp = Path(self.jobs.path("333300000003", "out", "rc-late-manifest.json"))
+        late_mp.parent.mkdir(parents=True, exist_ok=True)
+        late_mp.write_bytes(late_manifest)
+        self.jobs._write_meta("333300000003", {"id": "333300000003", "bin": "custom", "argv": ["pub"], "started": 1, "exit": 0})
+        late_payload = {
+            "schema": "phonefarm/result@1", "result_id": "rc-late", "title": "并发登记",
+            "job_id": "333300000003", "labels": {"game_id": "com.example.game"},
+            "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+            "sources": [{"name": "dataset-manifest", "kind": "job_output", "job_id": "333300000003", "path": "rc-late-manifest.json"}],
+            "dataset": {"name": "并发登记", "version": "20261216", "pairing": "real", "frames": 1, "scenes": 1, "size_bytes": f21_bytes + f21_bytes2},
+        }
+        orig_safe_comp = dataset_storage._safe_component
+        registered_late = [False]
+
+        def safe_comp_then_register(name, label="路径段"):
+            if name == f"{CAPTURE[:8]}-f0021" and label == "帧目录名" and not registered_late[0]:
+                # Runs right before frame 2 acquires RefCommitLock: commit a real HTTP POST /results!
+                registered_late[0] = True
+                reg_code, reg_body = self.cli("POST", "/results", late_payload)
+                self.assertEqual(reg_code, 201, reg_body)
+            return orig_safe_comp(name, label=label)
+
+        with mock.patch.object(dataset_storage, "_safe_component", side_effect=safe_comp_then_register):
+            rep = dataset_storage.run_storage_job(
+                "rc-old", "cold-share", "delete", str(self.tmp / "race_reg_out"),
+                self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                self.node_id, "aa3300000002", "admin",
+            )
+        self.assertTrue(registered_late[0])
+        self.assertEqual(rep["removed_target_files"], 2)  # f0020 deleted
+        self.assertEqual(rep["protected_files"], 2)       # f0021 dynamically protected!
+        self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0020").exists())
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0021" / "8x4" / "tonemapped.png").is_file())
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0021" / "16x8" / "tonemapped.png").is_file())
+
+        # C. Partial EIO mid-delete -> preserves datasets/<rid>/frames.txt, logs partial removed count, retry succeeds!
+        self._register_shared_frame_dataset("eio-old", ["f0030", "f0031"], index_jid="333300000010", version="20261210")
+        self._register_shared_frame_dataset("eio-new", ["f0030"], index_jid="333300000011", version="20261214", supersedes=["eio-old"])
+        self._run_storage("eio-old", "move", "cold-share", confirm=True)
+        self._run_storage("eio-new", "sync", "lan-replica")
+
+        orig_unlink = os.unlink
+        unlink_hits = [0]
+
+        def flaky_unlink(path, *, dir_fd=None):
+            if dir_fd is not None and path == "tonemapped.png":
+                unlink_hits[0] += 1
+                if unlink_hits[0] == 3:
+                    raise OSError(errno.EIO, "simulated cold share I/O error")
+            return orig_unlink(path, dir_fd=dir_fd)
+
+        with mock.patch("dataset_storage.os.unlink", side_effect=flaky_unlink):
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage.run_storage_job(
+                    "eio-old", "cold-share", "delete", str(self.tmp / "eio_out1"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "aa3300000003", "admin",
+                )
+        # Partial progress persisted, frames.txt still intact!
+        self.assertTrue((self.cold_dir / "datasets" / "eio-old" / "frames.txt").is_file())
+        code, st_mid = self.cli("GET", "/results/eio-old/storage")
+        ct_mid = next(t for t in st_mid["targets"] if t["id"] == "cold-share")
+        self.assertEqual(ct_mid["status"], "failed")
+        self.assertEqual(ct_mid["mode"], "delete")
+        self.assertEqual(ct_mid["removed_target_files"], 2)
+        self.assertTrue(ct_mid["can_delete"])
+
+        # D. Low-space unblock: even when target free_bytes == 0 < 60 GiB floor, retry cold delete SUCCEEDS!
+        self.jobs.dataset_storage._by_id["cold-share"]["min_free_bytes"] = 60 << 30
+        zero_probe = lambda target, **kw: {
+            "ok": True, "free_bytes": 0, "total_bytes": 500 << 30,
+            "min_free_bytes": target["min_free_bytes"], "below_floor": True,
+            "checked_at": time.time(), "error": None,
+        }
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=zero_probe):
+            done_eio = self._run_storage("eio-old", "delete", "cold-share", confirm=True)
+        self.assertIn("dataset-storage-guard:eio-new", done_eio.get("resources") or [])
+        self.assertTrue(any(r.startswith("storage-write:disk-") for r in (done_eio.get("resources") or [])))
+        self.assertFalse((self.cold_dir / "datasets" / "eio-old").exists())
+        self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0030").exists())
+        self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0031").exists())
+        code, st_done = self.cli("GET", "/results/eio-old/storage")
+        ct_done = next(t for t in st_done["targets"] if t["id"] == "cold-share")
+        self.assertEqual(ct_done["status"], "deleted")
+        self.assertEqual(ct_done["removed_target_files"], 2)  # remaining 2 files cleaned on resume
+
+    def test_cold_delete_dashboard_ui_blocked_and_eligible_flow(self):
+        self._register_shared_frame_dataset("ui-cold-old", ["f0040", "f0041"], index_jid="444400000001", version="20261210")
+        self._register_shared_frame_dataset("ui-cold-new", ["f0040"], index_jid="444400000002", version="20261214", supersedes=["ui-cold-old"])
+        self._run_storage("ui-cold-old", "move", "cold-share", confirm=True)
+
+        # 1. Before ui-cold-new is synced to lan-replica: no stale banner, expanded card shows blocked reason & no delete btn.
+        with self._browser_page() as page:
+            page.context.add_cookies([{
+                "name": self.steer_cookie.split("=", 1)[0],
+                "value": self.steer_cookie.split("=", 1)[1],
+                "url": "http://%s:%d" % self.address,
+            }])
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.locator('tr.ds-version[data-result="ui-cold-old"]').wait_for(state="visible", timeout=10000)
+            # Wait for /datasets/storage to finish rendering #ds-storage-targets.
+            page.locator("#ds-storage-targets").wait_for(state="visible", timeout=10000)
+            self.assertEqual(page.locator("#ds-stale-replicas").count(), 0)
+
+            old_row = page.locator('tr.ds-version[data-result="ui-cold-old"]')
+            old_row.click()
+            old_detail = page.locator('tr.ds-version[data-result="ui-cold-old"] + tr.ds-detail')
+            old_detail.locator(".ds-cold-delete-blocked").wait_for(state="visible", timeout=10000)
+            self.assertIn("ui-cold-new", old_detail.locator(".ds-cold-delete-blocked").inner_text())
+            self.assertEqual(old_detail.locator("button", has_text="从冷存储删除").count(), 0)
+
+            # 2. Sync ui-cold-new to lan-replica -> reload page -> cold stale banner & delete button appear!
+            self._run_storage("ui-cold-new", "sync", "lan-replica")
+            page.reload()
+            banner = page.locator("#ds-stale-replicas")
+            banner.wait_for(state="visible", timeout=10000)
+            self.assertIn("ui-cold-old", banner.inner_text())
+            self.assertIn("冷存储", banner.inner_text())
+
+            banner.locator("button", has_text="从冷存储删除").click()
+            confirm_box = banner.locator(".ds-stale-confirm")
+            confirm_box.wait_for(state="visible", timeout=5000)
+            self.assertIn("共享的文件会自动保留", confirm_box.inner_text())
+            confirm_box.locator("button", has_text="确认从冷存储删除").click()
+            banner.wait_for(state="detached", timeout=30000)
+
+            self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0040").exists())
+            self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0041").exists())
+            self.assertTrue((self.archive / "frames" / f"{CAPTURE[:8]}-f0040" / "8x4" / "tonemapped.png").is_file())
+
+            # Expanded panel reflects deleted state + audit history.
+            old_row = page.locator('tr.ds-version[data-result="ui-cold-old"]')
+            old_row.click()
+            old_detail = page.locator('tr.ds-version[data-result="ui-cold-old"] + tr.ds-detail')
+            old_detail.get_by_text("冷存储 · 已从目标删除").wait_for(state="visible", timeout=10000)
+            old_detail.locator(".ds-storage-history").wait_for(state="visible", timeout=10000)
+            self.assertIn("删除 @ 冷存储", old_detail.locator(".ds-storage-history").inner_text())
+
 
 if __name__ == "__main__":
     unittest.main()
