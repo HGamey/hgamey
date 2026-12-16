@@ -99,8 +99,15 @@ class BootServicePlanTests(unittest.TestCase):
         self.assertIn('/usr/bin/install -o root -g wheel -m 440 "$rule" "$4"',command[3])
         self.assertNotIn('LaunchAgents',str(plan))
 
+    def test_linux_boot_plan_skips_sudo_when_linger_is_already_enabled(self):
+        linger=self.root.parent/'linger';linger.mkdir();(linger/self.user).write_text('')
+        with patch.object(deploy,'LINGER_DIR',linger):
+            plan=deploy.service_plan(self.root,'a'*32,'linux',self.home,self.env)
+        self.assertEqual(plan['prepare'],[['systemctl','--user','daemon-reload']])
+
     def test_linux_boot_plan_enables_linger_before_reloading_the_user_service(self):
-        plan=deploy.service_plan(self.root,'a'*32,'linux',self.home,self.env)
+        with patch.object(deploy,'LINGER_DIR',self.root.parent/'no-linger'):
+            plan=deploy.service_plan(self.root,'a'*32,'linux',self.home,self.env)
         self.assertEqual(plan['prepare'],[['sudo','loginctl','enable-linger',self.user],
                                          ['systemctl','--user','daemon-reload']])
         self.assertIn('KillMode=process',plan['content'].decode())
