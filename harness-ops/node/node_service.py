@@ -93,7 +93,8 @@ from job_policy import require_policy
 from node_lease import LeaseState, device_access, job_lease_receipts
 from node_session import session_call, recover_session, recovery_plan, SessionError, MAX_REQUEST
 from artifact_io import (SafeRoot, ArtifactChanged, relative_path, describe_file, ensure_unchanged,
-                         directory_signature, archive_directory, EXPORT_LIMITS, ExportError, export_lock)
+                         directory_signature, archive_directory, EXPORT_LIMITS, ExportError, export_lock,
+                         RefCommitLock)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
@@ -432,6 +433,7 @@ class Jobs:
         self.device_scopes = DeviceScope(self)
         self.dispatch = JobDispatch(self, max_running, host_capacity=host_capacity)
         self._out_guard, self._sha_cache = threading.Lock(), {}
+        self._ref_commit_lock = RefCommitLock(self.data_root)
         self.gray_layers = None if self.connection else gray_layers.GrayLayers(self)
         self.center = JobCenter(self)
 

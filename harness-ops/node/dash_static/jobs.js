@@ -224,18 +224,20 @@
   function discardSummary(d) {
     if (!d) return '';
     const isCold = d.scope === 'cold';
+    const isLeftover = d.mode === 'leftover';
     const partial = d.status === 'partial_failed' || d.status === 'unverified_deleted';
     const heading = d.status === 'unverified_deleted'
       ? '冷存储副本删除待核验'
       : partial
-        ? (isCold ? '冷存储副本部分丢弃失败' : '输出部分丢弃失败')
-        : (isCold ? '冷存储副本已丢弃' : '输出已丢弃');
+        ? (isCold ? '冷存储副本部分丢弃失败' : (isLeftover ? '采集残留部分丢弃失败' : '输出部分丢弃失败'))
+        : (isCold ? (isLeftover ? '冷存储采集残留副本已丢弃' : '冷存储副本已丢弃') : (isLeftover ? '非引用采集残留已丢弃' : '输出已丢弃'));
     const parts = [time(d.at), `操作者 ${d.actor || 'admin'}`];
     if (partial) {
       parts.push(`已释放 ${discardBytes(d.deleted_bytes)} / 计划 ${discardBytes(d.planned_bytes)}（${d.deleted_files ?? 0}/${d.planned_files ?? 0} 个文件）`);
     } else {
       parts.push(`释放 ${discardBytes(d.deleted_bytes)}（${d.deleted_files ?? 0} 个文件）`);
     }
+    if (d.protected_files > 0) parts.push(`中心保留受引用文件 ${d.protected_files} 个`);
     if (d.cold_target_name || d.cold_target_id) {
       parts.push(`含冷存储 ${d.cold_target_name || d.cold_target_id} 副本（${discardBytes(d.cold_deleted_bytes ?? 0)}，${d.cold_deleted_files ?? 0} 个文件）`);
     }

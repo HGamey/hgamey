@@ -210,6 +210,15 @@ class MeetingRequirements:
         self._init_db()
 
     @contextmanager
+    def _ref_commit_lock_ctx(self):
+        lock = getattr(self.jobs, "_ref_commit_lock", None)
+        if lock is None:
+            yield
+            return
+        with lock:
+            yield
+
+    @contextmanager
     def _db(self):
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=15, isolation_level=None)
@@ -548,7 +557,7 @@ class MeetingRequirements:
 
         now = time.time()
         deleted = 0
-        with self._lock, self._db() as db:
+        with self._ref_commit_lock_ctx(), self._lock, self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 if replace:
@@ -605,7 +614,7 @@ class MeetingRequirements:
     def delete(self, item_id):
         if not ITEM_ID_RE.fullmatch(item_id or ""):
             raise RequirementError(404, "requirement_not_found", f"no such requirement: {item_id}")
-        with self._lock, self._db() as db:
+        with self._ref_commit_lock_ctx(), self._lock, self._db() as db:
             cur = db.execute("DELETE FROM requirements WHERE id = ?", (item_id,))
             if cur.rowcount == 0:
                 raise RequirementError(404, "requirement_not_found", f"no such requirement: {item_id}")
@@ -700,7 +709,7 @@ class MeetingRequirements:
 
         run_id = secrets.token_hex(6)
         now = time.time()
-        with self._lock, self._db() as db:
+        with self._ref_commit_lock_ctx(), self._lock, self._db() as db:
             db.execute(
                 """
                 INSERT INTO requirement_runs

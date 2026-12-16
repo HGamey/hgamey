@@ -10,6 +10,7 @@ import json
 import os
 import stat
 import tarfile
+import threading
 import uuid
 
 
@@ -514,3 +515,55 @@ def archive_directory(directory, output, limits=None, space_fd=None):
             raise
     writer.flush()
     return digest.hexdigest()
+
+
+class RefCommitLock:
+    """Re-entrant in-process and cross-process exclusive lock on `<data_root>/_results/.ref_commit.lock`.
+    Coordinates ALL platform reference writers (results, research revisions/attachments, meeting
+    requirements, gray-layer versions) with destructive discard and offload-unlink critical sections
+    across both the center HTTP server and background `job_offload` worker subprocesses."""
+
+    def __init__(self, data_root):
+        self._data_root = os.path.abspath(data_root)
+        self._lock_path = os.path.join(self._data_root, "_results", ".ref_commit.lock")
+        self._tlock = threading.RLock()
+        self._depth = 0
+        self._fd = None
+
+    def __enter__(self):
+        self._tlock.acquire()
+        try:
+            if self._depth == 0:
+                os.makedirs(os.path.dirname(self._lock_path), exist_ok=True)
+                fd = os.open(
+                    self._lock_path,
+                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                )
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._fd = fd
+            self._depth += 1
+            return self
+        except BaseException:
+            self._tlock.release()
+            raise
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self._depth -= 1
+            if self._depth == 0 and self._fd is not None:
+                fd = self._fd
+                self._fd = None
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+        finally:
+            self._tlock.release()
+        return False

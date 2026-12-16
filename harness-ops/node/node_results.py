@@ -307,6 +307,15 @@ class NodeResults:
                 WHERE json_extract(manifest, '$.supersedes') IS NOT NULL""")
 
     @contextmanager
+    def _ref_commit_lock_ctx(self):
+        lock = getattr(self.jobs, "_ref_commit_lock", None)
+        if lock is None:
+            yield
+            return
+        with lock:
+            yield
+
+    @contextmanager
     def _db(self, write=False):
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         db.row_factory = sqlite3.Row
@@ -434,12 +443,13 @@ class NodeResults:
         object_fields(payload, {"supersedes"})
         rid = identifier(rid)
         ids = superseded_ids(payload.get("supersedes"), rid)
-        with self._db(True) as db:
-            if not self._find(db, rid):
-                raise ResultError(404, "result_not_found", "no registered result with this ID")
-            self._require(db, ids)
-            db.executemany("INSERT OR IGNORE INTO supersessions VALUES (?,?,?)", [(rid, old, time.time()) for old in ids])
-            return {"schema_version": 1, "node_id": self.node_id, "result_id": rid, **self._supersessions(db, rid)}
+        with self._ref_commit_lock_ctx():
+            with self._db(True) as db:
+                if not self._find(db, rid):
+                    raise ResultError(404, "result_not_found", "no registered result with this ID")
+                self._require(db, ids)
+                db.executemany("INSERT OR IGNORE INTO supersessions VALUES (?,?,?)", [(rid, old, time.time()) for old in ids])
+                return {"schema_version": 1, "node_id": self.node_id, "result_id": rid, **self._supersessions(db, rid)}
 
     def register(self, payload):
         value = manifest(payload)
@@ -454,9 +464,10 @@ class NodeResults:
                 raise ResultError(409, "result_conflict", "result ID already has different immutable content")
             return self.get(value["result_id"])
         self._job_exists(value["job_id"])
-        observations, evidence = self._observe(value)
-        with self._db(True) as db:
-            self._insert(db, value, provenance, observations, evidence, time.time())
+        with self._ref_commit_lock_ctx():
+            observations, evidence = self._observe(value)
+            with self._db(True) as db:
+                self._insert(db, value, provenance, observations, evidence, time.time())
         return self.get(value["result_id"])
 
     def _row(self, result_id):
@@ -580,20 +591,21 @@ class NodeResults:
             raise ValueError("adapter returned an empty, oversized or duplicate result collection")
         digest, now = hashlib.sha256(raw).hexdigest(), time.time()
         imported = {"import_id": iid, "document": document, "size": len(raw), "sha256": digest}
-        entries = [(value, *self._observe(value, imported)) for value in values]
-        receipt = {"schema_version": 1, "node_id": self.node_id, "import_id": iid, "adapter": adapter, "filename": filename,
-                   "size": len(raw), "sha256": digest, "registered_at": now, "result_ids": [v["result_id"] for v in values],
-                   "source_url": "/result-imports/" + quote(iid, safe="") + "/source"}
-        with self._db(True) as db:
-            old = db.execute("SELECT * FROM imports WHERE import_id=?", (iid,)).fetchone()
-            if old:
-                if old["request"] != request or old["content"] != raw:
-                    raise ResultError(409, "result_import_conflict", "import ID already has different immutable content")
-                return json.loads(old["receipt"])
-            provenance = {"kind": "import", "import_id": iid, "adapter": adapter}
-            for value, observations, evidence in entries:
-                self._insert(db, value, provenance, observations, evidence, now)
-            db.execute("INSERT INTO imports VALUES (?,?,?,?)", (iid, request, raw, encoded(receipt)))
+        with self._ref_commit_lock_ctx():
+            entries = [(value, *self._observe(value, imported)) for value in values]
+            receipt = {"schema_version": 1, "node_id": self.node_id, "import_id": iid, "adapter": adapter, "filename": filename,
+                       "size": len(raw), "sha256": digest, "registered_at": now, "result_ids": [v["result_id"] for v in values],
+                       "source_url": "/result-imports/" + quote(iid, safe="") + "/source"}
+            with self._db(True) as db:
+                old = db.execute("SELECT * FROM imports WHERE import_id=?", (iid,)).fetchone()
+                if old:
+                    if old["request"] != request or old["content"] != raw:
+                        raise ResultError(409, "result_import_conflict", "import ID already has different immutable content")
+                    return json.loads(old["receipt"])
+                provenance = {"kind": "import", "import_id": iid, "adapter": adapter}
+                for value, observations, evidence in entries:
+                    self._insert(db, value, provenance, observations, evidence, now)
+                db.execute("INSERT INTO imports VALUES (?,?,?,?)", (iid, request, raw, encoded(receipt)))
         return receipt
 
     def imported(self, iid, source=False):

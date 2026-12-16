@@ -1,5 +1,5 @@
 """Registered Vulkan/GLES gray-layer (.so) versions, per-API default selection, audit log, and worker materialization."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import base64
 import hashlib
 import json
@@ -853,6 +853,15 @@ class GrayLayers:
                 return None
             return self._row_to_dict(row, {target_api: drow["layer_id"]})
 
+    @contextmanager
+    def _ref_commit_lock_ctx(self):
+        lock = getattr(self.jobs, "_ref_commit_lock", None)
+        if lock is None:
+            yield
+            return
+        with lock:
+            yield
+
     def register(
         self,
         so_bytes,
@@ -879,7 +888,7 @@ class GrayLayers:
         size_bytes = len(data)
         now = time.time()
 
-        with self._lock, closing(self._connect()) as conn:
+        with self._ref_commit_lock_ctx(), self._lock, closing(self._connect()) as conn:
             existing = conn.execute(
                 "SELECT * FROM gray_layer_versions WHERE layer_id = ?", (lid,)
             ).fetchone()
@@ -946,7 +955,7 @@ class GrayLayers:
                 raise GrayLayerError(400, "invalid_request", "layer_id must be a valid layer ID or null")
             layer_id = layer_id.strip()
         now = time.time()
-        with self._lock, closing(self._connect()) as conn:
+        with self._ref_commit_lock_ctx(), self._lock, closing(self._connect()) as conn:
             target_row = None
             if layer_id is not None:
                 target_row = conn.execute(
