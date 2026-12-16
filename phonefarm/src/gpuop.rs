@@ -2540,7 +2540,7 @@ mod tests {
             version: 1,
             candidate_id: "gen2_llm1".into(),
             track: "sr".into(),
-            serial: Some("91253241019A".into()),
+            serial: Some("TESTSERIAL01".into()),
             package: "com.example.target".into(),
             replay_script: "sr_replay_60s".into(),
             shader_path: "runs/evo/candidates/gen2_llm1.comp".into(),
@@ -3087,14 +3087,14 @@ mod tests {
             "--request".into(),
             "r.json".into(),
             "--serial".into(),
-            "91253241019A".into(),
+            "TESTSERIAL01".into(),
             "--json".into(),
             "--power-rail".into(),
             "battery".into(),
         ])
         .unwrap();
         assert_eq!(a.request_path.as_deref(), Some("r.json"));
-        assert_eq!(a.serial.as_deref(), Some("91253241019A"));
+        assert_eq!(a.serial.as_deref(), Some("TESTSERIAL01"));
         assert!(a.as_json);
         assert_eq!(a.power_rail, PowerRail::Battery);
     }

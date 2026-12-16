@@ -55,7 +55,7 @@ fn survey(raw: &'static str, game: &str) -> caps::Caps {
     let target = games::resolve(game, None, &no_carriers());
     Prober::new("/nonexistent/phonefarm")
         .with_shell(move |_, _| Ok(raw.to_string()))
-        .run(&target, "91253241019A")
+        .run(&target, "TESTSERIAL01")
         .expect("摸底不该失败 —— 替身直接回了录下来的输出")
 }
 
@@ -92,7 +92,7 @@ fn a_plan_run_produces_caps_and_a_report_that_explain_themselves() {
     assert_eq!(back["plan_only"], true);
     // 设备事实要在报告里留底 —— 换台机器之后没有它就对不上账。
     assert_eq!(back["device_model"], "NX809J");
-    assert_eq!(back["serial"], "91253241019A");
+    assert_eq!(back["serial"], "TESTSERIAL01");
 
     let text = std::fs::read_to_string(&md).unwrap();
     assert!(text.contains("没有对设备做任何写入"));

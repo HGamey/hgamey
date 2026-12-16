@@ -89,7 +89,7 @@ cd ~/projects/game_opt_loop
 cargo run --release -- optimize --game 原神 --plan
 
 # The real thing, on a named device, with a time budget.
-cargo run --release -- optimize --game 原神 --device 91253241019A --budget 2h
+cargo run --release -- optimize --game 原神 --device TESTSERIAL01 --budget 2h
 
 # A white-box carrier instead of a third-party game.
 cargo run --release -- optimize --game refbench --budget 45m
@@ -181,7 +181,7 @@ The read-only dashboard obtains current ownership from its selected phonefarm.
 online the tool refuses rather than guessing. To see what is online:
 
 ```bash
-adb devices -l        # e.g. 91253241019A  model:NX809J  → NX809J is the 红魔 (Red Magic)
+adb devices -l        # e.g. TESTSERIAL01  model:NX809J  → NX809J is the 红魔 (Red Magic)
 ```
 
 Device nicknames are not in the tool. `NX809J` = 红魔 / Red Magic; that is the

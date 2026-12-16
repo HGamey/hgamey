@@ -18,7 +18,7 @@
 #   genshin_interp_smoke.sh                       跑 A、B 两臂 (ARMS 可改成 "B" 只跑 B)
 #   genshin_interp_smoke.sh restore <手机上的 run 目录>   上一轮中途断掉时手动还原
 # 环境变量:
-#   SERIAL=91253241019A  RUN_S=40 (进大世界后每臂采多少秒)  GATE_WAIT=30 (层挂上后多久点「进门」)  GATE_X=1342 GATE_Y=651
+#   SERIAL=TESTSERIAL01  RUN_S=40 (进大世界后每臂采多少秒)  GATE_WAIT=30 (层挂上后多久点「进门」)  GATE_X=1342 GATE_Y=651
 #   ARMS="A B"  INTERP_MODE=dup  INTERP_PACING=1  INTERP_EXTRA=2  INTERP_ACQ_MS=4
 #   PANEL60=0   1 = 把系统刷新率临时锁到 60 Hz (settings system peak/min_refresh_rate, 先记原值、退出时还原),
 #                   给 interp_pacing=0 的纯 FIFO 双 present 用
@@ -27,7 +27,7 @@
 # 前提: 原神已登录 (脚本不登录)、游戏内帧率设 30 (A/B 都一样, 不在脚本里改)、启动后会停在「进门」画面。
 set -uo pipefail
 
-SERIAL="${SERIAL:-91253241019A}"
+SERIAL="${SERIAL:-TESTSERIAL01}"
 PKG=com.miHoYo.Yuanshen
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LAYER_SO="${LAYER_SO:-$HERE/build/out/libVkLayer_refknobs.so}"

@@ -70,7 +70,7 @@ fn fake_phonefarm(probe_out: &Path, rendezvous: Option<&Path>) -> String {
     format!(
         r#"#!/bin/sh
 case "$1" in
-  devices) echo "91253241019A device"; echo "91253241019B device"; exit 0 ;;
+  devices) echo "TESTSERIAL01 device"; echo "91253241019B device"; exit 0 ;;
   probe) cat '{probe}'; exit 0 ;;
   onboard) echo '{{"status":"INGAME"}}'; exit 0 ;;
   eval)
@@ -116,7 +116,7 @@ fn config(root: &Path, extra: Vec<String>) -> optimize::Config {
     optimize::Config {
         game: "原神".into(),
         package: None,
-        serial: Some("91253241019A".into()),
+        serial: Some("TESTSERIAL01".into()),
         extra_devices: extra,
         budget: Budget::parse("6h").unwrap(),
         plan_only: false,
@@ -198,7 +198,7 @@ fn two_devices_split_a_generation_and_record_where_each_ran() {
     assert!(running, "双机任务在 release 前已经退出");
     assert_eq!(
         started.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["91253241019A", "91253241019B"],
+        vec!["TESTSERIAL01", "91253241019B"],
         "两个不同 serial 必须同时停在 started"
     );
 
@@ -214,7 +214,7 @@ fn two_devices_split_a_generation_and_record_where_each_ran() {
         // 除了 serial, 请求内容与单机完全相同
         let (mut ra, mut rb) = (ra.clone(), rb.clone());
         let s = rb["serial"].as_str().unwrap().to_string();
-        assert!(s == "91253241019A" || s == "91253241019B", "{name}: {s}");
+        assert!(s == "TESTSERIAL01" || s == "91253241019B", "{name}: {s}");
         used.insert(s);
         ra["serial"] = serde_json::Value::Null;
         rb["serial"] = serde_json::Value::Null;

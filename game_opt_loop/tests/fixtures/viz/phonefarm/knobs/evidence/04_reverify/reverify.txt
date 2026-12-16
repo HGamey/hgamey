@@ -22,8 +22,8 @@ layer: /Users/mac/projects/knobs/gray/build/out/libVkLayer_refknobs.so (2933760 
   层已加载, 全局属性已清 (属性暴露窗口约 4 秒)
   marker: {"knob":"gray_readonly_probe","layer_loaded":true,"pkg":"io.github.hgamey.refbench","effective":[],"failed":[],"unavailable_reason":null,"readonly_stats":{"frames":0,"render_pass_begins":0}}
 查证据:
-  adb -s 91253241019A shell su -c 'cat /storage/emulated/0/Android/data/io.github.hgamey.refbench/files/knobs_layer_out.json'
-  adb -s 91253241019A shell su -c 'logcat -b main -d' | grep refknobs
+  adb -s TESTSERIAL01 shell su -c 'cat /storage/emulated/0/Android/data/io.github.hgamey.refbench/files/knobs_layer_out.json'
+  adb -s TESTSERIAL01 shell su -c 'logcat -b main -d' | grep refknobs
 
 --- 层的最终计数 ---
 {"knob":"gray_readonly_probe","layer_loaded":true,"pkg":"io.github.hgamey.refbench","effective":[],"failed":[],"unavailable_reason":null,"readonly_stats":{"frames":3300,"render_pass_begins":29700}}
@@ -50,8 +50,8 @@ debug.vulkan.layers = []
   层已加载, 全局属性已清 (属性暴露窗口约 4 秒)
   marker: {"knob":"gray_readonly_probe","layer_loaded":true,"pkg":"io.github.hgamey.refbench","effective":[],"failed":[],"unavailable_reason":null,"readonly_stats":{"frames":0,"render_pass_begins":0}}
 查证据:
-  adb -s 91253241019A shell su -c 'cat /storage/emulated/0/Android/data/io.github.hgamey.refbench/files/knobs_layer_out.json'
-  adb -s 91253241019A shell su -c 'logcat -b main -d' | grep refknobs
+  adb -s TESTSERIAL01 shell su -c 'cat /storage/emulated/0/Android/data/io.github.hgamey.refbench/files/knobs_layer_out.json'
+  adb -s TESTSERIAL01 shell su -c 'logcat -b main -d' | grep refknobs
 --- 层最终计数 ---
 {"knob":"gray_readonly_probe","layer_loaded":true,"pkg":"io.github.hgamey.refbench","effective":[],"failed":[],"unavailable_reason":null,"readonly_stats":{"frames":3600,"render_pass_begins":32400}}
 --- refbench 自报 (交叉校验) ---

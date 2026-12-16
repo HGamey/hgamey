@@ -15,7 +15,7 @@
     "iters": 64,
     "lock_freq": false,
     "scene": "sr_pipeline",
-    "serial": "91253241019A",
+    "serial": "TESTSERIAL01",
     "temp_cap_c": 70.0,
     "warmup_s": 2
   },

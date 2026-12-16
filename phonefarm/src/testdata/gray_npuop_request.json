@@ -2,7 +2,7 @@
   "version": 2,
   "kind": "gray",
   "candidate_id": "gray_g1c1",
-  "serial": "91253241019A",
+  "serial": "TESTSERIAL01",
   "package": "com.miHoYo.Yuanshen",
   "workload": {
     "carrier": "game_replay",

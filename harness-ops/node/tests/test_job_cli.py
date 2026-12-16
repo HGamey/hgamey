@@ -253,7 +253,7 @@ class JobCLI(unittest.TestCase):
         self.assertIn("这个任务会占住全部 2 台手机；只用一台请加 --resource device:<串号>", stderr.getvalue())
         call.assert_called_once_with("GET", "/fleet?cached=1", attempts=1)
 
-        scoped = {**meta, "resources": ["device:91253241019A"]}
+        scoped = {**meta, "resources": ["device:TESTSERIAL01"]}
         with mock.patch.dict(cli["warn_global_job"].__globals__, call=call), \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
             cli["warn_global_job"](scoped)

@@ -1791,7 +1791,7 @@ mod tests {
         assert_eq!(r.id(), "unknown", "超时 = 可能已执行");
         let r = send_cmd(Command::new(dir.join("missing")), 5000, &stem, classify_adb);
         assert_eq!(r.id(), "not_sent", "起不来 = 没发出");
-        assert_eq!(classify_adb(false, "adb: device '91253241019A' not found").id(), "not_sent");
+        assert_eq!(classify_adb(false, "adb: device 'TESTSERIAL01' not found").id(), "not_sent");
         assert_eq!(classify_adb(true, "unauthorized words in output"), Receipt::Sent, "成功退出不看输出");
         assert_eq!(classify_hdc(true, "[Fail]ExecuteCommand need connect-key").id(), "not_sent");
         assert_eq!(classify_hdc(true, "[Fail] inject failed").id(), "unknown");
@@ -1801,8 +1801,8 @@ mod tests {
 
     #[test]
     fn single_online_adb_needs_exactly_one_connectable_device() {
-        let one = "List of devices attached\n91253241019A\tdevice\n";
-        assert_eq!(single_online_adb(one).as_deref(), Some("91253241019A"));
+        let one = "List of devices attached\nTESTSERIAL01\tdevice\n";
+        assert_eq!(single_online_adb(one).as_deref(), Some("TESTSERIAL01"));
 
         // offline / unauthorized 连不上, 不算数
         let mixed = "List of devices attached\nA\tdevice\nB\toffline\nC\tunauthorized\n";
@@ -1820,8 +1820,8 @@ mod tests {
         assert_eq!(single_online_hdc("[Empty]\n"), None);
         assert_eq!(single_online_hdc("[Fail]Connect failed\n"), None);
         assert_eq!(single_online_hdc("a\nb\n"), None, "两台就判不出");
-        assert_eq!(single_online_hdc("88X9K26901026869\tUnauthorized\n"), None, "未授权的不能用");
-        assert_eq!(single_online_hdc("abc\n88X9K26901026869\tUnauthorized\n").as_deref(), Some("abc"));
+        assert_eq!(single_online_hdc("TESTSERIAL000003\tUnauthorized\n"), None, "未授权的不能用");
+        assert_eq!(single_online_hdc("abc\nTESTSERIAL000003\tUnauthorized\n").as_deref(), Some("abc"));
     }
 
     /// 不给 --serial 时的自动解析。
@@ -1846,7 +1846,7 @@ mod tests {
     #[test]
     fn an_explicit_serial_wins_without_touching_any_device() {
         assert_eq!(resolve_serial(Some("hdc:abc")).as_deref(), Some("hdc:abc"));
-        assert_eq!(resolve_serial(Some("  91253241019A  ")).as_deref(), Some("91253241019A"));
+        assert_eq!(resolve_serial(Some("  TESTSERIAL01  ")).as_deref(), Some("TESTSERIAL01"));
     }
     use super::*;
 

@@ -65,7 +65,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut baseline_runs = 5u32;
     let mut power_in_verdict = "auto".to_string();
     let mut goal = None;
-    let mut serial = std::env::var("SERIAL").unwrap_or_else(|_| "91253241019A".into());
+    let mut serial = std::env::var("SERIAL").unwrap_or_else(|_| "TESTSERIAL01".into());
     while let Some(a) = it.next() {
         match a.as_str() {
             "--out" => out = it.next().map(PathBuf::from),

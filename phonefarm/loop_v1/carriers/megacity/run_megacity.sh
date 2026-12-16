@@ -22,7 +22,7 @@ ROUTE="${4:?缺 route 名}"
 FRAMES="${5:?缺 frames}"
 CAPDUR="${6:-12}"
 
-SERIAL="${MEGACITY_SERIAL:-91253241019A}"
+SERIAL="${MEGACITY_SERIAL:-TESTSERIAL01}"
 PKG=com.unity.megacity.metro
 ACT=com.unity.megacity.MegacityMetro
 WARMUP="${MEGACITY_WARMUP:-600}"

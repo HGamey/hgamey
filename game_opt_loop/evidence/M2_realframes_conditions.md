@@ -3,7 +3,7 @@
 配套产物：`M2_realframes_report.json`（验收报告）、`M2_realframes_frameset.json`
 （参考帧集清单）、`../runs/evo_realframes_20260923/`（档案与逐代记录）。
 
-日期 2026-09-23，设备 NX809J（91253241019A）。
+日期 2026-09-23，设备 NX809J（TESTSERIAL01）。
 
 ---
 

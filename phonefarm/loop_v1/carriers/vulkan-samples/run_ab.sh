@@ -24,7 +24,7 @@ OUT="${5:-$ROOT/runs_vks/${SAMPLE}_c${CFG_A}_vs_c${CFG_B}}"
 FRAMES="${6:-30000}"
 CAPDUR="${7:-12}"
 
-SERIAL="${VKS_SERIAL:-91253241019A}"
+SERIAL="${VKS_SERIAL:-TESTSERIAL01}"
 TOOLS="$ROOT/tools"
 . "$TOOLS/pf_bin.sh"
 ashell() { adb -s "$SERIAL" shell "$@" </dev/null; }

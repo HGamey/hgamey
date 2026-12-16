@@ -15,7 +15,7 @@
   "change": "cpu.policy7.scaling_max_freq=2611200"
  },
  "progress_to_target": 0.62,
- "device": "91253241019A",
+ "device": "TESTSERIAL01",
  "human_md_rev": 2,
  "updated_at": "2026-10-12T10:14:20+0800",
  "schema": "game_opt_loop/goal_state@1",

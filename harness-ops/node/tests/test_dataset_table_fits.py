@@ -24,7 +24,7 @@ class DatasetTableFitsTests(unittest.TestCase):
 
     def test_the_table_fits_and_names_the_game(self):
         self.register("ds-gi", {"game_id": "com.miHoYo.Yuanshen", "game_version": "7.1.0_48052158_48145775",
-                                "device": "REDMAGIC NX809J / 91253241019A / Android 16 / root"})
+                                "device": "REDMAGIC NX809J / TESTSERIAL01 / Android 16 / root"})
         self.register("ds-other", {"game_id": "com.example.unknown", "game_version": "2.0"})
         with self._browser_page() as page:
             page.route(re.compile(r".*/dash/api/games(\?.*)?$"), lambda route: route.fulfill(json={"schema_version": 1, "items": [GAME]}))

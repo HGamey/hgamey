@@ -11,7 +11,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 VKS_ROOT="${VKS_ROOT:-/Users/mac/projects/thirdparty/Vulkan-Samples}"
-SERIAL="${VKS_SERIAL:-91253241019A}"
+SERIAL="${VKS_SERIAL:-TESTSERIAL01}"
 PKG=com.khronos.vulkan_samples
 APPFILES="/storage/emulated/0/Android/data/$PKG/files"
 

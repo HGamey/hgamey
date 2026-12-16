@@ -151,7 +151,7 @@
     "rounds": 5,
     "stat": "exact_permutation"
   },
-  "serial": "91253241019A",
+  "serial": "TESTSERIAL01",
   "version": 2,
   "workload": {
     "carrier": "game_replay",
