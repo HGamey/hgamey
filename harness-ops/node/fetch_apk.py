@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 from artifact_io import SafeRoot
 from game_assets import AssetCache, AssetError, _public_url
@@ -54,9 +55,15 @@ def main(argv=None):
         if result["state"] != "verified":
             print(result.get("error") or "APK content is not verified; not installed", file=sys.stderr)
             return 3
+        blob_path = cache.object_path(asset["sha256"])
         print("APK size and SHA-256 verified; installing on the explicitly selected device", flush=True)
         adb = os.environ.get("PF_APK_ADB_BIN", os.environ.get("ADB_BIN", "adb"))
-        result = subprocess.run([adb, "-s", args.serial, "install", "-r", cache.object_path(asset["sha256"])], check=False)
+        # Modern `adb install` rejects paths that do not end with `.apk` or `.apex`, while
+        # `AssetCache` stores content-addressed blobs without an extension and forbids hard links.
+        with tempfile.TemporaryDirectory(prefix="fetch-apk-") as stage_dir:
+            apk_link = os.path.join(stage_dir, f"{asset['sha256']}.apk")
+            os.symlink(blob_path, apk_link)
+            result = subprocess.run([adb, "-s", args.serial, "install", "-r", apk_link], check=False)
         if result.returncode == 0:
             print("Installed; runtime permissions and media volume were not changed", flush=True)
         return result.returncode if result.returncode >= 0 else 128 - result.returncode

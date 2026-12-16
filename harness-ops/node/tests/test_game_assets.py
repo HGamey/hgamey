@@ -245,15 +245,107 @@ class GameAssetTests(unittest.TestCase):
         self.assertEqual(original.read_bytes(), PAYLOAD)
         with self.assertRaises(AssetError):
             validate_manifest(manifest([{**imported, "target": "../escape"}]))
+        seen_adb = []
+
+        def fake_adb(cmd, **kw):
+            apk_arg = cmd[-1]
+            seen_adb.append((
+                list(cmd),
+                os.path.islink(apk_arg),
+                os.readlink(apk_arg) if os.path.islink(apk_arg) else None,
+                Path(apk_arg).read_bytes() if os.path.exists(apk_arg) else None,
+                os.stat(self.cache.object_path(imported["sha256"])).st_nlink,
+                self.cache.observe(imported)["state"],
+            ))
+            return subprocess.CompletedProcess(cmd, 0)
+
         with patch.dict(os.environ, {"PF_APK_ADB_BIN": "fixture-adb"}), patch(
-                "fetch_apk.subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as adb:
+                "fetch_apk.subprocess.run", side_effect=fake_adb) as adb:
             args = ["--cache-root", self.cache.root, "fixture.apk", str(len(PAYLOAD)), "", imported["sha256"]]
             self.assertEqual(fetch_apk.main(args), 2)
             adb.assert_not_called()
             args[-2] = "explicit-fixture-serial"
             self.assertEqual(fetch_apk.main(args), 0)
-            self.assertEqual(adb.call_args.args[0], ["fixture-adb", "-s", "explicit-fixture-serial", "install", "-r",
-                                                   self.cache.object_path(imported["sha256"])])
+            self.assertEqual(len(seen_adb), 1)
+            cmd, is_link, target, data, nlink, obs_state = seen_adb[0]
+            self.assertEqual(cmd[:5], ["fixture-adb", "-s", "explicit-fixture-serial", "install", "-r"])
+            self.assertTrue(cmd[5].endswith(f"/{imported['sha256']}.apk"), cmd[5])
+            self.assertTrue(is_link)
+            self.assertEqual(target, self.cache.object_path(imported["sha256"]))
+            self.assertEqual(data, PAYLOAD)
+            self.assertEqual(nlink, 1)
+            self.assertEqual(obs_state, "verified")
+            # Temporary symlink directory is removed after install finishes, while cache blob remains intact.
+            self.assertFalse(os.path.lexists(cmd[5]))
+            self.assertFalse(os.path.exists(os.path.dirname(cmd[5])))
+            self.assertEqual(Path(self.cache.object_path(imported["sha256"])).read_bytes(), PAYLOAD)
+
+    def test_fetch_apk_real_adb_suffix_check_adb_record_and_cleanup_on_failure(self):
+        """Real executable fake adb enforcing `.apk`/`.apex` suffix (matching modern adb install -r)
+        plus adb_record.describe_file compatibility and guaranteed temp-dir cleanup on error/interrupt."""
+        import adb_record
+
+        self.mode = "normal"
+        item = asset(self.url + "/game.apk")
+        self.assertEqual(self.cache.prepare(item, None)["state"], "verified")
+        blob_path = self.cache.object_path(item["sha256"])
+
+        log_path = self.root / "fake_adb.json"
+        fake_adb_bin = self.root / "fake-adb"
+        fake_adb_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "apk = args[-1]\n"
+            "if not apk.lower().endswith(('.apk', '.apex')):\n"
+            "    print(f'adb: filename doesn\\'t end .apk or .apex: {apk}', file=sys.stderr)\n"
+            "    raise SystemExit(1)\n"
+            "with open(apk, 'rb') as f:\n"
+            "    data = f.read()\n"
+            f"with open({str(log_path)!r}, 'w') as out:\n"
+            "    json.dump({'args': args, 'size': len(data), 'islink': os.path.islink(apk), 'target': os.readlink(apk)}, out)\n"
+            "raise SystemExit(int(os.environ.get('FAKE_ADB_EXIT', '0')))\n",
+            encoding="utf-8",
+        )
+        fake_adb_bin.chmod(0o755)
+
+        args = ["--cache-root", self.cache.root, "game.apk", str(len(PAYLOAD)), "dev-serial-1", item["sha256"]]
+        with patch.dict(os.environ, {"PF_APK_ADB_BIN": str(fake_adb_bin), "FAKE_ADB_EXIT": "0"}):
+            self.assertEqual(fetch_apk.main(args), 0)
+        rec = json.loads(log_path.read_text(encoding="utf-8"))
+        self.assertEqual(rec["args"][:4], ["-s", "dev-serial-1", "install", "-r"])
+        self.assertTrue(rec["args"][4].endswith(f"/{item['sha256']}.apk"))
+        self.assertTrue(rec["islink"])
+        self.assertEqual(rec["target"], blob_path)
+        self.assertEqual(rec["size"], len(PAYLOAD))
+        self.assertFalse(os.path.lexists(rec["args"][4]))
+        self.assertFalse(os.path.exists(os.path.dirname(rec["args"][4])))
+
+        # Non-zero adb exit still cleans up staging dir and preserves cache blob.
+        with patch.dict(os.environ, {"PF_APK_ADB_BIN": str(fake_adb_bin), "FAKE_ADB_EXIT": "1"}):
+            self.assertEqual(fetch_apk.main(args), 1)
+        rec_fail = json.loads(log_path.read_text(encoding="utf-8"))
+        self.assertFalse(os.path.lexists(rec_fail["args"][4]))
+        self.assertFalse(os.path.exists(os.path.dirname(rec_fail["args"][4])))
+        self.assertEqual(Path(blob_path).read_bytes(), PAYLOAD)
+
+        # adb_record.describe_file follows the staged `.apk` symlink and records exact size & sha256;
+        # KeyboardInterrupt during adb also cleans up the staging directory.
+        recorded = {}
+
+        def interrupt_adb(cmd, **kw):
+            recorded["apk"] = cmd[-1]
+            recorded["desc"] = adb_record.describe_file(cmd[-1])
+            raise KeyboardInterrupt
+
+        with patch.dict(os.environ, {"PF_APK_ADB_BIN": "fixture-adb"}), patch(
+                "fetch_apk.subprocess.run", side_effect=interrupt_adb):
+            self.assertEqual(fetch_apk.main(args), 130)
+        self.assertEqual(recorded["desc"]["size"], len(PAYLOAD))
+        self.assertEqual(recorded["desc"]["sha256"], item["sha256"])
+        self.assertFalse(os.path.lexists(recorded["apk"]))
+        self.assertFalse(os.path.exists(os.path.dirname(recorded["apk"])))
+        self.assertEqual(Path(blob_path).read_bytes(), PAYLOAD)
 
 
 class AssetCleanupTests(unittest.TestCase):
