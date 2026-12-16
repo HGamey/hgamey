@@ -189,7 +189,7 @@ agent 不会自己醒来。运行方需要定期（例如每 30 分钟）给它�
 
 ### 1. 编写节点部署配置
 
-在仓库中新增 `deploy/<节点名>.json`。这个文件只写路径和服务命令，不写任何凭据。可参考 `deploy/rhodes1.json`（Linux，systemd）和 `deploy/mbp1.json`（macOS，launchd）。
+在仓库中新增 `deploy/<节点名>.json`。这个文件只写路径和服务命令，不写任何凭据。可参考 `deploy/examples/linux-systemd.example.json`（Linux，systemd）和 `deploy/examples/macos-launchd.example.json`（macOS，launchd）；`deploy/` 下其余文件是 HGamey 官方节点自己的配置，不是模板。
 
 | 字段 | 含义 |
 |---|---|
@@ -240,6 +240,12 @@ python3 deploy.py <节点名> --status         # 已安装的提交，以及各�
 4. 只有每个节点实例都报告该提交，部署才算成功。
 
 节点数据不受部署影响：`_jobs`、`_research` 等数据目录，以及只存在于安装目录的文件，都保持原样。部署时正在运行的任务会继续运行，并记录在部署回执中。
+
+### 公开部署能得到什么、得不到什么
+
+- 能得到：中心、执行节点、`pf-node`、网页看板、agent 接入与研究流程、设备层，以及用公开源码编出来的基础灰档层（`gray_layer: true`，需要 NDK）。
+- 得不到：HGamey 官方内部维护的最新多游戏采集层不在这个仓库里。新部署的中心没有登记任何层（`pf-node gray-layers list` 的默认为空）。
+- 外部协作者要用新层：向仓库管理员申请内部仓库的访问权限，或按平台登记流程接入（拿到层文件后用 `pf-node gray-layers register <文件> --commit <提交>` 登记）。具体办法联系管理员。
 
 ### 5. 登记手机，接入 agent
 
@@ -318,7 +324,7 @@ python3 "$HOME/node/deploy.py" auto --config "$HOME/node/deploy-node.json" --res
 
 规则见 [AGENTS.md](AGENTS.md)：
 
-- 直接提交到 main，推送前先 `git pull --rebase`。
+- 改动走 PR：从 main 拉分支，开 PR，经过评审并且 CI 全绿后由合并人合并（squash）；不直接推 main。
 - 一个提交只做一件事；改变行为的修复，先写一个在旧实现上会失败的测试。
 - 不通过删除测试、放宽阈值或掩盖异常来让测试通过。
 
