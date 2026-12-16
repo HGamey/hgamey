@@ -26,7 +26,8 @@ fail() { printf '::error::%s\n' "$*"; exit 1; }
 
 mkdir -p "$HOME" "$ROOT/.state"
 # 新 HOME 里没有 git 配置：CI 里检出目录的属主和运行用户可能不同（dubious ownership），在这里信任一次。
-git config --global --add safe.directory "$REPO" "$DEVLOCK_DIR" "$HG_CONFIG_DIR"
+git config --global --add safe.directory "$REPO"
+mkdir -p "$DEVLOCK_DIR" "$HG_CONFIG_DIR"
 chmod 700 "$HG_CONFIG_DIR"
 
 step "0. 前置条件（README「部署」→「前置条件」）"
