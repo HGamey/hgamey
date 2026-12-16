@@ -503,6 +503,89 @@ class DatasetStorageTests(unittest.TestCase):
         # Nothing left to do: the dataset is on cold already, so nothing is planned and nothing starts.
         self.assertIn(policy.tick()["action"], ("nothing_to_move", "idle"))
 
+    def test_adopt_renames_replica_frames_into_cold_on_the_same_volume(self):
+        self._register_compact_dataset("ds-adopt")
+        ds = dataset_storage.dataset_download.Dataset(self.jobs.results, "ds-adopt")
+        remote_dir, cold_root = self.tmp / "adopt_replica", self.tmp / "adopt_cold"
+        cold_root.mkdir()
+        fakebin = self.tmp / "adopt_ssh_bin"
+        fakebin.mkdir()
+        fake_ssh = fakebin / "ssh"
+        fake_ssh.write_text(
+            f"#!{sys.executable}\nimport os, subprocess, sys\n"
+            "if os.environ.get('FAKE_SSH_FAIL') == '1':\n    sys.exit(255)\n"
+            "sys.exit(subprocess.run(['sh', '-c', sys.argv[-1]], stdin=sys.stdin).returncode)\n", encoding="utf-8")
+        fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
+        replica = {"id": "rep", "name": "副本", "role": "replica", "kind": "ssh_tar", "layout": "dataset_tar",
+                   "min_free_bytes": 0, "remote_dir": str(remote_dir), "verify_shell": "posix",
+                   "ssh": {"destination": "user@example.invalid", "extra_args": ["-o", "BatchMode=yes"]}}
+        cold = {"id": "cold", "name": "冷", "windows_dir": str(cold_root)}
+        synced = mock.MagicMock()
+        synced.__enter__.return_value.execute.return_value.fetchone.return_value = {"status": "synced", "verified": 1}
+        absent = mock.MagicMock()
+        absent.__enter__.return_value.execute.return_value.fetchone.return_value = None
+        with mock.patch.dict(os.environ, {"PATH": f"{fakebin}:{os.environ.get('PATH', '')}"}):
+            self.assertTrue(dataset_storage._sync_ssh_tar(ds, replica)["verified"])
+            before = (remote_dir / "ds-adopt" / NAMES[0] / "8x4" / "tonemapped.png").read_bytes()
+            # No verified replica record: nothing is touched.
+            with mock.patch.object(dataset_storage, "_db_tx", return_value=absent):
+                self.assertEqual(dataset_storage._adopt_replica_frames(ds, cold, replica, "x")["moved"], 0)
+            self.assertTrue((remote_dir / "ds-adopt" / NAMES[0]).is_dir())
+            # A cold frame that already exists but differs is left alone (the copy step fills it); a missing one is renamed.
+            (cold_root / "frames" / NAMES[1]).mkdir(parents=True)
+            (cold_root / "frames" / NAMES[1] / "partial.bin").write_bytes(b"x")
+            with mock.patch.object(dataset_storage, "_db_tx", return_value=synced):
+                counts = dataset_storage._adopt_replica_frames(ds, cold, replica, "x")
+            self.assertEqual((counts["moved"], counts["mismatch"]), (1, 1), counts)
+            self.assertFalse((remote_dir / "ds-adopt" / NAMES[0]).exists())
+            self.assertEqual((cold_root / "frames" / NAMES[0] / "8x4" / "tonemapped.png").read_bytes(), before)
+            self.assertTrue((remote_dir / "ds-adopt" / NAMES[1] / "8x4" / "tonemapped.png").is_file())
+            # Second pass: the renamed frame is gone from the replica (skipped), the mismatch stays a mismatch.
+            with mock.patch.object(dataset_storage, "_db_tx", return_value=synced):
+                again = dataset_storage._adopt_replica_frames(ds, cold, replica, "x")
+            self.assertEqual((again["moved"], again["skipped"], again["mismatch"]), (0, 1, 1), again)
+            # An identical cold copy is de-duplicated: the replica's copy goes, nothing is copied.
+            shutil.rmtree(cold_root / "frames" / NAMES[1])
+            shutil.copytree(remote_dir / "ds-adopt" / NAMES[1], cold_root / "frames" / NAMES[1])
+            with mock.patch.object(dataset_storage, "_db_tx", return_value=synced):
+                dup = dataset_storage._adopt_replica_frames(ds, cold, replica, "x")
+            self.assertEqual(dup["dedup"], 1, dup)
+            self.assertFalse((remote_dir / "ds-adopt" / NAMES[1]).exists())
+            # A symlink anywhere inside a frame is refused, not followed.
+            (remote_dir / "ds-adopt" / NAMES[0]).mkdir(parents=True, exist_ok=True)
+            os.symlink(str(self.tmp), str(remote_dir / "ds-adopt" / NAMES[0] / "inner-link"))
+            with mock.patch.object(dataset_storage, "_db_tx", return_value=synced):
+                with self.assertRaises(dataset_storage.StorageError):
+                    dataset_storage._adopt_replica_frames(ds, cold, replica, "x")
+            self.assertTrue((remote_dir / "ds-adopt" / NAMES[0] / "inner-link").is_symlink())
+            # ssh failure aborts instead of silently falling back to a copy.
+            with mock.patch.dict(os.environ, {"FAKE_SSH_FAIL": "1"}), mock.patch.object(dataset_storage, "_db_tx", return_value=synced):
+                with self.assertRaises(dataset_storage.StorageError):
+                    dataset_storage._adopt_replica_frames(ds, cold, replica, "x")
+
+    def test_adopt_config_validation(self):
+        base = [
+            {"id": "rep", "name": "r", "role": "replica", "kind": "ssh_tar", "modes": ["sync"],
+             "ssh": {"destination": "u@h"}, "remote_dir": "C:/HGamey-datasets", "verify_shell": "powershell"},
+            {"id": "cold", "name": "c", "role": "cold", "kind": "directory", "layout": "archive_frames",
+             "path": str(self.tmp), "adopt_from": "rep", "windows_dir": "C:/Shares/thinkcentre/compact-cold"},
+        ]
+
+        def load(targets):
+            cfg = self.tmp / "adopt-cfg.json"
+            cfg.write_text(json.dumps({"schema": "hgamey/dataset-storage@1", "targets": targets}), encoding="utf-8")
+            return dataset_storage.load_storage_config(str(cfg))
+
+        loaded = {t["id"]: t for t in load(base)}
+        self.assertEqual(loaded["cold"]["adopt_from"], "rep")
+        public = dataset_storage.public_target(loaded["cold"])
+        self.assertNotIn("windows_dir", json.dumps(public))
+        self.assertNotIn("Shares", json.dumps(public))
+        for bad in ({"windows_dir": None}, {"adopt_from": "nope"}, {"windows_dir": "D:/other"}, {"windows_dir": "rel/path"}):
+            t = [dict(base[0]), {k: v for k, v in {**base[1], **bad}.items() if v is not None}]
+            with self.assertRaises(ValueError, msg=bad):
+                load(t)
+
     def test_datasets_page_storage_sync_and_move_ui(self):
         self._register_compact_dataset("ds-store-ui")
         with self._browser_page() as page:
