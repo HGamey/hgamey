@@ -234,6 +234,12 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
         self.assertEqual(
             meeting_requirements.evidence_warnings("met", [ev("dataset", True, superseded=True)]), ["superseded_evidence"])
         self.assertEqual(meeting_requirements.evidence_warnings("in_progress", [ev("dataset", True, superseded=True)]), [])
+        self.assertEqual(
+            meeting_requirements.evidence_warnings("met", [ev("result", True, superseded=True, is_dataset=False)]),
+            ["superseded_result"])
+        self.assertEqual(
+            meeting_requirements.evidence_warnings("met", [ev("result", True, superseded=True, is_dataset=True)]),
+            ["superseded_evidence"])
         self.assertEqual(meeting_requirements._successor(["a", "b"]), "b")
         self.assertIsNone(meeting_requirements._successor([]))
 
@@ -249,10 +255,15 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
     def test_api_reports_unlinked_datasets_and_row_warnings(self):
         self._register_dataset("ds-cited-v1", "被引用集")
         self._register_dataset("ds-orphan-v1", "无人引用集")
+        self._register_dataset("ds-by-result-v1", "按结果引用集")
         payload = {"items": [
             {"id": "row-ok", "group": "g", "title": "有证据", "status": "met",
              "evidence": [{"kind": "dataset", "id": "ds-cited-v1"}]},
             {"id": "row-bare", "group": "g", "title": "无证据", "status": "met", "evidence": []},
+            {"id": "row-as-result", "group": "g", "title": "按结果引用", "status": "met",
+             "evidence": [{"kind": "result", "id": "ds-by-result-v1"}]},
+            # a legitimate requirement id must stay readable next to the catalog route
+            {"id": "unlinked-datasets", "group": "g", "title": "同名需求", "status": "research", "evidence": []},
         ]}
         code, saved = self.request("POST", "/requirements", payload, self.admin_headers)
         self.assertEqual(code, 200, saved)
@@ -261,11 +272,15 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
         by_id = {i["id"]: i for i in listed["items"]}
         self.assertEqual(by_id["row-ok"]["warnings"], [])
         self.assertEqual(by_id["row-bare"]["warnings"], ["no_evidence"])
-        code, unlinked = self.request("GET", "/requirements/unlinked-datasets", headers=self.admin_headers)
+        code, unlinked = self.request("GET", "/datasets/unlinked", headers=self.admin_headers)
         self.assertEqual(code, 200, unlinked)
         listed_ids = [d["result_id"] for g in unlinked["games"] for d in g["datasets"]]
         self.assertIn("ds-orphan-v1", listed_ids)
         self.assertNotIn("ds-cited-v1", listed_ids)
+        self.assertNotIn("ds-by-result-v1", listed_ids)
+        code, detail = self.request("GET", "/requirements/unlinked-datasets", headers=self.admin_headers)
+        self.assertEqual(code, 200, detail)
+        self.assertEqual(detail["id"], "unlinked-datasets")
 
     def test_crud_live_evidence_and_rerun_api(self):
         self._register_dataset("ds-format-v1", "格式样板集")

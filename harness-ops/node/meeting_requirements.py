@@ -210,14 +210,20 @@ def evidence_warnings(status, evidence):
     """Checks on a row's resolved evidence, so the page shows where it no longer matches what is delivered.
 
     no_evidence: marked met, yet nothing it cites exists.
-    superseded_evidence: marked met on a dataset or result that a newer one has replaced.
+    superseded_evidence: marked met on a dataset (cited as a dataset, or as a result that is a dataset
+    registration) that a newer one has replaced.
+    superseded_result: marked met on a plain result that a newer one has replaced.
     """
     found = [ev for ev in evidence if (ev.get("resolved") or {}).get("exists")]
     out = []
     if status == "met" and not found:
         out.append("no_evidence")
-    if status == "met" and any(ev["kind"] in ("dataset", "result") and ev["resolved"].get("superseded") for ev in found):
-        out.append("superseded_evidence")
+    if status == "met":
+        stale = [ev for ev in found if ev["kind"] in ("dataset", "result") and ev["resolved"].get("superseded")]
+        if any(ev["kind"] == "dataset" or ev["resolved"].get("is_dataset") for ev in stale):
+            out.append("superseded_evidence")
+        if any(ev["kind"] == "result" and not ev["resolved"].get("is_dataset") for ev in stale):
+            out.append("superseded_result")
     return out
 
 
@@ -378,6 +384,7 @@ class MeetingRequirements:
                     "registered_at": rec.get("registered_at"),
                     "superseded": bool(rec.get("superseded_by")),
                     "superseded_by": _successor(rec.get("superseded_by")),
+                    "is_dataset": bool(rec.get("dataset")),
                 }
             except (ResultError, KeyError, OSError, ValueError):
                 pass
@@ -499,8 +506,9 @@ class MeetingRequirements:
     def cited_dataset_ids(self):
         with self._db() as db:
             rows = db.execute("SELECT evidence_json FROM requirements").fetchall()
+        # a dataset can be cited as kind "dataset" or as a "result" (a dataset is a registered result)
         return {ev["id"] for row in rows for ev in json.loads(row["evidence_json"] or "[]")
-                if ev.get("kind") == "dataset" and ev.get("id")}
+                if ev.get("kind") in ("dataset", "result") and ev.get("id")}
 
     def list(self, *, group=None, status=None):
         with self._db() as db:

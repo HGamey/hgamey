@@ -100,7 +100,7 @@
     input.focus();
   }
 
-  const WARNING = {no_evidence: '已满足，但没有可查的证据', superseded_evidence: '证据里有已被取代的数据集'};
+  const WARNING = {no_evidence: '已满足，但没有可查的证据', superseded_evidence: '证据里有已被取代的数据集', superseded_result: '证据里有已被取代的结果'};
 
   function evidenceMeta(ev) {
     const r = ev.resolved || {};
@@ -404,12 +404,19 @@
   $('req-add').addEventListener('click', () => openDialog(null));
   $('refresh').addEventListener('click', load);
 
+  let loadRound = 0;
   async function load() {
     try {
-      latestData = await getJson('/requirements');
+      const round = ++loadRound;
+      const data = await getJson('/requirements');
+      if (round !== loadRound) return;
+      latestData = data;
       render(latestData);
-      // the catalog scan is slower than the table, so it fills in after the table is up
-      getJson('/requirements/unlinked-datasets').then(renderUnlinked, () => renderUnlinked(null));
+      // the catalog scan is slower than the table, so it fills in after the table is up;
+      // only the newest load may draw it, or a slow earlier answer would undo a refresh
+      const unlinked = getJson('/datasets/unlinked');
+      unlinked.then(d => { if (round === loadRound) renderUnlinked(d); },
+                    () => { if (round === loadRound) renderUnlinked(null); });
     } catch (err) {
       showMessage(`加载失败：${err.message}`, true);
     }
