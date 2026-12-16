@@ -56,6 +56,7 @@ import dataset_download
 import dataset_catalog
 import download_log
 import center_disk_gate
+import dataset_offload
 import dataset_specs
 import dataset_storage
 import gray_layers
@@ -1850,6 +1851,19 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(200, download_log_svc.summary())
                 if parts == ["datasets", "storage"]:
                     return self._send(200, dataset_storage_svc.all_datasets(refresh=q.get("refresh") == ["1"]))
+                if parts == ["datasets", "storage", "offload-plan"]:
+                    if not dashboard and self.agent:
+                        raise ResultError(403, "admin_required", "该操作需要管理员权限")
+                    def _gib(key, default):
+                        v = (q.get(key) or [None])[0]
+                        return default if v is None else int(float(v) * (1 << 30))
+                    lim = (q.get("limit") or [None])[0]
+                    return self._send(200, dataset_offload.plan(
+                        dataset_storage_svc, low_bytes=_gib("low_gib", 120 << 30),
+                        target_bytes=_gib("target_gib", None),
+                        cold_id=(q.get("cold") or ["cold-500g"])[0],
+                        replica_id=(q.get("replica") or [None])[0],
+                        limit=int(lim) if lim else None))
                 if parts == ["requirements"]:
                     return self._send(200, requirements_svc.list(
                         group=(q.get("group") or [None])[0],
@@ -1865,6 +1879,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(200, {"schema_version": 1, "targets": dataset_storage_svc.targets(refresh=q.get("refresh") == ["1"])})
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "specs":
                     return self._send(200, dataset_specs_svc.get(unquote(parts[1])))
+                if len(parts) == 4 and parts[0] == "results" and parts[2:] == ["storage", "verify-read"]:
+                    return self._send(200, dataset_offload.verify_readable(dataset_storage_svc, unquote(parts[1])))
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "storage":
                     return self._send(200, dataset_storage_svc.status(unquote(parts[1]), refresh=q.get("refresh") == ["1"]))
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "purge-raw":

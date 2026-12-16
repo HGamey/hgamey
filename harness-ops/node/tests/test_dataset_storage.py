@@ -437,6 +437,42 @@ class DatasetStorageTests(unittest.TestCase):
                                    headers={"Authorization": f"Bearer {core.ADMIN}"})
         self.assertEqual(code, 400)
 
+    def test_offload_plan_and_verify_read_after_move(self):
+        self._register_compact_dataset("ds-compact")
+        # Plan only triggers below the low-water mark; a huge mark triggers, a zero mark does not.
+        code, quiet = self.cli("GET", "/datasets/storage/offload-plan?low_gib=0&cold=cold-share")
+        self.assertEqual(code, 200, quiet)
+        self.assertFalse(quiet["triggered"])
+        self.assertEqual(quiet["candidates"], [])
+        code, plan = self.cli("GET", "/datasets/storage/offload-plan?low_gib=100000000&cold=cold-share&replica=lan-replica")
+        self.assertEqual(code, 200, plan)
+        self.assertEqual([c["result_id"] for c in plan["candidates"]], ["ds-compact"])
+        self.assertFalse(plan["candidates"][0]["replica_copy"])
+        # A replica copy is reported so the driver can delete it after the move.
+        code, st = self.cli("POST", "/results/ds-compact/storage/sync", {"target_id": "lan-replica"})
+        self.assertEqual(code, 202, st)
+        wait_for_job(self.jobs, st["job"]["id"])
+        code, plan = self.cli("GET", "/datasets/storage/offload-plan?low_gib=100000000&cold=cold-share&replica=lan-replica")
+        self.assertTrue(plan["candidates"][0]["replica_copy"])
+        # Move, then every manifest file still opens (via the cold fallback) with its declared size.
+        code, mv = self.cli("POST", "/results/ds-compact/storage/move",
+                            {"target_id": "cold-share", "confirm_result_id": "ds-compact"})
+        self.assertEqual(code, 202, mv)
+        self.assertEqual(wait_for_job(self.jobs, mv["job"]["id"]).get("outcome"), "succeeded")
+        code, v = self.cli("GET", "/results/ds-compact/storage/verify-read")
+        self.assertEqual(code, 200, v)
+        self.assertTrue(v["ok"], v)
+        self.assertEqual(v["files_checked"], 4)
+        # Already on cold: no longer a candidate.
+        code, plan = self.cli("GET", "/datasets/storage/offload-plan?low_gib=100000000&cold=cold-share")
+        self.assertEqual(plan["candidates"], [])
+        # Remove one cold file: verify-read must fail closed.
+        victim = next(p for p in self.cold_dir.rglob("*") if p.is_file() and p.name == "tonemapped.png")
+        victim.unlink()
+        code, v = self.cli("GET", "/results/ds-compact/storage/verify-read")
+        self.assertFalse(v["ok"])
+        self.assertEqual(v["files_failed"], 1)
+
     def test_datasets_page_storage_sync_and_move_ui(self):
         self._register_compact_dataset("ds-store-ui")
         with self._browser_page() as page:
