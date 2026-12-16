@@ -55,6 +55,7 @@ import dataset_compact
 import dataset_download
 import dataset_catalog
 import download_log
+import center_disk_gate
 import dataset_specs
 import dataset_storage
 import gray_layers
@@ -393,7 +394,8 @@ class Jobs:
                  history_sources=None, export_cache_root=None, export_cache_max_bytes=None,
                  require_device_binding=False, experiment_url=None, dataset_archive=None,
                  dataset_storage_config=None, gnirehtet_bin=None, gnirehtet_service=None,
-                 gnirehtet_port=None):
+                 gnirehtet_port=None, admit_min_free_bytes=0):
+        self.admit_min_free_bytes = admit_min_free_bytes  # 0 = gate off (tests); the service default is 40 GiB
         self.root, self.bins = root, bins
         self.dataset_archive = dataset_archive  # SafeRoot of the files that dataset manifests name as archive:<path>
         self.dataset_storage_config = dataset_storage_config
@@ -3693,7 +3695,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(409, {"code": "conflict", "error": str(e)})
             except UploadError as e:
                 return self._send(e.status, {"code": e.code, "error": str(e)})
-            except (CapacityExceeded, ProgramCompatibilityError) as e:
+            except (CapacityExceeded, ProgramCompatibilityError, center_disk_gate.CenterDiskLow) as e:
                 return self._send(e.status, e.payload)
             except (ValueError, tarfile.TarError) as e:
                 return self._send(400, {"code": "invalid_request", "error": str(e)})
@@ -3747,6 +3749,9 @@ def argument_parser():
     ap.add_argument("--export-cache-root", help="当前作业目录导出的独立绝对缓存根；省略保留旧布局，不迁移原件或游戏资源")
     ap.add_argument("--export-cache-max-bytes", type=bounded_int(0, 1 << 50), default=DEFAULT_EXPORT_CACHE_MAX_BYTES,
                     help="目录导出缓存总大小上限（字节，默认 4 GiB）；超限时按最近最少使用自动淘汰旧缓存")
+    ap.add_argument("--admit-min-free-gib", type=bounded_int(0, 1 << 20), default=40,
+                    help="中心数据盘剩余低于此值（GiB，默认 40）时拒收新的采集/压缩等写数据作业（507 center_disk_low）；0 关闭。"
+                         "dataset_storage、job_offload 等腾空间作业不受限")
     ap.add_argument("--require-device-binding", action="store_true", help="拒绝缺少 device_binding 的设备访问任务（多设备纪律）")
     ap.add_argument("--canonical-host", help="对外正式域名；浏览器访问其它公网域名的 / 与 /dash 页面时 308 跳到这里，API、POST 和带 Authorization 的请求不跳")
     ap.add_argument("--experiments-url", default=os.environ.get("HGAMEY_EXPERIMENTS_URL") or job_experiment.DEFAULT_URL,
@@ -3802,7 +3807,7 @@ def main():
         ap.error("--contained-phonefarm 需要 --worker-prefix(管理员安装的固定 worker)")
     jobs = Jobs(root, bins, data_dir=a.data_dir, max_running=a.max_running, worker_prefix=a.worker_prefix,
                 host_capacity=host_capacity, history_sources=history_sources, export_cache_root=a.export_cache_root,
-                export_cache_max_bytes=a.export_cache_max_bytes,
+                export_cache_max_bytes=a.export_cache_max_bytes, admit_min_free_bytes=a.admit_min_free_gib << 30,
                 require_device_binding=a.require_device_binding,
                 experiment_url=a.experiments_url, dataset_archive=dataset_archive,
                 dataset_storage_config=a.dataset_storage_config,

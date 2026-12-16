@@ -14,6 +14,7 @@ from job_dispatch import request_fingerprint
 from job_queue import RequestConflict
 from node_directory import DirectoryError, DEADLINE_S
 import job_selection
+import center_disk_gate
 
 # An upload sent with a job to another computer is fetched by it from the center, through Cloudflare at about 180 KB/s
 # measured. The center waits for it at this rate on top of DEADLINE_S, and refuses uploads it could not deliver in about
@@ -109,6 +110,10 @@ class JobCenter:
             elif same_command and isinstance(raw_gl, str) and raw_gl.strip().lower() == 'default':
                 if isinstance(prior_gl, dict) and prior_gl.get('selection') == 'default':
                     effective_spec = {**spec, 'gray_layer': prior_gl}
+        if prior_local is None and not internal:
+            # Fail closed on a full center disk before anything is queued (a retried request is never refused here).
+            archive = getattr(self.local.dataset_archive, "path", None)
+            center_disk_gate.check(spec, getattr(self.local, "admit_min_free_bytes", 0), [self.local.dir, archive])
         node_id, request, phone = selection or self.select_request(
             effective_spec, infer_access=prior_local is None, resolve_default_layer=resolve_default_layer)
         if node_id == self.local.node_id and phone is None:
