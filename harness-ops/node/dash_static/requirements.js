@@ -100,7 +100,7 @@
     input.focus();
   }
 
-  const WARNING = {no_evidence: '已满足，但没有可查的证据', superseded_evidence: '证据里有已被取代的数据集', superseded_result: '证据里有已被取代的结果'};
+  const WARNING = {no_evidence: '已满足，但没有可查的证据', superseded_evidence: '证据里有已被取代的数据集', superseded_result: '证据里有已被取代的结果', auto_rule_empty: '有证据规则没选到任何数据集'};
 
   function evidenceMeta(ev) {
     const r = ev.resolved || {};
@@ -131,17 +131,29 @@
     return '';
   }
 
-  function renderEvidence(list) {
-    if (!list || !list.length) return el('span', DASH, 'note');
+  function ruleText(rule) {
+    return Object.entries(rule).filter(([k]) => k !== 'kind').map(([k, v]) => `${k}=${v}`).join(' ');
+  }
+
+  function renderEvidence(list, auto) {
+    const autoItems = auto?.items || [];
+    if (!(list && list.length) && !autoItems.length && !auto?.unavailable) return el('span', DASH, 'note');
     const box = el('div', null, 'req-ev-list');
-    for (const ev of list) {
+    for (const ev of [...(list || []), ...autoItems]) {
       const a = el('a', null, 'req-ev' + (ev.resolved?.exists === false ? ' missing' : ''));
       a.href = HGTarget.url(ev.href || '/dash');
       a.append(el('span', EV_KIND[ev.kind] || ev.kind, 'req-ev-kind'), el('span', ev.label || ev.id));
       const meta = evidenceMeta(ev);
       if (meta) a.append(el('span', meta, 'req-ev-meta'));
+      if (ev.auto) a.classList.add('auto');
       box.append(a);
     }
+    if (auto?.more) {
+      const more = el('a', `另 ${auto.more} 份`, 'req-ev req-ev-more');
+      more.href = HGTarget.url('/dash/api/datasets/catalog.html');
+      box.append(more);
+    }
+    if (auto?.unavailable) box.append(el('span', '证据规则暂时无法读取目录', 'note'));
     return box;
   }
 
@@ -308,7 +320,11 @@
         tdStatus.append(el('span', sLabel, `tag ${sTone}`));
 
         const tdEv = el('td', null, 'req-evidence');
-        tdEv.append(renderEvidence(item.evidence));
+        tdEv.append(renderEvidence(item.evidence, item.auto_evidence));
+        if (item.auto_evidence?.rules?.length) {
+          const note = el('span', '自动：' + item.auto_evidence.rules.map(ruleText).join('；'), 'req-auto-rule');
+          tdEv.append(note);
+        }
         for (const w of item.warnings || []) {
           if (WARNING[w]) tdEv.append(el('span', WARNING[w], 'tag warn req-warn'));
         }
@@ -339,6 +355,7 @@
     form.elements.fact.value = item?.fact || '';
     const rawEv = (item?.evidence || []).map(({kind, id, label}) => label ? {kind, id, label} : {kind, id});
     form.elements.evidence.value = JSON.stringify(rawEv, null, 2);
+    form.elements.auto_evidence.value = JSON.stringify(item?.auto_evidence?.rules || [], null, 2);
     if (item?.rerun) {
       const cleanRr = {...item.rerun};
       delete cleanRr.can_trigger;
@@ -356,9 +373,10 @@
     e.preventDefault();
     const form = e.target, msg = $('req-form-msg');
     msg.hidden = true;
-    let evidence, rerun;
+    let evidence, rerun, auto_evidence;
     try {
       evidence = JSON.parse(form.elements.evidence.value.trim() || '[]');
+      auto_evidence = JSON.parse(form.elements.auto_evidence.value.trim() || '[]');
       const rrText = form.elements.rerun.value.trim();
       rerun = rrText ? JSON.parse(rrText) : null;
     } catch (err) {
@@ -375,6 +393,7 @@
       status: form.elements.status.value,
       fact: form.elements.fact.value.trim(),
       evidence,
+      auto_evidence,
       rerun,
     };
     const save = async () => {

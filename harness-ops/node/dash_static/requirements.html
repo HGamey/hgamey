@@ -36,6 +36,7 @@
       </select></label>
       <label class="req-wide">事实标签<input name="fact" maxlength="160"></label>
       <label class="req-wide">证据 JSON<textarea name="evidence" rows="4" spellcheck="false">[]</textarea></label>
+      <label class="req-wide">证据规则 JSON（从交付目录自动带出数据集；字段 game / tier / channel / scene_contains / name_contains / text_contains，同一规则内都要满足，多条规则是「或」）<textarea name="auto_evidence" rows="3" spellcheck="false">[]</textarea></label>
       <label class="req-wide">重跑 JSON<textarea name="rerun" rows="4" spellcheck="false"></textarea></label>
     </div>
     <p id="req-form-msg" class="note" role="status" hidden></p>
