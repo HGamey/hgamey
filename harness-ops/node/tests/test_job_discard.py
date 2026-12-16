@@ -270,6 +270,11 @@ class JobDiscardTests(unittest.TestCase):
         code, body = self.cli("POST", "/jobs/999999999999/discard-output", {"confirm_job_id": "999999999999"})
         self.assertEqual(code, 404, body)
 
+        # Seed a directory export cache on j_large before discard -> discard MUST clear it automatically!
+        cached_blob, _ = self.jobs.out_blob(j_large)
+        cached_blob.close()
+        self.assertEqual(self.jobs.export_cache.inspect(j_large)["count"], 2)
+
         # 4. Discard j_large via /dash/datasets UI (with note & inline confirmation),
         #    verify files deleted, meta.json & log kept, SQLite + marker written, and /dash/jobs renders cleanly!
         with self._browser_page() as page:
@@ -306,6 +311,8 @@ class JobDiscardTests(unittest.TestCase):
             self.assertTrue((jdir / "output_discarded.json").is_file())
             self.assertTrue((jdir / "out").is_dir())
             self.assertEqual(list((jdir / "out").iterdir()), [])
+            self.assertEqual(self.jobs.export_cache.inspect(j_large)["count"], 0,
+                             "discard must also clear regenerable .outcache files")
 
             # Audit row persisted in SQLite.
             with sqlite3.connect(os.path.join(self.jobs.data_root, "_results", "dataset_ops.sqlite3")) as db:
@@ -691,6 +698,246 @@ class JobDiscardTests(unittest.TestCase):
         att_payload.write_bytes(saved_bytes)
         code, rec = self.cli("POST", f"/jobs/{j_cand}/discard-output", {"confirm_job_id": j_cand})
         self.assertEqual(code, 200, rec)
+
+    def test_concurrent_discard_invalidates_inflight_export_cache_and_clears_preexisting(self):
+        """Finding 3: an in-flight directory export paused before replace(), between replace() and
+        write_json(), or racing on a sibling subpath while a prior cache exists must deliver its
+        open FD over HTTP 200 yet leave ZERO `.outcache-*` files on disk after discard succeeds."""
+        import io
+        import tarfile
+        import node_service
+
+        def _http_get_out(path):
+            conn = http.client.HTTPConnection(*self.address, timeout=15)
+            try:
+                conn.request("GET", path, headers={"Authorization": f"Bearer {core.ADMIN}"})
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        # (a) Paused after archive_directory() and BEFORE replace()
+        j_before = "f1f1f1f10001"
+        payload_a = os.urandom(16_000)
+        self._make_job(j_before, {"data.bin": payload_a}, label="race-before-replace")
+
+        entered_a = threading.Event()
+        release_a = threading.Event()
+        real_archive = node_service.archive_directory
+
+        def pause_after_archive(directory, output, limits=None, space_fd=None):
+            sig = real_archive(directory, output, limits=limits, space_fd=space_fd)
+            entered_a.set()
+            release_a.wait(10)
+            return sig
+
+        res_a = {}
+
+        def _dl_a():
+            res_a["out"] = _http_get_out(f"/jobs/{j_before}/out")
+
+        with mock.patch.object(node_service, "archive_directory", side_effect=pause_after_archive):
+            t_a = threading.Thread(target=_dl_a)
+            t_a.start()
+            self.assertTrue(entered_a.wait(5))
+            code, rec = self.cli("POST", f"/jobs/{j_before}/discard-output", {"confirm_job_id": j_before})
+            self.assertEqual(code, 200, rec)
+            release_a.set()
+            t_a.join(10)
+
+        self.assertEqual(res_a["out"][0], 200)
+        with tarfile.open(fileobj=io.BytesIO(res_a["out"][1]), mode="r:gz") as tf:
+            self.assertEqual(tf.extractfile("./data.bin").read(), payload_a)
+        self.assertEqual(self.jobs.export_cache.inspect(j_before)["count"], 0)
+        self.assertEqual(list((Path(self.jobs.dir) / j_before).glob(".outcache-*")), [])
+
+        # (b) Paused AFTER replace(temporary, cache) and BEFORE/DURING write_json(cache + ".json")
+        j_mid = "f1f1f1f10002"
+        payload_b = os.urandom(16_000)
+        self._make_job(j_mid, {"data.bin": payload_b}, label="race-mid-publish")
+
+        entered_b = threading.Event()
+        release_b = threading.Event()
+        real_write_json = self.jobs._read_root.write_json
+
+        def pause_on_meta(rel, value):
+            if rel.startswith(j_mid + "/.outcache-"):
+                entered_b.set()
+                release_b.wait(10)
+            return real_write_json(rel, value)
+
+        res_b = {}
+
+        def _dl_b():
+            res_b["out"] = _http_get_out(f"/jobs/{j_mid}/out")
+
+        with mock.patch.object(self.jobs._read_root, "write_json", side_effect=pause_on_meta):
+            t_b = threading.Thread(target=_dl_b)
+            t_b.start()
+            self.assertTrue(entered_b.wait(5))
+            code, rec = self.cli("POST", f"/jobs/{j_mid}/discard-output", {"confirm_job_id": j_mid})
+            self.assertEqual(code, 200, rec)
+            release_b.set()
+            t_b.join(10)
+
+        self.assertEqual(res_b["out"][0], 200)
+        with tarfile.open(fileobj=io.BytesIO(res_b["out"][1]), mode="r:gz") as tf:
+            self.assertEqual(tf.extractfile("./data.bin").read(), payload_b)
+        self.assertEqual(self.jobs.export_cache.inspect(j_mid)["count"], 0)
+        self.assertEqual(list((Path(self.jobs.dir) / j_mid).glob(".outcache-*")), [])
+
+        # (c) Pre-existing cached sub1 while sub2 holds export_lock -> discard gets export_busy and
+        #     queues pending clear; when sub2 finishes, BOTH sub1 and sub2 caches are gone!
+        j_sib = "f1f1f1f10003"
+        payload_s1, payload_s2 = os.urandom(8_000), os.urandom(8_000)
+        self._make_job(j_sib, {"sub1/a.bin": payload_s1, "sub2/b.bin": payload_s2}, label="race-sibling-busy")
+        code_s1, _ = _http_get_out(f"/jobs/{j_sib}/out?path=sub1")
+        self.assertEqual(code_s1, 200)
+        self.assertEqual(self.jobs.export_cache.inspect(j_sib)["count"], 2)
+
+        entered_c = threading.Event()
+        release_c = threading.Event()
+
+        def pause_s2(directory, output, limits=None, space_fd=None):
+            sig = real_archive(directory, output, limits=limits, space_fd=space_fd)
+            entered_c.set()
+            release_c.wait(10)
+            return sig
+
+        res_c = {}
+
+        def _dl_c():
+            res_c["out"] = _http_get_out(f"/jobs/{j_sib}/out?path=sub2")
+
+        with mock.patch.object(node_service, "archive_directory", side_effect=pause_s2):
+            t_c = threading.Thread(target=_dl_c)
+            t_c.start()
+            self.assertTrue(entered_c.wait(5))
+            code, rec = self.cli("POST", f"/jobs/{j_sib}/discard-output", {"confirm_job_id": j_sib})
+            self.assertEqual(code, 200, rec)
+            release_c.set()
+            t_c.join(10)
+
+        self.assertEqual(res_c["out"][0], 200)
+        with tarfile.open(fileobj=io.BytesIO(res_c["out"][1]), mode="r:gz") as tf:
+            self.assertEqual(tf.extractfile("./b.bin").read(), payload_s2)
+        self.assertEqual(self.jobs.export_cache.inspect(j_sib)["count"], 0)
+        self.assertEqual(list((Path(self.jobs.dir) / j_sib).glob(".outcache-*")), [])
+
+        # (d) Finding 2 (round 2): old/ is cached, new/ holds export_lock, discard-output gets real
+        #     export_busy and pauses RIGHT AFTER inspect(clear=True) raises export_busy while new/
+        #     finishes and releases export_lock -> because pending clear was registered BEFORE trying
+        #     the lock, new/'s teardown still clears old/ and disk has ZERO cache files!
+        j_handoff = "f1f1f1f10004"
+        payload_old, payload_new = os.urandom(12_000), os.urandom(12_000)
+        self._make_job(j_handoff, {"old/a.bin": payload_old, "new/b.bin": payload_new}, label="race-busy-handoff")
+        code_old, _ = _http_get_out(f"/jobs/{j_handoff}/out?path=old")
+        self.assertEqual(code_old, 200)
+        self.assertEqual(self.jobs.export_cache.inspect(j_handoff)["count"], 2)
+
+        new_entered = threading.Event()
+        new_release = threading.Event()
+        busy_seen = threading.Event()
+        busy_resume = threading.Event()
+        real_inspect = self.jobs.export_cache.inspect
+
+        def pause_new(directory, output, limits=None, space_fd=None):
+            sig = real_archive(directory, output, limits=limits, space_fd=space_fd)
+            new_entered.set()
+            new_release.wait(10)
+            return sig
+
+        def pause_after_busy(jid, *, clear=False):
+            try:
+                return real_inspect(jid, clear=clear)
+            except Exception:
+                if clear and jid == j_handoff and not busy_seen.is_set():
+                    busy_seen.set()
+                    busy_resume.wait(10)
+                raise
+
+        res_d_dl = {}
+        res_d_disc = {}
+
+        def _dl_d():
+            res_d_dl["out"] = _http_get_out(f"/jobs/{j_handoff}/out?path=new")
+
+        def _disc_d():
+            res_d_disc["out"] = self.cli("POST", f"/jobs/{j_handoff}/discard-output", {"confirm_job_id": j_handoff})
+
+        with mock.patch.object(node_service, "archive_directory", side_effect=pause_new), \
+             mock.patch.object(self.jobs.export_cache, "inspect", side_effect=pause_after_busy):
+            t_dl = threading.Thread(target=_dl_d)
+            t_dl.start()
+            self.assertTrue(new_entered.wait(5))
+            t_disc = threading.Thread(target=_disc_d)
+            t_disc.start()
+            self.assertTrue(busy_seen.wait(5), "discard-output never hit export_busy")
+            # Release the last builder while discard-output is paused right after export_busy!
+            new_release.set()
+            t_dl.join(10)
+            busy_resume.set()
+            t_disc.join(10)
+
+        self.assertEqual(res_d_disc["out"][0], 200, res_d_disc["out"])
+        self.assertEqual(res_d_dl["out"][0], 200)
+        with tarfile.open(fileobj=io.BytesIO(res_d_dl["out"][1]), mode="r:gz") as tf:
+            self.assertEqual(tf.extractfile("./b.bin").read(), payload_new)
+        self.assertEqual(self.jobs.export_cache.inspect(j_handoff)["count"], 0,
+                         "last lock-holder must clear pre-existing old/ cache even if discard pauses after export_busy")
+        self.assertEqual(list((Path(self.jobs.dir) / j_handoff).glob(".outcache-*")), [])
+
+        # (e) Finding (round 3): A has both old/ and new/ cached; B triggers LRU eviction of ONLY A/old
+        #     (which alone satisfies max_bytes), pausing while holding export_lock(A) during unlink.
+        #     Meanwhile discard-output on A returns 200 and registers pending clear. When B finishes
+        #     evicting A/old, lock_job(A) MUST drain pending clear so BOTH old/ AND new/ are removed!
+        import job_export_cache
+        j_ev_a, j_ev_b = "f1f1f1f10005", "f1f1f1f10006"
+        p_ev_old, p_ev_new, p_ev_b = os.urandom(12_000), os.urandom(12_000), os.urandom(12_000)
+        self._make_job(j_ev_a, {"old/a.bin": p_ev_old, "new/b.bin": p_ev_new}, label="race-evict-a")
+        self._make_job(j_ev_b, {"b.bin": p_ev_b}, label="race-evict-b")
+        orig_max_bytes = self.jobs.export_cache.max_bytes
+        self.addCleanup(setattr, self.jobs.export_cache, "max_bytes", orig_max_bytes)
+
+        self.assertEqual(_http_get_out(f"/jobs/{j_ev_a}/out?path=old")[0], 200)
+        old_bytes = self.jobs.export_cache.inspect(j_ev_a)["bytes"]
+        self.assertEqual(_http_get_out(f"/jobs/{j_ev_a}/out?path=new")[0], 200)
+        both_bytes = self.jobs.export_cache.inspect(j_ev_a)["bytes"]
+        # Cap holds ~2.4 units: A/old + A/new fit, adding B exceeds cap, evicting A/old alone satisfies cap!
+        self.jobs.export_cache.max_bytes = int(both_bytes + old_bytes * 0.4)
+
+        evict_paused = threading.Event()
+        evict_resume = threading.Event()
+        real_unlink = job_export_cache.os.unlink
+
+        def pause_evict_unlink(name, *args, **kwargs):
+            if not evict_paused.is_set() and str(name).endswith(".tar.gz.json"):
+                evict_paused.set()
+                evict_resume.wait(10)
+            return real_unlink(name, *args, **kwargs)
+
+        res_e_b = {}
+
+        def _dl_e_b():
+            res_e_b["out"] = _http_get_out(f"/jobs/{j_ev_b}/out")
+
+        with mock.patch.object(job_export_cache.os, "unlink", side_effect=pause_evict_unlink):
+            t_eb = threading.Thread(target=_dl_e_b)
+            t_eb.start()
+            self.assertTrue(evict_paused.wait(5), "B eviction never paused while holding export_lock(A)")
+            code_da, rec_da = self.cli("POST", f"/jobs/{j_ev_a}/discard-output", {"confirm_job_id": j_ev_a})
+            self.assertEqual(code_da, 200, rec_da)
+            evict_resume.set()
+            t_eb.join(10)
+
+        self.assertEqual(res_e_b["out"][0], 200)
+        with tarfile.open(fileobj=io.BytesIO(res_e_b["out"][1]), mode="r:gz") as tf:
+            self.assertEqual(tf.extractfile("./b.bin").read(), p_ev_b)
+        self.assertEqual(self.jobs.export_cache.inspect(j_ev_a)["count"], 0,
+                         "eviction holding export_lock(A) must drain pending clear and remove A/new too")
+        self.assertEqual(list((Path(self.jobs.dir) / j_ev_a).glob(".outcache-*")), [])
+        self.assertFalse(self.jobs.export_cache.has_pending_clear(j_ev_a))
+        self.assertEqual(self.jobs.export_cache.inspect(j_ev_b)["count"], 2)
 
 
 def _wait_for_job(jobs, jid, timeout=30.0):

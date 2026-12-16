@@ -2380,6 +2380,10 @@ class JobDiscard:
                     remaining_center = False
             if not remaining_center:
                 _write_json_atomic(job_dir / "output_discarded.json", record)
+            if want_center or not remaining_center:
+                export_cache = getattr(self.jobs, "export_cache", None)
+                if export_cache is not None:
+                    export_cache.clear_job_best_effort(jid)
 
             latest_rec = self._load_latest_discard_from_db(jid)
             with self._guard:
