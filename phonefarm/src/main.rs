@@ -625,11 +625,13 @@ fn main() {
             let mut detach = false;
             let mut freeze_on_done = false;
             let mut resume_prefix: Option<String> = None;
+            let mut provider_pin: Option<String> = None;
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--serial" => serial = it.next().cloned(),
                     "--task" => task = it.next().cloned().unwrap_or_default(),
+                    "--provider" => provider_pin = it.next().cloned(),
                     "--endless" => endless = true,
                     "--detach" => detach = true,
                     "--freeze-on-done" => freeze_on_done = true,
@@ -655,7 +657,7 @@ fn main() {
                 }
             }
             if task.is_empty() || (goal.is_empty() && resume_prefix.is_none()) {
-                eprintln!("用法: phonefarm run --task <任务名> [--serial <设备>] [--endless] [--budget-calls N] [--max-steps N] [--app <包名>] [--assert \"词1,词2\"] [--freeze-on-done] [--sensitive] [--perceive ocr] [--resume <局ID前缀>] \"<目标>\"");
+                eprintln!("用法: phonefarm run --task <任务名> [--serial <设备>] [--endless] [--budget-calls N] [--max-steps N] [--app <包名>] [--assert \"词1,词2\"] [--freeze-on-done] [--sensitive] [--perceive ocr] [--provider <名>] [--resume <局ID前缀>] \"<目标>\"");
                 eprintln!("      --resume: 恢复中断局(可省略目标,继承旧局goal;账末动作状态不明时先只读核对)");
                 std::process::exit(2);
             }
@@ -667,6 +669,15 @@ fn main() {
                 Ok(c) => c,
                 Err(e) => { eprintln!("phonefarm.toml 解析失败: {e}"); std::process::exit(2); }
             };
+            if let Some(name) = provider_pin.as_deref() {
+                // 只用指定 provider(不 failover 到别家): 用于不限量的自有模型, 不改默认链
+                std::env::set_var("PF_PROVIDER", name);
+                cfg.providers.retain(|p| p.name == name);
+                if cfg.providers.is_empty() {
+                    eprintln!("--provider {name}: phonefarm.toml 的 [[providers]] 里没有这个名字");
+                    std::process::exit(2);
+                }
+            }
             if let Some(ms) = max_steps_override {
                 if ms == 0 {
                     eprintln!("--max-steps 需为正整数");
