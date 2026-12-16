@@ -37,6 +37,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+LINGER_DIR = Path('/var/lib/systemd/linger')   # systemd records users with lingering enabled here
+
 REPO = Path(__file__).resolve().parent
 SCHEMA, CONFIG_SCHEMA = "hgamey/deploy@1", "hgamey/deploy-node@1"
 # These path parts hold execution data, never code.
@@ -130,7 +132,8 @@ printf '%s\\n' "$3" > "$rule"
         'Environment=' + ' '.join(word(key + '=' + value) for key, value in environment.items()),
         'KillMode=process', 'Restart=on-failure', '', '[Install]', 'WantedBy=default.target', ''])
     return {'path': home / '.config/systemd/user' / label, 'content': content.encode(),
-            'prepare': [['sudo', 'loginctl', 'enable-linger', user], ['systemctl', '--user', 'daemon-reload']],
+            'prepare': ([] if (LINGER_DIR / user).exists() else [['sudo', 'loginctl', 'enable-linger', user]])
+                       + [['systemctl', '--user', 'daemon-reload']],
             'stop': [['systemctl', '--user', 'stop', label]],
             'start': [['systemctl', '--user', 'enable', '--now', label]]}
 
@@ -165,8 +168,9 @@ def join_node(center, invite, name, root, port, ref, fetch, *, home=None):
         'gray_layer': False, 'path_prepend': ['~/.cargo/bin']}
     configuration = root / 'deploy-node.json'
     configuration.write_text(json.dumps(config, indent=1) + '\n')
-    say('join needs sudo to ' + ('install the system LaunchDaemon and its noninteractive restart permission'
-                                if sys.platform == 'darwin' else 'enable lingering for the joining user'))
+    if any(command[0] == 'sudo' for command in service['prepare']):
+        say('join needs sudo to ' + ('install the system LaunchDaemon and its noninteractive restart permission'
+                                    if sys.platform == 'darwin' else 'enable lingering for the joining user'))
     for command in service['prepare']:
         run(command)
     # A new launchd job has no service to boot out yet. Future upgrades use stop.
@@ -543,6 +547,12 @@ def publish(name, config, sha, ref, started, before, source, built, work, automa
     if not ok:
         say("a node does not report the deployed commit; see 'after' above. To go back: "
             f"python3 deploy.py {name} --ref <previous commit>")
+        service_log = root / "node_service.log"
+        if service_log.is_file():
+            tail = service_log.read_text(errors="replace").splitlines()[-8:]
+            say(f"last lines of {service_log} (the service's own reason, e.g. 'Address already in use'):")
+            for line in tail:
+                say("  " + line)
     return 0 if ok else 1
 
 

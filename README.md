@@ -183,6 +183,7 @@ agent 不会自己醒来。运行方需要定期（例如每 30 分钟）给它�
 - Python 3.12 及以上，Rust stable 工具链（`cargo`），git，C 编译器和链接器（Debian/Ubuntu：`apt install build-essential`；没有时 cargo 提示 `no default linker (cc) was found`），zsh（`phonefarm/tools/devlock` 是 zsh 脚本；没有时报 `required file not found`）。
 - 注册系统服务需要 systemd 用户服务（Linux）或 launchd（macOS）。容器、没有 systemd 的环境没法照第 3 步注册；那种环境下由你自己的进程管理器执行 `run_node.sh`，并让 `deploy/<节点名>.json` 的 `stop`、`start` 写成它的停止、启动命令。
 - 部署要访问 GitHub（取源码和实验提交）。需要代理时用环境变量 `https_proxy`；本机的节点（127.0.0.1）不走代理。
+- 作业审批功能需要 Python 的 `cryptography` 包（Debian/Ubuntu：`apt install python3-cryptography`）；没有时节点日志警告「审批一律拒绝」，其余功能不受影响。
 - 手机连接工具：Android 用 `adb`，HarmonyOS 用 `hdc`。
 - 需要灰档层（`gray_layer: true`）时，还需要 Android NDK。
 - 公网访问需要 cloudflared。只在本机或内网使用时，可以不装。
