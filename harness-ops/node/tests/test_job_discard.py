@@ -887,6 +887,58 @@ class JobDiscardTests(unittest.TestCase):
                          "last lock-holder must clear pre-existing old/ cache even if discard pauses after export_busy")
         self.assertEqual(list((Path(self.jobs.dir) / j_handoff).glob(".outcache-*")), [])
 
+        # (e) Finding (round 3): A has both old/ and new/ cached; B triggers LRU eviction of ONLY A/old
+        #     (which alone satisfies max_bytes), pausing while holding export_lock(A) during unlink.
+        #     Meanwhile discard-output on A returns 200 and registers pending clear. When B finishes
+        #     evicting A/old, lock_job(A) MUST drain pending clear so BOTH old/ AND new/ are removed!
+        import job_export_cache
+        j_ev_a, j_ev_b = "f1f1f1f10005", "f1f1f1f10006"
+        p_ev_old, p_ev_new, p_ev_b = os.urandom(12_000), os.urandom(12_000), os.urandom(12_000)
+        self._make_job(j_ev_a, {"old/a.bin": p_ev_old, "new/b.bin": p_ev_new}, label="race-evict-a")
+        self._make_job(j_ev_b, {"b.bin": p_ev_b}, label="race-evict-b")
+        orig_max_bytes = self.jobs.export_cache.max_bytes
+        self.addCleanup(setattr, self.jobs.export_cache, "max_bytes", orig_max_bytes)
+
+        self.assertEqual(_http_get_out(f"/jobs/{j_ev_a}/out?path=old")[0], 200)
+        old_bytes = self.jobs.export_cache.inspect(j_ev_a)["bytes"]
+        self.assertEqual(_http_get_out(f"/jobs/{j_ev_a}/out?path=new")[0], 200)
+        both_bytes = self.jobs.export_cache.inspect(j_ev_a)["bytes"]
+        # Cap holds ~2.4 units: A/old + A/new fit, adding B exceeds cap, evicting A/old alone satisfies cap!
+        self.jobs.export_cache.max_bytes = int(both_bytes + old_bytes * 0.4)
+
+        evict_paused = threading.Event()
+        evict_resume = threading.Event()
+        real_unlink = job_export_cache.os.unlink
+
+        def pause_evict_unlink(name, *args, **kwargs):
+            if not evict_paused.is_set() and str(name).endswith(".tar.gz.json"):
+                evict_paused.set()
+                evict_resume.wait(10)
+            return real_unlink(name, *args, **kwargs)
+
+        res_e_b = {}
+
+        def _dl_e_b():
+            res_e_b["out"] = _http_get_out(f"/jobs/{j_ev_b}/out")
+
+        with mock.patch.object(job_export_cache.os, "unlink", side_effect=pause_evict_unlink):
+            t_eb = threading.Thread(target=_dl_e_b)
+            t_eb.start()
+            self.assertTrue(evict_paused.wait(5), "B eviction never paused while holding export_lock(A)")
+            code_da, rec_da = self.cli("POST", f"/jobs/{j_ev_a}/discard-output", {"confirm_job_id": j_ev_a})
+            self.assertEqual(code_da, 200, rec_da)
+            evict_resume.set()
+            t_eb.join(10)
+
+        self.assertEqual(res_e_b["out"][0], 200)
+        with tarfile.open(fileobj=io.BytesIO(res_e_b["out"][1]), mode="r:gz") as tf:
+            self.assertEqual(tf.extractfile("./b.bin").read(), p_ev_b)
+        self.assertEqual(self.jobs.export_cache.inspect(j_ev_a)["count"], 0,
+                         "eviction holding export_lock(A) must drain pending clear and remove A/new too")
+        self.assertEqual(list((Path(self.jobs.dir) / j_ev_a).glob(".outcache-*")), [])
+        self.assertFalse(self.jobs.export_cache.has_pending_clear(j_ev_a))
+        self.assertEqual(self.jobs.export_cache.inspect(j_ev_b)["count"], 2)
+
 
 def _wait_for_job(jobs, jid, timeout=30.0):
     deadline = time.monotonic() + timeout

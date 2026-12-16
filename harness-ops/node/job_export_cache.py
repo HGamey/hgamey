@@ -1,4 +1,5 @@
 """Placement of derived directory exports; originals and builder locks stay put."""
+from contextlib import contextmanager
 import errno
 import os
 import re
@@ -110,44 +111,65 @@ class ExportCache:
             return jid in self._pending_clear_gen
 
     def _consume_pending_clear_locked(self, jid):
-        """While caller ALREADY holds `export_lock(self.original, jid)`, drain any deferred clear for `jid`."""
-        with self._access_lock:
-            target = self._pending_clear_gen.get(jid, 0)
-        if not target:
-            return False
-        try:
-            self._inspect(jid, clear=True)
-        except (ExportError, OSError):
-            return False
-        with self._access_lock:
-            if self._pending_clear_gen.get(jid, 0) <= target:
-                self._pending_clear_gen.pop(jid, None)
-        return True
+        """While caller ALREADY holds `export_lock(self.original, jid)`, drain any deferred clear for `jid`.
+        Returns `(ran, deleted_files, deleted_bytes)`."""
+        ran = False
+        deleted_files = 0
+        deleted_bytes = 0
+        for _ in range(4):
+            with self._access_lock:
+                target = self._pending_clear_gen.get(jid, 0)
+            if not target:
+                break
+            try:
+                res = self._inspect(jid, clear=True)
+            except (ExportError, OSError):
+                return ran, deleted_files, deleted_bytes
+            ran = True
+            deleted = res.get("deleted") or {}
+            deleted_files += int(deleted.get("count") or 0)
+            deleted_bytes += int(deleted.get("bytes") or 0)
+            with self._access_lock:
+                if self._pending_clear_gen.get(jid, 0) <= target:
+                    self._pending_clear_gen.pop(jid, None)
+                    break
+        return ran, deleted_files, deleted_bytes
 
     def drain_pending_clear(self, jid):
-        """Acquire `export_lock` outside the builder's lock to finish a deferred clear for `jid`.
-        Never removes `_pending_clear_gen[jid]` until the lock is actually held and clear runs."""
+        """Acquire `export_lock` outside a holder's lock to finish a deferred clear for `jid`.
+        Never removes `_pending_clear_gen[jid]` until the lock is actually held and clear runs.
+        Never calls `evict_if_needed()` (avoids lock-order inversion when invoked under `_evict_lock`).
+        Returns `(ran, deleted_files, deleted_bytes)`."""
         with self._access_lock:
             if jid not in self._pending_clear_gen:
-                return False
+                return False, 0, 0
         try:
             with export_lock(self.original, jid):
-                with self._access_lock:
-                    target = self._pending_clear_gen.get(jid, 0)
-                if not target:
-                    return True
-                self._inspect(jid, clear=True)
-                with self._access_lock:
-                    if self._pending_clear_gen.get(jid, 0) <= target:
-                        self._pending_clear_gen.pop(jid, None)
-            if self.eviction_pending():
-                try:
-                    self.evict_if_needed()
-                except Exception:  # noqa: BLE001
-                    pass
-            return True
+                return self._consume_pending_clear_locked(jid)
         except (ExportError, OSError):
-            return False
+            return False, 0, 0
+
+    @contextmanager
+    def lock_job(self, jid, *, on_clear=None):
+        """Centralized per-job `export_lock` wrapper used by every lock holder (export builders,
+        LRU eviction, explicit clear, and inode-matched unlink). Guarantees any `_pending_clear_gen[jid]`
+        registered before or during the lock is drained before returning (both inside-lock and post-lock)."""
+        acquired = False
+        try:
+            with export_lock(self.original, jid) as directory:
+                acquired = True
+                try:
+                    yield directory
+                finally:
+                    if self.has_pending_clear(jid):
+                        ran, df, db = self._consume_pending_clear_locked(jid)
+                        if ran and on_clear is not None:
+                            on_clear(df, db)
+        finally:
+            if acquired and self.has_pending_clear(jid):
+                ran, df, db = self.drain_pending_clear(jid)
+                if ran and on_clear is not None:
+                    on_clear(df, db)
 
     def _unlink_published_inodes_fd(self, directory, jid, cache_name, archive_ino, meta_ino):
         """Unlink a just-published archive/metadata pair from open `directory` fd if their inodes still match."""
@@ -170,12 +192,12 @@ class ExportCache:
         self._forget_access(jid, unlinked)
 
     def unlink_if_unchanged(self, jid, cache_name, archive_ino, meta_ino):
-        """Under `export_lock`, unlink a just-published pair if its inodes still match."""
+        """Under `lock_job`, unlink a just-published pair if its inodes still match."""
         if self.error:
             return
         prefix = self.namespace + "/" + jid if self.configured_root is not None else jid
         try:
-            with export_lock(self.original, jid):
+            with self.lock_job(jid):
                 directory = self.store.open_fd(prefix, directory=True)
                 try:
                     self._unlink_published_inodes_fd(directory, jid, cache_name, archive_ino, meta_ino)
@@ -207,7 +229,7 @@ class ExportCache:
         if self.error:
             raise self.error
         if clear:
-            with export_lock(self.original, jid):
+            with self.lock_job(jid):
                 res = self._inspect(jid, clear=True)
             if self.eviction_pending():
                 try:
@@ -308,68 +330,84 @@ class ExportCache:
             os.close(directory)
 
     def _evict_unit(self, jid, unit, files, rank, *, ignore_access_bump=False):
-        """Evict one scanned cache unit under `export_lock` if neither access seq nor on-disk files changed.
+        """Evict one scanned cache unit under `lock_job` if neither access seq nor on-disk files changed.
+        Also drains any concurrent `_pending_clear_gen[jid]` before releasing the lock.
         Returns `(evicted_files, evicted_bytes)`."""
         prefix = self.namespace + "/" + jid if self.configured_root is not None else jid
+        evicted_files = 0
+        evicted_bytes = 0
+
+        def _on_clear(df, db):
+            nonlocal evicted_files, evicted_bytes
+            evicted_files += df
+            evicted_bytes += db
+
         try:
-            with export_lock(self.original, jid):
+            with self.lock_job(jid, on_clear=_on_clear):
+                stale = False
                 if not ignore_access_bump:
                     with self._access_lock:
                         cur_seq = self._last_access.get((jid, unit))
                     if rank[0] == 1:
                         if cur_seq != rank[1]:
-                            return 0, 0
+                            stale = True
                     elif cur_seq is not None:
-                        return 0, 0
-                directory = self.store.open_fd(prefix, directory=True)
-                try:
-                    scanned = {name: (ino, size, mtime_ns) for name, ino, size, mtime_ns in files}
-                    # If a companion file (.tar.gz or .tar.gz.json) appeared after scan, a rebuild occurred.
-                    for companion in (unit, unit + ".json"):
-                        if companion not in scanned:
-                            try:
-                                os.stat(companion, dir_fd=directory, follow_symlinks=False)
-                                return 0, 0
-                            except FileNotFoundError:
-                                pass
-                            except OSError:
-                                return 0, 0
-                    # Verify every scanned entry still matches its scanned regular-file identity before unlinking any.
-                    ordered = sorted(scanned.keys(), key=lambda n: (0 if n.endswith(".json") else 1, n))
-                    to_unlink = []
-                    for name in ordered:
-                        if not CACHE_FILE.fullmatch(name):
-                            continue
-                        try:
-                            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                        except FileNotFoundError:
-                            continue
-                        except OSError:
-                            return 0, 0
-                        if not stat.S_ISREG(info.st_mode):
-                            return 0, 0
-                        if (info.st_ino, info.st_size, info.st_mtime_ns) != scanned[name]:
-                            return 0, 0
-                        to_unlink.append((name, info.st_size))
-                    evicted_files = 0
-                    evicted_bytes = 0
-                    unlinked = []
-                    for name, size in to_unlink:
-                        try:
-                            os.unlink(name, dir_fd=directory)
-                            evicted_files += 1
-                            evicted_bytes += size
-                            unlinked.append(name)
-                        except FileNotFoundError:
-                            pass
-                        except OSError:
-                            pass
-                    self._forget_access(jid, unlinked)
-                    return evicted_files, evicted_bytes
-                finally:
-                    os.close(directory)
+                        stale = True
+                if not stale:
+                    directory = self.store.open_fd(prefix, directory=True)
+                    try:
+                        scanned = {name: (ino, size, mtime_ns) for name, ino, size, mtime_ns in files}
+                        # If a companion file (.tar.gz or .tar.gz.json) appeared after scan, a rebuild occurred.
+                        for companion in (unit, unit + ".json"):
+                            if companion not in scanned:
+                                try:
+                                    os.stat(companion, dir_fd=directory, follow_symlinks=False)
+                                    stale = True
+                                    break
+                                except FileNotFoundError:
+                                    pass
+                                except OSError:
+                                    stale = True
+                                    break
+                        to_unlink = []
+                        if not stale:
+                            # Verify every scanned entry still matches its scanned regular-file identity before unlinking any.
+                            ordered = sorted(scanned.keys(), key=lambda n: (0 if n.endswith(".json") else 1, n))
+                            for name in ordered:
+                                if not CACHE_FILE.fullmatch(name):
+                                    continue
+                                try:
+                                    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                                except FileNotFoundError:
+                                    continue
+                                except OSError:
+                                    stale = True
+                                    break
+                                if not stat.S_ISREG(info.st_mode):
+                                    stale = True
+                                    break
+                                if (info.st_ino, info.st_size, info.st_mtime_ns) != scanned[name]:
+                                    stale = True
+                                    break
+                                to_unlink.append((name, info.st_size))
+                        if not stale:
+                            unlinked = []
+                            for name, size in to_unlink:
+                                try:
+                                    os.unlink(name, dir_fd=directory)
+                                    evicted_files += 1
+                                    evicted_bytes += size
+                                    unlinked.append(name)
+                                except FileNotFoundError:
+                                    pass
+                                except OSError:
+                                    pass
+                            self._forget_access(jid, unlinked)
+                    finally:
+                        os.close(directory)
         except (ExportError, FileNotFoundError, NotADirectoryError, OSError, ValueError):
-            return 0, 0
+            pass
+        return evicted_files, evicted_bytes
 
     def evict_if_needed(self, *, keep=None):
         """Evict least-recently-used regenerable export cache units until total cache size <= `max_bytes`.
