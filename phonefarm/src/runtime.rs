@@ -479,8 +479,9 @@ fn ocr_els(img: &str, capw: i32, caph: i32, realw: i32, realh: i32) -> Vec<Node>
     // "./ocr": 仓库根目录下的本地工具(不在PATH里;目录契约就是二进制+工具+tasks/同层)
     let Ok(o) = std::process::Command::new("./ocr").arg(img).output() else { return vec![] };
     if !o.status.success() { return vec![] }
-    let sx = |v: i64| (v * realw as i64 / capw.max(1) as i64) as i32;
-    let sy = |v: i64| (v * realh as i64 / caph.max(1) as i64) as i32;
+    let (ow, oh) = oriented_size(realw, realh, capw, caph);
+    let sx = |v: i64| (v * ow as i64 / capw.max(1) as i64) as i32;
+    let sy = |v: i64| (v * oh as i64 / caph.max(1) as i64) as i32;
     let mut v: Vec<Node> = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| {
         let j: Value = serde_json::from_str(l).ok()?;
         let t = j["t"].as_str()?.trim().to_string();
@@ -556,10 +557,33 @@ fn crop_ocr(img: &str, x: i32, y: i32) -> Option<CropText> {
     Some(CropText { under, near })
 }
 
+/// 按截图朝向对齐屏幕物理尺寸：`wm size` 始终返回物理竖屏(如 1216x2688)，
+/// 横屏应用截图宽大于高(如 672x304)时，输入坐标与控件树坐标系均按横屏(2688x1216)计。
+/// 任一边非正或正方形时不交换。
+fn oriented_size(realw: i32, realh: i32, capw: i32, caph: i32) -> (i32, i32) {
+    if realw > 0 && realh > 0 && capw > 0 && caph > 0
+        && capw != caph && realw != realh
+        && ((capw > caph) != (realw > realh))
+    {
+        (realh, realw)
+    } else {
+        (realw, realh)
+    }
+}
+
+/// 图片像素坐标 → 设备当前朝向的屏幕像素坐标
+fn img_pt_to_screen(x: i64, y: i64, capw: i32, caph: i32, realw: i32, realh: i32) -> (i32, i32) {
+    let (ow, oh) = oriented_size(realw, realh, capw, caph);
+    let sx = (x * ow as i64 / capw.max(1) as i64) as i32;
+    let sy = (y * oh as i64 / caph.max(1) as i64) as i32;
+    (sx, sy)
+}
+
 /// 坐标框: 设备像素 → 图片像素
 fn b_img_space(b: [i32; 4], cap: &Cap, realw: i32, realh: i32) -> [i32; 4] {
-    let sx = |v: i32| (v as i64 * cap.w as i64 / realw.max(1) as i64) as i32;
-    let sy = |v: i32| (v as i64 * cap.h as i64 / realh.max(1) as i64) as i32;
+    let (ow, oh) = oriented_size(realw, realh, cap.w, cap.h);
+    let sx = |v: i32| (v as i64 * cap.w as i64 / ow.max(1) as i64) as i32;
+    let sy = |v: i32| (v as i64 * cap.h as i64 / oh.max(1) as i64) as i32;
     [sx(b[0]), sy(b[1]), sx(b[2]), sy(b[3])]
 }
 
@@ -868,8 +892,9 @@ fn probe_answer(a: &ActN, cap: &Cap, runs: &[PageRun], clip: Option<String>, rea
         cap.full.iter().position(|f| f.id.as_deref().is_some_and(|i| i == q || i.ends_with(q)))
             .or_else(|| cap.full.iter().position(|f| !f.t.is_empty() && f.t.contains(q)))
     } else {
-        let dx = (a.x.unwrap_or(0) * realw as i64 / NORM) as i32;
-        let dy = (a.y.unwrap_or(0) * realh as i64 / NORM) as i32;
+        let (ow, oh) = oriented_size(realw, realh, cap.w, cap.h);
+        let dx = (a.x.unwrap_or(0) * ow as i64 / NORM) as i32;
+        let dy = (a.y.unwrap_or(0) * oh as i64 / NORM) as i32;
         cap.full.iter().enumerate()
             .filter(|(_, f)| f.b[0] <= dx && dx <= f.b[2] && f.b[1] <= dy && dy <= f.b[3])
             .min_by_key(|(_, f)| (f.b[2] - f.b[0]) as i64 * (f.b[3] - f.b[1]) as i64)
@@ -1319,12 +1344,11 @@ fn receipt_note(aline: &str, r: &Receipt, sensitive: bool) -> String {
 /// 执行一个动作, 返回设备回执(见 platform::Receipt)。先清掉之前别处(弹窗引擎等)留下的回执。
 fn exec(phone: &Device, a: &ActN, cap: &Cap, realw: i32, realh: i32, apps: &[(String, String)]) -> Receipt {
     let _ = phone.take_receipt();
-    let sx = |v: Option<i64>| (v.unwrap_or(0) * realw as i64 / cap.w.max(1) as i64) as i32;
-    let sy = |v: Option<i64>| (v.unwrap_or(0) * realh as i64 / cap.h.max(1) as i64) as i32;
+    let pt = |x: Option<i64>, y: Option<i64>| img_pt_to_screen(x.unwrap_or(0), y.unwrap_or(0), cap.w, cap.h, realw, realh);
     match a.a.as_str() {
-        "tap" => phone.tap(sx(a.x), sy(a.y)),
-        "long_press" => phone.long_press(sx(a.x), sy(a.y), 700),
-        "swipe" => phone.swipe(sx(a.x), sy(a.y), sx(a.x2), sy(a.y2)),
+        "tap" => { let (x, y) = pt(a.x, a.y); phone.tap(x, y); }
+        "long_press" => { let (x, y) = pt(a.x, a.y); phone.long_press(x, y, 700); }
+        "swipe" => { let (x, y) = pt(a.x, a.y); let (x2, y2) = pt(a.x2, a.y2); phone.swipe(x, y, x2, y2); }
         "scroll_up" => phone.scroll_up(),
         "scroll_down" => phone.scroll_down(),
         "back" => phone.back(),
@@ -2225,7 +2249,8 @@ pub fn episode(cfg: &Config, task: &str, goal: &str, serial: Option<String>,
     if let Some(v) = &last_verdict {
         println!("      ⚖ 上轮官方判分: {}", match v { Verdict::Pass => "pass", Verdict::Fail => "fail" });
     }
-    println!("屏{realw}x{realh} 图{}x{} | 通道{channel} 等安静上限{settle_ms}ms 计划上限{} | 经验{}条+通用{}条 | 应用{}个",
+    let (ow, oh) = oriented_size(realw, realh, cap.w, cap.h);
+    println!("屏{ow}x{oh} 图{}x{} | 通道{channel} 等安静上限{settle_ms}ms 计划上限{} | 经验{}条+通用{}条 | 应用{}个",
         cap.w, cap.h, cfg.plan_max, lessons.len(), glessons.len(), apps.len());
     println!("{}", "=".repeat(56));
 
@@ -3627,6 +3652,43 @@ mod tests {
 
     fn cfg() -> Config {
         toml::from_str(&std::fs::read_to_string("../phonefarm.toml").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn oriented_size_and_coords_align_portrait_landscape_and_bounds() {
+        // 竖屏手机 + 竖屏截图: 不交换
+        assert_eq!(oriented_size(1216, 2688, 672, 1485), (1216, 2688));
+        // 竖屏手机(wm size=1216x2688) + 横屏游戏截图(672x304): 交换为横屏 2688x1216
+        assert_eq!(oriented_size(1216, 2688, 672, 304), (2688, 1216));
+        // 横屏平板 + 横屏截图: 不交换; 切到竖屏应用时交换
+        assert_eq!(oriented_size(2560, 1600, 672, 420), (2560, 1600));
+        assert_eq!(oriented_size(2560, 1600, 420, 672), (1600, 2560));
+        // 边界: 正方形或非正尺寸不交换
+        assert_eq!(oriented_size(1216, 2688, 500, 500), (1216, 2688));
+        assert_eq!(oriented_size(1000, 1000, 672, 304), (1000, 1000));
+        assert_eq!(oriented_size(1216, 2688, 0, 304), (1216, 2688));
+        assert_eq!(oriented_size(0, 2688, 672, 304), (0, 2688));
+        assert_eq!(oriented_size(-1, 2688, 672, 304), (-1, 2688));
+
+        // 实测回归(红魔 1216x2688 横屏原神 图 672x304):
+        // 模型 tap(125,250) -> 图坐标 (84,76) -> 应映射横屏 (336,304), 而非竖屏错位 (152,672)
+        let xi = 125 * 672 / NORM;
+        let yi = 250 * 304 / NORM;
+        assert_eq!((xi, yi), (84, 76));
+        assert_eq!(img_pt_to_screen(xi, yi, 672, 304, 1216, 2688), (336, 304));
+        // 竖屏下保持原比例
+        assert_eq!(img_pt_to_screen(336, 742, 672, 1485, 1216, 2688), (608, 1343));
+
+        // 设备像素框 -> 图片像素框(b_img_space)在横屏下也与 cap 对齐
+        let cap_land = Cap {
+            seq: 1, els: vec![], full: vec![], folded: vec![],
+            img: String::new(), img_rel: String::new(), xml_rel: String::new(),
+            w: 672, h: 304, thumb: None, noise: 0.0, pkg: String::new(),
+            activity: String::new(), ime: Some(false), els_pkg: String::new(),
+            suspect: false, ocr: false, webview: false,
+        };
+        assert_eq!(b_img_space([0, 0, 2688, 1216], &cap_land, 1216, 2688), [0, 0, 672, 304]);
+        assert_eq!(b_img_space([336, 304, 672, 608], &cap_land, 1216, 2688), [84, 76, 168, 152]);
     }
 
     #[test]
