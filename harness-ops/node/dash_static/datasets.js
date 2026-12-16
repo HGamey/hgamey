@@ -784,7 +784,10 @@
             + `表观 ${size(appBytes)}，真实可释放 ${size(recBytes)}？`
             + '系统将逐作业拷贝并逐文件核对字节数，通过后才删中心副本，并按作业逐条写入审计记录（采集残留会自动保留受引用来源文件）。'));
         } else {
-          const allColdJobs = jobIds.length > 0 && list.filter(it => it.job_id).every(it => it.category === 'offloaded_job');
+          const jobItems = list.filter(it => it.job_id);
+          const allColdJobs = jobItems.length > 0 && jobItems.every(it => it.category === 'offloaded_job');
+          const leftoverCount = jobItems.filter(it => it.category === 'purged_capture_leftover').length;
+          const unrefCount = jobItems.filter(it => it.category !== 'offloaded_job' && it.category !== 'purged_capture_leftover').length;
           const batchScope = allColdJobs ? 'cold' : 'center';
           const anyLingeringCold = !allColdJobs && list.some(it => it.has_cold_copy);
           cbox.dataset.scope = batchScope;
@@ -802,11 +805,16 @@
             targetBreakdown = '目标分布：' + [...byTarget.values()]
               .map(v => `冷存储「${v.name}」（${count(v.n)} 项，${size(v.bytes)}）`).join('、') + '。';
           }
+          const parts = [];
+          if (allColdJobs) {
+            parts.push(`${count(jobIds.length)} 个冷存储作业副本（仅删所选目标上的冷存储副本目录，不动其他冷存储或中心目录）`);
+          } else {
+            if (unrefCount) parts.push(`${count(unrefCount)} 个中心未引用作业（仅删中心 _jobs/<id>/out）`);
+            if (leftoverCount) parts.push(`${count(leftoverCount)} 个已精简采集残留（仅删未入清单残留文件，中心自动保留受引用来源文件）`);
+          }
+          if (archiveTrees.length) parts.push(`${count(archiveTrees.length)} 个遗留归档目录`);
           cbox.append(el('p',
-            `确认批量丢弃：共 ${count(list.length)} 项（${count(jobIds.length)} 个`
-            + (allColdJobs ? '冷存储作业副本（仅删所选目标上的冷存储副本目录，不动其他冷存储或中心目录）' : '中心未引用作业（仅删中心 _jobs/<id>/out）')
-            + (archiveTrees.length ? `，${count(archiveTrees.length)} 个遗留归档目录` : '')
-            + `），表观 ${size(appBytes)}，真实可释放 ${size(recBytes)}？`
+            `确认批量丢弃：共 ${count(list.length)} 项（${parts.join('，')}），表观 ${size(appBytes)}，真实可释放 ${size(recBytes)}？`
             + targetBreakdown
             + (anyLingeringCold ? '其中部分作业在冷存储仍有历史副本，本次仅删除中心目录并保留冷存储副本。' : '')
             + '操作不可恢复，审计按作业/目录逐条记录。'));
@@ -915,17 +923,18 @@
           descTd.append(el('div', mainDesc));
           if (item.category === 'purged_capture_leftover') {
             const note = el('div',
-              `已精简原始采集残留（关联旧版 ${(item.datasets || []).slice(0, 2).join('、')}`
+              `已精简原始采集残留（关联数据集 ${(item.datasets || []).slice(0, 2).join('、')}`
               + (item.protected_files ? `；中心自动保留受引用文件 ${count(item.protected_files)} 个` : '') + '）',
               'note');
             descTd.append(note);
           } else if (item.category === 'offloaded_job') {
             const availNote = item.cold_available ? '' : '（冷存储当前不可用，暂不可丢弃）';
+            const modePrefix = item.offload_mode === 'leftover' ? '非引用采集残留' : '';
             const stateNote = item.cold_state === 'restored_lingering'
-              ? '已取回至中心，冷存储仍留有历史副本：'
+              ? `${modePrefix}已取回至中心，冷存储仍留有历史副本：`
               : item.cold_state === 'historical_copy'
-                ? '历史冷存储副本：'
-                : '已迁至冷存储';
+                ? `${modePrefix}历史冷存储副本：`
+                : `${modePrefix}已迁至冷存储`;
             const partialNote = item.discard_status === 'partial_failed' || item.discard_status === 'unverified_deleted'
               ? ` · 上次丢弃未核验完成（已删 ${size(item.discard_deleted_bytes)} / 计划 ${size(item.discard_planned_bytes)}，可重试继续完成）`
               : '';
@@ -1003,8 +1012,9 @@
 
         if (item.can_discard && item.job_id) {
           const isCold = item.category === 'offloaded_job';
+          const isLeftover = item.category === 'purged_capture_leftover';
           const isResume = isCold && (item.discard_status === 'partial_failed' || item.discard_status === 'unverified_deleted');
-          const delBtn = el('button', isResume ? '继续丢弃冷副本' : (isCold ? '丢弃冷副本' : '丢弃'), 'ds-button ds-danger'); delBtn.type = 'button';
+          const delBtn = el('button', isResume ? '继续丢弃冷副本' : (isCold ? '丢弃冷副本' : (isLeftover ? '丢弃残留' : '丢弃')), 'ds-button ds-danger'); delBtn.type = 'button';
           if (discardBlocked) {
             delBtn.disabled = true;
             delBtn.title = '存在引用未知的已登记结果，暂时不可丢弃';
@@ -1027,19 +1037,24 @@
               ? `确认${isResume ? '继续' : ''}丢弃冷存储「${item.cold_target_name || item.cold_target_id}」中作业 ${item.job_id} 的副本（${item.cold_rel_path || ''}，${size(item.out_bytes)}，${count(item.out_files)} 个文件）？`
                 + (isResume ? `上次删除中途失败（已删 ${size(item.discard_deleted_bytes)} / 计划 ${size(item.discard_planned_bytes)}），继续将接续原审计记录完成剩余清理。` : '')
                 + '将仅永久删除该冷存储目标上的副本目录，不动其他冷存储或中心目录，保留中心 meta.json 与执行日志，操作不可恢复。'
-              : `确认丢弃未登记作业 ${item.job_id} 的中心输出目录（${size(item.out_bytes)}，${count(item.out_files)} 个文件）？`
-                + '将仅删除中心 _jobs/<id>/out 下的全部文件以释放中心空间'
-                + (item.has_cold_copy ? `（冷存储「${coldNames}」上的历史副本将保留，如需清理请切换至「已迁冷存储」类别）` : '')
-                + '，保留 meta.json 与执行日志，操作不可恢复。'));
+              : isLeftover
+                ? `确认丢弃已精简采集作业 ${item.job_id} 的未引用残留（${size(item.out_bytes)}，${count(item.out_files)} 个文件）？`
+                  + '将仅删除未入清单的残留文件以释放中心空间'
+                  + (item.protected_files ? `，中心自动保留 ${count(item.protected_files)} 个受引用来源文件` : '')
+                  + '，保留 meta.json 与执行日志，操作不可恢复。'
+                : `确认丢弃未登记作业 ${item.job_id} 的中心输出目录（${size(item.out_bytes)}，${count(item.out_files)} 个文件）？`
+                  + '将仅删除中心 _jobs/<id>/out 下的全部文件以释放中心空间'
+                  + (item.has_cold_copy ? `（冷存储「${coldNames}」上的历史副本将保留，如需清理请切换至「已迁冷存储」类别）` : '')
+                  + '，保留 meta.json 与执行日志，操作不可恢复。'));
             const noteInput = el('input', null, 'ds-discard-note');
             noteInput.type = 'text'; noteInput.maxLength = 500;
-            noteInput.placeholder = isCold ? '说明（可选，例如：用户批准释放冷存储空间）' : '说明（可选，例如：采集异常重采）';
+            noteInput.placeholder = isCold ? '说明（可选，例如：用户批准释放冷存储空间）' : (isLeftover ? '说明（可选，例如：清理已精简采集拒收残留）' : '说明（可选，例如：采集异常重采）');
             const actions = el('div', null, 'ds-purge-actions');
             const okBtn = el('button', `确认丢弃 ${item.job_id}`, 'ds-button ds-danger'); okBtn.type = 'button';
             const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
             cancelBtn.onclick = () => cbox.remove();
             const doDiscard = async () => {
-              okBtn.disabled = true; setMsg(`正在丢弃作业 ${item.job_id} 的输出…`);
+              okBtn.disabled = true; setMsg(`正在丢弃作业 ${item.job_id} 的${isLeftover ? '采集残留' : '输出'}…`);
               try {
                 const body = isCold
                   ? {confirm_job_id: item.job_id, scope: 'cold', target_id: item.cold_target_id}
@@ -1047,7 +1062,7 @@
                 if (noteInput.value.trim()) body.note = noteInput.value.trim();
                 const rec = await postJson(`/jobs/${encodeURIComponent(item.job_id)}/discard-output`, body);
                 cbox.remove();
-                await loadUnreferencedJobs(`已丢弃作业 ${rec.job_id} 的${isCold ? '冷存储副本' : '输出'}（释放 ${size(rec.deleted_bytes)}，${count(rec.deleted_files)} 个文件），已写入审计记录。`);
+                await loadUnreferencedJobs(`已丢弃作业 ${rec.job_id} 的${isCold ? '冷存储副本' : (isLeftover ? '非引用采集残留' : '输出')}（释放 ${size(rec.deleted_bytes)}，${count(rec.deleted_files)} 个文件），已写入审计记录。`);
                 if (rec.cold_deleted_bytes > 0) refreshStaleReplicas(true);
               } catch (err) {
                 okBtn.disabled = false;

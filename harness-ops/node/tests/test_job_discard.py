@@ -118,7 +118,7 @@ class JobDiscardTests(unittest.TestCase):
                 )
         return jdir
 
-    def _register_result(self, rid, *, job_id=None, sources=(), supersedes=None, dataset=None):
+    def _register_result(self, rid, *, job_id=None, sources=(), supersedes=None, dataset=None, limitations=None):
         payload = {
             "schema": "phonefarm/result@1",
             "result_id": rid,
@@ -126,7 +126,7 @@ class JobDiscardTests(unittest.TestCase):
             "job_id": job_id,
             "labels": {"game_id": "com.example.game"},
             "origin": {"evidence_origin": "synthetic"},
-            "limitations": ["synthetic"],
+            "limitations": list(limitations) if limitations is not None else ["synthetic"],
             "sources": list(sources),
         }
         if supersedes:
@@ -1157,31 +1157,39 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
             ).fetchall()]
         self.assertEqual(modes, ["full", "restored"])
 
-    def test_purged_capture_leftover_offload_preserves_result_sources_and_blocks_discard(self):
+    def test_purged_capture_leftover_offload_and_discard_preserve_result_sources(self):
         j_cap = "333333333333"
+        j_cap_direct = "333333333334"
         j_man_raw = "444444444444"
         j_man_cmp = "555555555555"
         j_active_cap = "666666666666"
         j_man_act = "777777777777"
 
-        # Purged capture job: manifest raw file `capture/f0001.raw` is ALREADY deleted (purged),
+        # Two purged capture jobs: manifest raw files `capture/f0001.raw` are ALREADY deleted (purged),
         # `gi_replay/report.json` is referenced by ds-compact's result.sources (must be preserved!),
         # and `gi_replay/burst/extra.raw` + `f1.replay.json` are unreferenced leftovers (~35 KB).
         report_bytes = b'{"frames":1,"ok":true}'
         extra_raw = b"X" * 30000
         replay_json = b'{"step":1}' * 500
-        self._make_job(j_cap, {
-            "gi_replay/report.json": report_bytes,
-            "gi_replay/burst/extra.raw": extra_raw,
-            "gi_replay/burst/f1.replay.json": replay_json,
-        }, label="波1正式采集（已purge）")
+        for jid, lbl in ((j_cap, "波1正式采集（已purge-迁冷测）"), (j_cap_direct, "波1正式采集（已purge-直丢测）")):
+            self._make_job(jid, {
+                "gi_replay/report.json": report_bytes,
+                "gi_replay/burst/extra.raw": extra_raw,
+                "gi_replay/burst/f1.replay.json": replay_json,
+            }, label=lbl)
         raw_manifest = {
             "schema": "hgamey/dataset-manifest@1",
-            "jobs": [j_cap],
-            "frames": [{
-                "frame": "f0001", "job": j_cap,
-                "tiers": {"8x4": {"tonemapped": {"path": f"job:{j_cap}:capture/f0001.raw", "bytes": 128}}},
-            }],
+            "jobs": [j_cap, j_cap_direct],
+            "frames": [
+                {
+                    "frame": "f0001", "job": j_cap,
+                    "tiers": {"8x4": {"tonemapped": {"path": f"job:{j_cap}:capture/f0001.raw", "bytes": 128}}},
+                },
+                {
+                    "frame": "f0002", "job": j_cap_direct,
+                    "tiers": {"8x4": {"tonemapped": {"path": f"job:{j_cap_direct}:capture/f0002.raw", "bytes": 128}}},
+                },
+            ],
         }
         self._make_job(j_man_raw, {"dataset-manifest.json": json.dumps(raw_manifest)})
         self._register_result("ds-raw-purged", job_id=j_cap, dataset={"name": "波1", "version": "1", "pairing": "real"},
@@ -1189,10 +1197,17 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                                         "path": "dataset-manifest.json"}])
         cmp_manifest = {
             "schema": "hgamey/dataset-manifest@1",
-            "frames": [{
-                "frame": "f0001", "job": j_cap,
-                "tiers": {"8x4": {"tonemapped": {"path": "archive:frames/f1/8x4/tonemapped.png", "bytes": 64}}},
-            }],
+            "jobs": [j_cap, j_cap_direct],
+            "frames": [
+                {
+                    "frame": "f0001", "job": j_cap,
+                    "tiers": {"8x4": {"tonemapped": {"path": "archive:frames/f1/8x4/tonemapped.png", "bytes": 64}}},
+                },
+                {
+                    "frame": "f0002", "job": j_cap_direct,
+                    "tiers": {"8x4": {"tonemapped": {"path": "archive:frames/f2/8x4/tonemapped.png", "bytes": 64}}},
+                },
+            ],
         }
         self._make_job(j_man_cmp, {"dataset-manifest.json": json.dumps(cmp_manifest)})
         self._register_result(
@@ -1201,7 +1216,8 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
             supersedes=["ds-raw-purged"],
             sources=[
                 {"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_cmp, "path": "dataset-manifest.json"},
-                {"kind": "job_output", "name": "job-report", "job_id": j_cap, "path": "gi_replay/report.json"},
+                {"kind": "job_output", "name": "job-report-1", "job_id": j_cap, "path": "gi_replay/report.json"},
+                {"kind": "job_output", "name": "job-report-2", "job_id": j_cap_direct, "path": "gi_replay/report.json"},
             ],
         )
 
@@ -1221,24 +1237,43 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                               sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_act,
                                         "path": "dataset-manifest.json"}])
 
-        # Listing shows j_cap in purged_leftover_items (not j_active_cap), with protected_files=1 and can_discard=False.
+        # Listing shows j_cap & j_cap_direct in purged_leftover_items (not j_active_cap), with protected_files=1 & can_discard=True.
         code, listing = self.cli("GET", "/jobs/unreferenced-outputs?category=purged_capture_leftover")
         self.assertEqual(code, 200, listing)
         leftovers = listing["purged_leftover_items"]
-        self.assertEqual([x["job_id"] for x in leftovers], [j_cap])
-        item = leftovers[0]
+        self.assertEqual({x["job_id"] for x in leftovers}, {j_cap, j_cap_direct})
+        item = next(x for x in leftovers if x["job_id"] == j_cap)
         self.assertEqual(item["category"], "purged_capture_leftover")
         self.assertEqual(item["reclaimable_bytes"], len(extra_raw) + len(replay_json))
         self.assertEqual(item["protected_files"], 1)
         self.assertTrue(item["can_offload"])
-        self.assertFalse(item["can_discard"])
+        self.assertTrue(item["can_discard"])
 
-        # Discard MUST still be refused for j_cap (409 job_referenced).
-        code, err = self.cli("POST", f"/jobs/{j_cap}/discard-output", {"confirm_job_id": j_cap})
-        self.assertEqual(code, 409, err)
-        self.assertEqual(err["code"], "job_referenced")
+        # Active unpurged capture job MUST still be refused (409 job_referenced) on discard AND offload!
+        code, err_act = self.cli("POST", f"/jobs/{j_active_cap}/discard-output", {"confirm_job_id": j_active_cap})
+        self.assertEqual(code, 409, err_act)
+        self.assertEqual(err_act["code"], "job_referenced")
 
-        # Offload j_cap -> moves ONLY non-protected leftovers and preserves gi_replay/report.json on center!
+        # 1) Direct center discard of j_cap_direct deletes ONLY leftovers and preserves gi_replay/report.json!
+        code, disc_dir = self.cli("POST", f"/jobs/{j_cap_direct}/discard-output", {
+            "confirm_job_id": j_cap_direct, "note": "清理已精简拒收残留",
+        })
+        self.assertEqual(code, 200, disc_dir)
+        self.assertEqual(disc_dir["mode"], "leftover")
+        self.assertEqual(disc_dir["protected_files"], 1)
+        self.assertEqual(disc_dir["deleted_files"], 2)
+        self.assertEqual(disc_dir["deleted_bytes"], len(extra_raw) + len(replay_json))
+        jdir2 = Path(self.jobs.dir) / j_cap_direct / "out"
+        self.assertEqual((jdir2 / "gi_replay" / "report.json").read_bytes(), report_bytes)
+        self.assertFalse((jdir2 / "gi_replay" / "burst").exists())
+        # Protected file remains on center -> do NOT write output_discarded.json claiming entire out/ is gone.
+        self.assertFalse((Path(self.jobs.dir) / j_cap_direct / "output_discarded.json").exists())
+        # Repeating center discard returns 409 already_discarded.
+        code, err_dup = self.cli("POST", f"/jobs/{j_cap_direct}/discard-output", {"confirm_job_id": j_cap_direct})
+        self.assertEqual(code, 409, err_dup)
+        self.assertEqual(err_dup["code"], "already_discarded")
+
+        # 2) Offload j_cap -> moves ONLY non-protected leftovers and preserves gi_replay/report.json on center!
         code, started = self.cli("POST", f"/jobs/{j_cap}/offload-output", {"confirm_job_id": j_cap})
         self.assertEqual(code, 202, started)
         self.assertEqual(started["mode"], "leftover")
@@ -1257,11 +1292,31 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(st["output_offload"]["mode"], "leftover")
         self.assertEqual(st["output_offload"]["protected_files"], 1)
         self.assertEqual(st["output_offload"]["offloaded_files"], 2)
-        self.assertFalse(st["output_offload"]["can_discard"])
+        self.assertTrue(st["output_offload"]["can_discard"])
+
+        # Default scope="center" after offload MUST refuse with output_offloaded (never silently wipe cold!).
         code, err2 = self.cli("POST", f"/jobs/{j_cap}/discard-output", {"confirm_job_id": j_cap})
         self.assertEqual(code, 409, err2)
-        self.assertEqual(err2["code"], "job_referenced")
+        self.assertEqual(err2["code"], "output_offloaded")
         self.assertTrue((cold_out / "gi_replay" / "burst" / "extra.raw").is_file())
+
+        # Offloaded leftover copy appears in category=offloaded_job and can be discarded with scope="cold"
+        # while preserving center gi_replay/report.json!
+        code, off_list = self.cli("GET", "/jobs/unreferenced-outputs?category=offloaded_job")
+        self.assertEqual(code, 200, off_list)
+        self.assertEqual([x["job_id"] for x in off_list["cleanup_items"]], [j_cap])
+        self.assertEqual([x["job_id"] for x in off_list["offloaded_job_items"]], [j_cap])
+        self.assertEqual(off_list["cleanup_items"][0]["offload_mode"], "leftover")
+        self.assertTrue(off_list["cleanup_items"][0]["can_discard"])
+
+        code, cold_disc = self.cli("POST", f"/jobs/{j_cap}/discard-output", {
+            "confirm_job_id": j_cap, "scope": "cold", "target_id": "cold-share",
+        })
+        self.assertEqual(code, 200, cold_disc)
+        self.assertEqual(cold_disc["mode"], "leftover")
+        self.assertEqual(cold_disc["scope"], "cold")
+        self.assertFalse((self.cold_dir / "job-outputs" / j_cap).exists())
+        self.assertEqual((jdir / "gi_replay" / "report.json").read_bytes(), report_bytes)
 
     def test_legacy_archive_hardlink_tree_and_batch_filters_offload_discard_ui(self):
         # Populate frames/ + legacy datasets/ hardlink tree (10 KB hardlinked to frames/ + 2 KB unique orphan).
@@ -2784,6 +2839,351 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 race_vol_a_moved.rename(self.cold_dir)
             if race_vol_b.exists():
                 shutil.rmtree(race_vol_b)
+
+    def test_compact_provenance_leftover_recognition_batch_discard_and_fail_closed_guards(self):
+        # Simulate real 4k/multiscene pattern: active `-compact` dataset has `path: "archive:..."`
+        # with `raw.path: "job:<jid>:<rel>"` and NO superseded raw dataset version!
+        j_ok_a = "c0de00000001"        # purged compact-provenance leftover (0 protected files + external symlink)
+        j_ok_b = "c0de00000002"        # purged compact-provenance leftover (1 protected source + relative preview)
+        j_ok_off = "c0de00000003"      # purged leftover offloaded, then later cited by a research note
+        j_unpurged = "c0de00000004"    # raw.path in excluded_frames still exists on disk -> MUST block!
+        j_rsh = "c0de00000005"         # purged leftover ALSO cited in a research note -> MUST fail-closed!
+        j_req = "c0de00000006"         # purged leftover ALSO cited in a requirement -> MUST fail-closed!
+        j_gl = "c0de00000007"          # purged leftover ALSO cited in gray_layer_versions -> MUST fail-closed!
+        j_nonds = "c0de00000008"       # purged leftover ALSO cited by a non-dataset result -> MUST fail-closed!
+        j_freetxt = "c0de00000009"     # purged leftover ALSO mentioned in another dataset's free text -> MUST fail-closed!
+        j_emptysrc = "c0de0000000a"    # purged leftover with empty-path job_output source -> MUST fail-closed!
+        j_eio = "c0de0000000b"         # purged leftover hitting partial EIO during center discard -> resumes cleanly!
+        j_man_cmp = "c0de000000ff"
+        j_man_other = "c0de000000fe"
+
+        external_precious = self.tmp / "precious_outside_target.txt"
+        external_precious.write_bytes(b"DO-NOT-DELETE-EXTERNAL")
+
+        self._make_job(j_ok_a, {
+            "replay/rejected_01.raw": b"A" * 24000,
+            "replay/rejected_02.raw": b"B" * 16000,
+        }, label="4k-局1-拒收残留")
+        os.symlink(external_precious, Path(self.jobs.dir) / j_ok_a / "out" / "replay" / "ext_link")
+
+        prot_report = b'{"batch":"ok"}'
+        prot_preview = b"PNG-PREVIEW-BYTES"
+        pv_doc = json.dumps({"schema": "hgamey/dataset-previews@1", "files": ["frames/f2/8x4.jpg"]}).encode("utf-8")
+        self._make_job(j_ok_b, {
+            "gi_replay/report.json": prot_report,
+            "pub/previews.json": pv_doc,
+            "pub/frames/f2/8x4.jpg": prot_preview,
+            "replay/rejected_b.raw": b"C" * 20000,
+        }, label="4k-局2-带受保护报告与相对预览")
+
+        self._make_job(j_ok_off, {"replay/rejected_off.raw": b"O" * 18000}, label="4k-局3-迁冷后增研究引用")
+        self._make_job(j_unpurged, {
+            "capture/excl_f09.raw": b"U" * 4096,
+            "replay/extra.raw": b"V" * 18000,
+        }, label="未清空excluded_frames原件")
+        self._make_job(j_rsh, {"replay/rejected_rsh.raw": b"R" * 32000}, label="兼被研究留言引用")
+        self._make_job(j_req, {"replay/rejected_req.raw": b"Q" * 28000}, label="兼被要求对照引用")
+        self._make_job(j_gl, {"replay/rejected_gl.raw": b"G" * 26000}, label="兼被灰层版本引用")
+        self._make_job(j_nonds, {"replay/rejected_nonds.raw": b"N" * 22000}, label="兼被非数据集结果引用")
+        self._make_job(j_freetxt, {"replay/rejected_ft.raw": b"F" * 21000}, label="兼被另一数据集文本提及")
+        self._make_job(j_emptysrc, {"replay/rejected_es.raw": b"E" * 19000}, label="源路径为空")
+        self._make_job(j_eio, {
+            "gi_replay/report.json": prot_report,
+            "replay/part_1.raw": b"1" * 12000,
+            "replay/part_2.raw": b"2" * 14000,
+        }, label="中心残留部分EIO恢复")
+
+        all_cap_jids = [j_ok_a, j_ok_b, j_ok_off, j_rsh, j_req, j_gl, j_nonds, j_freetxt, j_emptysrc, j_eio]
+        cmp_frames = [
+            {
+                "frame": f"f{idx:04d}",
+                "job": jid,
+                "tiers": {
+                    "8x4": {
+                        "tonemapped": {
+                            "path": f"archive:frames/{jid[:8]}-{idx}/8x4/tonemapped.png",
+                            "bytes": 64,
+                            "raw": {"path": f"job:{jid}:capture/f{idx:04d}.raw", "bytes": 128},
+                        }
+                    }
+                },
+            }
+            for idx, jid in enumerate(all_cap_jids, 1)
+        ]
+        cmp_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": all_cap_jids + [j_unpurged],
+            "frames": cmp_frames,
+            "excluded_frames": [{
+                "frame": "f0009",
+                "job": j_unpurged,
+                "tiers": {
+                    "8x4": {
+                        "tonemapped": {
+                            "path": f"archive:frames/{j_unpurged[:8]}-9/8x4/tonemapped.png",
+                            "bytes": 64,
+                            "raw": {"path": f"job:{j_unpurged}:capture/excl_f09.raw", "bytes": 4096},
+                        }
+                    }
+                },
+            }],
+        }
+        self._make_job(j_man_cmp, {"dataset-manifest.json": json.dumps(cmp_manifest)})
+        self._register_result(
+            "ds-4k-compact-only", job_id=j_man_cmp,
+            dataset={"name": "4K精简", "version": "20261214-compact", "pairing": "real"},
+            sources=[
+                {"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_cmp, "path": "dataset-manifest.json"},
+                {"kind": "job_output", "name": "job-report-b", "job_id": j_ok_b, "path": "gi_replay/report.json"},
+                {"kind": "job_output", "name": "previews", "job_id": j_ok_b, "path": "pub/previews.json"},
+                {"kind": "job_output", "name": "job-report-eio", "job_id": j_eio, "path": "gi_replay/report.json"},
+            ],
+        )
+        # Simulate a legacy/unvalidated DB result row with an empty-path job_output source for j_emptysrc:
+        # must fail closed (whole-dir protected).
+        with self.jobs.results._db(True) as rdb:
+            row = rdb.execute("SELECT manifest FROM results WHERE result_id='ds-4k-compact-only'").fetchone()
+            mdoc = json.loads(row["manifest"])
+            mdoc["sources"].append({"kind": "job_output", "name": "whole-dir-src", "job_id": j_emptysrc, "path": ""})
+            rdb.execute(
+                "UPDATE results SET manifest=? WHERE result_id='ds-4k-compact-only'",
+                (json.dumps(mdoc, ensure_ascii=False),),
+            )
+
+        # Register secondary references that MUST cause fail-closed protection:
+        # 1) Research note referencing j_rsh
+        code, r_ok = self.cli("POST", "/research-state/research/rsh-leftover-guard", {
+            "schema": "phonefarm/research-write@1",
+            "operation_id": "op-lg-r1",
+            "base_revision": None,
+            "data": {"title": "残留引用保护", "objective": "验证研究留言 fail-closed"},
+        })
+        self.assertEqual(code, 201, r_ok)
+        code, n_ok = self.cli("POST", "/research-state/note/n-leftover-guard", {
+            "schema": "phonefarm/research-write@1",
+            "operation_id": "op-lg-n1",
+            "base_revision": None,
+            "data": {
+                "research_id": "rsh-leftover-guard",
+                "text": f"波7复核留言：核对采集作业 {j_rsh} 的拒收帧",
+                "evidence_refs": [{"kind": "job", "node_id": self.node_id, "job_id": j_rsh}],
+            },
+        })
+        self.assertEqual(code, 201, n_ok)
+
+        # 2) Requirement referencing j_req
+        code, req_ok = self.cli("POST", "/requirements", {
+            "id": "req-leftover-guard",
+            "group": "质检",
+            "title": "验证项",
+            "status": "met",
+            "fact": f"证据来自 {j_req}",
+            "evidence": [{"kind": "job", "id": j_req, "label": "采集"}],
+        })
+        self.assertEqual(code, 200, req_ok)
+
+        # 3) Gray layer referencing j_gl
+        db_path = Path(self.jobs.data_root) / "_results" / "dataset_ops.sqlite3"
+        with sqlite3.connect(db_path) as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS gray_layer_versions (
+                    layer_id TEXT PRIMARY KEY,
+                    source_commit TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    filename TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    evidence_jobs_json TEXT NOT NULL DEFAULT '[]',
+                    registered_by TEXT NOT NULL,
+                    registered_at REAL NOT NULL
+                )
+            """)
+            db.execute(
+                "INSERT INTO gray_layer_versions "
+                "(layer_id, source_commit, sha256, size_bytes, filename, note, evidence_jobs_json, registered_by, registered_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("layer-guard", "deadbeef", "b" * 64, 1024, "libVkLayer_refknobs.so",
+                 "回归证据", json.dumps([j_gl]), "admin", 1700000000.0),
+            )
+            db.commit()
+
+        # 4) Non-dataset result referencing j_nonds
+        self._register_result("res-nonds-guard", job_id=j_nonds, dataset=None, sources=[])
+
+        # 5) Another dataset mentioning j_freetxt only in manifest text (NOT in its dataset-manifest frames/jobs)
+        other_manifest = {
+            "schema": "hgamey/dataset-manifest@1",
+            "jobs": [j_man_other],
+            "frames": [{
+                "frame": "f0001", "job": j_man_other,
+                "tiers": {"8x4": {"tonemapped": {"path": "archive:frames/other-1/8x4/tonemapped.png", "bytes": 32}}},
+            }],
+        }
+        self._make_job(j_man_other, {"dataset-manifest.json": json.dumps(other_manifest)})
+        self._register_result(
+            "ds-other-mention", job_id=j_man_other,
+            dataset={"name": "其他集", "version": "1", "pairing": "real"},
+            sources=[{"kind": "job_output", "name": "dataset-manifest", "job_id": j_man_other,
+                      "path": "dataset-manifest.json"}],
+            limitations=[f"对比了 job:{j_freetxt}:replay/rejected_ft.raw 的异常帧"],
+        )
+
+        # Listing MUST show ONLY the 4 clean compact-provenance leftovers (j_ok_a, j_ok_b, j_ok_off, j_eio)!
+        code, listing = self.cli("GET", "/jobs/unreferenced-outputs?category=purged_capture_leftover")
+        self.assertEqual(code, 200, listing)
+        listed_by_id = {x["job_id"]: x for x in listing["purged_leftover_items"]}
+        self.assertEqual(set(listed_by_id), {j_ok_a, j_ok_b, j_ok_off, j_eio})
+        self.assertEqual(listed_by_id[j_ok_a]["reclaimable_bytes"], 40000)
+        self.assertEqual(listed_by_id[j_ok_a]["protected_files"], 0)
+        self.assertEqual(listed_by_id[j_ok_a]["datasets"], ["ds-4k-compact-only"])
+        self.assertTrue(listed_by_id[j_ok_a]["can_offload"])
+        self.assertTrue(listed_by_id[j_ok_a]["can_discard"])
+        # j_ok_b protects report.json + pub/previews.json + pub/frames/f2/8x4.jpg (3 protected files!)
+        self.assertEqual(listed_by_id[j_ok_b]["protected_files"], 3)
+        self.assertEqual(listed_by_id[j_ok_b]["reclaimable_bytes"], 20000)
+
+        # Every blocked job MUST fail closed (409 job_referenced) on BOTH offload AND discard!
+        for blocked_jid in (j_unpurged, j_rsh, j_req, j_gl, j_nonds, j_freetxt, j_emptysrc):
+            code, err_d = self.cli("POST", f"/jobs/{blocked_jid}/discard-output", {"confirm_job_id": blocked_jid})
+            self.assertEqual(code, 409, (blocked_jid, err_d))
+            self.assertEqual(err_d["code"], "job_referenced", (blocked_jid, err_d))
+            code, err_o = self.cli("POST", f"/jobs/{blocked_jid}/offload-output", {"confirm_job_id": blocked_jid})
+            self.assertEqual(code, 409, (blocked_jid, err_o))
+            self.assertEqual(err_o["code"], "job_referenced", (blocked_jid, err_o))
+
+        # Batch discard mixing 1 valid leftover (j_ok_a) + 1 research-referenced job (j_rsh)
+        # MUST fail closed BEFORE deleting ANY file from j_ok_a!
+        code, batch_err = self.cli("POST", "/jobs/cleanup/batch", {
+            "action": "discard", "scope": "center", "job_ids": [j_ok_a, j_rsh], "confirm_count": 2,
+        })
+        self.assertEqual(code, 409, batch_err)
+        self.assertEqual(batch_err["code"], "job_referenced")
+        self.assertTrue((Path(self.jobs.dir) / j_ok_a / "out" / "replay" / "rejected_01.raw").is_file())
+
+        # Populate a real export cache entry for j_ok_b via HTTP to verify leftover discard clears it too
+        # (even when protected source files remain in out/).
+        conn_ec = http.client.HTTPConnection(*self.address, timeout=15)
+        try:
+            conn_ec.request("GET", f"/jobs/{j_ok_b}/out", headers={"Authorization": f"Bearer {core.ADMIN}"})
+            resp_ec = conn_ec.getresponse()
+            resp_ec.read()
+            self.assertEqual(resp_ec.status, 200)
+        finally:
+            conn_ec.close()
+        self.assertTrue(list((Path(self.jobs.dir) / j_ok_b).glob(".outcache-*.tar.gz")))
+
+        # Batch discard of clean leftovers [j_ok_a, j_ok_b] succeeds:
+        # - j_ok_a: all leftover files + symlink removed (external target untouched!), output_discarded.json written.
+        # - j_ok_b: ONLY rejected_b.raw removed; report.json, previews.json, and relative preview image preserved!
+        code, batch_ok = self.cli("POST", "/jobs/cleanup/batch", {
+            "action": "discard", "scope": "center", "job_ids": [j_ok_a, j_ok_b], "confirm_count": 2,
+            "note": "批量清理已精简采集残留",
+        })
+        self.assertEqual(code, 200, batch_ok)
+        self.assertEqual(batch_ok["count"], 2)
+        self.assertEqual(batch_ok["deleted_files"], 3)
+        self.assertEqual(batch_ok["reclaimable_bytes"], 60000)
+        self.assertEqual(list((Path(self.jobs.dir) / j_ok_b).glob(".outcache-*.tar.gz")), [])
+        self.assertEqual(external_precious.read_bytes(), b"DO-NOT-DELETE-EXTERNAL")
+        self.assertEqual(list((Path(self.jobs.dir) / j_ok_a / "out").iterdir()), [])
+        self.assertTrue((Path(self.jobs.dir) / j_ok_a / "output_discarded.json").is_file())
+        jdir_b = Path(self.jobs.dir) / j_ok_b / "out"
+        self.assertFalse((jdir_b / "replay").exists())
+        self.assertEqual((jdir_b / "gi_replay" / "report.json").read_bytes(), prot_report)
+        self.assertEqual((jdir_b / "pub" / "previews.json").read_bytes(), pv_doc)
+        self.assertEqual((jdir_b / "pub" / "frames" / "f2" / "8x4.jpg").read_bytes(), prot_preview)
+        self.assertFalse((Path(self.jobs.dir) / j_ok_b / "output_discarded.json").exists())
+
+        # Offload j_ok_off in leftover mode -> appears in offloaded_job -> then cite j_ok_off in a research note
+        # -> MUST immediately disappear from offloaded_job and fail-closed on cold discard!
+        code, off_start = self.cli("POST", f"/jobs/{j_ok_off}/offload-output", {"confirm_job_id": j_ok_off})
+        self.assertEqual(code, 202, off_start)
+        done = _wait_for_job(self.jobs, off_start["job"]["id"])
+        self.assertEqual(done.get("outcome"), "succeeded", done)
+        code, off_list1 = self.cli("GET", "/jobs/unreferenced-outputs?category=offloaded_job")
+        self.assertEqual(code, 200, off_list1)
+        self.assertIn(j_ok_off, [x["job_id"] for x in off_list1["cleanup_items"]])
+
+        code, n_late = self.cli("POST", "/research-state/note/n-late-cite", {
+            "schema": "phonefarm/research-write@1",
+            "operation_id": "op-lg-n2",
+            "base_revision": None,
+            "data": {
+                "research_id": "rsh-leftover-guard",
+                "text": f"事后引用已迁冷存储残留：需要保留冷副本 {j_ok_off}",
+            },
+        })
+        self.assertEqual(code, 201, n_late)
+        code, off_list2 = self.cli("GET", "/jobs/unreferenced-outputs?category=offloaded_job")
+        self.assertEqual(code, 200, off_list2)
+        self.assertNotIn(j_ok_off, [x["job_id"] for x in off_list2["cleanup_items"]])
+        code, err_cold_rsh = self.cli("POST", f"/jobs/{j_ok_off}/discard-output", {
+            "confirm_job_id": j_ok_off, "scope": "cold", "target_id": "cold-share",
+        })
+        self.assertEqual(code, 409, err_cold_rsh)
+        self.assertEqual(err_cold_rsh["code"], "job_referenced")
+        self.assertTrue((self.cold_dir / "job-outputs" / j_ok_off / "out" / "replay" / "rejected_off.raw").is_file())
+
+        # Partial EIO during center leftover discard on j_eio -> persists partial_failed with exact bytes,
+        # preserves gi_replay/report.json, and retrying resumes the same discard_id cleanly!
+        import errno
+        real_unlink = os.unlink
+        injected = {"hit": False}
+
+        def fail_on_part2(path, *args, **kwargs):
+            if str(path) == "part_2.raw" and not injected["hit"]:
+                injected["hit"] = True
+                raise OSError(errno.EIO, "simulated center leftover EIO", str(path))
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch("job_discard.os.unlink", side_effect=fail_on_part2):
+            code, eio_err = self.cli("POST", f"/jobs/{j_eio}/discard-output", {"confirm_job_id": j_eio})
+        self.assertEqual(code, 503, eio_err)
+        self.assertEqual(eio_err["code"], "discard_storage_error")
+        self.assertEqual(eio_err["status"], "partial_failed")
+        self.assertEqual(eio_err["mode"], "leftover")
+        self.assertEqual(eio_err["protected_files"], 1)
+        self.assertEqual(eio_err["planned_bytes"], 26000)
+        eio_did = eio_err["discard_id"]
+        self.assertEqual((Path(self.jobs.dir) / j_eio / "out" / "gi_replay" / "report.json").read_bytes(), prot_report)
+
+        code, eio_ok = self.cli("POST", f"/jobs/{j_eio}/discard-output", {"confirm_job_id": j_eio})
+        self.assertEqual(code, 200, eio_ok)
+        self.assertEqual(eio_ok["discard_id"], eio_did)
+        self.assertEqual(eio_ok["mode"], "leftover")
+        self.assertEqual(eio_ok["protected_files"], 1)
+        self.assertEqual(eio_ok["deleted_bytes"], 26000)
+        self.assertEqual((Path(self.jobs.dir) / j_eio / "out" / "gi_replay" / "report.json").read_bytes(), prot_report)
+        self.assertFalse((Path(self.jobs.dir) / j_eio / "out" / "replay").exists())
+
+        # No leftover items remain in purged_capture_leftover!
+        code, final_list = self.cli("GET", "/jobs/unreferenced-outputs?category=purged_capture_leftover")
+        self.assertEqual(code, 200, final_list)
+        self.assertEqual(final_list["purged_leftover_items"], [])
+
+        # A `mode="full"` cold copy on a referenced job MUST NEVER appear in offloaded_job or be discardable!
+        full_cold_out = self.cold_dir / "job-outputs" / j_ok_a / "out"
+        full_cold_out.mkdir(parents=True, exist_ok=True)
+        (full_cold_out / "full_copy.bin").write_bytes(b"FULL-COPY" * 64)
+        with sqlite3.connect(db_path) as db:
+            db.execute(
+                """INSERT INTO job_output_offloads
+                   (offload_id, job_id, at, actor, target_id, target_name, rel_path, mode,
+                    offloaded_files, offloaded_bytes, protected_files, worker_job_id, note)
+                   VALUES ('jo-full-guard', ?, 1700000005.0, 'admin', 'cold-share', '冷存储', ?, 'full',
+                           1, 576, 0, NULL, 'synthetic full copy')""",
+                (j_ok_a, f"job-outputs/{j_ok_a}/out"),
+            )
+            db.commit()
+        code, full_off_list = self.cli("GET", "/jobs/unreferenced-outputs?category=offloaded_job")
+        self.assertEqual(code, 200, full_off_list)
+        self.assertNotIn(j_ok_a, [x["job_id"] for x in full_off_list["cleanup_items"]])
+        code, err_full_cold = self.cli("POST", f"/jobs/{j_ok_a}/discard-output", {
+            "confirm_job_id": j_ok_a, "scope": "cold", "target_id": "cold-share",
+        })
+        self.assertEqual(code, 409, err_full_cold)
+        self.assertEqual(err_full_cold["code"], "job_referenced")
+        self.assertTrue((full_cold_out / "full_copy.bin").is_file())
 
 
 if __name__ == "__main__":
