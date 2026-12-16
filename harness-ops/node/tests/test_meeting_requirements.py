@@ -162,7 +162,7 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
         self.view_cookie = f"{dash.COOKIE}={board._cookie_val(core.VIEW)}"
         self.steer_cookie = f"{self.view_cookie}; {dash.STEER_COOKIE}={board._cookie_val(core.STEER, b'hgamey-steer-v1')}"
 
-    def _register_dataset(self, rid, name):
+    def _register_dataset(self, rid, name, supersedes=None, plain=False):
         out_dir = Path(self.jobs.path(INDEX, "out"))
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / f"{rid}-manifest.json").write_text(json.dumps(_sample_manifest(), ensure_ascii=False), encoding="utf-8")
@@ -189,6 +189,10 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
                 {"name": "release-qc", "kind": "job_output", "job_id": INDEX, "path": f"{rid}-qc.json"},
             ],
         }
+        if supersedes:
+            manifest["supersedes"] = supersedes
+        if plain:
+            del manifest["dataset"]
         code, body = self.request(
             "POST",
             "/results",
@@ -232,10 +236,13 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
         self.assertEqual(meeting_requirements.evidence_warnings("research", []), [])
         self.assertEqual(meeting_requirements.evidence_warnings("met", [ev("job", True)]), [])
         self.assertEqual(
-            meeting_requirements.evidence_warnings("met", [ev("dataset", True, superseded=True)]), ["superseded_evidence"])
-        self.assertEqual(meeting_requirements.evidence_warnings("in_progress", [ev("dataset", True, superseded=True)]), [])
+            meeting_requirements.evidence_warnings("met", [ev("dataset", True, superseded=True, is_dataset=True)]), ["superseded_evidence"])
+        self.assertEqual(meeting_requirements.evidence_warnings("in_progress", [ev("dataset", True, superseded=True, is_dataset=True)]), [])
         self.assertEqual(
             meeting_requirements.evidence_warnings("met", [ev("result", True, superseded=True, is_dataset=False)]),
+            ["superseded_result"])
+        self.assertEqual(
+            meeting_requirements.evidence_warnings("met", [ev("dataset", True, superseded=True, is_dataset=False)]),
             ["superseded_result"])
         self.assertEqual(
             meeting_requirements.evidence_warnings("met", [ev("result", True, superseded=True, is_dataset=True)]),
@@ -281,6 +288,25 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
         code, detail = self.request("GET", "/requirements/unlinked-datasets", headers=self.admin_headers)
         self.assertEqual(code, 200, detail)
         self.assertEqual(detail["id"], "unlinked-datasets")
+
+    def test_api_superseded_evidence_follows_registered_type(self):
+        self._register_dataset("ds-old-v1", "旧数据集")
+        self._register_dataset("ds-new-v2", "新数据集", supersedes=["ds-old-v1"])
+        self._register_dataset("res-old-v1", "旧结果", plain=True)
+        self._register_dataset("res-new-v2", "新结果", supersedes=["res-old-v1"], plain=True)
+        rows = [("as-dataset-ds", "dataset", "ds-old-v1"), ("as-result-ds", "result", "ds-old-v1"),
+                ("as-dataset-plain", "dataset", "res-old-v1"), ("as-result-plain", "result", "res-old-v1")]
+        payload = {"items": [{"id": rid, "group": "g", "title": rid, "status": "met",
+                              "evidence": [{"kind": kind, "id": target}]} for rid, kind, target in rows]}
+        code, saved = self.request("POST", "/requirements", payload, self.admin_headers)
+        self.assertEqual(code, 200, saved)
+        code, listed = self.request("GET", "/requirements", headers=self.admin_headers)
+        by_id = {i["id"]: i for i in listed["items"]}
+        for rid, _, target in rows:
+            want = ["superseded_evidence"] if target.startswith("ds-") else ["superseded_result"]
+            self.assertEqual(by_id[rid]["warnings"], want, rid)
+            resolved = by_id[rid]["evidence"][0]["resolved"]
+            self.assertEqual(resolved["superseded_by"], target.replace("old-v1", "new-v2"), rid)
 
     def test_crud_live_evidence_and_rerun_api(self):
         self._register_dataset("ds-format-v1", "格式样板集")

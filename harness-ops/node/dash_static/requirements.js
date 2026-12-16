@@ -122,7 +122,7 @@
     if (ev.kind === 'result') {
       const parts = [];
       if (r.outcome) parts.push(JOB_STATE[r.outcome] || r.outcome);
-      if (r.superseded) parts.push('已替代');
+      if (r.superseded) parts.push(r.superseded_by ? `已被 ${r.superseded_by} 替代` : '已替代');
       return parts.join(' · ');
     }
     if (ev.kind === 'research') {
@@ -412,6 +412,7 @@
       if (round !== loadRound) return;
       latestData = data;
       render(latestData);
+      renderUnlinked(null);  // the list drawn for the previous table no longer matches this one
       // the catalog scan is slower than the table, so it fills in after the table is up;
       // only the newest load may draw it, or a slow earlier answer would undo a refresh
       const unlinked = getJson('/datasets/unlinked');
