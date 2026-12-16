@@ -68,7 +68,7 @@ class CanonicalHostTests(unittest.TestCase):
 
     def test_canonical_local_and_lan_hosts_are_served_directly(self):
         for host in (CANONICAL, CANONICAL.upper() + ":443", "127.0.0.1:8765", "localhost:8765",
-                     "192.168.3.91:8765", "[::1]:8765", "macmini3.local", "macmini3"):
+                     "192.0.2.91:8765", "[::1]:8765", "lanhost.local", "lanhost"):
             with self.subTest(host=host):
                 self.assertNotEqual(self.request("GET", "/dash/", host)[0], 308)
 
