@@ -3768,6 +3768,11 @@ def argument_parser():
     ap.add_argument("--admit-min-free-gib", type=bounded_int(0, 1 << 20), default=40,
                     help="中心数据盘剩余低于此值（GiB，默认 40）时拒收新的采集/压缩等写数据作业（507 center_disk_low）；0 关闭。"
                          "dataset_storage、job_offload 等腾空间作业不受限")
+    ap.add_argument("--auto-offload-below-gib", type=bounded_int(0, 1 << 20), default=0,
+                    help="中心数据盘剩余低于此值（GiB）时，自动按登记时间从旧到新把现行精简数据集迁到冷存储，并删副本；0 关闭（默认）")
+    ap.add_argument("--auto-offload-interval-s", type=bounded_int(30, 86400), default=600)
+    ap.add_argument("--auto-offload-cold", default="cold-500g")
+    ap.add_argument("--auto-offload-replica", default="office-win")
     ap.add_argument("--require-device-binding", action="store_true", help="拒绝缺少 device_binding 的设备访问任务（多设备纪律）")
     ap.add_argument("--canonical-host", help="对外正式域名；浏览器访问其它公网域名的 / 与 /dash 页面时 308 跳到这里，API、POST 和带 Authorization 的请求不跳")
     ap.add_argument("--experiments-url", default=os.environ.get("HGAMEY_EXPERIMENTS_URL") or job_experiment.DEFAULT_URL,
@@ -3861,6 +3866,12 @@ def main():
             log(f"node_remote 起不来，/remote 不可用: {e!r}")
     srv = GracefulThreadingHTTPServer((a.host, a.port), make_handler(McpChild(root), jobs, token, board, fleet=fleet,
                                                                      remote=remote, canonical_host=a.canonical_host))
+    if a.auto_offload_below_gib and getattr(jobs, "dataset_storage", None) is not None:
+        dataset_offload.start_thread(jobs.dataset_storage, low_gib=a.auto_offload_below_gib,
+                                     interval_s=a.auto_offload_interval_s, log=log,
+                                     cold_id=a.auto_offload_cold, replica_id=a.auto_offload_replica)
+        log(f"auto-offload on: below {a.auto_offload_below_gib} GiB free move oldest compact datasets "
+            f"{a.auto_offload_replica}->{a.auto_offload_cold}, every {a.auto_offload_interval_s}s")
     connector = None
     if jobs.connection:
         from node_connector import NodeConnector, LocalHTTP, just_joined

@@ -7,6 +7,7 @@ The moves and replica deletions are ordinary admin storage jobs (`/results/<id>/
 `offload_cold.py`, so every guard of those jobs (shared-file protection, #211 floor, cold-delete preconditions) applies.
 """
 import shutil
+import threading
 
 import dataset_download
 from dataset_storage import _is_compact_result_manifest
@@ -105,3 +106,104 @@ def verify_readable(storage, rid):
                 if len(problems) < 20:
                     problems.append({"frame": name, "file": f["file"], "error": str(exc)[:200]})
     return {"result_id": rid, "ok": missing == 0, "files_checked": checked, "files_failed": missing, "problems": problems}
+
+
+ACTOR = "auto-offload"
+RETRY_AFTER_S = 6 * 3600
+
+
+class AutoOffload:
+    """Policy loop: keep the center disk above a low-water mark by moving the oldest compact datasets to cold storage.
+
+    Stateless apart from a failure back-off, so a center restart loses nothing: each tick looks at the disks and the
+    storage records again. One storage job at a time. Steps per tick, first that applies:
+      1. a storage job is running -> wait;
+      2. a version is moved to cold, still has a replica copy, and reads back whole through the download path
+         -> delete the replica copy (ordinary guarded `delete` job);
+      3. the center is below `low_bytes` -> move the oldest planned candidate (ordinary guarded `move` job).
+    """
+
+    def __init__(self, storage, *, low_bytes, target_bytes=None, cold_id="cold-500g", replica_id="office-win",
+                 clock=None):
+        self.storage, self.low, self.cold_id, self.replica_id = storage, low_bytes, cold_id, replica_id
+        self.target = target_bytes if target_bytes is not None else low_bytes + (20 << 30)
+        self._failed = {}
+        self._clock = clock or __import__("time").time
+
+    def _backed_off(self, key):
+        return self._clock() - self._failed.get(key, -RETRY_AFTER_S) < RETRY_AFTER_S
+
+    def _active(self):
+        queue = self.storage.jobs.dispatch.queue
+        with queue._transaction() as db:
+            rows = db.execute("SELECT * FROM jobs ORDER BY sequence DESC").fetchall()
+        for raw in rows:
+            row = queue._row(raw)
+            if row["state"] in ("preparing", "queued", "claimed", "blocked") and row["spec"].get("bin") == "dataset_storage":
+                return row["job_id"]
+        return None
+
+    def tick(self):
+        s = self.storage
+        busy = self._active()
+        if busy:
+            return {"action": "busy", "job_id": busy}
+        if shutil.disk_usage(s.jobs.dir).free >= self.low and not getattr(self, "cleanup_pending", True):
+            return {"action": "idle"}
+        data = s.all_datasets()
+        for rid, targets in sorted(data["items"].items()):
+            mine = {t["id"]: t for t in targets}
+            cold, rep = mine.get(self.cold_id), mine.get(self.replica_id)
+            if not (cold and rep and cold["status"] == "moved" and cold["verified"] and rep["status"] == "synced"):
+                continue
+            if self._backed_off(("delete", rid)):
+                continue
+            try:
+                if not verify_readable(s, rid)["ok"]:
+                    raise ResultError(409, "offload_not_readable", f"{rid} is not whole on cold storage")
+                s.start(rid, self.replica_id, "delete", confirm_result_id=rid, actor=ACTOR)
+                self._failed[("delete", rid)] = self._clock()   # a delete job that later fails is not re-sent every tick
+                return {"action": "delete_replica", "result_id": rid}
+            except (ResultError, OSError, ValueError) as exc:
+                self._failed[("delete", rid)] = self._clock()
+                return {"action": "error", "step": "delete_replica", "result_id": rid, "error": str(exc)[:200]}
+        self.cleanup_pending = False
+        if shutil.disk_usage(s.jobs.dir).free >= self.low:
+            return {"action": "idle"}
+        try:
+            plan_ = plan(s, low_bytes=self.low, target_bytes=self.target, cold_id=self.cold_id,
+                         replica_id=self.replica_id, limit=len(data["items"]) or None)
+        except ResultError as exc:
+            return {"action": "error", "step": "plan", "error": str(exc)[:200]}
+        for cand in plan_["candidates"]:
+            rid = cand["result_id"]
+            if self._backed_off(("move", rid)):
+                continue
+            try:
+                s.start(rid, self.cold_id, "move", confirm_result_id=rid, actor=ACTOR)
+                self._failed[("move", rid)] = self._clock()   # a move that ends failed is not retried for hours
+                self.cleanup_pending = True
+                return {"action": "move", "result_id": rid, "release_bytes": cand["release_bytes"]}
+            except (ResultError, OSError, ValueError) as exc:
+                self._failed[("move", rid)] = self._clock()
+                return {"action": "error", "step": "move", "result_id": rid, "error": str(exc)[:200]}
+        return {"action": "nothing_to_move", "skipped": len(plan_["skipped"])}
+
+
+def run_forever(policy, interval_s, log, stop):
+    """Drive `policy.tick()` until `stop` is set; a tick that raises is logged and the loop carries on."""
+    while not stop.wait(interval_s):
+        try:
+            result = policy.tick()
+            if result["action"] not in ("idle", "busy"):
+                log(f"auto-offload: {result}")
+        except Exception as exc:  # noqa: BLE001 - a policy bug must never take the center service down
+            log(f"auto-offload: tick failed: {exc!r}")
+
+
+def start_thread(storage, *, low_gib, interval_s, log, cold_id="cold-500g", replica_id="office-win"):
+    policy = AutoOffload(storage, low_bytes=low_gib << 30, cold_id=cold_id, replica_id=replica_id)
+    stop = threading.Event()
+    thread = threading.Thread(target=run_forever, args=(policy, interval_s, log, stop), daemon=True, name="auto-offload")
+    thread.start()
+    return policy, stop
