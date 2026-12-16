@@ -25,11 +25,11 @@ class DatasetPlainTests(unittest.TestCase):
 
     def test_datasets_say_what_they_are_for_and_name_devices_plainly(self):
         path = self.tmp / "ds.json"
-        path.write_text(json.dumps(self.body("ds-gi", "gi-sim", "REDMAGIC NX809J / 91253241019A / Android 16 / root",
+        path.write_text(json.dumps(self.body("ds-gi", "gi-sim", "REDMAGIC NX809J / TESTSERIAL01 / Android 16 / root",
                                              "红魔上录的原神画面，用来训练超分")))
         code, _, err = self.pf(core.ADMIN, "results", "register", str(path))
         self.assertEqual(code, 0, err)
-        self.assertIn("labels.device 里有 91253241019A，像串号或提交号；设备只写型号", err)
+        self.assertIn("labels.device 里有 TESTSERIAL01，像串号或提交号；设备只写型号", err)
         self.assertNotIn("purpose", err)
         path.write_text(json.dumps(self.body("ds-s9", "s9-crops", "R5CT10ABCDE")))
         code, _, err = self.pf(core.ADMIN, "results", "register", str(path))
@@ -45,7 +45,7 @@ class DatasetPlainTests(unittest.TestCase):
             self.assertEqual(devices, {"ds-gi": "REDMAGIC NX809J / Android 16 / root",
                                        "ds-doom": "Historical OnePlus PKG110; import on kamico Mac", "ds-s9": "samsung SM-S9180"})
             self.assertEqual(page.text_content('tr[data-result="ds-gi"] td:nth-child(4)'),
-                             "REDMAGIC NX809J / 91253241019A / Android 16 / root", "folded, not removed")
+                             "REDMAGIC NX809J / TESTSERIAL01 / Android 16 / root", "folded, not removed")
             name = page.locator(".ds-name", has_text="gi-sim")
             self.assertEqual(name.locator(".ds-purpose").text_content(), "红魔上录的原神画面，用来训练超分")
             self.assertEqual(page.locator(".ds-name", has_text="s9-crops").locator(".ds-purpose").text_content(), "模拟低清配对，10 帧",

@@ -34,9 +34,9 @@ class JobDeviceDefaults(unittest.TestCase):
         self.lease = {'status': 'clear', 'device_scopes': {
             'schema': 'phonefarm/device-scopes@1', 'registry_revision': 1,
             'unknown': False, 'queue_waiting': False, 'global': {'status': 'clear', 'error': None},
-            'devices': [{'device_id': 'REDMAGIC', 'aliases': ['91253241019A', 'wifi-red'],
+            'devices': [{'device_id': 'REDMAGIC', 'aliases': ['TESTSERIAL01', 'wifi-red'],
                          'status': 'clear', 'error': None},
-                        {'device_id': 'HUAWEI', 'aliases': ['hdc:88X9K26901026869'],
+                        {'device_id': 'HUAWEI', 'aliases': ['hdc:TESTSERIAL000003'],
                          'status': 'clear', 'error': None}]}}
         self.save_registry()
         patcher = patch.object(self.jobs.leases, 'snapshot', return_value=self.lease)
@@ -59,15 +59,15 @@ class JobDeviceDefaults(unittest.TestCase):
         return job
 
     def test_a_positional_registered_alias_defaults_to_write_with_binding_and_home_reservation(self):
-        job = self.submit(self.spec('91253241019A'), 'default-phone')
+        job = self.submit(self.spec('TESTSERIAL01'), 'default-phone')
         self.assertEqual(job['device_access'], 'write')
         self.assertEqual(job['resources'], ['device:REDMAGIC'])
-        self.assertEqual(job['device_binding'], bound('REDMAGIC', '91253241019A'))
+        self.assertEqual(job['device_binding'], bound('REDMAGIC', 'TESTSERIAL01'))
         queue = self.jobs.dispatch.queue
         self.assertEqual(queue.claim_next(2, lease_snapshot=self.lease)['job_id'], job['id'])
         owners = self.env.board._reservations()
-        self.assertEqual(self.env.board._reserved('91253241019A', owners)['job_id'], job['id'])
-        self.assertIsNone(self.env.board._reserved('hdc:88X9K26901026869', owners))
+        self.assertEqual(self.env.board._reserved('TESTSERIAL01', owners)['job_id'], job['id'])
+        self.assertIsNone(self.env.board._reserved('hdc:TESTSERIAL000003', owners))
 
     def test_a_positional_registered_device_id_defaults_to_write_with_resources(self):
         job = self.submit(self.spec('REDMAGIC'), 'default-device-id')
@@ -75,22 +75,22 @@ class JobDeviceDefaults(unittest.TestCase):
         self.assertEqual(job['resources'], ['device:REDMAGIC'])
 
     def test_explicit_access_and_non_matching_arguments_keep_their_defaults(self):
-        cases = [self.spec('91253241019A', device_access='none'),
-                 self.spec('not-registered'), self.spec('--phone=91253241019A'),
-                 self.spec('prefix-91253241019A-suffix')]
+        cases = [self.spec('TESTSERIAL01', device_access='none'),
+                 self.spec('not-registered'), self.spec('--phone=TESTSERIAL01'),
+                 self.spec('prefix-TESTSERIAL01-suffix')]
         for index, spec in enumerate(cases):
             with self.subTest(spec=spec):
                 job = self.submit(spec, 'unchanged-' + str(index))
                 self.assertEqual((job['device_access'], job['resources']), ('none', []))
                 self.assertNotIn('device_binding', job)
-        job = self.submit(self.spec('91253241019A', device_access='write'), 'explicit-write')
+        job = self.submit(self.spec('TESTSERIAL01', device_access='write'), 'explicit-write')
         self.assertEqual((job['device_access'], job['resources']), ('write', []))
         self.assertNotIn('device_binding', job)
 
     def test_two_omitted_flags_for_the_same_phone_queue_while_another_phone_can_claim(self):
-        first = self.submit(self.spec('91253241019A'), 'first')
+        first = self.submit(self.spec('TESTSERIAL01'), 'first')
         second = self.submit(self.spec('wifi-red'), 'same-phone')
-        other = self.submit(self.spec('hdc:88X9K26901026869'), 'other-phone')
+        other = self.submit(self.spec('hdc:TESTSERIAL000003'), 'other-phone')
         queue = self.jobs.dispatch.queue
         self.assertEqual(queue.claim_next(2, lease_snapshot=self.lease)['job_id'], first['id'])
         self.assertEqual(queue.claim_next(2, lease_snapshot=self.lease)['job_id'], other['id'])
@@ -99,16 +99,16 @@ class JobDeviceDefaults(unittest.TestCase):
         self.assertEqual(queue.claim_next(2, lease_snapshot=self.lease)['job_id'], second['id'])
 
     def test_multiple_named_phones_reserve_each_device_once(self):
-        job = self.submit(self.spec('91253241019A', 'wifi-red', 'hdc:88X9K26901026869',
+        job = self.submit(self.spec('TESTSERIAL01', 'wifi-red', 'hdc:TESTSERIAL000003',
                                     resources=['capture:power']), 'two-phones')
         self.assertEqual(job['device_access'], 'write')
         self.assertEqual(job['resources'], ['capture:power', 'device:HUAWEI', 'device:REDMAGIC'])
-        explicit = self.submit(self.spec('91253241019A', 'wifi-red', 'hdc:88X9K26901026869',
+        explicit = self.submit(self.spec('TESTSERIAL01', 'wifi-red', 'hdc:TESTSERIAL000003',
             device_access='write', resources=job['resources']), 'explicit-two')
         self.assertEqual(job['queue']['device_scope'], explicit['queue']['device_scope'])
 
     def test_inferred_request_replay_keeps_the_original_choice_without_registry_reads(self):
-        spec = self.spec('91253241019A')
+        spec = self.spec('TESTSERIAL01')
         job = self.submit(spec, 'frozen')
         self.assertEqual(job['device_access'], 'write')
         self.lease['device_scopes']['devices'] = []
@@ -118,7 +118,7 @@ class JobDeviceDefaults(unittest.TestCase):
         self.assertEqual(again['id'], job['id'])
         self.assertEqual(again['device_binding'], job['device_binding'])
         code, _ = self.env.call('POST', '/jobs', headers={
-            'X-Request-ID': 'frozen', 'X-Job': json.dumps(self.spec('91253241019A', device_access='none'))})
+            'X-Request-ID': 'frozen', 'X-Job': json.dumps(self.spec('TESTSERIAL01', device_access='none'))})
         self.assertEqual(code, 409)
 
     def test_a_previously_unmatched_request_stays_the_same_after_registering_its_serial(self):
@@ -138,9 +138,9 @@ class JobDeviceDefaults(unittest.TestCase):
         self.addCleanup(jobs.dispatch.close)
         jobs.dispatch.start = lambda: None
         with patch.object(jobs.leases, 'snapshot', return_value=self.lease):
-            job = jobs.start({'bin': 'fixture', 'argv': ['-c', 'pass', '91253241019A']}, b'', 'standalone')
+            job = jobs.start({'bin': 'fixture', 'argv': ['-c', 'pass', 'TESTSERIAL01']}, b'', 'standalone')
         self.assertEqual((job['device_access'], job['resources']), ('write', ['device:REDMAGIC']))
-        self.assertEqual(job['device_binding'], bound('REDMAGIC', '91253241019A'))
+        self.assertEqual(job['device_binding'], bound('REDMAGIC', 'TESTSERIAL01'))
 
 
 class MultiNodeDeviceDefaults(unittest.TestCase):

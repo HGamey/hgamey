@@ -8,7 +8,7 @@ import test_core_flow_web_cli as core   # puts the node directory on sys.path
 
 REGISTRY = {"schema": "phonefarm/device-registry@1", "revision": 3, "updated_at": "2026-11-10T15:13:23Z",
             "identity_basis": "operator_declared", "physical_identity_verified": False, "execution_scope": "global",
-            "devices": [{"device_id": "HONOR", "label": "HONOR AAP-AN00", "aliases": ["AVXB6R5C19000481"], "enabled": True}]}
+            "devices": [{"device_id": "HONOR", "label": "HONOR AAP-AN00", "aliases": ["TESTSERIAL000002"], "enabled": True}]}
 
 
 class FleetRegistryTests(unittest.TestCase):
@@ -32,12 +32,12 @@ class FleetRegistryTests(unittest.TestCase):
             card = page.inner_text("#device-registry")
             self.assertIn("HONOR AAP-AN00", card)
             self.assertIn("登记启用", card)
-            for hidden in ("execution_scope", "device_id", "AVXB6R5C19000481", "revision", self.node_id):
+            for hidden in ("execution_scope", "device_id", "TESTSERIAL000002", "revision", self.node_id):
                 self.assertNotIn(hidden, card)
             page.click(".shell-more-btn")
             page.click("#shell-tech")
             card = page.inner_text("#device-registry")
-            for shown in ("execution_scope", "device_id · HONOR", "AVXB6R5C19000481", "revision 3"):
+            for shown in ("execution_scope", "device_id · HONOR", "TESTSERIAL000002", "revision 3"):
                 self.assertIn(shown, card)
 
     def test_an_error_reading_it_stays_in_view(self):

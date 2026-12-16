@@ -72,7 +72,7 @@ fn fake_phonefarm(probe_out: &Path) -> String {
     format!(
         r#"#!/bin/sh
 case "$1" in
-  devices) echo "91253241019A device"; exit 0 ;;
+  devices) echo "TESTSERIAL01 device"; exit 0 ;;
   probe) cat '{probe}'; exit 0 ;;
   onboard) echo '{{"status":"INGAME"}}'; exit 0 ;;
   eval)
@@ -115,7 +115,7 @@ fn config(root: &Path, seed: u64) -> optimize::Config {
     optimize::Config {
         game: "原神".into(),
         package: None,
-        serial: Some("91253241019A".into()),
+        serial: Some("TESTSERIAL01".into()),
         extra_devices: vec![],
         // 形状写死成 2 代 × 3 个 (② 已实现的开关只有一个, 第二代就停), 不靠预算推:
         // 金样钉的是「同一种子下发同样的请求」, 不该随每候选估时的口径一起漂。

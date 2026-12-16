@@ -1,13 +1,13 @@
 # refresh_lib.sh — O1 主机端脚本共用的函数 (source 用, 不单独执行)。
 #
 # 环境变量:
-#   SERIAL   设备序列号 (缺省红魔 NX809J 91253241019A)
+#   SERIAL   设备序列号 (缺省红魔 NX809J TESTSERIAL01)
 #   DRY_RUN  1 = 不碰手机: 所有 adb 调用只打印出来, 读数一律当空 (用来核对流程和生成的请求)
 #   ADB      adb 路径 (缺省 PATH 里的 adb)
 #
 # 纪律: 只新建文件, 不删除、不覆盖 (本地落盘一律 new_file 检查; 设备端推送用带时间戳的新文件名)。
 
-SERIAL="${SERIAL:-91253241019A}"
+SERIAL="${SERIAL:-TESTSERIAL01}"
 DRY_RUN="${DRY_RUN:-0}"
 ADB="${ADB:-adb}"
 PKG="${PKG:-com.miHoYo.Yuanshen}"

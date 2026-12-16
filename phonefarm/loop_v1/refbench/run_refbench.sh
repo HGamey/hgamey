@@ -19,7 +19,7 @@ CAPDUR="${7:-12}"   # 判据1离散度由分位数采样噪声决定 → 要帧�
                     # 轻负载(高fps)在 12s 内拿到更多帧 (i06@150fps×12s≈1800帧 > i10@20s≈1540帧),
                     # 且更凉、几乎不触热事件。热事件仍由 fan5+轮前散热+重试兜底。
 
-SERIAL="${REFBENCH_SERIAL:-91253241019A}"
+SERIAL="${REFBENCH_SERIAL:-TESTSERIAL01}"
 PKG=io.github.hgamey.refbench
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TOOLS="$ROOT/loop_v1/tools"

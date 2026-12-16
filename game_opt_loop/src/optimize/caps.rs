@@ -816,7 +816,7 @@ zone=cpu-0-0 38000\npkg_path=package:/data/app/x/base.apk\n";
 
     #[test]
     fn rooted_device_opens_all_three_layers_for_an_installed_blackbox_game() {
-        let caps = assemble(&blackbox_target(), "91253241019A", ROOTED);
+        let caps = assemble(&blackbox_target(), "TESTSERIAL01", ROOTED);
         assert_eq!(caps.device.platform, Platform::Adb);
         assert_eq!(caps.device.model.as_deref(), Some("NX809J"));
         assert!(caps.device.root.is_true());
@@ -990,7 +990,7 @@ temperature: 270 \npkg_path=bundle:com.miHoYo.Yuanshen\n";
 
     #[test]
     fn oh_raw_assembles_model_battery_and_installed_game() {
-        let caps = assemble(&blackbox_target(), "hdc:88X9K26901026869", OH_RAW);
+        let caps = assemble(&blackbox_target(), "hdc:TESTSERIAL000003", OH_RAW);
         assert_eq!(caps.device.platform, Platform::Hdc);
         assert_eq!(caps.device.model.as_deref(), Some("EMA-AL00U"));
         assert_eq!(caps.device.battery.capacity_pct, Some(100));

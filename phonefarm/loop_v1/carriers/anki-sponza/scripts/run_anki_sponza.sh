@@ -20,7 +20,7 @@ POSTFX="${5:?缺 postfx (on|off)}"
 FRAMES="${6:?缺 frames}"
 CAPDUR="${7:-12}"
 
-SERIAL="${ANKI_SERIAL:-91253241019A}"
+SERIAL="${ANKI_SERIAL:-TESTSERIAL01}"
 PKG=org.anki.Sponza
 ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"   # -> phonefarm 仓库根
 TOOLS="$ROOT/loop_v1/tools"

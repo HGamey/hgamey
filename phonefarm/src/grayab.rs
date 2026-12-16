@@ -238,7 +238,7 @@ pub fn run_gray_ab(args: &[String]) -> i32 {
     if args.first().is_some_and(|a| a == "recover") { return emit_owned(recover_loadop(&args[1..])); }
     let mut pairs = 5u32;
     let mut mode = "loadop".to_string();
-    let mut serial = std::env::var("SERIAL").unwrap_or_else(|_| "91253241019A".into());
+    let mut serial = std::env::var("SERIAL").unwrap_or_else(|_| "TESTSERIAL01".into());
     let mut out = PathBuf::new();
     let mut origin = "device".to_string();
     let mut it = args.iter();

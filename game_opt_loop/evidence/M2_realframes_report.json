@@ -13,7 +13,7 @@
   },
   "harness": {
     "phonefarm_binary": "../phonefarm/phonefarm",
-    "probe": "就绪 — 1 台在线设备: 91253241019A",
+    "probe": "就绪 — 1 台在线设备: TESTSERIAL01",
     "device_online": true,
     "operator_eval_subcommand": {
       "state": "supported"

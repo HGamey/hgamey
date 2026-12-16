@@ -22,15 +22,15 @@ class HomeRegisteredNameTests(unittest.TestCase):
                                                             "queue": {"lease": {"device_scopes": scopes}}}}])
         with mock.patch.object(self.board.job_service, "directory", directory), mock.patch.object(self.board, "_remote_holders", return_value={}):
             elsewhere = self.board._elsewhere()
-        registry = types.SimpleNamespace(read=lambda: {"devices": [{"device_id": "HONOR-AAP", "aliases": ["AVXB6R5C19000481"]}]})
-        self.board.monitor, self.board.shot_dir = Monitor([{"serial": "AVXB6R5C19000481", "online": False}]), str(self.tmp)
+        registry = types.SimpleNamespace(read=lambda: {"devices": [{"device_id": "HONOR-AAP", "aliases": ["TESTSERIAL000002"]}]})
+        self.board.monitor, self.board.shot_dir = Monitor([{"serial": "TESTSERIAL000002", "online": False}]), str(self.tmp)
         self.board.goals = types.SimpleNamespace(list=lambda: [], harness_support=lambda: True)
         with self._browser_page() as page, mock.patch.object(self.board, "_elsewhere", return_value=elsewhere), \
                 mock.patch("dash.DeviceRegistry", return_value=registry), mock.patch.dict(self.board.job_service.bins, {"phonefarm": ("pf", "/")}):
             page.goto("http://%s:%d/dash" % self.address)
             page.wait_for_selector('.phone-card[data-ref] .name')
             names = page.eval_on_selector_all(".phone-card .name", "e => e.map(n => [n.textContent, n.title])")
-            self.assertEqual(names, [["HONOR-AAP", "AVXB6R5C19000481"], ["OP-PHK110", "705cd0f0"]])
+            self.assertEqual(names, [["HONOR-AAP", "TESTSERIAL000002"], ["OP-PHK110", "705cd0f0"]])
 
 
 if __name__ == "__main__":

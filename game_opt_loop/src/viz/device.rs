@@ -339,8 +339,8 @@ mod tests {
 
     #[test]
     fn serial_is_read_from_the_start_line() {
-        let log = "{\"v\":1}\n{\"r\":\"start\",\"pid\":1,\"serial\":\"91253241019A\",\"ts\":1}\n";
-        assert_eq!(serial_from_log(log).as_deref(), Some("91253241019A"));
+        let log = "{\"v\":1}\n{\"r\":\"start\",\"pid\":1,\"serial\":\"TESTSERIAL01\",\"ts\":1}\n";
+        assert_eq!(serial_from_log(log).as_deref(), Some("TESTSERIAL01"));
 
         // 旧日志压根没这个字段
         assert_eq!(serial_from_log("{\"v\":1}\n{\"r\":\"start\",\"pid\":1}\n"), None);

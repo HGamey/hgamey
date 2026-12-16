@@ -194,7 +194,7 @@ class DeviceScopeTests(unittest.TestCase):
         with mock.patch.object(DeviceRegistry, "_run", return_value=(2, unavailable)), \
                 mock.patch.object(DeviceRegistry, "read", return_value={"devices": []}):
             with self.assertRaises(RegistryError) as rejected:
-                DeviceScope(env.jobs).resolve("91253241019A")
+                DeviceScope(env.jobs).resolve("TESTSERIAL01")
         self.assertEqual(rejected.exception.status, 503)
         self.assertIn("device registry is empty", str(rejected.exception))
         self.assertIn("device_requirements", str(rejected.exception))
@@ -218,14 +218,14 @@ class DeviceScopeTests(unittest.TestCase):
             self.assertEqual(status, 200, response)
             return response
 
-        research("sr-redmagic", ["91253241019A"])
-        scoped = submit("research-scoped", {"bin": "bundle_prepare", "argv": ["selfsr/repro.sh", "91253241019A"],
+        research("sr-redmagic", ["TESTSERIAL01"])
+        scoped = submit("research-scoped", {"bin": "bundle_prepare", "argv": ["selfsr/repro.sh", "TESTSERIAL01"],
                                             "device_access": "write", "research_id": "sr-redmagic"})
-        self.assertEqual(scoped["resources"], ["device:91253241019A"])
-        self.assertEqual((scope(scoped)["scope"], scope(scoped)["binding"]["device_id"]), ("device", "91253241019A"))
+        self.assertEqual(scoped["resources"], ["device:TESTSERIAL01"])
+        self.assertEqual((scope(scoped)["scope"], scope(scoped)["binding"]["device_id"]), ("device", "TESTSERIAL01"))
         self.assertFalse(conflicts(scope(scoped), scope({"bin": "adb", "device_access": "write", "argv": ["-s", "HONOR"]})))
 
-        explicit = submit("explicit-resource", {"bin": "bundle_prepare", "argv": ["selfsr/repro.sh", "91253241019A"],
+        explicit = submit("explicit-resource", {"bin": "bundle_prepare", "argv": ["selfsr/repro.sh", "TESTSERIAL01"],
                                                 "device_access": "write", "research_id": "sr-redmagic",
                                                 "resources": ["device:custom-serial"]})
         self.assertEqual((explicit["resources"], scope(explicit)["binding"]["device_id"]),
@@ -233,8 +233,8 @@ class DeviceScopeTests(unittest.TestCase):
         argv_scoped = submit("explicit-argv", {"bin": "bundle_prepare", "argv": ["-s", "HONOR", "shell", "getprop"],
                                                "device_access": "write", "research_id": "sr-redmagic"})
         self.assertEqual(scope(argv_scoped)["binding"]["device_id"], "HONOR")
-        research("sr-multiple", ["91253241019A", "HONOR"])
-        global_job = submit("multiple-devices", {"bin": "bundle_prepare", "argv": ["selfsr/repro.sh", "91253241019A"],
+        research("sr-multiple", ["TESTSERIAL01", "HONOR"])
+        global_job = submit("multiple-devices", {"bin": "bundle_prepare", "argv": ["selfsr/repro.sh", "TESTSERIAL01"],
                                                  "device_access": "write", "research_id": "sr-multiple"})
         self.assertEqual(scope(global_job)["scope"], "global")
 

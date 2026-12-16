@@ -13,7 +13,7 @@
 #   genshin_vfi_capture.sh off                  摘层 (enable_layer.sh off; 抓到的帧不动)
 #
 # 环境变量:
-#   SERIAL   adb 序列号, 缺省 91253241019A (红魔)
+#   SERIAL   adb 序列号, 缺省 TESTSERIAL01 (红魔)
 #   N        每段 present 数, 缺省 600 (原神锁 60 帧时 = 10 秒, 约 5.0 GB 原始数据)
 #   SLOTS    读回槽数 (写盘跟不上时的缓冲), 缺省 8
 #   AUTO     1 = 用 adb input 自动做动作 (坐标见下, 部分未在真机核对); 0 = 提示操作员手动做, 回车开抓
@@ -29,7 +29,7 @@
 # 抓完用 vfi/raw2png.py 转无损 PNG, vfi/make_triplets.py 出 (t, t+1, t+2) 三元组清单。
 set -uo pipefail
 
-SERIAL="${SERIAL:-91253241019A}"
+SERIAL="${SERIAL:-TESTSERIAL01}"
 PKG=com.miHoYo.Yuanshen
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DEVBASE="/data/data/$PKG/files/i3dump"

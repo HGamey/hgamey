@@ -23,7 +23,7 @@ class JobDeviceResources(unittest.TestCase):
         program.chmod(0o755)
         env.jobs.bins["phonefarm"] = (str(program), str(env.root))
         env.jobs.programs.refresh()
-        serial, alias = "hdc:88X9K26901026869", "hdc:network-huawei"
+        serial, alias = "hdc:TESTSERIAL000003", "hdc:network-huawei"
         (env.root / "registry.json").write_text(json.dumps(
             {"revision": 1, "aliases": {serial: "HUAWEI", alias: "HUAWEI", "usb-a": "A"}}))
         env.jobs.research.write("research", "huawei", {
@@ -65,7 +65,7 @@ class JobDeviceResources(unittest.TestCase):
             jobs = Jobs(root, {"phonefarm": ("/usr/bin/true", root)})
             self.addCleanup(jobs._read_root.close)
             jobs.dispatch.start = Mock()
-            serial, domain = "hdc:88X9K26901026869", "fcfddb8ace1982a051086da58251fb2f"
+            serial, domain = "hdc:TESTSERIAL000003", "fcfddb8ace1982a051086da58251fb2f"
             binding = {**bound("HUAWEI", serial), "domain_id": domain}
             spec = {"bin": "phonefarm", "argv": ["gray-layer", "session", "--serial", serial],
                     "label": None, "device_access": "write", "device_binding": binding,

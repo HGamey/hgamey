@@ -326,7 +326,7 @@ fn v2_request_json(kind: &str, payload: Value) -> Value {
         "version": 2,
         "kind": kind,
         "candidate_id": "g1c1",
-        "serial": "91253241019A",
+        "serial": "TESTSERIAL01",
         "package": "com.miHoYo.Yuanshen",
         "workload": {
             "carrier": "game_replay",
@@ -565,7 +565,7 @@ mod proposer_contract {
         );
         let caps = caps::assemble(
             &target,
-            "91253241019A",
+            "TESTSERIAL01",
             "model=NX809J\nroot_uid=0\nzone=cpu-0-0 41300\n\
              charge_node=/sys/class/qcom-battery/charging_enabled\n\
              pkg_path=package:/data/app/x/base.apk\n",

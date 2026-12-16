@@ -15,7 +15,7 @@ KNOB="${3:-}"
 
 # 下面五项都可由环境变量覆盖, 缺省值即原先的硬编码值 —— 这样 auto/autoloop.py
 # 能在 git worktree 里复用同一个脚本, 不必复制一份。
-SERIAL="${SERIAL:-91253241019A}"
+SERIAL="${SERIAL:-TESTSERIAL01}"
 PKG="${PKG:-com.miHoYo.Yuanshen}"
 ROOT="${ROOT:-/Users/mac/projects/phonefarm}"
 WL="${WL:-$ROOT/loop_v1/scripts/workload_spin_v1.json}"

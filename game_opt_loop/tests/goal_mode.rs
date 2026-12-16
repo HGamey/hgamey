@@ -74,7 +74,7 @@ fn fake_phonefarm_d(probe_out: &Path, status: &str, keep: &str, wins: &str, d: &
     let mut s = String::new();
     s.push_str("#!/bin/sh\ncase \"$1\" in\n");
     s.push_str("  __lease-handoff) exec python3 \"$(dirname \"$0\")/fd_phonefarm.py\" \"$@\" ;;\n");
-    s.push_str("  devices) echo \"91253241019A device\"; exit 0 ;;\n");
+    s.push_str("  devices) echo \"TESTSERIAL01 device\"; exit 0 ;;\n");
     s.push_str(&format!("  probe) cat '{}'; exit 0 ;;\n", probe_out.display()));
     s.push_str("  onboard) echo '{\"status\":\"INGAME\"}'; exit 0 ;;\n");
     s.push_str("  eval)\n    req=\"$3\"\n");

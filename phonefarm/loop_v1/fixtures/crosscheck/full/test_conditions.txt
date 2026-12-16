@@ -1,4 +1,4 @@
-serial=91253241019A
+serial=TESTSERIAL01
 workload=genshin_touch
 frame_diff_pct=13.637
 

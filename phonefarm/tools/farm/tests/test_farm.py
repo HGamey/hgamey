@@ -16,8 +16,8 @@ FARM = HERE.parent / "farm.py"
 sys.path.insert(0, str(HERE.parent))
 import farm  # noqa: E402
 
-RM = "91253241019A"
-HONOR = "AVXB6R5C19000481"
+RM = "TESTSERIAL01"
+HONOR = "TESTSERIAL000002"
 
 
 class FarmCase(unittest.TestCase):

@@ -6,7 +6,7 @@
 # 无效轮 (热事件/非干净退出) 就地重试至多 2 次, 证据全部保留。
 set -uo pipefail
 
-SERIAL="${REFBENCH_SERIAL:-91253241019A}"
+SERIAL="${REFBENCH_SERIAL:-TESTSERIAL01}"
 PKG=io.github.hgamey.refbench
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 RB="$ROOT/loop_v1/refbench"

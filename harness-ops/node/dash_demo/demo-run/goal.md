@@ -1,6 +1,6 @@
 ---
 game: com.miHoYo.Yuanshen
-device: 91253241019A
+device: TESTSERIAL01
 objective:
   metric: power_watt
   direction: lower

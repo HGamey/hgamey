@@ -1328,7 +1328,7 @@ pub fn run_frame_audit(args: &[String]) -> i32 {
         }
         "capture" => {
             let mut serial = std::env::var("REFBENCH_SERIAL")
-                .unwrap_or_else(|_| std::env::var("SERIAL").unwrap_or_else(|_| "91253241019A".into()));
+                .unwrap_or_else(|_| std::env::var("SERIAL").unwrap_or_else(|_| "TESTSERIAL01".into()));
             let (mut out, mut so, mut ts, mut captures, mut gap) = (None, None, false, 3u32, 20u64);
             let mut pkg = "com.miHoYo.Yuanshen".to_string();
             let (mut taps, mut settle, mut extras) = (Vec::new(), None::<u64>, None::<String>);
@@ -1426,7 +1426,7 @@ pub fn run_frame_audit(args: &[String]) -> i32 {
         }
         "storeop-check" => {
             let mut serial = std::env::var("REFBENCH_SERIAL")
-                .unwrap_or_else(|_| std::env::var("SERIAL").unwrap_or_else(|_| "91253241019A".into()));
+                .unwrap_or_else(|_| std::env::var("SERIAL").unwrap_or_else(|_| "TESTSERIAL01".into()));
             let (mut out, mut so, mut rule, mut rounds) = (None, None, None, 2u32);
             let mut pkg = "com.miHoYo.Yuanshen".to_string();
             let (mut taps, mut settle, mut extras) = (Vec::new(), None::<u64>, None::<String>);

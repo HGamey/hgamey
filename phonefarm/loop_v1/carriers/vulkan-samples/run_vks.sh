@@ -21,7 +21,7 @@ CONFIG="${4:?缺 config 索引}"
 FRAMES="${5:?缺 frames}"
 CAPDUR="${6:-12}"
 
-SERIAL="${VKS_SERIAL:-91253241019A}"
+SERIAL="${VKS_SERIAL:-TESTSERIAL01}"
 PKG=com.khronos.vulkan_samples
 ACT="$PKG/.SampleLauncherActivity"
 HERE="$(cd "$(dirname "$0")" && pwd)"

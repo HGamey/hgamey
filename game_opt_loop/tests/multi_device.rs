@@ -70,7 +70,7 @@ fn fake_phonefarm(probe_out: &Path, rendezvous: Option<&Path>) -> String {
     format!(
         r#"#!/bin/sh
 case "$1" in
-  devices) echo "91253241019A device"; echo "91253241019B device"; exit 0 ;;
+  devices) echo "TESTSERIAL01 device"; echo "TESTSERIAL02 device"; exit 0 ;;
   probe) cat '{probe}'; exit 0 ;;
   onboard) echo '{{"status":"INGAME"}}'; exit 0 ;;
   eval)
@@ -116,7 +116,7 @@ fn config(root: &Path, extra: Vec<String>) -> optimize::Config {
     optimize::Config {
         game: "原神".into(),
         package: None,
-        serial: Some("91253241019A".into()),
+        serial: Some("TESTSERIAL01".into()),
         extra_devices: extra,
         budget: Budget::parse("6h").unwrap(),
         plan_only: false,
@@ -182,7 +182,7 @@ fn two_devices_split_a_generation_and_record_where_each_ran() {
     let multi = scaffold("multi", true);
     let worker_root = multi.clone();
     let worker = std::thread::spawn(move || {
-        optimize::run(&config(&worker_root, vec!["91253241019B".into()]))
+        optimize::run(&config(&worker_root, vec!["TESTSERIAL02".into()]))
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let (started, running) = loop {
@@ -198,7 +198,7 @@ fn two_devices_split_a_generation_and_record_where_each_ran() {
     assert!(running, "双机任务在 release 前已经退出");
     assert_eq!(
         started.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["91253241019A", "91253241019B"],
+        vec!["TESTSERIAL01", "TESTSERIAL02"],
         "两个不同 serial 必须同时停在 started"
     );
 
@@ -214,7 +214,7 @@ fn two_devices_split_a_generation_and_record_where_each_ran() {
         // 除了 serial, 请求内容与单机完全相同
         let (mut ra, mut rb) = (ra.clone(), rb.clone());
         let s = rb["serial"].as_str().unwrap().to_string();
-        assert!(s == "91253241019A" || s == "91253241019B", "{name}: {s}");
+        assert!(s == "TESTSERIAL01" || s == "TESTSERIAL02", "{name}: {s}");
         used.insert(s);
         ra["serial"] = serde_json::Value::Null;
         rb["serial"] = serde_json::Value::Null;
@@ -230,7 +230,7 @@ fn two_devices_split_a_generation_and_record_where_each_ran() {
         let ev = format!("ev/{}/{id}", rb["serial"].as_str().unwrap());
         assert!(text.contains(&ev), "{id} 的证据目录没指到量它的设备");
     }
-    assert!(compact.contains("\"device\":\"91253241019B\""), "档案里没记设备");
+    assert!(compact.contains("\"device\":\"TESTSERIAL02\""), "档案里没记设备");
     let rep1 = std::fs::read_to_string(single.join("out/report.json")).unwrap();
     assert!(!rep1.contains("\"device\":"), "单机档案不该多出 device 字段");
 

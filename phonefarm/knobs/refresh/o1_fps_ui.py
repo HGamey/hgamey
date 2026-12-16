@@ -16,7 +16,7 @@ OCR 用仓库根的 ocr.swift (macOS Vision, 离线), 首次用 swiftc 编到 <�
   FPSUI_SET label=<档> orig_label=<原档|?> control=<buttons|dropdown> readback=<回读|None>
   FPSUI_RESTORED label=<原档>  /  FPSUI_RESTORE_FAIL <原因>  /  FPSUI_STOP <原因>
 退出码: 0 成功; 3 界面不对/不可玩 (已停, 没盲点); 4 还原失败; 2 用法错。
-环境变量: SERIAL (缺省 91253241019A) PKG ADB DRY_RUN(1 = 不碰手机, 只打印) O1_UI_CONFIG (覆盖界面文字/坐标的 JSON)
+环境变量: SERIAL (缺省 TESTSERIAL01) PKG ADB DRY_RUN(1 = 不碰手机, 只打印) O1_UI_CONFIG (覆盖界面文字/坐标的 JSON)
 """
 import json
 import os
@@ -121,7 +121,7 @@ def load_cfg():
 
 def make(out):
     os.makedirs(out, exist_ok=True)
-    serial = os.environ.get("SERIAL", "91253241019A")
+    serial = os.environ.get("SERIAL", "TESTSERIAL01")
     pkg = os.environ.get("PKG", "com.miHoYo.Yuanshen")
     cfg = load_cfg()
     phone = Phone(serial, pkg, os.path.join(out, "fps_ui_cmd.log"))

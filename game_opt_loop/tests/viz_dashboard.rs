@@ -340,7 +340,7 @@ fn last_touch_is_looked_up_by_serial_and_old_logs_stay_unknown() {
     let touch = d
         .device
         .last_touch
-        .get("91253241019A")
+        .get("TESTSERIAL01")
         .expect("夹具里有一份带 serial 的对局记录");
     assert_eq!(touch.task, "loop_v1_smoke");
     assert!(touch.at.is_some(), "得说得出是什么时候");

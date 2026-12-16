@@ -295,7 +295,7 @@ mod tests {
         assert!(parse_hdc_targets("[Empty]\n").is_empty());
         assert!(parse_hdc_targets("").is_empty());
         assert!(parse_hdc_targets("[Fail]Connect failed\n").is_empty());
-        assert_eq!(parse_hdc_targets("abc\n88X9K26901026869\tUnauthorized\nxyz\tOffline\n"), vec!["abc"]);
+        assert_eq!(parse_hdc_targets("abc\nTESTSERIAL000003\tUnauthorized\nxyz\tOffline\n"), vec!["abc"]);
     }
 
     #[test]

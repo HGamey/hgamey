@@ -1495,7 +1495,7 @@ struct Args {
 }
 
 fn default_serial() -> String {
-    std::env::var("REFBENCH_SERIAL").unwrap_or_else(|_| "91253241019A".into())
+    std::env::var("REFBENCH_SERIAL").unwrap_or_else(|_| "TESTSERIAL01".into())
 }
 
 fn parse_list<T: std::str::FromStr>(s: &str) -> Result<Vec<T>, String> {

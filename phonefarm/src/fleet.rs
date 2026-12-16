@@ -269,7 +269,7 @@ pub fn parse_adb_devices_l(text: &str) -> Vec<AdbEntry> {
 
 /// `hdc list targets` → (connect key, 状态), 滤掉空行与 `[Empty]` / `[Fail...]` 哨兵。
 ///
-/// hdc 在 key 后面可能跟一个状态 (`88X9K26901026869\tUnauthorized`): key 只取第一列, 不带状态。
+/// hdc 在 key 后面可能跟一个状态 (`TESTSERIAL000003\tUnauthorized`): key 只取第一列, 不带状态。
 /// 没有状态或状态是 `Connected` 的才能用, 记作 `device` (与 adb 同一说法); `Unauthorized`、`Offline`
 /// 等记作小写的状态名, 不算在线。
 pub fn hdc_targets(text: &str) -> Vec<(String, String)> {
@@ -1327,13 +1327,13 @@ mod tests {
     #[test]
     fn adb_devices_l_keeps_offline_and_unauthorized() {
         let text = "List of devices attached\n\
-                    91253241019A           device usb:1-1 product:NX809J model:NX809J device:NX809J\n\
+                    TESTSERIAL01           device usb:1-1 product:NX809J model:NX809J device:NX809J\n\
                     emulator-5554          offline\n\
                     ABCDEF                 unauthorized\n\
                     * daemon started successfully *\n";
         let got = parse_adb_devices_l(text);
         assert_eq!(got.len(), 3, "掉线与未授权的机器也要出现在卡片里");
-        assert_eq!(got[0].0, "91253241019A");
+        assert_eq!(got[0].0, "TESTSERIAL01");
         assert_eq!(got[0].1, "device");
         assert_eq!(got[0].2.as_deref(), Some("NX809J"));
         assert_eq!(got[1].1, "offline");
@@ -1356,14 +1356,14 @@ mod tests {
 
     #[test]
     fn an_hdc_status_is_not_part_of_the_key_and_only_connected_targets_are_usable() {
-        let text = "88X9K26901026869\tUnauthorized\nabc\nxyz\tOffline\nk1\tUSB\tConnected\tlocalhost\thdc\n";
+        let text = "TESTSERIAL000003\tUnauthorized\nabc\nxyz\tOffline\nk1\tUSB\tConnected\tlocalhost\thdc\n";
         let pair = |k: &str, s: &str| (k.to_string(), s.to_string());
-        assert_eq!(hdc_targets(text), vec![pair("88X9K26901026869", "unauthorized"), pair("abc", "device"),
+        assert_eq!(hdc_targets(text), vec![pair("TESTSERIAL000003", "unauthorized"), pair("abc", "device"),
                                            pair("xyz", "offline"), pair("k1", "device")]);
         assert_eq!(parse_hdc_targets(text), vec!["abc", "k1"]);
         // An unauthorized phone is listed under its own serial (the one it is registered by), not online.
-        let card = offline_card("hdc:88X9K26901026869", "hdc", "unauthorized", None);
-        assert_eq!((card.serial.as_str(), card.state.as_str(), card.online), ("hdc:88X9K26901026869", "unauthorized", false));
+        let card = offline_card("hdc:TESTSERIAL000003", "hdc", "unauthorized", None);
+        assert_eq!((card.serial.as_str(), card.state.as_str(), card.online), ("hdc:TESTSERIAL000003", "unauthorized", false));
     }
 
     /// `status: 4` 是 Not charging, **不是**放电 —— 停充之后内核常常就写这个。
@@ -1600,7 +1600,7 @@ mod tests {
     #[test]
     fn serial_with_colon_becomes_a_safe_filename() {
         assert_eq!(safe_name("hdc:5ce122"), "hdc_5ce122");
-        assert_eq!(safe_name("91253241019A"), "91253241019A");
+        assert_eq!(safe_name("TESTSERIAL01"), "TESTSERIAL01");
     }
 
     #[test]
@@ -1655,7 +1655,7 @@ mod tests {
     /// 没有 root 的安卓机: 要 root 的那几层必须被点出来, 不能继续显示成可用。
     #[test]
     fn no_root_blocks_the_layers_that_need_it() {
-        let (_platform, rows) = layer_rows("91253241019A", Some(false), true);
+        let (_platform, rows) = layer_rows("TESTSERIAL01", Some(false), true);
         let sys = rows.iter().find(|l| l.layer == "sysparam").unwrap();
         assert_eq!(sys.support, "yes", "平台声明仍是我 yes");
         assert!(sys.blocked_by.as_deref().unwrap_or_default().contains("root"));
@@ -1663,7 +1663,7 @@ mod tests {
         assert!(measure.blocked_by.is_some(), "安卓上功耗/帧时测量要 root");
 
         // 有 root 的时候不该凭空给出阻塞。
-        let (_p, rooted) = layer_rows("91253241019A", Some(true), true);
+        let (_p, rooted) = layer_rows("TESTSERIAL01", Some(true), true);
         assert!(rooted.iter().all(|l| l.blocked_by.is_none()));
     }
 

@@ -22,7 +22,7 @@ LABEL="${1:?用法: crosscheck_perfsrc.sh <标签> <输出目录> [refbench|gens
 OUTDIR="${2:?缺输出目录}"
 WORKLOAD="${3:-refbench}"
 
-SERIAL=91253241019A
+SERIAL=TESTSERIAL01
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pf_bin.sh"
 LEAD=6          # 负载起跑后等几秒再开采 (让负载进入稳态)

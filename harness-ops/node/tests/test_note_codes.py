@@ -4,7 +4,7 @@ import unittest
 
 import test_core_flow_web_cli as core   # puts the node directory on sys.path
 
-TEXT = "已更新到 e231c61，作业 a6895829da1b 跑完了，结果见 n-56afdcc1377；91253241019A 有点烫，采样时间 20261103。"
+TEXT = "已更新到 e231c61，作业 a6895829da1b 跑完了，结果见 n-56afdcc1377；TESTSERIAL01 有点烫，采样时间 20261103。"
 
 
 class NoteCodeTests(unittest.TestCase):

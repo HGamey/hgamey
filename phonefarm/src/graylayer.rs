@@ -777,7 +777,7 @@ pub fn run_gray_layer(args: &[String]) -> i32 {
         return 2;
     }
     let mut serial = serial.unwrap_or_else(|| std::env::var("REFBENCH_SERIAL")
-        .unwrap_or_else(|_| std::env::var("SERIAL").unwrap_or_else(|_| "91253241019A".into())));
+        .unwrap_or_else(|_| std::env::var("SERIAL").unwrap_or_else(|_| "TESTSERIAL01".into())));
     // Status is a read-only plan/status path and does not interrupt the lease owner.
     let _lease = if mode == "status" { None } else {
         match crate::devlease::Lease::target(Some(&serial), "gray-layer") {
