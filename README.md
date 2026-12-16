@@ -311,7 +311,7 @@ python3 "$HOME/node/deploy.py" auto --config "$HOME/node/deploy-node.json" --res
 - 一个提交只做一件事；改变行为的修复，先写一个在旧实现上会失败的测试。
 - 不通过删除测试、放宽阈值或掩盖异常来让测试通过。
 
-CI 包含两项：`tests`（harness、refbench、phonefarm、GOL 四个套件）和 `code-only`（代码仓库只放代码）。本地测试在仓库根目录执行：
+CI 包含三项：`tests`（harness、refbench、phonefarm、GOL 四个套件）、`code-only`（代码仓库只放代码）和 `clean-deploy`（在只装了「前置条件」所列软件的干净 ubuntu:24.04 里，照本文从检出的提交部署一个中心、登记 agent、跑一个无手机作业、打开网页看板；步骤在 `deploy/ci/clean-deploy-smoke.sh`，本地可直接运行。README 的部署一节改了前置条件或步骤，要同步改它）。本地测试在仓库根目录执行：
 
 ```sh
 python3 -m unittest discover -s harness-ops/node/tests

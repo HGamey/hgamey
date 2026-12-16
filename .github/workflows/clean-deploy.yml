@@ -1,0 +1,51 @@
+# 干净环境部署冒烟：在只装了 README「前置条件」所列软件的 ubuntu:24.04 里，从检出的提交部署一个中心、
+# 登记一个 agent、跑一个不需要手机的作业、打开网页看板。README 的部署一节和实际不一致时，这里变红。
+# 步骤见 deploy/ci/clean-deploy-smoke.sh。前置条件的安装步骤要和 README 同步：README 增减前置软件，这里也改。
+name: clean-deploy
+
+on:
+  pull_request:
+    paths:
+      - README.md
+      - deploy.py
+      - deploy/**
+      - harness-ops/node/**
+      - phonefarm/**
+      - game_opt_loop/**
+      - .github/workflows/clean-deploy.yml
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * 1'   # 每周一：上游（apt、rustup、HGamey/experiments）变了也能发现
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clean-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  clean-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    container: ubuntu:24.04
+    steps:
+      - name: 前置条件（照 README「部署」→「前置条件」，不多装）
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git python3 build-essential zsh procps
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 冒烟
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          deploy/ci/clean-deploy-smoke.sh "$RUNNER_TEMP/smoke"
+      - name: 失败时的服务日志
+        if: failure()
+        run: |
+          tail -n 80 "$RUNNER_TEMP"/smoke/node/node_service.log "$RUNNER_TEMP"/smoke/node/run_node.log 2>/dev/null || true
