@@ -4,7 +4,7 @@ HGamey 是一个仓库：`harness-ops/`（节点服务、网页、`pf-node`）�
 
 ## 提交
 
-- 直接提交并推 main（用户 2026-10-28 决定）。推前 `git pull --rebase`，保留同事改动，不 force push，不关闭必需检查。
+- 改动走 PR：从 main 拉分支（分支名以作者名开头），PR 经评审、CI 全绿后由合并人 squash 合并；不直接推 main，不 force push，不关闭必需检查。保留同事改动。
 - 一个提交就是一个版本：跨组件的改动放在同一提交里，构建、测试和部署都按提交整体进行。
 - 改了什么、为什么、验证与限制写在 commit message 正文。
 - 旧仓库 HGamey/harness-ops、phonefarm、game_opt_loop、refbench 已归档只读；旧提交号对照与导入的分支见 `history/`。

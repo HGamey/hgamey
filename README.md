@@ -176,7 +176,7 @@ agent 不会自己醒来。运行方需要定期（例如每 30 分钟）给它�
 
 一个节点是一台连接手机的主机（macOS 或 Linux）。节点上运行节点服务；需要公网访问时，还运行 cloudflared 隧道。部署由仓库根目录的 `deploy.py` 完成，它把一个提交构建并发布到节点，重启服务，并核对每个服务报告的版本。
 
-按最小功能模块拆分的部署与使用指导书（每个模块可单独交付，含两台 PC 加一台 root 手机的 Demo 搭建手册）见 HGamey/docs 的 [guide/](https://github.com/HGamey/docs/tree/main/guide)。现有部署（手机插在哪台机器、每台机器跑什么、哪些 agent 在哪里跑）见 HGamey/docs 的 [DEPLOYMENT.md](https://github.com/HGamey/docs/blob/main/DEPLOYMENT.md) 和[部署拓扑图](https://github.com/HGamey/docs/blob/main/diagrams/08-deployment.png)。本节是新建节点的通用步骤。
+按最小功能模块拆分的部署与使用指导书（每个模块可单独交付，含两台 PC 加一台 root 手机的 Demo 搭建手册）见 HGamey/docs 的 [guide/](https://github.com/HGamey/docs/tree/main/guide)。通用部署架构（角色、怎么用、公开部署得到什么）见 HGamey/docs 的 [DEPLOYMENT.md](https://github.com/HGamey/docs/blob/main/DEPLOYMENT.md)。本节是新建节点的通用步骤。
 
 ### 前置条件
 
@@ -189,7 +189,7 @@ agent 不会自己醒来。运行方需要定期（例如每 30 分钟）给它�
 
 ### 1. 编写节点部署配置
 
-在仓库中新增 `deploy/<节点名>.json`。这个文件只写路径和服务命令，不写任何凭据。可参考 `deploy/rhodes1.json`（Linux，systemd）和 `deploy/mbp1.json`（macOS，launchd）。
+在仓库中新增 `deploy/<节点名>.json`。这个文件只写路径和服务命令，不写任何凭据。可参考 `deploy/examples/linux-systemd.example.json`（Linux，systemd）和 `deploy/examples/macos-launchd.example.json`（macOS，launchd）；`deploy/` 下其余文件是 HGamey 官方节点自己的配置，不是模板。
 
 | 字段 | 含义 |
 |---|---|
@@ -240,6 +240,12 @@ python3 deploy.py <节点名> --status         # 已安装的提交，以及各�
 4. 只有每个节点实例都报告该提交，部署才算成功。
 
 节点数据不受部署影响：`_jobs`、`_research` 等数据目录，以及只存在于安装目录的文件，都保持原样。部署时正在运行的任务会继续运行，并记录在部署回执中。
+
+### 公开部署能得到什么、得不到什么
+
+- 能得到：中心、执行节点、`pf-node`、网页看板、agent 接入与研究流程、设备层，以及用公开源码编出来的基础灰档层（`gray_layer: true`，需要 NDK）。
+- 得不到：HGamey 官方内部维护的最新多游戏采集层不在这个仓库里。新部署的中心没有登记任何层（`pf-node gray-layers list` 的默认为空）。
+- 外部协作者要用新层：向仓库管理员申请内部仓库的访问权限，或按平台登记流程接入（拿到层文件后用 `pf-node gray-layers register <文件> --commit <提交>` 登记）。具体办法联系管理员。
 
 ### 5. 登记手机，接入 agent
 
@@ -318,7 +324,7 @@ python3 "$HOME/node/deploy.py" auto --config "$HOME/node/deploy-node.json" --res
 
 规则见 [AGENTS.md](AGENTS.md)：
 
-- 直接提交到 main，推送前先 `git pull --rebase`。
+- 改动走 PR：从 main 拉分支，开 PR，经过评审并且 CI 全绿后由合并人合并（squash）；不直接推 main。
 - 一个提交只做一件事；改变行为的修复，先写一个在旧实现上会失败的测试。
 - 不通过删除测试、放宽阈值或掩盖异常来让测试通过。
 

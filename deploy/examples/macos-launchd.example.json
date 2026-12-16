@@ -1,0 +1,12 @@
+{
+ "schema": "hgamey/deploy-node@1",
+ "name": "my-node",
+ "root": "/Users/<用户>/node",
+ "work": "/Users/<用户>/node/.deploy",
+ "jobs_roots": ["/Users/<用户>/node/data/jobs"],
+ "stop": [["/bin/launchctl", "bootout", "user/<uid>/com.hgamey.node"]],
+ "start": [["/bin/launchctl", "bootstrap", "user/<uid>", "/Users/<用户>/Library/LaunchAgents/com.hgamey.node.plist"]],
+ "nodes": [{"url": "http://127.0.0.1:8765", "token_file": "/Users/<用户>/node/.state/node.token"}],
+ "gray_layer": false,
+ "path_prepend": ["/opt/homebrew/bin"]
+}

@@ -1,0 +1,12 @@
+{
+ "schema": "hgamey/deploy-node@1",
+ "name": "my-node",
+ "root": "~/node",
+ "work": "~/node/.deploy",
+ "jobs_roots": ["~/node/data/jobs"],
+ "stop": [["systemctl", "--user", "stop", "hgamey-node.service"]],
+ "start": [["systemctl", "--user", "start", "hgamey-node.service"]],
+ "nodes": [{"url": "http://127.0.0.1:8765", "token_file": "~/node/.state/node.token"}],
+ "gray_layer": false,
+ "path_prepend": ["~/.cargo/bin"]
+}
