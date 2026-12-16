@@ -181,7 +181,28 @@ def load_storage_config(path):
             }
             normalized["remote_dir"] = remote_dir.strip()
             normalized["verify_shell"] = verify_shell
+        adopt_from, windows_dir = entry.get("adopt_from"), entry.get("windows_dir")
+        if (adopt_from is None) != (windows_dir is None):
+            raise ValueError(f"storage target {tid}: adopt_from and windows_dir go together")
+        if adopt_from is not None:
+            if role != "cold" or kind != "directory" or layout != "archive_frames":
+                raise ValueError(f"storage target {tid}: adopt_from needs a cold directory archive_frames target")
+            if not isinstance(adopt_from, str) or not TARGET_ID.fullmatch(adopt_from):
+                raise ValueError(f"storage target {tid}: invalid adopt_from")
+            if (not isinstance(windows_dir, str) or not re.fullmatch(r"[A-Za-z]:[/\\][^\"'`$;\r\n\x00]+", windows_dir)):
+                raise ValueError(f"storage target {tid}: windows_dir must be a drive path like C:/Shares/x")
+            normalized["adopt_from"] = adopt_from
+            normalized["windows_dir"] = windows_dir.rstrip("/\\")
         targets.append(normalized)
+    by_id = {t["id"]: t for t in targets}
+    for t in targets:
+        src = by_id.get(t.get("adopt_from")) if t.get("adopt_from") else None
+        if t.get("adopt_from"):
+            if (src is None or src["kind"] != "ssh_tar" or src["role"] != "replica"
+                    or src["verify_shell"] not in VALID_VERIFY_SHELLS):
+                raise ValueError(f"storage target {t['id']}: adopt_from must name an ssh_tar replica target")
+            if src["verify_shell"] == "powershell" and src["remote_dir"][:2].lower() != t["windows_dir"][:2].lower():
+                raise ValueError(f"storage target {t['id']}: adopt needs the replica and windows_dir on the same drive")
     return targets
 
 
@@ -1272,6 +1293,118 @@ def _delete_ssh_tar(rid, target):
         "expected_bytes": 0,
         "actual_bytes": 0,
     }
+
+
+ADOPT_BATCH = 200
+_FRAME_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+
+
+def _adopt_remote_cmd(replica, cold, rid):
+    """Remote command that renames `<replica>/<rid>/<frame>` to `<cold windows_dir>/frames/<frame>` for the frame
+    names read from stdin, one per line. Prints MOVED/DEDUP/SKIP/MISMATCH lines. Same volume: a rename, no bytes copied."""
+    if replica["verify_shell"] == "powershell":
+        base = replica["remote_dir"].replace("/", "\\").rstrip("\\").replace("'", "''")
+        cold_root = cold["windows_dir"].replace("/", "\\").rstrip("\\").replace("'", "''")
+        ps_rid = rid.replace("'", "''")
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "function Plain($p) { $i = Get-Item -LiteralPath $p -Force; "
+            "if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw ('reparse point: ' + $p) }; $i }; "
+            "function Stat($p) { $f = 0; $b = [int64]0; "
+            "Get-ChildItem -LiteralPath $p -Recurse -File -Force | ForEach-Object { $f += 1; $b += $_.Length }; "
+            "\"$f/$b\" }; "
+            f"$rep = (Resolve-Path -LiteralPath '{base}').Path.TrimEnd('\\'); "
+            f"$cold = (Resolve-Path -LiteralPath '{cold_root}').Path.TrimEnd('\\'); "
+            "if ((Split-Path -Qualifier $rep) -ne (Split-Path -Qualifier $cold)) { throw 'replica and cold are on different drives' }; "
+            f"$ver = Join-Path $rep '{ps_rid}'; "
+            "$frames = Join-Path $cold 'frames'; "
+            "New-Item -ItemType Directory -Force -Path $frames | Out-Null; "
+            "foreach ($n in ([Console]::In.ReadToEnd() -split \"`n\")) { $n = $n.Trim(); if ($n -eq '') { continue }; "
+            "if ($n -notmatch '^[A-Za-z0-9_.-]+$') { throw ('bad frame name ' + $n) }; "
+            "$src = Join-Path $ver $n; $dst = Join-Path $frames $n; "
+            "if (-not (Test-Path -LiteralPath $src)) { [Console]::Out.WriteLine(\"SKIP`t$n`tno-replica-frame\"); continue }; "
+            "$si = Plain $src; if (-not $si.PSIsContainer) { throw ('not a directory: ' + $n) }; "
+            "if (-not (Test-Path -LiteralPath $dst)) { Move-Item -LiteralPath $src -Destination $dst; "
+            "[Console]::Out.WriteLine(\"MOVED`t$n\"); continue }; "
+            "$di = Plain $dst; if ((Stat $src) -eq (Stat $dst)) { Remove-Item -LiteralPath $src -Recurse -Force; "
+            "[Console]::Out.WriteLine(\"DEDUP`t$n\") } else { [Console]::Out.WriteLine(\"MISMATCH`t$n\") } }"
+        )
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        return f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}"
+    py = (
+        "import os, shutil, stat, sys\n"
+        "rep, cold, rid = sys.argv[1:4]\n"
+        "ver = os.path.join(rep, rid); frames = os.path.join(cold, 'frames')\n"
+        "os.makedirs(frames, exist_ok=True)\n"
+        "if os.stat(rep).st_dev != os.stat(frames).st_dev: sys.exit('replica and cold are on different volumes')\n"
+        "def plain(p):\n"
+        "    st = os.lstat(p)\n"
+        "    if stat.S_ISLNK(st.st_mode): sys.exit('symlink: ' + p)\n"
+        "    return st\n"
+        "def stat_tree(p):\n"
+        "    f = b = 0\n"
+        "    for r, _, fs in os.walk(p):\n"
+        "        for x in fs:\n"
+        "            st = os.lstat(os.path.join(r, x)); f += 1; b += st.st_size\n"
+        "    return f, b\n"
+        "import re\n"
+        "for n in sys.stdin.read().split('\\n'):\n"
+        "    n = n.strip()\n"
+        "    if not n: continue\n"
+        "    if not re.fullmatch(r'[A-Za-z0-9_.-]+', n): sys.exit('bad frame name ' + n)\n"
+        "    src, dst = os.path.join(ver, n), os.path.join(frames, n)\n"
+        "    if not os.path.lexists(src): print('SKIP\\t' + n + '\\tno-replica-frame'); continue\n"
+        "    if not stat.S_ISDIR(plain(src).st_mode): sys.exit('not a directory: ' + n)\n"
+        "    if not os.path.lexists(dst):\n"
+        "        os.rename(src, dst); print('MOVED\\t' + n); continue\n"
+        "    plain(dst)\n"
+        "    if stat_tree(src) == stat_tree(dst): shutil.rmtree(src); print('DEDUP\\t' + n)\n"
+        "    else: print('MISMATCH\\t' + n)\n"
+    )
+    return (f"python3 -c {shlex.quote(py)} {shlex.quote(replica['remote_dir'])} "
+            f"{shlex.quote(cold['windows_dir'])} {shlex.quote(rid)}")
+
+
+def _adopt_replica_frames(ds, cold, replica, db_path):
+    """Before copying a version to cold: frames the replica already holds on the same volume are renamed into cold.
+
+    Only when the replica's record for this version is synced and verified. A frame whose cold copy exists but
+    differs is left alone (the copy step then fills it). Any ssh/command failure aborts the job: renames are per
+    frame, so what already moved stays whole and the center copy is untouched."""
+    with _db_tx(db_path, write=False) as db:
+        row = db.execute("SELECT status, verified FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
+                         (ds.rid, replica["id"])).fetchone()
+    if row is None or row["status"] != "synced" or not row["verified"]:
+        print(f"同卷收编：{replica['name']} 上没有该版本的已核对副本，直接从中心拷贝", flush=True)
+        return {"moved": 0, "dedup": 0, "mismatch": 0, "skipped": 0}
+    names = list(ds.frames)
+    for n in names:
+        if not _FRAME_NAME.fullmatch(n):
+            raise StorageError("帧名含非法字符，拒绝同卷收编")
+    counts = {"moved": 0, "dedup": 0, "mismatch": 0, "skipped": 0}
+    cmd = _adopt_remote_cmd(replica, cold, _safe_version_dirname(ds.rid))
+    for i in range(0, len(names), ADOPT_BATCH):
+        batch = names[i:i + ADOPT_BATCH]
+        proc = subprocess.run([*_ssh_base_cmd(replica), cmd], input="\n".join(batch) + "\n",
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            tail = _format_stdio_tail((proc.stderr or "").encode(), (proc.stdout or "").encode())
+            raise StorageError(f"同卷收编失败（退出码 {proc.returncode}{'；' + tail if tail else ''}）")
+        seen = set()
+        for line in proc.stdout.splitlines():
+            kind, _, rest = line.partition("\t")
+            name = rest.split("\t")[0]
+            key = {"MOVED": "moved", "DEDUP": "dedup", "MISMATCH": "mismatch", "SKIP": "skipped"}.get(kind)
+            if key is None or name not in batch or name in seen:
+                raise StorageError(f"同卷收编返回了无法识别的输出：{line[:80]}")
+            seen.add(name)
+            counts[key] += 1
+        if seen != set(batch):
+            raise StorageError("同卷收编没有逐帧回报，拒绝继续")
+        print(f"同卷收编 [{min(i + ADOPT_BATCH, len(names))}/{len(names)}]", flush=True)
+    print(f"同卷收编完成：改名 {counts['moved']}、与冷存储重复已去重 {counts['dedup']}、"
+          f"不一致跳过 {counts['mismatch']}、副本没有 {counts['skipped']}", flush=True)
+    return counts
 
 
 def _verified_moved_results(db_path, target_id):
@@ -3311,6 +3444,10 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
             return report
 
         ds = dataset_download.Dataset(results, rid)
+        if mode == "move" and target.get("adopt_from"):
+            rep_cfg = targets.get(target["adopt_from"])
+            if rep_cfg is not None:
+                _adopt_replica_frames(ds, target, rep_cfg, db_path)
         estimated_bytes = _estimate_write_bytes(ds, target, archive_root)
         required_bytes = apply_space_margin(estimated_bytes)
         check_target_space(target, estimated_bytes)
