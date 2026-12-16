@@ -100,6 +100,43 @@ def _lstat_at_or_none(name, dir_fd):
         return None
 
 
+def _rmtree_at(name, dir_fd):
+    """Delete the directory `name` below `dir_fd` without following symlinks.
+
+    Replaces `shutil.rmtree(name, dir_fd=dir_fd)`: that parameter exists only on Python >= 3.11, the
+    center runs 3.10. Every step is relative to an fd (`O_NOFOLLOW`, `dir_fd=`), a symlink is unlinked
+    and never entered, and a directory swapped between lstat and open is refused."""
+    st = os.lstat(name, dir_fd=dir_fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "not a real directory (symlink or file)", name)
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=dir_fd)
+    try:
+        if not os.path.samestat(st, os.fstat(fd)):
+            raise OSError(errno.EBUSY, "directory replaced while deleting", name)
+        _rmtree_children(fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=dir_fd)
+
+
+def _rmtree_children(fd):
+    with os.scandir(fd) as it:
+        entries = [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
+    for child, is_dir in entries:
+        if is_dir:
+            cst = os.lstat(child, dir_fd=fd)
+            cfd = os.open(child, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=fd)
+            try:
+                if not os.path.samestat(cst, os.fstat(cfd)):
+                    raise OSError(errno.EBUSY, "directory replaced while deleting", child)
+                _rmtree_children(cfd)
+            finally:
+                os.close(cfd)
+            os.rmdir(child, dir_fd=fd)
+        else:
+            os.unlink(child, dir_fd=fd)
+
+
 def _open_cold_jobs_root_fd(cold_base_path, target_name):
     """Open `<cold_base_path>/job-outputs` as an `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` fd and
     return `(root_fd, f'{st.st_dev}:{st.st_ino}')` derived directly from `os.fstat(root_fd)`.
@@ -2089,7 +2126,7 @@ class JobDiscard:
                             pre_st = _lstat_at_or_none(jid, root_fd)
                             if pre_st is None:
                                 raise FileNotFoundError(str(cold_job_dir))
-                            shutil.rmtree(jid, dir_fd=root_fd)
+                            _rmtree_at(jid, dir_fd=root_fd)
                             rmtree_ok = True
                             if _lstat_at_or_none(jid, root_fd) is not None:
                                 rmtree_ok = False
@@ -2097,7 +2134,7 @@ class JobDiscard:
                         except OSError as exc:
                             fail_now = time.time()
                             if rmtree_ok:
-                                # `shutil.rmtree(jid, dir_fd=root_fd)` already finished cleanly on the
+                                # `_rmtree_at(jid, dir_fd=root_fd)` already finished cleanly on the
                                 # verified volume; ONLY the post-delete `lstat` encountered a transient
                                 # IO error. Persist `unverified_deleted` bound to `locked_root_id`.
                                 fail_status = "unverified_deleted"

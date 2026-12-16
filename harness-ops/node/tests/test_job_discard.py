@@ -703,6 +703,41 @@ def _wait_for_job(jobs, jid, timeout=30.0):
     raise AssertionError(f"job {jid} did not finish within {timeout}s")
 
 
+class RmtreeAtTests(unittest.TestCase):
+    """`_rmtree_at` must work on Python 3.10 (no shutil.rmtree(dir_fd=)) and never leave `dir_fd`."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = os.path.join(self.tmp, "root")
+        self.outside = os.path.join(self.tmp, "outside")
+        os.makedirs(self.root)
+        os.makedirs(self.outside)
+        Path(self.outside, "keep.txt").write_text("keep")
+        self.fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.fd)
+
+    def test_deletes_nested_tree_and_unlinks_symlinks_without_following(self):
+        job = os.path.join(self.root, "j1")
+        os.makedirs(os.path.join(job, "out", "deep"))
+        Path(job, "out", "deep", "a.bin").write_bytes(b"x" * 10)
+        os.symlink(self.outside, os.path.join(job, "out", "link-dir"))
+        os.symlink(os.path.join(self.outside, "keep.txt"), os.path.join(job, "link-file"))
+        job_discard._rmtree_at("j1", dir_fd=self.fd)
+        self.assertFalse(os.path.lexists(job))
+        self.assertEqual(Path(self.outside, "keep.txt").read_text(), "keep")
+
+    def test_refuses_symlink_as_target(self):
+        os.symlink(self.outside, os.path.join(self.root, "j2"))
+        with self.assertRaises(OSError):
+            job_discard._rmtree_at("j2", dir_fd=self.fd)
+        self.assertEqual(Path(self.outside, "keep.txt").read_text(), "keep")
+
+    def test_missing_target_raises_filenotfound(self):
+        with self.assertRaises(FileNotFoundError):
+            job_discard._rmtree_at("nope", dir_fd=self.fd)
+
+
 class JobColdOffloadAndBatchTests(unittest.TestCase):
     cli = core.CoreFlowTests.cli
     _browser_page = core.CoreFlowTests._browser_page
@@ -1806,7 +1841,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(planned_files, 3)  # a.bin + b.bin + offload-meta.json
 
         # Inject EIO mid-rmtree: unlink the 24,000-byte a.bin permanently, then fail on remaining files!
-        real_rmtree = job_discard.shutil.rmtree
+        real_rmtree = job_discard._rmtree_at
 
         def partial_eio_rmtree(path, *a, **kw):
             if str(path) == j_part and kw.get("dir_fd") is not None:
@@ -1814,7 +1849,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 raise OSError(errno.EIO, "Input/output error")
             return real_rmtree(path, *a, **kw)
 
-        with mock.patch.object(job_discard.shutil, "rmtree", side_effect=partial_eio_rmtree):
+        with mock.patch.object(job_discard, "_rmtree_at", side_effect=partial_eio_rmtree):
             code, err = self.cli("POST", f"/jobs/{j_part}/discard-output", {
                 "confirm_job_id": j_part, "scope": "cold", "target_id": "cold-share", "note": "部分失败审计测试",
             })
@@ -1980,7 +2015,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         # 2. Retry lstat EIO on job-outputs/<jid> after partial_failed MUST return 503 and preserve
         #    partial_failed audit, output_offloaded.json, and remaining b.bin (NEVER mark completed!).
         planned_bytes, planned_files = job_discard._dir_size_and_files(str(cold_inv_dir))
-        real_rmtree = job_discard.shutil.rmtree
+        real_rmtree = job_discard._rmtree_at
 
         def partial_eio_rmtree(path, *a, **kw):
             if str(path) == j_inv and kw.get("dir_fd") is not None:
@@ -1988,7 +2023,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 raise OSError(errno.EIO, "Input/output error")
             return real_rmtree(path, *a, **kw)
 
-        with mock.patch.object(job_discard.shutil, "rmtree", side_effect=partial_eio_rmtree):
+        with mock.patch.object(job_discard, "_rmtree_at", side_effect=partial_eio_rmtree):
             code, p_err = self.cli("POST", f"/jobs/{j_inv}/discard-output", {
                 "confirm_job_id": j_inv, "scope": "cold", "target_id": "cold-a",
             })
@@ -2105,7 +2140,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 raise OSError(errno.EIO, "Input/output error")
             return real_rmtree(path, *a, **kw)
 
-        with mock.patch.object(job_discard.shutil, "rmtree", side_effect=partial_eio_reoff):
+        with mock.patch.object(job_discard, "_rmtree_at", side_effect=partial_eio_reoff):
             code, p_re = self.cli("POST", f"/jobs/{j_reoff}/discard-output", {
                 "confirm_job_id": j_reoff, "scope": "cold", "target_id": "cold-a",
             })
@@ -2209,7 +2244,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 raise OSError(errno.EIO, "Input/output error")
             return real_rmtree(path, *a, **kw)
 
-        with mock.patch.object(job_discard.shutil, "rmtree", side_effect=partial_eio_sub):
+        with mock.patch.object(job_discard, "_rmtree_at", side_effect=partial_eio_sub):
             code, ps_err = self.cli("POST", f"/jobs/{j_sub}/discard-output", {
                 "confirm_job_id": j_sub, "scope": "cold", "target_id": "cold-a",
             })
@@ -2437,7 +2472,7 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 raise OSError(errno.EIO, "Input/output error")
             return real_rmtree(path, *a, **kw)
 
-        with mock.patch.object(job_discard.shutil, "rmtree", side_effect=partial_eio_race):
+        with mock.patch.object(job_discard, "_rmtree_at", side_effect=partial_eio_race):
             code, race_mid = self.cli("POST", f"/jobs/{j_race}/discard-output", {
                 "confirm_job_id": j_race, "scope": "cold", "target_id": "cold-a",
             })
