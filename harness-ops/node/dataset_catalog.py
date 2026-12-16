@@ -2,8 +2,8 @@
 
 Sources (nothing here is typed by hand): the result list (`datasets=1`) for game, version, pairing, capture method and the
 limitations of the result manifest; dataset_specs for frames, tiers, channels, scenes; the configured replica target for the
-folder on the requester's machine. The same catalog renders as JSON (platform) and as one self-contained HTML page
-(platform `/datasets/catalog.html` and the replica's INDEX.html).
+platform page and download link. The same catalog renders as JSON (platform) and as one self-contained HTML page
+(platform `/datasets/catalog.html`).
 """
 import html
 import json
@@ -47,7 +47,7 @@ def windows_path(win_root, rid):
 
 def read_example(rid, win_dir=None):
     """A short, copy-ready way to read this version; layout facts are those of the dataset tar (dataset_download)."""
-    where = win_dir or f"<解开后的 {rid} 目录>"
+    where = win_dir or f"<下载整版 tar 解开后的 {rid} 目录>"
     code = (
         "# 需要 Python 3 + numpy + Pillow（读 .exr 还要 OpenEXR）；read_frame.py 在 HGamey/experiments 的 dataset/ 目录\n"
         "import sys; sys.path.insert(0, r'<experiments>\\dataset')\n"
@@ -88,7 +88,7 @@ def _card(item, specs, limitations, win_root):
         "is_compact": (specs.get("storage") or {}).get("is_compact"),
         "limitations": list(limitations or []),
         "windows_path": win_dir,
-        "platform_path": f"/dash/datasets (版本 {rid})",
+        "platform_path": f"平台「数据集」页打开该版本下载；整版 tar：/dash/api/results/{rid}/download",
         "read_example": read_example(rid, win_dir),
         "registered_at": item.get("registered_at"),
     }
