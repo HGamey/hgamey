@@ -82,6 +82,8 @@ def _card(item, specs, limitations, win_root):
         "purpose": d.get("purpose"),
         "frames": specs.get("frames", d.get("frames")),
         "scenes": scenes,
+        "has_manifest": bool(specs),
+        "scene_names": list(((specs.get("scenes") or {}).get("counts") or {}))[:12],
         "tiers": tiers,
         "channels": channels,
         "size_bytes": (specs.get("storage") or {}).get("size_bytes", d.get("size_bytes")),
@@ -132,9 +134,9 @@ def render_html(catalog):
         for c in g["datasets"]:
             lim = "".join(f"<li>{_e(x)}</li>" for x in c["limitations"][:6]) or "<li>未登记</li>"
             more = f"<li>…另有 {len(c['limitations']) - 6} 条，见平台结果页</li>" if len(c["limitations"]) > 6 else ""
-            rows = [("场景", c.get("purpose") or c["capture_method"]), ("配对", c["pairing_text"]),
+            rows = [("场景", "、".join(c["scene_names"]) or c.get("purpose") or c["capture_method"]), ("配对", c["pairing_text"]),
                     ("帧数", _frames_text(c["frames"])), ("场景数", _frames_text(c["scenes"])),
-                    ("档位", "、".join(c["tiers"])), ("通道", "、".join(c["channels"])),
+                    ("档位", "、".join(c["tiers"]) or "无逐帧清单，档位未知"), ("通道", "、".join(c["channels"]) or "无逐帧清单，通道未知"),
                     ("大小", _size_text(c["size_bytes"])), ("路径", c["windows_path"] or c["platform_path"])]
             table = "".join(f"<tr><td class=\"k\">{k}</td><td>{_e(v)}</td></tr>" for k, v in rows)
             out.append(f"<div class=\"card\"><h3>{_e(c['name'])} <span class=\"k\">版本 {_e(c['version'])} · {_e(c['result_id'])}</span></h3>"
