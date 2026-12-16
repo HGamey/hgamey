@@ -49,8 +49,11 @@ def read_example(rid, win_dir=None):
     """A short, copy-ready way to read this version; layout facts are those of the dataset tar (dataset_download)."""
     where = win_dir or f"<下载整版 tar 解开后的 {rid} 目录>"
     code = (
-        "# 需要 Python 3 + numpy + Pillow（读 .exr 还要 OpenEXR）；read_frame.py 在 HGamey/experiments 的 dataset/ 目录\n"
-        "import sys; sys.path.insert(0, r'<experiments>\\dataset')\n"
+        "# 1) 下载：平台「数据集」页打开该版本，下载一帧或整版 tar，解开得到每帧一个目录（frame.json 加 <档>/<通道>.png|.exr）\n"
+        "# 2) 环境：pip install numpy Pillow OpenEXR；再 git clone https://github.com/HGamey/experiments，用里面的 dataset/read_frame.py\n"
+        "# 3) 命令行：python -I experiments/dataset/read_frame.py <帧目录或解开后的版本目录> --check   # 核对 sha256；不带 --check 打印每档每通道的形状和取值范围\n"
+        "# 4) Python：\n"
+        "import sys; sys.path.insert(0, r'experiments/dataset')\n"
         "from read_frame import frames\n"
         f"for meta, tiers in frames(r'{where}'):\n"
         "    for tier, channels in tiers.items():      # 如 '1194x540'\n"
