@@ -103,28 +103,33 @@ impl Brain {
             ]
         });
         for _round in 0..3 {
-            if _round > 0 {
-                // 冷静期: 全链失败多为限流(429/空响应)。实测窗口时长不定(1分钟~几十分钟),
-                // 两级冷静(45s/90s)让中场解封的局能活下来,而不是45秒后就判死。
-                let cool = 45 * _round as u64;
-                println!("      (全链失败,冷静{cool}秒后再试一轮)");
-                std::thread::sleep(std::time::Duration::from_secs(cool));
-            }
             let fails = self.fails.clone();
-            // 内容过滤(1301)是确定性拒绝:同一画面换 provider/重试都不会过,
-            // 不值得冷静等待;全链皆过滤时立即上报,由调用方盲移离开该画面。
-            let mut tried = false;
-            let mut cf_only = true;
-            for p in self.providers.clone().iter()
+            let candidates: Vec<(ProviderCfg, String)> = self.providers.iter()
                 .filter(|p| !p.url.is_empty()
                     && (!need_vision || p.vision)
                     && *fails.get(&p.name).unwrap_or(&0) < 2)
                 .skip(skip)
-            {
-                let key = match std::env::var(&p.key_env) {
-                    Ok(k) if !k.is_empty() => k,
-                    _ => continue,
-                };
+                .filter_map(|p| {
+                    let key = std::env::var(&p.key_env).ok().filter(|k| !k.is_empty())?;
+                    Some((p.clone(), key))
+                })
+                .collect();
+            // 本轮已无任何未熔断且有密钥的可用 provider: 立刻结束, 不做无意义的 45s/90s 冷静等待。
+            if candidates.is_empty() {
+                break;
+            }
+            if _round > 0 {
+                // 冷静期: 全链失败多为限流(429/空响应)。实测窗口时长不定(1分钟~几十分钟),
+                // 冷静等待让中场解封的局能活下来,而不是立刻判死。
+                let cool = 45 * _round as u64;
+                println!("      (全链失败,冷静{cool}秒后再试一轮)");
+                std::thread::sleep(std::time::Duration::from_secs(cool));
+            }
+            // 内容过滤(1301)是确定性拒绝:同一画面换 provider/重试都不会过,
+            // 不值得冷静等待;全链皆过滤时立即上报,由调用方盲移离开该画面。
+            let mut tried = false;
+            let mut cf_only = true;
+            for (p, key) in candidates {
                 println!("      (请求决策: {})", p.name);
                 let mut b = base.clone();
                 b["model"] = serde_json::json!(p.model);
@@ -135,7 +140,7 @@ impl Brain {
                     for (k, v) in ex { bo.insert(k, v); }
                 }
                 let t = Instant::now();
-                match self.post(p, &key, &b) {
+                match self.post(&p, &key, &b) {
                     Ok((text, tok)) => {
                         self.fails.insert(p.name.clone(), 0);
                         self.tokens += tok;
@@ -260,6 +265,28 @@ mod tests {
         let b = Brain::new(vec![prov("a", false), prov("q", true)], "/tmp".into());
         assert_eq!(b.providers.len(), 2);
         std::env::remove_var("PF_PROVIDER");
+    }
+
+    #[test]
+    fn no_cooldown_sleep_when_all_providers_are_tripped_or_missing_keys() {
+        let mut p = prov("dead-prov", false);
+        p.key_env = "PF_TEST_BRAIN_FAST_FAIL_KEY_UNUSED".into();
+        let mut b = Brain::new(vec![p.clone()], "/tmp".into());
+        // Missing key: must fail immediately with zero cooldown sleep.
+        let t0 = Instant::now();
+        let err = b.call("sys", "usr", &[], 16, 0).err().expect("expected error");
+        assert!(err.contains("失败"), "{err}");
+        assert!(t0.elapsed().as_secs() < 2, "slept unexpectedly: {:?}", t0.elapsed());
+
+        // Circuit-broken (fails >= 2) even with key set: must also fail immediately with zero sleep.
+        p.key_env = "PATH".into(); // always non-empty in test env, no env mutation race
+        let mut b2 = Brain::new(vec![p], "/tmp".into());
+        b2.blame("dead-prov");
+        b2.blame("dead-prov");
+        let t1 = Instant::now();
+        let err2 = b2.call("sys", "usr", &[], 16, 0).err().expect("expected error");
+        assert!(err2.contains("失败"), "{err2}");
+        assert!(t1.elapsed().as_secs() < 2, "slept unexpectedly: {:?}", t1.elapsed());
     }
 
     #[test]
