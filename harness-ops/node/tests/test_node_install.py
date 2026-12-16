@@ -56,6 +56,24 @@ class BootServicePlanTests(unittest.TestCase):
         request = opened.call_args.args[0]
         self.assertEqual(request.get_header('User-agent'), 'phonefarm-target/1')
 
+    def test_reports_reaches_a_local_node_without_the_http_proxy(self):
+        # http_proxy set (to reach GitHub) and no no_proxy: the node on 127.0.0.1 must still be read directly.
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        class Node(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body=json.dumps({'service':{'revision':'r1'},'execution':{'programs':{}}}).encode()
+                self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+            def log_message(self,*_):pass
+        server=ThreadingHTTPServer(('127.0.0.1',0),Node);self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        token=self.root.parent/'local.token';token.write_text('fixture-token')
+        config={'nodes':[{'url':'http://127.0.0.1:%d'%server.server_port,'token_file':str(token)}]}
+        dead={'http_proxy':'http://127.0.0.1:9','HTTP_PROXY':'http://127.0.0.1:9'}
+        with patch.dict(os.environ,dead):
+            os.environ.pop('no_proxy',None);os.environ.pop('NO_PROXY',None)
+            found=deploy.reports(config,0)
+        self.assertNotIn('error',found[0],found)
+
     def test_macos_boot_plan_installs_a_user_owned_process_in_the_system_domain(self):
         node_id='a'*32
         label='com.hgamey.node.'+node_id

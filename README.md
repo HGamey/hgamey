@@ -180,7 +180,9 @@ agent 不会自己醒来。运行方需要定期（例如每 30 分钟）给它�
 
 ### 前置条件
 
-- Python 3.12 及以上，Rust stable 工具链（`cargo`），git。
+- Python 3.12 及以上，Rust stable 工具链（`cargo`），git，C 编译器和链接器（Debian/Ubuntu：`apt install build-essential`；没有时 cargo 提示 `no default linker (cc) was found`），zsh（`phonefarm/tools/devlock` 是 zsh 脚本；没有时报 `required file not found`）。
+- 注册系统服务需要 systemd 用户服务（Linux）或 launchd（macOS）。容器、没有 systemd 的环境没法照第 3 步注册；那种环境下由你自己的进程管理器执行 `run_node.sh`，并让 `deploy/<节点名>.json` 的 `stop`、`start` 写成它的停止、启动命令。
+- 部署要访问 GitHub（取源码和实验提交）。需要代理时用环境变量 `https_proxy`；本机的节点（127.0.0.1）不走代理。
 - 手机连接工具：Android 用 `adb`，HarmonyOS 用 `hdc`。
 - 需要灰档层（`gray_layer: true`）时，还需要 Android NDK。
 - 公网访问需要 cloudflared。只在本机或内网使用时，可以不装。
@@ -240,6 +242,15 @@ python3 deploy.py <节点名> --status         # 已安装的提交，以及各�
 节点数据不受部署影响：`_jobs`、`_research` 等数据目录，以及只存在于安装目录的文件，都保持原样。部署时正在运行的任务会继续运行，并记录在部署回执中。
 
 ### 5. 登记手机，接入 agent
+
+管理员的命令行先绑定节点地址、管理 token 和节点 ID（`pf-node agents ...` 等命令没有 `PF_NODE_ID` 会报「需 --node-id / PF_NODE_ID」）：
+
+```sh
+export PF_NODE_URL=http://127.0.0.1:<端口>
+export PF_NODE_TOKEN_FILE=<管理 token 文件>
+pf-node node                                   # 读出 node_id
+export PF_NODE_ID=<上一步的 node_id>
+```
 
 ```sh
 pf-node devices                  # 查看已登记的手机

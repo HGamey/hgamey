@@ -5,7 +5,7 @@ import sys
 import urllib.error
 import urllib.request
 
-from target_client import TargetError, NoRedirect
+from target_client import TargetError, NoRedirect, build_opener
 
 
 def main(target, args):
@@ -18,7 +18,7 @@ def main(target, args):
         identity = target.identity()
         if "node.doctor-v1" not in identity.get("capabilities", []):
             raise TargetError("unsupported_capability", "node does not advertise node.doctor-v1")
-        with urllib.request.build_opener(NoRedirect).open(target.request("GET", "/doctor"), timeout=10) as response:
+        with build_opener(target.url, NoRedirect()).open(target.request("GET", "/doctor"), timeout=10) as response:
             raw = response.read((1 << 20) + 1)
         if len(raw) > 1 << 20:
             raise TargetError("invalid_response", "doctor response exceeds size limit")
