@@ -438,6 +438,11 @@ class Dash:
                     return self._send(h, 413, {"error": "session action exceeds 64 KiB"})
                 return self._send(h, 200, self.job_service.session(sub[2], action=data))
             if sub == ["api", "jobs"]:
+                if isinstance(data, dict) and data.get("bin") == "dataset_storage":
+                    return self._send(h, 403, {
+                        "code": "internal_bin_forbidden",
+                        "error": "dataset_storage 作业只能通过 /results/<id>/storage/{sync,move,delete} 接口发起",
+                    })
                 return self._send(h, 200, self.job_service.start(data, b"", request_id=h.headers.get("X-Request-ID")))
             if len(sub) == 4 and sub[:2] == ["api", "jobs"] and sub[3] == "reset":
                 return self._send(h, 200, self.job_service.reset_queue(sub[2], data.get("note")))

@@ -357,7 +357,14 @@
     }
     const banner = el('section', null, 'ds-stale-banner');
     banner.id = 'ds-stale-replicas';
-    banner.append(el('h3', `待清理副本：${count(stale.length)} 个已被取代的旧版本仍在存储副本上`));
+    const hasColdStale = stale.some(({t}) => t.role === 'cold');
+    const hasReplicaStale = stale.some(({t}) => t.role !== 'cold');
+    const bannerTitle = hasColdStale && hasReplicaStale
+      ? `待清理外部存储：${count(stale.length)} 个已被取代的旧版本仍在外部存储上`
+      : hasColdStale
+        ? `待清理冷存储：${count(stale.length)} 个已被取代的旧版本仍在冷存储上`
+        : `待清理副本：${count(stale.length)} 个已被取代的旧版本仍在存储副本上`;
+    banner.append(el('h3', bannerTitle));
     const list = el('div', null, 'ds-stale-list');
     const msg = el('p', null, 'ds-compact-msg note'); msg.hidden = true;
     const setMsg = (text, isErr = false) => { msg.textContent = text || ''; msg.hidden = !text; msg.classList.toggle('task-error', isErr); };
@@ -424,10 +431,13 @@
           for (const old of banner.querySelectorAll('.ds-stale-confirm')) old.remove();
           box = el('div', null, 'ds-purge-confirm ds-stale-confirm');
           box.dataset.key = key;
+          const isSharedCold = t.layout === 'archive_frames';
           box.append(el('p',
             `确认从${t.name}删除已被取代的版本 ${rid}？`
             + (t.actual_files != null ? `（上次核对 ${count(t.actual_files)} 个文件 / ${size(t.actual_bytes)}）` : '')
-            + `只删除该版本在${t.name}上的独立目录，不影响其他版本和中心数据。`));
+            + (isSharedCold
+              ? `只删除该版本在${t.name}中未被其他版本引用的帧文件并解除登记，被其他冷存储版本或中心缺盘版本共享的文件会自动保留，不影响中心数据与副本。`
+              : `只删除该版本在${t.name}上的独立目录，不影响其他版本和中心数据。`)));
           const actions = el('div', null, 'ds-purge-actions');
           const okBtn = el('button', `确认从${t.name}删除`, 'ds-button ds-danger'); okBtn.type = 'button';
           const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
@@ -1629,8 +1639,11 @@
         if (t.status === 'deleted') {
           if (t.removed_target_files > 0) {
             summaryParts.push(`已删除 ${count(t.removed_target_files)} 个文件（释放 ${size(t.removed_target_bytes)}）`);
+            if (t.protected_files > 0) summaryParts.push(`保留共享 ${count(t.protected_files)} 个`);
+          } else if (t.protected_files > 0) {
+            summaryParts.push(`已解除冷存储登记（共享的 ${count(t.protected_files)} 个文件仍被其他版本引用，已保留）`);
           } else {
-            summaryParts.push('目标目录已不存在');
+            summaryParts.push(t.layout === 'archive_frames' ? '冷存储中已无该版本文件' : '目标目录已不存在');
           }
           if (t.verified_at) summaryParts.push(`核对于 ${fmtTime(t.verified_at)}`);
         } else {
@@ -1735,10 +1748,13 @@
             for (const old of slot.querySelectorAll('.ds-move-confirm, .ds-delete-confirm')) old.remove();
             box = el('div', null, 'ds-purge-confirm ds-delete-confirm');
             box.dataset.target = t.id;
+            const isSharedCold = t.layout === 'archive_frames';
             box.append(el('p',
               `确认从${t.name}删除版本 ${rid}？`
               + (t.actual_files != null ? `（上次核对 ${count(t.actual_files)} 个文件 / ${size(t.actual_bytes)}）` : '')
-              + `只删除该版本在${t.name}上的独立目录，不影响其他版本和中心数据。`));
+              + (isSharedCold
+                ? `只删除该版本在${t.name}中未被其他版本引用的帧文件并解除登记，被其他冷存储版本或中心缺盘版本共享的文件会自动保留，不影响中心数据与副本。`
+                : `只删除该版本在${t.name}上的独立目录，不影响其他版本和中心数据。`)));
             const actions = el('div', null, 'ds-purge-actions');
             const okBtn = el('button', `确认从${t.name}删除`, 'ds-button ds-danger'); okBtn.type = 'button';
             const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
@@ -1763,6 +1779,12 @@
             slot.append(box);
           };
           row.append(delBtn);
+        } else if (
+          t.role === 'cold' && t.layout === 'archive_frames' && t.status !== 'running'
+          && (t.status === 'synced' || t.status === 'moved' || t.status === 'failed')
+          && t.delete_blocked_reason
+        ) {
+          row.append(el('span', `暂不可从${t.name}删除：${t.delete_blocked_reason}`, 'note ds-cold-delete-blocked'));
         }
         list.append(row);
       }
@@ -1777,13 +1799,21 @@
           const verb = MODE_LABEL[h.mode] || h.mode;
           let detailText = '';
           if (h.status === 'deleted') {
-            detailText = h.removed_target_files > 0
-              ? `删除 ${count(h.removed_target_files)} 个文件（释放 ${size(h.removed_target_bytes)}）`
-              : '目标目录已不存在';
+            if (h.removed_target_files > 0) {
+              detailText = `删除 ${count(h.removed_target_files)} 个文件（释放 ${size(h.removed_target_bytes)}）`
+                + (h.protected_files > 0 ? `，保留共享 ${count(h.protected_files)} 个` : '');
+            } else if (h.protected_files > 0) {
+              detailText = `已解除冷存储登记，保留共享 ${count(h.protected_files)} 个`;
+            } else {
+              detailText = '目标目录已不存在';
+            }
           } else if (h.status === 'deferred_space') {
             detailText = `空间不足，未同步：${h.error || '目标剩余空间低于保底'}`;
           } else if (h.status === 'failed') {
-            detailText = `失败：${h.error || '未知错误'}`;
+            const partialPrefix = (h.mode === 'delete' && h.removed_target_files > 0)
+              ? `已删 ${count(h.removed_target_files)} 个文件 / ${size(h.removed_target_bytes)}，`
+              : '';
+            detailText = `失败（${partialPrefix}${h.error || '未知错误'}）`;
           } else {
             detailText = `核对 ${count(h.actual_files)} 个文件（${size(h.actual_bytes)}）`;
             if (h.removed_source_files > 0) detailText += `，清中心 ${count(h.removed_source_files)} 个`;
@@ -1795,7 +1825,7 @@
         slot.append(hbox);
       }
       if (anyRunning) {
-        poll = setTimeout(async () => { await refresh(); refreshStaleReplicas(); }, 2500);
+        poll = setTimeout(async () => { await refresh(); refreshStaleReplicas(true); }, 2500);
       }
     }
     const onExternalChange = ev => {

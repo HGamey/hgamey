@@ -455,10 +455,12 @@ class Jobs:
         self.path(jid)
         return self._read_root.read_json(jid + "/meta.json")
 
-    def start(self, spec, body, request_id=None, *, admit=None, selection=None):
-        return self.center.start(spec, body, request_id, admit=admit, selection=selection)
+    def start(self, spec, body, request_id=None, *, admit=None, selection=None, internal=False, job_id=None):
+        return self.center.start(
+            spec, body, request_id, admit=admit, selection=selection, internal=internal, job_id=job_id
+        )
 
-    def accept(self, request, body, request_id=None, *, job_id=None, admit=None):
+    def accept(self, request, body, request_id=None, *, job_id=None, admit=None, internal=False):
         """Execute a request whose business context was resolved by the center."""
         if 'recovery' in request:
             recovery = request['recovery']
@@ -475,6 +477,8 @@ class Jobs:
         binname, argv = spec.get("bin"), spec.get("argv") or []
         if binname not in self.bins and binname not in {"dataset_compact", "dataset_storage", "job_offload", "phone_tethering"}:
             raise ValueError(f"bin 只能是 {sorted(self.bins)}")
+        if binname == "dataset_storage" and not internal:
+            raise ValueError("dataset_storage jobs must be submitted through /results/<id>/storage/{sync,move,delete}")
         if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
             raise ValueError("argv 必须是字符串数组")
         if spec.get("label") is not None and not isinstance(spec["label"], str):
@@ -3517,6 +3521,12 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     # Refuse an unavailable guarantee before reading a potentially large upload.
                     try:
                         spec = json.loads(self.headers.get("X-Job", "{}"))
+                        if isinstance(spec, dict) and spec.get("bin") == "dataset_storage":
+                            self.close_connection = True
+                            return self._send(403, {
+                                "code": "internal_bin_forbidden",
+                                "error": "dataset_storage 作业只能通过 /results/<id>/storage/{sync,move,delete} 接口发起",
+                            })
                         if self.agent and isinstance(spec, dict):
                             if spec.get("actor_id") not in (None, self.agent):
                                 raise ValueError("actor_id is fixed by the agent token; omit it")
