@@ -1554,34 +1554,39 @@ def _held_cold_delete_guards(jobs_dir, db_path, job_id, rid, target_id, actor):
     except sqlite3.Error as exc:
         raise StorageError(f"无法打开中心作业队列数据库（{exc}），拒绝清理冷存储") from exc
     try:
-        qrow = qdb.execute("SELECT state, resources FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        qrow = qdb.execute("SELECT state, spec, resources FROM jobs WHERE job_id=?", (job_id,)).fetchone()
     except sqlite3.Error as exc:
         raise StorageError(f"无法读取作业 {job_id} 的队列资源记录（{exc}），拒绝清理冷存储") from exc
     finally:
         qdb.close()
 
-    if qrow is not None:
-        if qrow["state"] != "claimed":
-            return None
-        try:
-            res_list = json.loads(qrow["resources"]) if isinstance(qrow["resources"], str) else []
-        except ValueError:
-            return None
-        if not isinstance(res_list, list):
-            return None
-        if f"dataset-storage:{rid}:{target_id}" not in res_list:
-            return None
-        if not any(isinstance(r, str) and r.startswith("storage-write:") for r in res_list):
-            return None
-        queue_guards = {
-            r[len("dataset-storage-guard:"):]
-            for r in res_list
-            if isinstance(r, str) and r.startswith("dataset-storage-guard:")
-        }
-        return (queue_guards & grant_guards) if grant_guards is not None else queue_guards
-
-    # Direct in-process worker invocation without a queue row: require explicit grant guards.
-    return grant_guards if grant_guards is not None else set()
+    if qrow is None or qrow["state"] != "claimed":
+        return None
+    try:
+        spec = json.loads(qrow["spec"]) if isinstance(qrow["spec"], str) else None
+        res_list = json.loads(qrow["resources"]) if isinstance(qrow["resources"], str) else None
+    except ValueError:
+        return None
+    expected_argv = ["--result-id", rid, "--target-id", target_id, "--mode", "delete", "--out", "@out"]
+    if (
+        not isinstance(spec, dict)
+        or spec.get("bin") != "dataset_storage"
+        or spec.get("argv") != expected_argv
+        or (spec.get("actor_id") or "admin") != actor
+    ):
+        return None
+    if not isinstance(res_list, list):
+        return None
+    if f"dataset-storage:{rid}:{target_id}" not in res_list:
+        return None
+    if not any(isinstance(r, str) and r.startswith("storage-write:") for r in res_list):
+        return None
+    queue_guards = {
+        r[len("dataset-storage-guard:"):]
+        for r in res_list
+        if isinstance(r, str) and r.startswith("dataset-storage-guard:")
+    }
+    return (queue_guards & grant_guards) if grant_guards is not None else queue_guards
 
 
 def _consume_cold_delete_grant(db_path, job_id):
@@ -3217,7 +3222,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
     db_path = _open_ops_db(data_root)
 
     worker_jobs = _WorkerJobs(data_root, jobs_dir, history_dirs, archive_root)
-    cold_delete_committed = False
+    result_committed = False
     try:
         results = NodeResults(worker_jobs, node_id)
         if mode == "delete":
@@ -3235,7 +3240,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
                     data_root, jobs_dir, archive_root, job_id, actor, start_all,
                     held_guards=held_guards,
                 )
-                cold_delete_committed = True
+                result_committed = True
                 record = res["record"]
                 report = {
                     "schema": "hgamey/dataset-storage-report@1",
@@ -3283,6 +3288,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
                 "error": None, "updated_at": now, "actor": actor,
             }
             _record_storage_result(db_path, record)
+            result_committed = True
             report = {
                 "schema": "hgamey/dataset-storage-report@1",
                 **{k: v for k, v in record.items() if k != "actor"},
@@ -3347,6 +3353,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
                 "protected_files": 0, "error": err, "updated_at": now, "actor": actor,
             }
             _record_storage_result(db_path, record)
+            result_committed = True
             raise StorageError(err)
 
         if res.get("extra_files_count"):
@@ -3374,6 +3381,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
             "protected_files": protected_files, "error": None, "updated_at": now, "actor": actor,
         }
         _record_storage_result(db_path, record)
+        result_committed = True
         if mode == "sync":
             with _db_tx(db_path, write=True) as db:
                 db.execute(
@@ -3404,6 +3412,8 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
     except BaseException as exc:
         if not isinstance(exc, (Exception, KeyboardInterrupt)):
             raise
+        if result_committed:
+            raise
         if isinstance(exc, KeyboardInterrupt) and not is_cold_delete:
             raise
         if isinstance(exc, TargetSpaceError) and actor == "auto" and mode == "sync" and target.get("auto_sync"):
@@ -3425,7 +3435,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
                            at=excluded.at, status='deferred_space', job_id=excluded.job_id, error=excluded.error""",
                     (rid, target_id, now, job_id, err_text),
                 )
-        elif is_cold_delete and not cold_delete_committed:
+        elif is_cold_delete:
             with _defer_sigint(reraise=False):
                 now = time.time()
                 is_partial = isinstance(exc, (_ColdDeletePartialError, _ColdDeleteCancelled))

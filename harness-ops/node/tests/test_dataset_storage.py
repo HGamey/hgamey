@@ -1,5 +1,6 @@
 """End-to-end tests for extra dataset storage targets (LAN replica sync, cold storage move,
 file/byte verification, shared-frame protection, secret/path redaction, and /dash/datasets UI)."""
+from contextlib import contextmanager
 import errno
 import hashlib
 import http.client
@@ -27,6 +28,7 @@ import test_core_flow_web_cli as core   # puts harness-ops/node on sys.path
 from artifact_io import SafeRoot
 import dash
 import dataset_storage
+import job_runtime
 from http_server_fixture import start_http_server
 from node_service import Jobs, make_handler
 
@@ -2014,6 +2016,58 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
         self.assertEqual(done.get("outcome"), "succeeded", done)
         return done
 
+    @contextmanager
+    def _claimed_cold_delete_job(self, rid, target_id, job_id, *, guarded_replacements, actor="admin"):
+        """Reserve and claim a real queue row + runner.lock + admin grant for direct worker tests."""
+        target = self.jobs.dataset_storage._by_id[target_id]
+        disk_key = self.jobs.dataset_storage.disk_resource_key(target)
+        resources = sorted(set(
+            [f"dataset-storage:{rid}:{target_id}", f"storage-write:{disk_key}"]
+            + [f"dataset-storage-guard:{rep}" for rep in guarded_replacements]
+        ))
+        spec = {
+            "bin": "dataset_storage",
+            "argv": ["--result-id", rid, "--target-id", target_id, "--mode", "delete", "--out", "@out"],
+            "label": f"从{target['name']}删除数据集：{rid}",
+            "device_access": "none",
+            "resources": resources,
+            "actor_id": actor,
+        }
+        row, created = self.jobs.dispatch.queue.reserve(
+            f"test-cold-{job_id}", f"fp-{job_id}", spec, resources, job_id=job_id
+        )
+        self.assertTrue(created)
+        self.jobs._read_root.mkdir(job_id)
+        self.jobs._read_root.mkdir(job_id + "/in")
+        self.jobs._read_root.mkdir(job_id + "/out")
+        base = self.jobs.dispatch.base_meta(row)
+        base.update(state="running", phase="running", pid=os.getpid())
+        self.jobs._write_meta(job_id, base)
+        lock_fd = job_runtime._acquire_runner_lock(self.jobs._read_root, job_id, create_atomic=True)
+        try:
+            self.jobs._read_root.publish_json_once(
+                job_id + "/launch.json", {"command": ["dataset_storage"], "cwd": str(self.jobs.dir)}
+            )
+            self.jobs.dispatch.queue.set_state(job_id, "claimed")
+            dataset_storage._record_cold_delete_grant(
+                self.jobs.dataset_storage.db_path, job_id, rid, target_id, actor,
+                guarded_replacements=guarded_replacements,
+            )
+            yield job_id
+        finally:
+            os.close(lock_fd)
+            try:
+                meta = self.jobs._read_meta(job_id)
+                meta.update(state="finished", phase="finished", outcome="succeeded", exit=0)
+                self.jobs._write_meta(job_id, meta)
+            except (OSError, ValueError):
+                pass
+            self.jobs.dispatch.queue.set_state(
+                job_id, "done",
+                host_capacity_release={"at": time.time(), "basis": "original_process_group_completed"},
+            )
+            dataset_storage._consume_cold_delete_grant(self.jobs.dataset_storage.db_path, job_id)
+
     def test_cold_delete_preconditions_fail_closed_and_chain_shared_protection(self):
         # Chain: v1 [f0001, f0002] -> v2 [f0001, f0002, f0003] -> v3 [f0001, f0003] (active on center + replica)
         # Plus v_keep [f0001] synced to cold-share (must protect f0001 on cold when v1 & v2 are deleted!).
@@ -2220,16 +2274,13 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
                                  {"target_id": "cold-share", "confirm_result_id": "fc-old"})
             self.assertEqual(code, 409, err)
             self.assertEqual(err["code"], "cold_delete_target_unverified")
-            dataset_storage._record_cold_delete_grant(
-                self.jobs.dataset_storage.db_path, "ff2200000010", "fc-old", "cold-share", "admin",
-                guarded_replacements=["fc-new"],
-            )
-            with self.assertRaises(dataset_storage.StorageError):
-                dataset_storage.run_storage_job(
-                    "fc-old", "cold-share", "delete", str(self.tmp / "bad_size_out"),
-                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
-                    self.node_id, "ff2200000010", "admin",
-                )
+            with self._claimed_cold_delete_job("fc-old", "cold-share", "ff2200000010", guarded_replacements=["fc-new"]):
+                with self.assertRaises(dataset_storage.StorageError):
+                    dataset_storage.run_storage_job(
+                        "fc-old", "cold-share", "delete", str(self.tmp / "bad_size_out"),
+                        self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                        self.node_id, "ff2200000010", "admin",
+                    )
             self.assertEqual(f10_cold.read_bytes(), saved_f10 + b"corrupt")
         finally:
             f10_cold.write_bytes(saved_f10)
@@ -2244,16 +2295,13 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
                                  {"target_id": "cold-share", "confirm_result_id": "fc-old"})
             self.assertEqual(code, 409, err)
             self.assertEqual(err["code"], "cold_delete_target_unverified")
-            dataset_storage._record_cold_delete_grant(
-                self.jobs.dataset_storage.db_path, "ff2200000011", "fc-old", "cold-share", "admin",
-                guarded_replacements=["fc-new"],
-            )
-            with self.assertRaises(dataset_storage.StorageError):
-                dataset_storage.run_storage_job(
-                    "fc-old", "cold-share", "delete", str(self.tmp / "sym_out"),
-                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
-                    self.node_id, "ff2200000011", "admin",
-                )
+            with self._claimed_cold_delete_job("fc-old", "cold-share", "ff2200000011", guarded_replacements=["fc-new"]):
+                with self.assertRaises(dataset_storage.StorageError):
+                    dataset_storage.run_storage_job(
+                        "fc-old", "cold-share", "delete", str(self.tmp / "sym_out"),
+                        self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                        self.node_id, "ff2200000011", "admin",
+                    )
             self.assertTrue(outside.is_file())
             self.assertTrue(f10_cold.is_symlink())
         finally:
@@ -2300,16 +2348,13 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
         self._run_storage("rc-new", "sync", "lan-replica")
         # Now delete rc-new from lan-replica, then invoke run_storage_job directly (simulating post-submit TOCTOU).
         self._run_storage("rc-new", "delete", "lan-replica", confirm=True)
-        dataset_storage._record_cold_delete_grant(
-            self.jobs.dataset_storage.db_path, "aa3300000001", "rc-old", "cold-share", "admin",
-            guarded_replacements=["rc-new"],
-        )
-        with self.assertRaises(dataset_storage.StorageError):
-            dataset_storage.run_storage_job(
-                "rc-old", "cold-share", "delete", str(self.tmp / "toctou_out"),
-                self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
-                self.node_id, "aa3300000001", "admin",
-            )
+        with self._claimed_cold_delete_job("rc-old", "cold-share", "aa3300000001", guarded_replacements=["rc-new"]):
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage.run_storage_job(
+                    "rc-old", "cold-share", "delete", str(self.tmp / "toctou_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "aa3300000001", "admin",
+                )
         self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0020" / "8x4" / "tonemapped.png").is_file())
         self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0021" / "8x4" / "tonemapped.png").is_file())
         self.assertTrue((self.cold_dir / "datasets" / "rc-old" / "frames.txt").is_file())
@@ -2354,16 +2399,13 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
                 self.assertEqual(reg_code, 201, reg_body)
             return orig_safe_comp(name, label=label)
 
-        dataset_storage._record_cold_delete_grant(
-            self.jobs.dataset_storage.db_path, "aa3300000002", "rc-old", "cold-share", "admin",
-            guarded_replacements=["rc-new"],
-        )
-        with mock.patch.object(dataset_storage, "_safe_component", side_effect=safe_comp_then_register):
-            rep = dataset_storage.run_storage_job(
-                "rc-old", "cold-share", "delete", str(self.tmp / "race_reg_out"),
-                self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
-                self.node_id, "aa3300000002", "admin",
-            )
+        with self._claimed_cold_delete_job("rc-old", "cold-share", "aa3300000002", guarded_replacements=["rc-new"]):
+            with mock.patch.object(dataset_storage, "_safe_component", side_effect=safe_comp_then_register):
+                rep = dataset_storage.run_storage_job(
+                    "rc-old", "cold-share", "delete", str(self.tmp / "race_reg_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "aa3300000002", "admin",
+                )
         self.assertTrue(registered_late[0])
         self.assertEqual(rep["removed_target_files"], 2)  # f0020 deleted
         self.assertEqual(rep["protected_files"], 2)       # f0021 dynamically protected!
@@ -2387,17 +2429,14 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
                     raise OSError(errno.EIO, "simulated cold share I/O error")
             return orig_unlink(path, dir_fd=dir_fd)
 
-        dataset_storage._record_cold_delete_grant(
-            self.jobs.dataset_storage.db_path, "aa3300000003", "eio-old", "cold-share", "admin",
-            guarded_replacements=["eio-new"],
-        )
-        with mock.patch("dataset_storage.os.unlink", side_effect=flaky_unlink):
-            with self.assertRaises(dataset_storage.StorageError):
-                dataset_storage.run_storage_job(
-                    "eio-old", "cold-share", "delete", str(self.tmp / "eio_out1"),
-                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
-                    self.node_id, "aa3300000003", "admin",
-                )
+        with self._claimed_cold_delete_job("eio-old", "cold-share", "aa3300000003", guarded_replacements=["eio-new"]):
+            with mock.patch("dataset_storage.os.unlink", side_effect=flaky_unlink):
+                with self.assertRaises(dataset_storage.StorageError):
+                    dataset_storage.run_storage_job(
+                        "eio-old", "cold-share", "delete", str(self.tmp / "eio_out1"),
+                        self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                        self.node_id, "aa3300000003", "admin",
+                    )
         # Partial progress persisted, frames.txt still intact!
         self.assertTrue((self.cold_dir / "datasets" / "eio-old" / "frames.txt").is_file())
         code, st_mid = self.cli("GET", "/results/eio-old/storage")
@@ -2490,16 +2529,13 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
                              {"target_id": "cold-share", "confirm_result_id": "rv-old"})
         self.assertEqual(code, 409, err)
         self.assertEqual(err["code"], "cold_delete_replacement_unverified_replica")
-        dataset_storage._record_cold_delete_grant(
-            self.jobs.dataset_storage.db_path, "ff5500000001", "rv-old", "cold-share", "admin",
-            guarded_replacements=["rv-new"],
-        )
-        with self.assertRaises(dataset_storage.StorageError):
-            dataset_storage.run_storage_job(
-                "rv-old", "cold-share", "delete", str(self.tmp / "rv_rep_lost"),
-                self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
-                self.node_id, "ff5500000001", "admin",
-            )
+        with self._claimed_cold_delete_job("rv-old", "cold-share", "ff5500000001", guarded_replacements=["rv-new"]):
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage.run_storage_job(
+                    "rv-old", "cold-share", "delete", str(self.tmp / "rv_rep_lost"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "ff5500000001", "admin",
+                )
         self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0051" / "8x4" / "tonemapped.png").is_file())
         self.assertTrue((self.cold_dir / "datasets" / "rv-old" / "frames.txt").is_file())
 
@@ -2543,16 +2579,13 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
                                  {"target_id": "cold-share", "confirm_result_id": "rv-old"})
             self.assertEqual(code, 409, err)
             self.assertEqual(err["code"], "cold_delete_target_unverified")
-            dataset_storage._record_cold_delete_grant(
-                self.jobs.dataset_storage.db_path, "ff5500000002", "rv-old", "cold-share", "admin",
-                guarded_replacements=["rv-new"],
-            )
-            with self.assertRaises(dataset_storage.StorageError):
-                dataset_storage.run_storage_job(
-                    "rv-old", "cold-share", "delete", str(self.tmp / "rv_unmounted"),
-                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
-                    self.node_id, "ff5500000002", "admin",
-                )
+            with self._claimed_cold_delete_job("rv-old", "cold-share", "ff5500000002", guarded_replacements=["rv-new"]):
+                with self.assertRaises(dataset_storage.StorageError):
+                    dataset_storage.run_storage_job(
+                        "rv-old", "cold-share", "delete", str(self.tmp / "rv_unmounted"),
+                        self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                        self.node_id, "ff5500000002", "admin",
+                    )
             code, st = self.cli("GET", "/results/rv-old/storage")
             ct = next(t for t in st["targets"] if t["id"] == "cold-share")
             self.assertEqual(ct["status"], "moved")
@@ -2573,17 +2606,14 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
                     raise OSError(errno.EIO, "simulated EIO")
             return orig_unlink(path, dir_fd=dir_fd)
 
-        dataset_storage._record_cold_delete_grant(
-            self.jobs.dataset_storage.db_path, "ff5500000003", "rv-old", "cold-share", "admin",
-            guarded_replacements=["rv-new"],
-        )
-        with mock.patch("dataset_storage.os.unlink", side_effect=eio_on_third):
-            with self.assertRaises(dataset_storage.StorageError):
-                dataset_storage.run_storage_job(
-                    "rv-old", "cold-share", "delete", str(self.tmp / "rv_eio"),
-                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
-                    self.node_id, "ff5500000003", "admin",
-                )
+        with self._claimed_cold_delete_job("rv-old", "cold-share", "ff5500000003", guarded_replacements=["rv-new"]):
+            with mock.patch("dataset_storage.os.unlink", side_effect=eio_on_third):
+                with self.assertRaises(dataset_storage.StorageError):
+                    dataset_storage.run_storage_job(
+                        "rv-old", "cold-share", "delete", str(self.tmp / "rv_eio"),
+                        self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                        self.node_id, "ff5500000003", "admin",
+                    )
         saved_marker = (self.cold_dir / "datasets" / "rv-old" / "frames.txt").read_bytes()
         self.cold_dir.rename(real_cold_backup)
         self.cold_dir.mkdir()
@@ -2767,17 +2797,14 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
                 self.assertEqual(sc_code, 200, sc_body)
             return orig_sc(name, label=label)
 
-        dataset_storage._record_cold_delete_grant(
-            self.jobs.dataset_storage.db_path, "ff6600000001", "g2m-old", "cold-share", "admin",
-            guarded_replacements=["g2m-rep-a"],
-        )
-        with mock.patch.object(dataset_storage, "_safe_component", side_effect=supersede_before_frame2):
-            with self.assertRaises(dataset_storage.StorageError) as ctx_g2m:
-                dataset_storage.run_storage_job(
-                    "g2m-old", "cold-share", "delete", str(self.tmp / "g2m_out"),
-                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
-                    self.node_id, "ff6600000001", "admin",
-                )
+        with self._claimed_cold_delete_job("g2m-old", "cold-share", "ff6600000001", guarded_replacements=["g2m-rep-a"]):
+            with mock.patch.object(dataset_storage, "_safe_component", side_effect=supersede_before_frame2):
+                with self.assertRaises(dataset_storage.StorageError) as ctx_g2m:
+                    dataset_storage.run_storage_job(
+                        "g2m-old", "cold-share", "delete", str(self.tmp / "g2m_out"),
+                        self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                        self.node_id, "ff6600000001", "admin",
+                    )
         self.assertIn("g2m-rep-b", str(ctx_g2m.exception))
         self.assertIn("队列保护资源", str(ctx_g2m.exception))
         self.assertTrue(switched[0])
@@ -2795,10 +2822,6 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
         self._run_storage("sig-old", "move", "cold-share", confirm=True)
         self._run_storage("sig-new", "sync", "lan-replica")
 
-        dataset_storage._record_cold_delete_grant(
-            self.jobs.dataset_storage.db_path, "ff6600000010", "sig-old", "cold-share", "admin",
-            guarded_replacements=["sig-new"],
-        )
         sig_ready = self.tmp / "sigint_ready"
         node_dir = str(Path(dataset_storage.__file__).resolve().parent)
         sig_script = "\n".join([
@@ -2828,18 +2851,19 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
             "PF_JOB_ID": "ff6600000010",
             "PF_JOB_ACTOR": "admin",
         }
-        proc = subprocess.Popen([sys.executable, "-c", sig_script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        try:
-            deadline = time.monotonic() + 15.0
-            while not sig_ready.exists() and proc.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertTrue(sig_ready.exists(), f"worker never reached frame 1 pause: rc={proc.poll()} err={proc.stderr.read() if proc.poll() is not None else ''}")
-            proc.send_signal(signal.SIGINT)
-            stdout, stderr = proc.communicate(timeout=15)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+        with self._claimed_cold_delete_job("sig-old", "cold-share", "ff6600000010", guarded_replacements=["sig-new"]):
+            proc = subprocess.Popen([sys.executable, "-c", sig_script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                deadline = time.monotonic() + 15.0
+                while not sig_ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(sig_ready.exists(), f"worker never reached frame 1 pause: rc={proc.poll()} err={proc.stderr.read() if proc.poll() is not None else ''}")
+                proc.send_signal(signal.SIGINT)
+                stdout, stderr = proc.communicate(timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
         self.assertEqual(proc.returncode, -signal.SIGINT, f"expected -SIGINT, got {proc.returncode}: {stdout} {stderr}")
         self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0070" / "8x4" / "tonemapped.png").exists())
         self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0071" / "8x4" / "tonemapped.png").is_file())
@@ -2876,17 +2900,14 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
                 raise sqlite3.OperationalError("simulated final audit write error")
             return orig_record(db_path, record, insert_op=insert_op)
 
-        dataset_storage._record_cold_delete_grant(
-            self.jobs.dataset_storage.db_path, "ff6600000020", "fa-old", "cold-share", "admin",
-            guarded_replacements=["fa-new"],
-        )
-        with mock.patch.object(dataset_storage, "_record_storage_result", side_effect=fail_deleted_once):
-            with self.assertRaises(dataset_storage.StorageError):
-                dataset_storage.run_storage_job(
-                    "fa-old", "cold-share", "delete", str(self.tmp / "fa_out1"),
-                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
-                    self.node_id, "ff6600000020", "admin",
-                )
+        with self._claimed_cold_delete_job("fa-old", "cold-share", "ff6600000020", guarded_replacements=["fa-new"]):
+            with mock.patch.object(dataset_storage, "_record_storage_result", side_effect=fail_deleted_once):
+                with self.assertRaises(dataset_storage.StorageError):
+                    dataset_storage.run_storage_job(
+                        "fa-old", "cold-share", "delete", str(self.tmp / "fa_out1"),
+                        self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                        self.node_id, "ff6600000020", "admin",
+                    )
         self.assertTrue(failed_once[0])
         self.assertFalse((self.cold_dir / "datasets" / "fa-old" / "frames.txt").exists())
         self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0080").exists())
@@ -2945,18 +2966,15 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
         def fail_all_record(db_path, record, *, insert_op=True):
             raise sqlite3.OperationalError("sqlite still down")
 
-        dataset_storage._record_cold_delete_grant(
-            self.jobs.dataset_storage.db_path, "ff6600000021", "fa2-old", "cold-share", "admin",
-            guarded_replacements=["fa2-new"],
-        )
-        with mock.patch.object(dataset_storage, "_save_cold_delete_resume", side_effect=fail_finalize_save):
-            with mock.patch.object(dataset_storage, "_record_storage_result", side_effect=fail_all_record):
-                with self.assertRaises(dataset_storage.StorageError):
-                    dataset_storage.run_storage_job(
-                        "fa2-old", "cold-share", "delete", str(self.tmp / "fa2_out1"),
-                        self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
-                        self.node_id, "ff6600000021", "admin",
-                    )
+        with self._claimed_cold_delete_job("fa2-old", "cold-share", "ff6600000021", guarded_replacements=["fa2-new"]):
+            with mock.patch.object(dataset_storage, "_save_cold_delete_resume", side_effect=fail_finalize_save):
+                with mock.patch.object(dataset_storage, "_record_storage_result", side_effect=fail_all_record):
+                    with self.assertRaises(dataset_storage.StorageError):
+                        dataset_storage.run_storage_job(
+                            "fa2-old", "cold-share", "delete", str(self.tmp / "fa2_out1"),
+                            self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                            self.node_id, "ff6600000021", "admin",
+                        )
         rm2 = dataset_storage._load_cold_delete_resume(self.jobs.dataset_storage.db_path, "fa2-old", "cold-share")
         self.assertIsNotNone(rm2)
         self.assertEqual(rm2["phase"], "removing_marker")
@@ -2966,6 +2984,136 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
         self.assertEqual(ct_fa2["status"], "deleted")
         self.assertTrue(ct_fa2["verified"])
         self.assertEqual(ct_fa2["removed_target_files"], 2)
+
+    def test_cold_delete_round3_regressions_missing_queue_row_and_report_enospc(self):
+        # 1. Grant WITHOUT a claimed queue row (or with only a queued/non-claimed row) MUST fail closed
+        #    before deleting a single file; real claimed queue row blocks concurrent HTTP replica delete!
+        self._register_shared_frame_dataset("nq-old", ["f0090", "f0091"], index_jid="777700000001", version="20261210")
+        self._register_shared_frame_dataset("nq-new", ["f0090"], index_jid="777700000002", version="20261214", supersedes=["nq-old"])
+        self._run_storage("nq-old", "move", "cold-share", confirm=True)
+        self._run_storage("nq-new", "sync", "lan-replica")
+
+        # 1a. Grant row only (no row in .queue.sqlite3) -> refuses!
+        dataset_storage._record_cold_delete_grant(
+            self.jobs.dataset_storage.db_path, "ff7700000001", "nq-old", "cold-share", "admin",
+            guarded_replacements=["nq-new"],
+        )
+        try:
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage.run_storage_job(
+                    "nq-old", "cold-share", "delete", str(self.tmp / "nq_no_row"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "ff7700000001", "admin",
+                )
+        finally:
+            dataset_storage._consume_cold_delete_grant(self.jobs.dataset_storage.db_path, "ff7700000001")
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0090" / "8x4" / "tonemapped.png").is_file())
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0091" / "8x4" / "tonemapped.png").is_file())
+        self.assertTrue((self.cold_dir / "datasets" / "nq-old" / "frames.txt").is_file())
+
+        # 1b. Queue row exists but is NOT claimed (state='queued') -> refuses!
+        target = self.jobs.dataset_storage._by_id["cold-share"]
+        disk_key = self.jobs.dataset_storage.disk_resource_key(target)
+        q_resources = [
+            "dataset-storage:nq-old:cold-share",
+            f"storage-write:{disk_key}",
+            "dataset-storage-guard:nq-new",
+        ]
+        q_spec = {
+            "bin": "dataset_storage",
+            "argv": ["--result-id", "nq-old", "--target-id", "cold-share", "--mode", "delete", "--out", "@out"],
+            "device_access": "none",
+            "resources": q_resources,
+            "actor_id": "admin",
+        }
+        self.jobs.dispatch.queue.reserve("test-nq-queued", "fp-nq-queued", q_spec, q_resources, job_id="ff7700000002")
+        self.jobs.dispatch.queue.set_state("ff7700000002", "queued")
+        dataset_storage._record_cold_delete_grant(
+            self.jobs.dataset_storage.db_path, "ff7700000002", "nq-old", "cold-share", "admin",
+            guarded_replacements=["nq-new"],
+        )
+        try:
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage.run_storage_job(
+                    "nq-old", "cold-share", "delete", str(self.tmp / "nq_queued_row"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "ff7700000002", "admin",
+                )
+        finally:
+            self.jobs.dispatch.queue.set_state(
+                "ff7700000002", "done", host_capacity_release={"at": time.time(), "basis": "not_started"}
+            )
+            dataset_storage._consume_cold_delete_grant(self.jobs.dataset_storage.db_path, "ff7700000002")
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0091" / "8x4" / "tonemapped.png").is_file())
+
+        # 1c. With a real claimed queue row holding dataset-storage-guard:nq-new, a concurrent HTTP
+        #     replica delete on nq-new is held in `queued` state until the cold delete completes!
+        rep_del_jid = None
+        with self._claimed_cold_delete_job("nq-old", "cold-share", "ff7700000003", guarded_replacements=["nq-new"]):
+            code_rd, resp_rd = self.cli(
+                "POST", "/results/nq-new/storage/delete",
+                {"target_id": "lan-replica", "confirm_result_id": "nq-new"},
+            )
+            self.assertEqual(code_rd, 202, resp_rd)
+            rep_del_jid = resp_rd["job"]["id"]
+            # Give dispatcher time to try claiming: replica delete MUST stay queued while guard is held!
+            time.sleep(0.4)
+            q_rep = self.jobs.dispatch.queue.get(rep_del_jid)
+            self.assertEqual(q_rep["state"], "queued", q_rep)
+            self.assertTrue((self.replica_dir / "nq-new").is_dir())
+            # And our cold delete also fails closed when a replacement replica delete is queued!
+            with self.assertRaises(dataset_storage.StorageError) as ctx_busy:
+                dataset_storage.run_storage_job(
+                    "nq-old", "cold-share", "delete", str(self.tmp / "nq_claimed_out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                    self.node_id, "ff7700000003", "admin",
+                )
+            self.assertIn("nq-new", str(ctx_busy.exception))
+            self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0091" / "8x4" / "tonemapped.png").is_file())
+        # Once claimed cold delete releases guard, the queued replica delete runs and succeeds while nq-old stays intact!
+        done_rd = wait_for_job(self.jobs, rep_del_jid)
+        self.assertEqual(done_rd.get("outcome"), "succeeded", done_rd)
+        self.assertTrue((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0091" / "8x4" / "tonemapped.png").is_file())
+
+        # 2. Post-commit storage-report.json ENOSPC MUST keep committed `deleted/verified` status and counts,
+        #    and MUST NOT overwrite location to `failed` or append a 0-count failed audit row!
+        self._register_shared_frame_dataset("rp-old", ["f0092", "f0093"], index_jid="777700000010", version="20261210")
+        self._register_shared_frame_dataset("rp-new", ["f0092"], index_jid="777700000011", version="20261214", supersedes=["rp-old"])
+        self._run_storage("rp-old", "move", "cold-share", confirm=True)
+        self._run_storage("rp-new", "sync", "lan-replica")
+
+        orig_write_text = Path.write_text
+
+        def enospc_on_report(path_obj, data, *args, **kwargs):
+            if path_obj.name == "storage-report.json":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return orig_write_text(path_obj, data, *args, **kwargs)
+
+        with self._claimed_cold_delete_job("rp-old", "cold-share", "ff7700000010", guarded_replacements=["rp-new"]):
+            with mock.patch.object(Path, "write_text", autospec=True, side_effect=enospc_on_report):
+                with self.assertRaises(OSError) as ctx_enospc:
+                    dataset_storage.run_storage_job(
+                        "rp-old", "cold-share", "delete", str(self.tmp / "rp_enospc_out"),
+                        self.jobs.data_root, self.jobs.dir, str(self.archive), str(self.config_path),
+                        self.node_id, "ff7700000010", "admin",
+                    )
+        self.assertEqual(ctx_enospc.exception.errno, errno.ENOSPC)
+        self.assertFalse((self.cold_dir / "datasets" / "rp-old").exists())
+        self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0092").exists())
+        self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f0093").exists())
+        code, st_rp = self.cli("GET", "/results/rp-old/storage")
+        self.assertEqual(code, 200, st_rp)
+        ct_rp = next(t for t in st_rp["targets"] if t["id"] == "cold-share")
+        self.assertEqual(ct_rp["status"], "deleted")
+        self.assertTrue(ct_rp["verified"])
+        self.assertEqual(ct_rp["removed_target_files"], 4)
+        self.assertGreater(ct_rp["removed_target_bytes"], 0)
+        self.assertIsNone(ct_rp["error"])
+        # Audit history latest entry MUST be the committed `deleted` op (no bogus 0-count failed row)!
+        self.assertEqual(st_rp["history"][0]["mode"], "delete")
+        self.assertEqual(st_rp["history"][0]["status"], "deleted")
+        self.assertEqual(st_rp["history"][0]["removed_target_files"], 4)
+        self.assertIsNone(dataset_storage._load_cold_delete_resume(self.jobs.dataset_storage.db_path, "rp-old", "cold-share"))
 
 
 if __name__ == "__main__":
