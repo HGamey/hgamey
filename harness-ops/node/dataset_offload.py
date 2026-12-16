@@ -162,6 +162,7 @@ class AutoOffload:
                 if not verify_readable(s, rid)["ok"]:
                     raise ResultError(409, "offload_not_readable", f"{rid} is not whole on cold storage")
                 s.start(rid, self.replica_id, "delete", confirm_result_id=rid, actor=ACTOR)
+                self._failed[("delete", rid)] = self._clock()   # a delete job that later fails is not re-sent every tick
                 return {"action": "delete_replica", "result_id": rid}
             except (ResultError, OSError, ValueError) as exc:
                 self._failed[("delete", rid)] = self._clock()
