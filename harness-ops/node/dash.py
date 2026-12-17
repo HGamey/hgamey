@@ -99,14 +99,84 @@ SHOWCASE_STATIC = frozenset((
     "three-output-pass.js", "three-pass.js", "three-shader-pass.js", "three-mask-pass.js", "three-copy-shader.js",
     "three-luminosity-high-pass-shader.js", "three-output-shader.js", "three-rounded-box-geometry.js", "three-css2d-renderer.js"))
 TARGET_PAGES = {"/dash", "/dash/gol", "/dash/jobs", "/dash/games", "/dash/fleet", "/dash/control", "/dash/live", "/dash/maint", "/dash/results", "/dash/datasets", "/dash/requirements", "/dash/research", "/dash/doctor", "/dash/approvals", "/dash/structure", "/dash/research/report", "/dash/research/flow", "/dash/research/open"}
-# Where a login may return to: a dashboard page, with its query and fragment, on this site only.
+# Where a login may return to: a dashboard page, or any same-site dashboard-readable path, with its query and fragment.
 LOGIN_PAGES = TARGET_PAGES | {"/dash/command", "/dash/showcase", "/dash/showcase/command", "/dash/tour", "/dash/tour/replay"}
+
+# Read-only endpoints exposed to view-password dashboard sessions (under /dash/api/<...> and direct browser GET).
+DASH_READ_TOP = frozenset({
+    "doctor", "node", "nodes", "phones", "games", "gray-layers", "uploads",
+    "jobs", "job-sources", "job-events", "fleet", "queue", "requests", "leases",
+    "results", "result-imports", "result-cross-compare", "result-compare",
+    "research-state", "research-attachments", "research-operations", "research-events",
+    "agents", "experiments", "dataset-storage", "requirements", "tethering",
+})
+DASH_READ_PAIRS = frozenset({
+    ("datasets", "specs"), ("datasets", "storage"), ("datasets", "catalog"),
+    ("datasets", "catalog.html"), ("datasets", "downloads"), ("datasets", "unlinked"),
+})
+
+
+def is_dash_read_parts(parts):
+    """True if `parts` (URL path segments) is in the dashboard read-only allowlist."""
+    if not parts:
+        return False
+    return parts[0] in DASH_READ_TOP or (len(parts) >= 2 and (parts[0], parts[1]) in DASH_READ_PAIRS)
+
+
+def accepts_html(accept_header):
+    """True when an HTTP Accept header explicitly accepts text/html (with non-zero quality)."""
+    for item in (accept_header or "").split(","):
+        media, *params = [p.strip().lower() for p in item.split(";")]
+        if media != "text/html":
+            continue
+        q = 1.0
+        for p in params:
+            if p.startswith("q="):
+                try:
+                    q = float(p[2:])
+                except ValueError:
+                    q = 0.0
+        if q > 0:
+            return True
+    return False
+
+
+def is_browser_nav_get(h, path=None):
+    """True for unauthenticated browser GET page navigations that should 303 to /dash/login instead of JSON 401.
+
+    Strictly returns False for non-GET methods, requests carrying an Authorization or X-HG header, and API/CLI
+    GETs that neither accept text/html nor target `/` or `*.html`.
+    """
+    if getattr(h, "command", None) != "GET":
+        return False
+    if h.headers.get("Authorization") or h.headers.get("X-HG"):
+        return False
+    p = urlparse(h.path).path if path is None else path
+    return p == "/" or p.endswith(".html") or accepts_html(h.headers.get("Accept", ""))
 
 
 def _login_next(value):
+    if not isinstance(value, str) or not value.startswith("/") or value.startswith("//"):
+        return False
+    if "\\" in value or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        return False
     parsed = urlparse(value)
-    return (not parsed.scheme and not parsed.netloc and value.startswith("/dash") and "\\" not in value
-            and parsed.path.rstrip("/") in LOGIN_PAGES)
+    if parsed.scheme or parsed.netloc:
+        return False
+    raw_path = parsed.path
+    segs = [p for p in raw_path.split("/") if p]
+    if any(p in (".", "..") or unquote(p) in (".", "..") or "/" in unquote(p) or "\\" in unquote(p) for p in segs):
+        return False
+    if raw_path == "/":
+        return True
+    norm = raw_path.rstrip("/")
+    if norm in LOGIN_PAGES:
+        return True
+    if len(segs) >= 3 and segs[0] == "dash" and segs[1] == "api" and is_dash_read_parts(segs[2:]):
+        return True
+    if is_dash_read_parts(segs):
+        return True
+    return False
 
 
 COOKIE = "hg_dash"
@@ -259,7 +329,8 @@ class Dash:
         """Send a page visit to the login form, remembering the page and its query (a task, a job, a node pin) to
         come back to; the browser keeps any #fragment across both redirects."""
         parsed = urlparse(h.path)
-        page = parsed.path.rstrip("/") + ("?" + parsed.query if parsed.query else "")
+        page_path = "/" if parsed.path == "/" else parsed.path.rstrip("/")
+        page = page_path + ("?" + parsed.query if parsed.query else "")
         location = "/dash/login"
         if page != "/dash" and _login_next(page):
             location += "?" + urlencode({"next": page})
@@ -283,7 +354,7 @@ class Dash:
         if sub == ["speculation-rules"]:   # fetched by the browser itself, maybe before login; says nothing
             return self._send(h, 200, SPECULATION_RULES, "application/speculationrules+json")
         if not self.authed(h):
-            if sub and sub[0] == "api":
+            if sub and sub[0] == "api" and not is_browser_nav_get(h):
                 return self._send(h, 401, {"error": "需要查看密码"}, extra={"WWW-Authenticate": 'Basic realm="HGamey dash"'})
             return self._login_redirect(h)
         if dash_live.handle(self, h, sub, query):  # /dash/live 与 /dash/api/live/*
