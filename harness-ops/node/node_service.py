@@ -1639,24 +1639,29 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._center_import("GET", [unquote(p) for p in parts[3:]])
             if board and parts == ["dash", "api", "access"]:
                 if not board.authed(self):
+                    if dash.is_browser_nav_get(self, u.path):
+                        return board._login_redirect(self)
                     return self._send(401, {"code": "unauthorized", "error": "需要查看密码"})
                 return self._send(200, {"steer": board.steered(self),
                                         "steer_configured": bool(board._steer_pass())})
             # Dashboard and token clients share contracts. Only explicit /fleet reads
             # activate device metadata sampling; node/jobs reads stay host-only.
-            if board and parts[:2] == ["dash", "api"] and (
-                parts[2:3] in (["doctor"], ["node"], ["nodes"], ["phones"], ["games"], ["gray-layers"], ["uploads"], ["jobs"], ["job-sources"], ["job-events"], ["fleet"], ["queue"], ["requests"], ["leases"], ["results"], ["result-imports"], ["result-cross-compare"], ["result-compare"], ["research-state"], ["research-attachments"], ["research-operations"], ["research-events"], ["agents"], ["experiments"], ["dataset-storage"], ["requirements"], ["tethering"])
-                or parts[2:4] in (["datasets", "specs"], ["datasets", "storage"], ["datasets", "catalog"], ["datasets", "catalog.html"], ["datasets", "downloads"], ["datasets", "unlinked"])
-            ):
+            if board and parts[:2] == ["dash", "api"] and dash.is_dash_read_parts(parts[2:]):
                 if not board.authed(self):
+                    if dash.is_browser_nav_get(self, u.path):
+                        return board._login_redirect(self)
                     return self._send(401, {"code": "unauthorized", "error": "需要查看密码"})
                 return self._read_get(parts[2:], parse_qs(u.query), dashboard=True)
             if board and parts == ["dash", "api", "job-steer"]:
                 if not board.authed(self):
+                    if dash.is_browser_nav_get(self, u.path):
+                        return board._login_redirect(self)
                     return self._send(401, {"code": "unauthorized", "error": "需要查看密码"})
                 return self._send(200, {"steer": board.steered(self), "items": job_steer.running(jobs)})
             if board and parts[:3] == ["dash", "api", "approvals"]:
                 if not board.authed(self):
+                    if dash.is_browser_nav_get(self, u.path):
+                        return board._login_redirect(self)
                     return self._send(401, {"code": "unauthorized", "error": "需要查看密码"})
                 try:
                     if len(parts) == 3:
@@ -1676,6 +1681,14 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 except Exception as e:  # noqa: BLE001
                     log(f"dash GET {u.path} 出错: {e!r}")
                     return self._send(500, {"code": "internal_error", "error": "dash 内部错误"})
+            if board and not self.headers.get("Authorization"):
+                if board.authed(self):
+                    if not parts:
+                        return board._redirect(self, "/dash" + ("?" + u.query if u.query else ""))
+                    if dash.is_dash_read_parts(parts):
+                        return self._read_get(parts, parse_qs(u.query), dashboard=True)
+                elif dash.is_browser_nav_get(self, u.path):
+                    return board._login_redirect(self)
             if not self._authed(allow_ro=True):
                 return
             return self._read_get(parts, parse_qs(u.query))
