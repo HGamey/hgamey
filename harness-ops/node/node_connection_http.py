@@ -4,12 +4,14 @@ import binascii
 from contextlib import closing
 import json
 import logging
+import os
 import sqlite3
 from urllib.parse import urlparse, parse_qs
 
 from node_directory import DirectoryError, MAX_RESPONSE
 from job_inputs import InputError, MAX_FILE, _source_file
 from artifact_io import SafeRoot, describe_file
+import job_experiment
 import node_connector
 
 REFUSED = {'invite not found': '中心没有这个接入码：可能已被撤销，到中心重新生成一个',
@@ -152,6 +154,21 @@ def handle(handler, method, parts, directory, board, upload_limit, center):
                 'source_commit': rec['source_commit'],
                 'filename': rec['filename'],
             })
+        elif len(route) == 4 and route[:2] == ['node-connect', 'experiments'] and method == 'GET':
+            record = center.targets.get(route[2])
+            if record is None or record['execution_node_id'] != node_id:
+                raise DirectoryError(404, 'experiment destination is not assigned to this execution node')
+            spec = record['request'].get('spec') or {}
+            declared = (spec.get('experiment') or {}).get('commit')
+            if spec.get('bin') != 'experiment' or not declared or declared != route[3]:
+                raise DirectoryError(404, 'experiment commit is not declared by this job')
+            archive_path = job_experiment.ensure_archive(
+                center.local.experiment_mirror, center.local.experiment_url, declared
+            )
+            archive_dir = os.path.dirname(archive_path)
+            with closing(SafeRoot(archive_dir)) as store, store.open_file(os.path.basename(archive_path)) as stream:
+                info = describe_file(stream, center.local._sha_cache, center.local._out_guard)
+                handler._stream_out(stream, {**info, 'kind': 'file'}, parse_qs(urlparse(handler.path).query))
         elif len(route) == 4 and route[:2] == ['node-connect', 'inputs'] and method == 'GET':
             record = center.targets.get(route[2])
             if record is None or record['execution_node_id'] != node_id:
