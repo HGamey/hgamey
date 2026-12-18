@@ -82,8 +82,13 @@ impl Session {
         if boot.is_empty() || !boot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             return Err("invalid device boot identity".into());
         }
+        let direct_root = self
+            .checked("root_direct_probe", "id -u", 4000)
+            .ok()
+            .is_some_and(|out| crate::device::uid_output_is_root(&out));
         self.state.borrow_mut()["boot_id"] = json!(boot);
-        self.state.borrow_mut()["root"] = json!(root);
+        self.state.borrow_mut()["root"] = json!(root || direct_root);
+        self.state.borrow_mut()["direct_root"] = json!(direct_root);
         self.save()
     }
 
@@ -105,7 +110,13 @@ impl Session {
     }
 
     fn remote_checked(&self, op: &str, command: &str, ms: u64) -> Result<String, String> {
-        let command = if self.state.borrow()["root"] == true { format!("su -c {}", q(command)) } else { command.into() };
+        let state = self.state.borrow();
+        let command = if state["root"] == true && state["direct_root"] != true {
+            format!("su -c {}", q(command))
+        } else {
+            command.into()
+        };
+        drop(state);
         self.checked(op, &command, ms)
     }
 
@@ -253,6 +264,10 @@ impl Session {
 }
 
 impl Shell for Session {
+    fn direct_root(&self) -> bool {
+        self.state.borrow()["direct_root"] == true
+    }
+
     fn shell(&self, command: &str, ms: u64) -> String {
         // hwcond probes tolerate unavailable optional nodes/root and judge the
         // returned snapshot. Keep exit codes in the journal; lifecycle failures

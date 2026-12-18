@@ -2126,15 +2126,11 @@ fn run_refbench_arm(
 
     // 边跑边采功耗
     let ticks = 160u32;
-    let inner = hwcond::power_sample_cmd(rail)
-        .trim_start_matches("su -c '")
-        .trim_end_matches('\'')
-        .to_string();
-    let sampler = phone
-        .stream_shell(&format!(
-            "su -c 'i=0; while [ $i -lt {ticks} ]; do {inner}; sleep 0.25; i=$((i+1)); done'"
-        ))
-        .ok();
+    let inner = hwcond::power_sample_cmd_for(rail, true);
+    let sampler_cmd = phone.root_cmd(&format!(
+        "i=0; while [ $i -lt {ticks} ]; do {inner}; sleep 0.25; i=$((i+1)); done"
+    ));
+    let sampler = phone.stream_shell(&sampler_cmd).ok();
 
     // 等自退。refbench 跑满 frames 后自己结束, 不需要我们杀它。
     let mut exited = false;
@@ -2202,12 +2198,10 @@ fn run_one(
 
     // 采样上限按回放时长定; adb 通道断开后远端循环也会自行到头, 不留常驻进程。
     let ticks = (req.protocol.replay_seconds as u64 * 4).max(4);
-    let inner = hwcond::power_sample_cmd(rail)
-        .trim_start_matches("su -c '")
-        .trim_end_matches('\'')
-        .to_string();
-    let sampler_cmd =
-        format!("su -c 'i=0; while [ $i -lt {ticks} ]; do {inner}; sleep 0.25; i=$((i+1)); done'");
+    let inner = hwcond::power_sample_cmd_for(rail, true);
+    let sampler_cmd = phone.root_cmd(&format!(
+        "i=0; while [ $i -lt {ticks} ]; do {inner}; sleep 0.25; i=$((i+1)); done"
+    ));
     let sampler = phone.stream_shell(&sampler_cmd).ok();
     std::thread::sleep(std::time::Duration::from_millis(300));
 

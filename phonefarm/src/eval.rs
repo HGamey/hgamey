@@ -507,7 +507,7 @@ impl GpuLevelLock {
         )
         .map_err(|e| format!("写不了锁档状态文件 {}: {e}", state_path.display()))?;
         cleanup::install();
-        cleanup::register(serial, &format!("su -c '{}'", pwrlevel_restore_cmd(mx, mn)));
+        cleanup::register(serial, &root_shell_cmd(serial, &pwrlevel_restore_cmd(mx, mn)));
         let lock = Self { serial: serial.to_string(), level, before: (mx, mn), state_path };
         let _ = su(serial, &pwrlevel_lock_cmd(level), 15);
         let rb = su(serial, &pwrlevel_read_cmd(), 15);
@@ -882,8 +882,13 @@ pub(crate) fn adb(serial: &str, args: &[&str], timeout: u64) -> String {
     run_with_timeout(&mut cmd, timeout)
 }
 
+pub(crate) fn root_shell_cmd(serial: &str, cmd_str: &str) -> String {
+    let direct = crate::device::adb_root_mode_cached(serial).is_direct();
+    crate::device::wrap_root_cmd(cmd_str, direct)
+}
+
 pub(crate) fn su(serial: &str, cmd_str: &str, timeout: u64) -> String {
-    adb(serial, &["shell", &format!("su -c '{cmd_str}'")], timeout)
+    adb(serial, &["shell", &root_shell_cmd(serial, cmd_str)], timeout)
 }
 
 fn run_with_timeout(cmd: &mut Command, timeout: u64) -> String {
@@ -1621,7 +1626,7 @@ pub(crate) fn run_one_launch(
     // dur 只是上限。
     let sampler = crate::fd_lock::transport_command(adb_path())
         .args(["-s", serial, "shell"])
-        .arg(format!("su -c 'sh {DEV_TMP}/sample_env.sh {dur} 2 {tr}'"))
+        .arg(root_shell_cmd(serial, &format!("sh {DEV_TMP}/sample_env.sh {dur} 2 {tr}")))
         .stdout(std::fs::File::create(&env_path).map_err(|e| e.to_string())?)
         .stderr(std::process::Stdio::null())
         .spawn();
@@ -1768,7 +1773,7 @@ pub(crate) fn run_one_with(
     // dur 只是上限。
     let sampler = crate::fd_lock::transport_command(adb_path())
         .args(["-s", serial, "shell"])
-        .arg(format!("su -c 'sh {DEV_TMP}/sample_env.sh {dur} 2 {DEV_TMP}/loop_v1_{label}.txt'"))
+        .arg(root_shell_cmd(serial, &format!("sh {DEV_TMP}/sample_env.sh {dur} 2 {DEV_TMP}/loop_v1_{label}.txt")))
         .stdout(std::fs::File::create(&env_path).map_err(|e| e.to_string())?)
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -2141,8 +2146,8 @@ fn sysparam_eval(req: &Value, serial: Option<&str>, evidence: &Path, curtail: bo
     // 再装信号处理, 这一次被打断时也把还原跑掉。放在探测前的快照之前, 残留状态不进基准快照。
     let preexisting = reconcile_preexisting(serial, evidence);
     cleanup::install();
-    cleanup::register(serial, &format!("su -c 'sh {DEV_TMP}/knob_sysparam.sh restore'"));
-    cleanup::register(serial, &format!("su -c 'sh {DEV_TMP}/charge_suspend.sh restore'"));
+    cleanup::register(serial, &root_shell_cmd(serial, &format!("sh {DEV_TMP}/knob_sysparam.sh restore")));
+    cleanup::register(serial, &root_shell_cmd(serial, &format!("sh {DEV_TMP}/charge_suspend.sh restore")));
     // 白名单只探一遍 (审查 R1 #4), 夹在两次快照之间; 探测时目标游戏在跑 (fix-B)。
     // 调用方给的白名单只是提议, 不能当实际生效的证据 (main)。
     let before_probe=snapshot(serial);
@@ -2824,7 +2829,7 @@ impl HwWatch {
         let child = std::fs::File::create(&path).ok().and_then(|f| {
             crate::fd_lock::transport_command(adb_path())
                 .args(["-s", serial, "shell"])
-                .arg(format!("su -c 'sh {DEV_TMP}/sample_hw.sh {HW_WATCH_MAX_S} {stop}'"))
+                .arg(root_shell_cmd(serial, &format!("sh {DEV_TMP}/sample_hw.sh {HW_WATCH_MAX_S} {stop}")))
                 .stdout(f)
                 .stderr(std::process::Stdio::null())
                 .spawn()

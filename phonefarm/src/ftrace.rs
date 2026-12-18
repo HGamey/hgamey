@@ -183,8 +183,8 @@ pub struct TraceSession<'a> {
 impl<'a> TraceSession<'a> {
     /// 存档当前状态, 清空 buffer, 打开所需事件并开始采集。
     pub fn begin(phone: &'a crate::device::Device, buffer_kb: u32) -> Result<Self, String> {
-        let saved = phone.shell(
-            &format!("su -c 'cat {TRACE_ROOT}/tracing_on; cat {TRACE_ROOT}/current_tracer'"),
+        let saved = phone.root_shell(
+            &format!("cat {TRACE_ROOT}/tracing_on; cat {TRACE_ROOT}/current_tracer"),
             10_000,
         );
         let mut it = saved.lines();
@@ -196,11 +196,11 @@ impl<'a> TraceSession<'a> {
             .map(|e| format!("echo 1 > {TRACE_ROOT}/events/kgsl/{e}/enable 2>/dev/null; "))
             .collect();
         let cmd = format!(
-            "su -c 'echo 0 > {TRACE_ROOT}/tracing_on; echo nop > {TRACE_ROOT}/current_tracer; \
+            "echo 0 > {TRACE_ROOT}/tracing_on; echo nop > {TRACE_ROOT}/current_tracer; \
              echo {buffer_kb} > {TRACE_ROOT}/buffer_size_kb 2>/dev/null; \
-             echo > {TRACE_ROOT}/trace; {enables} echo 1 > {TRACE_ROOT}/tracing_on; echo TRACE_ON'"
+             echo > {TRACE_ROOT}/trace; {enables} echo 1 > {TRACE_ROOT}/tracing_on; echo TRACE_ON"
         );
-        let out = phone.shell(&cmd, 20_000);
+        let out = phone.root_shell(&cmd, 20_000);
         if !out.contains("TRACE_ON") {
             return Err(format!("打不开 ftrace: {}", out.trim()));
         }
@@ -215,10 +215,10 @@ impl<'a> TraceSession<'a> {
     /// 停止采集并把 trace 文本读回来。
     pub fn stop_and_read(&mut self) -> String {
         self.phone
-            .shell(&format!("su -c 'echo 0 > {TRACE_ROOT}/tracing_on'"), 10_000);
+            .root_shell(&format!("echo 0 > {TRACE_ROOT}/tracing_on"), 10_000);
         self.active = false;
         self.phone
-            .shell(&format!("su -c 'cat {TRACE_ROOT}/trace'"), 120_000)
+            .root_shell(&format!("cat {TRACE_ROOT}/trace"), 120_000)
     }
 }
 
@@ -229,12 +229,12 @@ impl Drop for TraceSession<'_> {
             .map(|e| format!("echo 0 > {TRACE_ROOT}/events/kgsl/{e}/enable 2>/dev/null; "))
             .collect();
         let cmd = format!(
-            "su -c 'echo 0 > {TRACE_ROOT}/tracing_on; {disables} \
+            "echo 0 > {TRACE_ROOT}/tracing_on; {disables} \
              echo {} > {TRACE_ROOT}/current_tracer 2>/dev/null; \
-             echo > {TRACE_ROOT}/trace; echo {} > {TRACE_ROOT}/tracing_on'",
+             echo > {TRACE_ROOT}/trace; echo {} > {TRACE_ROOT}/tracing_on",
             self.saved_tracer, self.saved_on
         );
-        self.phone.shell(&cmd, 20_000);
+        self.phone.root_shell(&cmd, 20_000);
     }
 }
 

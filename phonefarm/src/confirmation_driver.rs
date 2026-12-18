@@ -336,6 +336,7 @@ fn start_transport_target(dir: &Path, target: &Target, phase: &str) -> Result<Tr
         .into(),
         dir: p,
         sequence: 0,
+        direct_root: None,
     })
 }
 fn register_inputs(map: &mut BTreeMap<PathBuf, String>, dir: &Path) -> Result<(), String> {

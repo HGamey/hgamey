@@ -113,6 +113,7 @@ pub(crate) struct Transport {
     pub expected_sha: String,
     pub dir: PathBuf,
     pub sequence: u64,
+    pub direct_root: Option<bool>,
 }
 impl Transport {
     pub fn run(
@@ -252,9 +253,33 @@ impl Transport {
         cap: u64,
         lease: Option<&Lease>,
     ) -> Result<Receipt, String> {
+        let direct = match self.direct_root {
+            Some(v) => v,
+            None => {
+                let probed = self
+                    .run(
+                        "root_direct_probe",
+                        &["shell".into(), "id -u".into()],
+                        None,
+                        Duration::from_secs(4),
+                        4096,
+                        lease,
+                    )
+                    .ok()
+                    .is_some_and(|r| {
+                        r.code == 0
+                            && crate::device::uid_output_is_root(&String::from_utf8_lossy(
+                                &r.stdout,
+                            ))
+                    });
+                self.direct_root = Some(probed);
+                probed
+            }
+        };
+        let wrapped = crate::device::wrap_root_cmd(command, direct);
         self.run(
             op,
-            &["shell".into(), format!("su -c {}", quote(command))],
+            &["shell".into(), wrapped],
             input,
             Duration::from_secs(timeout),
             cap,
@@ -324,6 +349,7 @@ mod tests {
             dir: dir.to_owned(),
             sequence: 0,
             input_hashes: hashes,
+            direct_root: None,
         }
     }
     #[test]
@@ -415,6 +441,24 @@ mod tests {
         let start = Instant::now();
         assert!(bounded(&p, 64).is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    #[cfg(unix)]
+    fn shell_probes_direct_root_via_frozen_transport_and_omits_su() {
+        let dir = temp();
+        let script = "#!/bin/sh\nif [ \"$3\" = \"shell\" ] && [ \"$4\" = \"id -u\" ]; then echo 0; exit 0; fi\nprintf '%s\\n' \"$4\"\n";
+        let mut t = local(&dir, script, None);
+        let r1 = t.shell("op1", "echo hello", None, 5, 4096, None).unwrap();
+        assert_eq!(String::from_utf8_lossy(&r1.stdout).trim(), "echo hello");
+        assert_eq!(t.direct_root, Some(true));
+        let seq_after_first = t.sequence;
+        let r2 = t.shell("op2", "echo world", None, 5, 4096, None).unwrap();
+        assert_eq!(String::from_utf8_lossy(&r2.stdout).trim(), "echo world");
+        assert_eq!(t.sequence, seq_after_first + 1, "direct_root probe should be cached");
+        let journal_text = fs::read_to_string(dir.join("journal.jsonl")).unwrap();
+        assert!(journal_text.contains("root_direct_probe"));
+        assert!(!journal_text.contains("su -c"));
         fs::remove_dir_all(dir).unwrap();
     }
 }
