@@ -207,9 +207,10 @@ class MultiNodeJobTests(unittest.TestCase):
                 raise OSError('fixture lost the accepted reply')
             return send(method, path, *args, **kwargs)
 
+        import job_center
         spec = {'bin': 'fixture', 'argv': ['-c', 'pass'], 'device_access': 'none',
                 'execution_node_id': self.worker.jobs.node_id}
-        with patch.object(connector, '_send', side_effect=drop_reply):
+        with patch.object(job_center, 'DEADLINE_S', 2), patch.object(connector, '_send', side_effect=drop_reply):
             code, first = self.submit(spec, 'lost-reply')
         self.assertEqual((code, first['phase']), (200, 'submission_unknown'), first)
         self.assertTrue(dropped.is_set())
@@ -587,6 +588,18 @@ class MultiNodeJobTests(unittest.TestCase):
         code, status = self.center.call('GET', '/jobs/' + record['id'], token=self.agent)
         self.assertEqual((code, status['queue']['state'], status['outcome']), (200, 'done', 'cancelled'))
         self.assertEqual(len(self.worker.jobs.dispatch.queue.rows()), 1)
+
+    def test_rpc_deadline_uses_ready_budget_only_for_ready_nodes(self):
+        import job_center
+        connector = self.start_worker()
+        self.assertIsNotNone(connector)
+        ready_rec = {'execution_node_id': self.worker.jobs.node_id}
+        missing_rec = {'execution_node_id': 'unregistered-node'}
+        self.assertEqual(self.center.jobs.center._rpc_deadline(ready_rec, None), job_center.READY_RPC_DEADLINE_S)
+        self.assertEqual(self.center.jobs.center._rpc_deadline(missing_rec, None), job_center.DEADLINE_S)
+        self.assertEqual(self.center.jobs.center._rpc_deadline(ready_rec, 5), 5)
+        with patch.object(job_center, 'DEADLINE_S', 3):
+            self.assertEqual(self.center.jobs.center._rpc_deadline(ready_rec, None), 3)
 
 
 if __name__ == '__main__':

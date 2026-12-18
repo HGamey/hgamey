@@ -218,7 +218,8 @@ if terminal:
                 dropped.set()
                 raise ConnectionError('fixture loses only the installation reply')
             return send(method, path, *args, **kwargs)
-        with patch.object(self.connector, '_send', side_effect=lose_reply):
+        import job_center
+        with patch.object(job_center, 'DEADLINE_S', 2), patch.object(self.connector, '_send', side_effect=lose_reply):
             code, result = self.request(self.worker, 'PUT', 'install',
                 {'session_id': sid, 'request_id': 'install-once'}, b'install once')
         self.assertTrue(dropped.is_set())

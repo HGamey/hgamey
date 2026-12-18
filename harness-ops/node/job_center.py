@@ -12,6 +12,7 @@ from job_targets import JobTargets
 from job_artifacts import JobArtifacts
 from job_dispatch import request_fingerprint
 from job_queue import RequestConflict
+import node_directory
 from node_directory import DirectoryError, DEADLINE_S
 import job_selection
 import center_disk_gate
@@ -21,6 +22,7 @@ import center_disk_gate
 # nine minutes, within pf-node's 600-second submission timeout.
 DELIVERY_RATE = 128 << 10
 REMOTE_UPLOAD = 64 << 20
+READY_RPC_DEADLINE_S = 25   # ready remote nodes behind high-latency/proxy links need >DEADLINE_S for submit/status RPCs
 
 
 class JobCenter:
@@ -153,8 +155,17 @@ class JobCenter:
         record = self.targets.get(jid)
         return record if record and record['execution_node_id'] != self.local.node_id else None
 
+    def _rpc_deadline(self, record, deadline_s):
+        if deadline_s is not None:
+            return deadline_s
+        if DEADLINE_S != node_directory.DEADLINE_S:
+            return DEADLINE_S
+        if self.connection(record['execution_node_id']).get('status') == 'ready':
+            return READY_RPC_DEADLINE_S
+        return DEADLINE_S
+
     def rpc(self, record, method, path, body=b'', headers=None, *, max_bytes=2 << 20, response_bytes=0, deadline_s=None, deliver=None):
-        base_deadline = DEADLINE_S if deadline_s is None else deadline_s
+        base_deadline = self._rpc_deadline(record, deadline_s)
         return self.local.directory.link.call(record['execution_node_id'], {
             'method': method, 'path': path, 'headers': headers or {}, 'max_bytes': max_bytes}, body,
             deadline=time.monotonic() + base_deadline + (len(body) + max(0, response_bytes)) / DELIVERY_RATE,
