@@ -876,9 +876,21 @@ pub(crate) fn adb_path() -> String {
     device::locate_adb().unwrap_or_else(|| "adb".into())
 }
 
+pub(crate) fn hdc_path() -> String {
+    device::locate_hdc().unwrap_or_default()
+}
+
 pub(crate) fn adb(serial: &str, args: &[&str], timeout: u64) -> String {
     let mut cmd = crate::fd_lock::transport_command(adb_path());
     cmd.arg("-s").arg(serial).args(args);
+    run_with_timeout(&mut cmd, timeout)
+}
+
+pub(crate) fn hdc(key: &str, args: &[&str], timeout: u64) -> String {
+    let bin = hdc_path();
+    let bin = if bin.is_empty() { "hdc".to_string() } else { bin };
+    let mut cmd = crate::fd_lock::transport_command(bin);
+    cmd.arg("-t").arg(key).args(args);
     run_with_timeout(&mut cmd, timeout)
 }
 
