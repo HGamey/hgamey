@@ -197,9 +197,12 @@ class MultiNodeJobTests(unittest.TestCase):
         connector = self.start_worker()
         send = connector._send
         dropped = threading.Event()
+        lost_path = None
 
         def drop_reply(method, path, *args, **kwargs):
-            if path.endswith('/reply') and not dropped.is_set():
+            nonlocal lost_path
+            if path.endswith('/reply') and (lost_path is None or path == lost_path):
+                lost_path = path
                 dropped.set()
                 raise OSError('fixture lost the accepted reply')
             return send(method, path, *args, **kwargs)

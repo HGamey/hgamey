@@ -3,6 +3,7 @@ import base64
 import binascii
 from contextlib import closing
 import json
+import logging
 import sqlite3
 from urllib.parse import urlparse, parse_qs
 
@@ -174,7 +175,14 @@ def handle(handler, method, parts, directory, board, upload_limit, center):
         elif route == ['node-connect', 'poll'] and method == 'POST':
             body(64 << 10)
             directory.report(node_id)
-            handler._send(200, {'commands': directory.link.poll(node_id)})
+            commands = directory.link.poll(node_id)
+            try:
+                handler._send(200, {'commands': commands})
+            except (BrokenPipeError, ConnectionResetError):
+                if commands:
+                    logging.warning('node %s poll disconnected while delivering %d call(s)', node_id[:8], len(commands))
+                    directory.link.abort(node_id, [c['id'] for c in commands])
+                raise
         elif len(route) == 4 and route[:2] == ['node-connect', 'calls']:
             call_id = route[2]
             if route[3] == 'body' and method == 'GET':

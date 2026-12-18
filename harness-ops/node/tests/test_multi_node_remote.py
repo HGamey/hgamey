@@ -59,13 +59,13 @@ class MultiNodeRemoteTests(unittest.TestCase):
         sid = sessions[self.worker.jobs.node_id]
         code, screenshot = self.request('POST', self.worker, '/screenshot', {'request_id': 'frame', 'session_id': sid})
         self.assertEqual((code, screenshot), (200, PNG))
-        lost = False
+        lost_path = None
         original = self.connector._send
 
         def drop(method, path, *args, **kwargs):
-            nonlocal lost
-            if path.endswith('/reply') and not lost:
-                lost = True
+            nonlocal lost_path
+            if path.endswith('/reply') and (lost_path is None or path == lost_path):
+                lost_path = path
                 raise ConnectionError('fixture drops one completed reply')
             return original(method, path, *args, **kwargs)
 

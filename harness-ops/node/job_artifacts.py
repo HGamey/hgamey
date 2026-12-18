@@ -9,7 +9,10 @@ from urllib.parse import urlencode
 from artifact_io import relative_path
 from node_directory import DirectoryError
 
-CHUNK = 1 << 20
+CHUNK = 256 << 10
+ARTIFACT_DEADLINE_S = 25
+REQUEST_ATTEMPTS = 3
+REQUEST_BACKOFF_S = 1.0
 
 
 class JobArtifacts:
@@ -30,17 +33,44 @@ class JobArtifacts:
             return
         os.close(self.store.open_fd(jid, directory=True))
 
-    def request(self, jid, path, *, headers=None, maximum=2 << 20):
+    def request(self, jid, path, *, headers=None, maximum=2 << 20, response_bytes=0, attempts=None, backoff_s=None):
         record = self.center.remote(jid)
-        try:
-            response = self.center.rpc(record, 'GET', path, headers=headers, max_bytes=maximum)
-        except ConnectionError as error:
-            raise DirectoryError(503, str(error)) from error
-        if response['status'] == 404:
-            raise FileNotFoundError(path)
-        if response['status'] not in (200, 206):
-            raise DirectoryError(response['status'], 'execution source could not be read: ' + path)
-        return response
+        ready = self.center.connection(record['execution_node_id']).get('status') == 'ready'
+        max_attempts = max(1, int(REQUEST_ATTEMPTS if attempts is None else attempts)) if ready else 1
+        deadline_s = ARTIFACT_DEADLINE_S if ready else None
+        base_backoff = REQUEST_BACKOFF_S if backoff_s is None else backoff_s
+        last_error = None
+        last_response = None
+        for attempt in range(max_attempts):
+            try:
+                response = self.center.rpc(
+                    record,
+                    'GET',
+                    path,
+                    headers=headers,
+                    max_bytes=maximum,
+                    response_bytes=response_bytes,
+                    deadline_s=deadline_s,
+                )
+            except ConnectionError as error:
+                last_error = error
+                last_response = None
+                if attempt + 1 >= max_attempts or self._closed:
+                    raise DirectoryError(503, str(error)) from error
+            else:
+                if response['status'] == 404:
+                    raise FileNotFoundError(path)
+                if response['status'] in (200, 206):
+                    return response
+                last_response = response
+                last_error = None
+                if response['status'] < 500 or attempt + 1 >= max_attempts or self._closed:
+                    raise DirectoryError(response['status'], 'execution source could not be read: ' + path)
+            if base_backoff > 0:
+                time.sleep(min(4.0, base_backoff * (2 ** attempt)))
+        if last_error is not None:
+            raise DirectoryError(503, str(last_error)) from last_error
+        raise DirectoryError(last_response['status'], 'execution source could not be read: ' + path)
 
     def source(self, jid):
         record = self.center.remote(jid)
@@ -130,7 +160,7 @@ class JobArtifacts:
                     while offset < info['size']:
                         end = min(info['size'], offset + CHUNK)
                         response = self.request(jid, url, headers={'Range': f'bytes={offset}-{end - 1}',
-                            'If-Range': info['etag']}, maximum=CHUNK)
+                            'If-Range': info['etag']}, maximum=CHUNK, response_bytes=end - offset)
                         block = response['body']
                         if response['status'] != 206 or len(block) != end - offset:
                             raise OSError('artifact range was interrupted or changed')
@@ -266,7 +296,12 @@ class JobArtifacts:
                 offset = 0
                 while offset < size:
                     length = min(CHUNK, size - offset)
-                    block = self.request(jid, f'/jobs/{jid}/log?offset={offset}&limit={length}', maximum=CHUNK)['body']
+                    block = self.request(
+                        jid,
+                        f'/jobs/{jid}/log?offset={offset}&limit={length}',
+                        maximum=CHUNK,
+                        response_bytes=length,
+                    )['body']
                     if len(block) != length:
                         raise OSError('log range was interrupted or differs from the finished source size')
                     stream.write(block)

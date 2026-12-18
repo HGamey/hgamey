@@ -153,10 +153,12 @@ class JobCenter:
         record = self.targets.get(jid)
         return record if record and record['execution_node_id'] != self.local.node_id else None
 
-    def rpc(self, record, method, path, body=b'', headers=None, *, max_bytes=2 << 20, deliver=None):
+    def rpc(self, record, method, path, body=b'', headers=None, *, max_bytes=2 << 20, response_bytes=0, deadline_s=None, deliver=None):
+        base_deadline = DEADLINE_S if deadline_s is None else deadline_s
         return self.local.directory.link.call(record['execution_node_id'], {
             'method': method, 'path': path, 'headers': headers or {}, 'max_bytes': max_bytes}, body,
-            deadline=time.monotonic() + DEADLINE_S + len(body) / DELIVERY_RATE, deliver=deliver)
+            deadline=time.monotonic() + base_deadline + (len(body) + max(0, response_bytes)) / DELIVERY_RATE,
+            deliver=deliver)
 
     def observe(self, record, observation):
         record = self.targets.update(record['id'], observation=observation, observed_at=time.time())
