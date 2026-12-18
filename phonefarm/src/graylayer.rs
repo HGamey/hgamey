@@ -1106,15 +1106,15 @@ mod npuop_props_tests {
         let evidence = deactivate_api_with_root("dev", Some("com.example.app"), LayerApi::Vulkan, true, |cmd| {
             seen.push(cmd.to_string());
             if cmd.starts_with("ls -1A -- /data/local/tmp") {
-                "other\n__PF_ADB_OK__".into()
+                "other\n#adb_exit=0".into()
             } else if cmd.starts_with("getprop debug.vulkan.layers") {
-                "\n__PF_ADB_OK__".into()
+                "\n#adb_exit=0".into()
             } else if cmd.starts_with("getprop ") {
-                "0\n__PF_ADB_OK__".into()
+                "0\n#adb_exit=0".into()
             } else if cmd.starts_with("ps -A -o NAME") {
-                "NAME\ninit\n__PF_ADB_OK__".into()
+                "NAME\ninit\n#adb_exit=0".into()
             } else {
-                "__PF_ADB_OK__".into()
+                "#adb_exit=0".into()
             }
         })
         .expect("direct root deactivation should succeed");
