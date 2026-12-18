@@ -35,7 +35,9 @@ class JobArtifacts:
 
     def request(self, jid, path, *, headers=None, maximum=2 << 20, response_bytes=0, attempts=None, backoff_s=None):
         record = self.center.remote(jid)
-        max_attempts = max(1, int(REQUEST_ATTEMPTS if attempts is None else attempts))
+        ready = self.center.connection(record['execution_node_id']).get('status') == 'ready'
+        max_attempts = max(1, int(REQUEST_ATTEMPTS if attempts is None else attempts)) if ready else 1
+        deadline_s = ARTIFACT_DEADLINE_S if ready else None
         base_backoff = REQUEST_BACKOFF_S if backoff_s is None else backoff_s
         last_error = None
         last_response = None
@@ -48,7 +50,7 @@ class JobArtifacts:
                     headers=headers,
                     max_bytes=maximum,
                     response_bytes=response_bytes,
-                    deadline_s=ARTIFACT_DEADLINE_S,
+                    deadline_s=deadline_s,
                 )
             except ConnectionError as error:
                 last_error = error
