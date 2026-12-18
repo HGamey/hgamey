@@ -1,18 +1,59 @@
 """Materialize remote originals one file at a time; execution resources are unrelated."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import threading
 import time
 from urllib.parse import urlencode
+import zlib
 
 from artifact_io import relative_path
 from node_directory import DirectoryError
 
-CHUNK = 256 << 10
+CHUNK = 1 << 20
+CHUNK_WORKERS = 6
+COMPRESS_MIN_BYTES = 4096
+INCOMPRESSIBLE_EXTS = frozenset({
+    '.png', '.exr', '.jpg', '.jpeg', '.webp', '.avif',
+    '.gz', '.tgz', '.xz', '.bz2', '.zst', '.zip', '.7z', '.rar',
+    '.mp4', '.mkv', '.webm', '.mov', '.apk', '.so',
+})
 ARTIFACT_DEADLINE_S = 25
 REQUEST_ATTEMPTS = 3
 REQUEST_BACKOFF_S = 1.0
+
+
+def _should_compress(path, length):
+    return length >= COMPRESS_MIN_BYTES and os.path.splitext(path)[1].lower() not in INCOMPRESSIBLE_EXTS
+
+
+def _header(headers, name):
+    target = name.lower()
+    for key, value in (headers or {}).items():
+        if key.lower() == target:
+            return value
+    return None
+
+
+def _decode_chunk(response, expected_len):
+    encoding = (_header(response.get('headers'), 'x-hg-compressed') or '').strip().lower()
+    raw = response['body']
+    if not encoding:
+        block = raw
+    elif encoding == 'zlib':
+        try:
+            decompressor = zlib.decompressobj()
+            block = decompressor.decompress(raw, expected_len + 1)
+            if not decompressor.eof or decompressor.unconsumed_tail:
+                raise OSError('compressed artifact chunk exceeded expected length or was truncated')
+        except zlib.error as error:
+            raise OSError(f'compressed artifact chunk could not be decoded: {error}') from error
+    else:
+        raise OSError(f'unsupported artifact chunk compression: {encoding}')
+    if len(block) != expected_len:
+        raise OSError('artifact range was interrupted or changed')
+    return block
 
 
 class JobArtifacts:
@@ -156,20 +197,69 @@ class JobArtifacts:
                        'received_bytes': offset, 'complete': False, 'final': final, 'error': None}
             self.store.write_json(receipt_path, receipt)
             try:
+                chunk_size = CHUNK
+                workers = max(1, int(CHUNK_WORKERS))
+
+                def fetch_range(chunk_start, chunk_end):
+                    expected_len = chunk_end - chunk_start
+                    req_headers = {'Range': f'bytes={chunk_start}-{chunk_end - 1}', 'If-Range': info['etag']}
+                    if _should_compress(path, expected_len):
+                        req_headers['X-HG-Compress'] = 'zlib'
+                    response = self.request(
+                        jid,
+                        url,
+                        headers=req_headers,
+                        maximum=chunk_size,
+                        response_bytes=expected_len,
+                    )
+                    if response['status'] != 206:
+                        raise OSError('artifact range was interrupted or changed')
+                    return _decode_chunk(response, expected_len)
+
                 with self.store.append_file(partial) as stream:
-                    while offset < info['size']:
-                        end = min(info['size'], offset + CHUNK)
-                        response = self.request(jid, url, headers={'Range': f'bytes={offset}-{end - 1}',
-                            'If-Range': info['etag']}, maximum=CHUNK, response_bytes=end - offset)
-                        block = response['body']
-                        if response['status'] != 206 or len(block) != end - offset:
-                            raise OSError('artifact range was interrupted or changed')
-                        stream.write(block)
-                        stream.flush()
-                        digest.update(block)
-                        offset = end
-                        receipt['received_bytes'] = offset
-                        self.store.write_json(receipt_path, receipt)
+                    remaining = info['size'] - offset
+                    if remaining <= chunk_size or workers == 1:
+                        while offset < info['size']:
+                            end = min(info['size'], offset + chunk_size)
+                            block = fetch_range(offset, end)
+                            stream.write(block)
+                            stream.flush()
+                            digest.update(block)
+                            offset = end
+                            receipt['received_bytes'] = offset
+                            self.store.write_json(receipt_path, receipt)
+                    else:
+                        num_chunks = (remaining + chunk_size - 1) // chunk_size
+                        window = min(workers, num_chunks)
+                        next_submit = offset
+                        in_flight = {}
+                        with ThreadPoolExecutor(max_workers=window) as pool:
+                            try:
+                                while next_submit < info['size'] and len(in_flight) < window:
+                                    end = min(info['size'], next_submit + chunk_size)
+                                    in_flight[next_submit] = (end, pool.submit(fetch_range, next_submit, end))
+                                    next_submit = end
+                                while offset < info['size']:
+                                    if self._closed:
+                                        raise OSError('artifact collector is closed')
+                                    end, future = in_flight.pop(offset)
+                                    block = future.result()
+                                    stream.write(block)
+                                    stream.flush()
+                                    digest.update(block)
+                                    offset = end
+                                    receipt['received_bytes'] = offset
+                                    self.store.write_json(receipt_path, receipt)
+                                    if next_submit < info['size']:
+                                        if self._closed:
+                                            raise OSError('artifact collector is closed')
+                                        nxt_end = min(info['size'], next_submit + chunk_size)
+                                        in_flight[next_submit] = (nxt_end, pool.submit(fetch_range, next_submit, nxt_end))
+                                        next_submit = nxt_end
+                            except BaseException:
+                                for _, fut in in_flight.values():
+                                    fut.cancel()
+                                raise
                     os.fsync(stream.fileno())
                 if offset != info['size'] or digest.hexdigest() != info['sha256']:
                     raise OSError('artifact bytes differ from the original size or SHA-256')

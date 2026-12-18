@@ -16,7 +16,7 @@ from node_identity import load_identity
 
 BODY_PIECE = 4 << 20   # a call's upload is fetched in pieces; a dropped connection is retried from the piece it cut
 BODY_ATTEMPTS = 5
-POOL_MAX_IDLE = 4
+POOL_MAX_IDLE = 8
 POOL_IDLE_TTL_S = 50.0
 _REUSE_RETRY_ERRORS = (
     http.client.RemoteDisconnected,
