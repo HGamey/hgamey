@@ -429,7 +429,7 @@ impl GrayLayer {
         }
         let direct_root = crate::device::adb_root_mode_cached(&self.serial).is_direct();
         let st = Self::adb_stdout(
-            &self.ashell(&root_command_for(&format!("cat {STATE} 2>/dev/null"), direct_root), 15),
+            &self.ashell(&crate::device::wrap_root_cmd(&format!("cat {STATE} 2>/dev/null"), direct_root), 15),
         )
         .trim()
         .to_string();
@@ -452,7 +452,7 @@ impl GrayLayer {
             self.getprop("debug.gles.layers")
         ));
         let gst = Self::adb_stdout(
-            &self.ashell(&root_command_for(&format!("cat {GLES_STATE} 2>/dev/null"), direct_root), 15),
+            &self.ashell(&crate::device::wrap_root_cmd(&format!("cat {GLES_STATE} 2>/dev/null"), direct_root), 15),
         )
         .trim()
         .to_string();

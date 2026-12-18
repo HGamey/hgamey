@@ -36,7 +36,10 @@ _CLI_API_ALIASES = {
 }
 DEFAULT_FILENAME = DEFAULT_FILENAMES[DEFAULT_API]
 ELF_MAGIC = b"\x7fELF"
-WORKER_CHUNK_BYTES = 1 << 20  # 1 MiB chunks for remote worker fetch
+WORKER_CHUNK_BYTES = 256 << 10  # 256 KiB chunks so slow WAN/relay links stay well under per-request read timeout
+WORKER_FETCH_TIMEOUT_S = 60
+WORKER_FETCH_ATTEMPTS = 4
+WORKER_FETCH_BACKOFF_S = 1.0
 
 LAYER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
@@ -366,18 +369,63 @@ def _validate_verified_meta(meta, frozen, raw_gl, *, binname=None, argv=None):
     return out, verified
 
 
-def _fetch_layer_meta_from_center(jobs, jid, frozen):
+def _exchange_with_retry(
+    url,
+    path,
+    headers,
+    *,
+    max_bytes,
+    timeout=None,
+    attempts=None,
+    backoff_s=None,
+):
+    """GET from center with bounded retry on transient transport errors and 5xx responses."""
     import http.client
     from node_connector import exchange
+    if timeout is None:
+        timeout = WORKER_FETCH_TIMEOUT_S
+    if attempts is None:
+        attempts = WORKER_FETCH_ATTEMPTS
+    if backoff_s is None:
+        backoff_s = WORKER_FETCH_BACKOFF_S
+    last_error = None
+    last_response = None
+    for attempt in range(max(1, int(attempts))):
+        try:
+            response = exchange(
+                url,
+                "GET",
+                path,
+                headers=headers,
+                timeout=timeout,
+                max_bytes=max_bytes,
+            )
+            if response["status"] < 500 or attempt + 1 >= attempts:
+                return response
+            last_response = response
+            last_error = None
+        except (OSError, http.client.HTTPException) as error:
+            last_error = error
+            last_response = None
+            if attempt + 1 >= attempts:
+                raise
+        if backoff_s > 0:
+            time.sleep(min(8.0, backoff_s * (2 ** attempt)))
+    if last_error is not None:
+        raise last_error
+    return last_response
+
+
+def _fetch_layer_meta_from_center(jobs, jid, frozen):
+    import http.client
     config = getattr(jobs, "connection", None)
     if not isinstance(config, dict) or not config.get("url") or not config.get("token") or not config.get("center_id"):
         raise ValueError(
             f"cannot verify gray layer {frozen['layer_id']} API: execution node has no center connection"
         )
     try:
-        response = exchange(
+        response = _exchange_with_retry(
             config["url"],
-            "GET",
             f"/node-connect/gray-layers/{jid}/{frozen['sha256']}/meta",
             headers={
                 "Authorization": "Bearer " + config["token"],
@@ -508,7 +556,6 @@ def _install_blob_atomic(data_root, sha256, data):
 
 
 def _fetch_blob_from_center(jobs, jid, sha256, expected_size):
-    from node_connector import exchange
     config = jobs.connection
     bdir = _blob_dir(jobs.data_root)
     os.makedirs(bdir, mode=0o755, exist_ok=True)
@@ -523,9 +570,8 @@ def _fetch_blob_from_center(jobs, jid, sha256, expected_size):
             offset = 0
             while offset < expected_size:
                 length = min(WORKER_CHUNK_BYTES, expected_size - offset)
-                response = exchange(
+                response = _exchange_with_retry(
                     config["url"],
-                    "GET",
                     f"/node-connect/gray-layers/{jid}/{sha256}?" + urlencode({"offset": offset, "length": length}),
                     headers={
                         "Authorization": "Bearer " + config["token"],

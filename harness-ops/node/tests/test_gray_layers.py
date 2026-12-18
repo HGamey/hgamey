@@ -1273,6 +1273,50 @@ class GrayLayerMultiNodeTests(unittest.TestCase):
         )
         self.assertEqual(bad_meta["status"], 404)
 
+    def test_worker_blob_fetch_retries_transient_timeout_and_503(self):
+        so_data = make_elf(b"retry-2222bbbb", (600 << 10))
+        sha = hashlib.sha256(so_data).hexdigest()
+        rec, created = self.center.jobs.gray_layers.register(
+            so_data,
+            source_commit="2222bbbb",
+            note="retry chunk test",
+            evidence_jobs=["001122334455"],
+            set_default=True,
+            actor="admin",
+        )
+        self.assertTrue(created)
+        self.assertEqual(rec["sha256"], sha)
+
+        import node_connector
+        real_exchange = node_connector.exchange
+        injected = {"meta": False, "chunk_timeout": False, "chunk_503": False}
+
+        def flaky_exchange(url, method, path, *args, **kwargs):
+            if "/node-connect/gray-layers/" in path:
+                if path.endswith("/meta") and not injected["meta"]:
+                    injected["meta"] = True
+                    return {"status": 503, "headers": {}, "body": b"transient"}
+                if "offset=0&" in path and not injected["chunk_timeout"]:
+                    injected["chunk_timeout"] = True
+                    raise TimeoutError("The read operation timed out")
+                if f"offset={gray_layers.WORKER_CHUNK_BYTES}&" in path and not injected["chunk_503"]:
+                    injected["chunk_503"] = True
+                    return {"status": 503, "headers": {}, "body": b"transient"}
+            return real_exchange(url, method, path, *args, **kwargs)
+
+        spec = {
+            "bin": "phonefarm",
+            "argv": ["gray-layer", "probe", "com.example.game"],
+            "execution_node_id": self.worker.node_id,
+            "device_access": "none",
+        }
+        with patch.object(gray_layers, "WORKER_FETCH_BACKOFF_S", 0.0), \
+             patch.object(node_connector, "exchange", side_effect=flaky_exchange):
+            st, obs = self._run_remote_job(spec)
+        self.assertTrue(all(injected.values()), injected)
+        self.assertEqual(obs["so_sha256"], sha)
+        self.assertEqual(st["gray_layer"]["sha256"], sha)
+
     def test_worker_verifies_legacy_queued_layer_api_against_center(self):
         from job_dispatch import file_lock as _file_lock, request_fingerprint as _req_fp
 
