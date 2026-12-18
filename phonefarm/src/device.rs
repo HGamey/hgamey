@@ -266,6 +266,54 @@ pub fn resolve_serial(requested: Option<&str>) -> Option<String> {
     None
 }
 
+pub fn is_hdc_serial(serial: &str) -> bool {
+    serial.starts_with("hdc:")
+}
+
+pub fn hdc_key(serial: &str) -> Option<&str> {
+    serial.strip_prefix("hdc:").filter(|k| !k.is_empty())
+}
+
+pub fn locate_hdc() -> Option<String> {
+    if let Ok(bin) = std::env::var("HDC_BIN") {
+        let bin = bin.trim();
+        if !bin.is_empty() && std::path::Path::new(bin).is_file() {
+            return Some(bin.to_string());
+        }
+    }
+    if std::env::var_os("PF_TRANSPORT_PATH").is_some()
+        && std::env::var_os("PF_TRANSPORT_HDC")
+            .is_some_and(|p| !p.is_empty() && std::path::Path::new(&p).is_file())
+    {
+        return Some("hdc".into());
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if dir.join("hdc").is_file() {
+                return Some("hdc".into());
+            }
+        }
+    }
+    None
+}
+
+pub fn hdc_root_mode(key: &str) -> RootMode {
+    let Some(hdc) = locate_hdc() else {
+        return RootMode::None;
+    };
+    let out = crate::fd_lock::transport_command(&hdc)
+        .args(["-t", key, "shell", "id -u"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() && uid_output_is_root(&String::from_utf8_lossy(&o.stdout)) {
+            return RootMode::Direct;
+        }
+    }
+    RootMode::None
+}
+
 pub fn locate_adb() -> Option<String> {
     static ADB: OnceLock<Option<String>> = OnceLock::new();
     ADB.get_or_init(|| {
@@ -1925,6 +1973,16 @@ pub fn parse_main_ability(s: &str) -> String {
         from += i + 6;
     }
     String::new()
+}
+
+/// Normalize OpenHarmony `param get <key>` stdout: unset keys print
+/// `Get parameter "<key>" fail! errNum is:106!` (with exit code 0) and map to `""`.
+pub fn parse_oh_param_get(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("Get parameter ") && trimmed.contains("fail!") {
+        return String::new();
+    }
+    trimmed.to_string()
 }
 
 #[cfg(test)]

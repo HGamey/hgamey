@@ -117,7 +117,8 @@ impl Session {
             state["device_binding"] = json!(binding);
             state["lease_scope"] = json!("device");
         }
-        let session = Self { lease:RefCell::new(lease), adb:adb_path()?, dir,
+        let transport = transport_path_for_serial(&lease.serial)?;
+        let session = Self { lease:RefCell::new(lease), adb:transport, dir,
             state:RefCell::new(state), stopped:RefCell::new(None), known_dirs:RefCell::new(HashSet::new()),
             startup_knobs:RefCell::new(BTreeMap::new()), direct_root:Cell::new(None) };
         session.save()?;
@@ -159,7 +160,8 @@ impl Session {
             let (root, legacy) = storage.roots()?;
             Lease::acquire_recovery(&root, &legacy, serial, &dir, crate::devlease::wait_timeout()?)?
         };
-        Ok(Self {lease:RefCell::new(lease), adb:adb_path()?, dir, state:RefCell::new(state),
+        let transport = transport_path_for_serial(&lease.serial)?;
+        Ok(Self {lease:RefCell::new(lease), adb:transport, dir, state:RefCell::new(state),
             stopped:RefCell::new(None), known_dirs:RefCell::new(HashSet::new()),
             startup_knobs:RefCell::new(BTreeMap::new()), direct_root:Cell::new(None)})
     }
@@ -194,8 +196,21 @@ impl Session {
         Err(error)
     }
 
+    fn is_hdc(&self) -> bool {
+        crate::device::is_hdc_serial(&self.lease.borrow().serial)
+    }
+
+    fn transport_target_args(&self) -> Vec<String> {
+        let serial = self.lease.borrow().serial.clone();
+        if let Some(key) = crate::device::hdc_key(&serial) {
+            vec!["-t".into(), key.into()]
+        } else {
+            vec!["-s".into(), serial]
+        }
+    }
+
     fn command(&self, operation: &str, args: &[String], timeout: u64) -> Result<crate::lease_command::Output, String> {
-        let args: Vec<String> = [vec!["-s".into(), self.lease.borrow().serial.clone()], args.to_vec()].concat();
+        let args: Vec<String> = [self.transport_target_args(), args.to_vec()].concat();
         journal(&self.dir, json!({"event":"command_intent","operation":operation,"args":args}))?;
         let result = crate::lease_command::run(&self.lease.borrow(), &self.adb, &args,
             &self.dir.join("commands"), operation, Duration::from_millis(timeout));
@@ -224,12 +239,9 @@ impl Session {
         if let Some(v) = self.direct_root.get() {
             return v;
         }
-        let args = vec![
-            "-s".into(),
-            self.lease.borrow().serial.clone(),
-            "shell".into(),
-            "id -u".into(),
-        ];
+        let mut args = self.transport_target_args();
+        args.push("shell".into());
+        args.push("id -u".into());
         let direct = crate::lease_command::run(
             &self.lease.borrow(),
             &self.adb,
@@ -374,6 +386,19 @@ impl Session {
         Ok(())
     }
     fn native_dir(&self) -> Result<String, String> {
+        if self.is_hdc() {
+            // OpenHarmony 7.1 kernel XPM/fs-verity rejects unsigned `.so` files under userdata
+            // (`el1/bundle`); `EglWrapperLayer::DoLoadLayers` searches `/system/lib64/` first.
+            let dump = self.read("native_directory", &format!("bm dump -n {}", q(&self.package())))?;
+            if crate::device::parse_main_ability(&dump).is_empty() {
+                return self.stop("target OpenHarmony bundle is not installed or has no main ability".into());
+            }
+            let dir = graylayer::OHOS_GLES_INSTALL_DIR.to_string();
+            if self.entries(&dir)?.is_none() {
+                return self.stop("target has no readable /system/lib64 directory".into());
+            }
+            return Ok(dir);
+        }
         let dump = self.read("native_directory", &format!("dumpsys package {}", q(&self.package())))?;
         let paths: Vec<_> = dump.lines().filter_map(|l| l.trim().strip_prefix("legacyNativeLibraryDir=")).collect();
         if paths.len() != 1 || !graylayer::valid_install_dir(paths[0]) {
@@ -384,6 +409,14 @@ impl Session {
         Ok(dir)
     }
     fn property(&self, property: &str) -> Result<String, String> {
+        if self.is_hdc() {
+            let raw = self.read("property_readback", &format!("param get {}", q(property)))?;
+            let value = crate::device::parse_oh_param_get(&raw);
+            if value.contains(['\n', '\r', '\0']) || value.len() > graylayer::PROP_VALUE_MAX {
+                return self.stop(format!("invalid property readback: {property}"));
+            }
+            return Ok(value);
+        }
         let value = self.read("property_readback", &format!("getprop {}", q(property)))?;
         let value = value.strip_suffix('\n').unwrap_or(&value).to_owned();
         if value.contains(['\n', '\r', '\0']) || value.len() > graylayer::PROP_VALUE_MAX {
@@ -392,6 +425,14 @@ impl Session {
         Ok(value)
     }
     fn set_property(&self, property: &str, value: &str) -> Result<(), String> {
+        if self.is_hdc() {
+            let command = format!("param set {} {}", q(property), q(value));
+            self.root_write("property_write", &command)?;
+            if self.property(property)? != value {
+                return self.stop(format!("property readback differs: {property}"));
+            }
+            return Ok(());
+        }
         // debug.* is settable by the shell domain everywhere; some root tools (Honor, su in u:r:kernel) are denied it by init.
         let command = format!("setprop {} {}", q(property), q(value));
         if property.starts_with("debug.") { self.write("property_write", &command)?; } else { self.root_write("property_write", &command)?; }
@@ -402,6 +443,18 @@ impl Session {
     }
     fn stop_target(&self) -> Result<(), String> {
         let package = self.package();
+        if self.is_hdc() {
+            let cmd = format!(
+                "aa force-stop {} 2>&1 || true; p=$(pidof {} 2>/dev/null); [ -n \"$p\" ] && kill -9 $p 2>/dev/null || true",
+                q(&package),
+                q(&package),
+            );
+            self.root_write("stop_target", &cmd)?;
+            if self.target_alive()? {
+                return self.stop("target process absence not verified".into());
+            }
+            return Ok(());
+        }
         self.write("stop_target", &format!("am force-stop {}", q(&package)))?;
         if self.target_alive()? {
             return self.stop("target process absence not verified".into());
@@ -418,6 +471,9 @@ impl Session {
     }
 
     pub fn crash_log(&self) -> Result<String, String> {
+        if self.is_hdc() {
+            return self.root_read("crash_log", "hilog -x | tail -n 200");
+        }
         self.root_read("crash_log", "logcat -b crash -d -t 200")
     }
 
@@ -428,6 +484,9 @@ impl Session {
         }
         if wm_size.is_none() && wm_density.is_none() {
             return Ok(());
+        }
+        if self.is_hdc() {
+            return Err("--wm-size / --wm-density is not supported on OpenHarmony (hdc) devices".into());
         }
         let size = wm_size.map(parse_wm_size).transpose()?;
         let density = wm_density.map(validate_wm_density).transpose()?;
@@ -449,19 +508,22 @@ impl Session {
             return Err("session knobs must be configured before prepare".into());
         }
         let api = self.api();
+        let is_hdc = self.is_hdc();
         let mut effective = BTreeMap::new();
         let replay_dir = if mode == "replay" {
             let package = self.package();
             let token = self.state.borrow()["token"].as_str().unwrap_or("").to_owned();
-            let dir = managed_replay_dir(&package, &token)?;
+            let dir = managed_replay_dir_for(&package, &token, is_hdc)?;
+            let prop_dir = replay_dir_prop_value(&dir, &package, is_hdc);
             if api == LayerApi::Gles {
-                effective.insert("debug.knobs.gles_replay".into(), "1".into());
-                effective.insert("debug.knobs.gles_replay_base".into(), dir.clone());
-                effective.insert("debug.knobs.gles_replay_go".into(), String::new());
-                effective.insert("debug.knobs.gles_replay_fmt".into(), "platform".into());
+                let p = |name: &str| if is_hdc { graylayer::ohos_prop_for(name) } else { name.to_string() };
+                effective.insert(p("debug.knobs.gles_replay"), "1".into());
+                effective.insert(p("debug.knobs.gles_replay_base"), prop_dir);
+                effective.insert(p("debug.knobs.gles_replay_go"), String::new());
+                effective.insert(p("debug.knobs.gles_replay_fmt"), "platform".into());
             } else {
                 effective.insert("debug.knobs.framedump".into(), "1".into());
-                effective.insert("debug.knobs.framedump_dir".into(), dir.clone());
+                effective.insert("debug.knobs.framedump_dir".into(), prop_dir);
                 effective.insert("debug.knobs.framedump_go".into(), String::new());
                 effective.insert("debug.knobs.framedump_stop".into(), String::new());
                 effective.insert("debug.knobs.framedump_n".into(), "16".into());
@@ -471,12 +533,14 @@ impl Session {
             None
         };
         for (raw_name, value) in knobs {
-            let prop = normalize_knob_name(raw_name)?;
+            let prop = normalize_knob_name_for(raw_name, is_hdc)?;
             validate_knob_value(value)?;
-            if replay_dir.is_some()
-                && ((api == LayerApi::Vulkan && prop == "debug.knobs.framedump_dir")
-                    || (api == LayerApi::Gles && prop == "debug.knobs.gles_replay_base"))
-            {
+            let managed_base = if api == LayerApi::Gles {
+                if is_hdc { "debug.graphic.knobs.gles_replay_base" } else { "debug.knobs.gles_replay_base" }
+            } else {
+                "debug.knobs.framedump_dir"
+            };
+            if replay_dir.is_some() && prop == managed_base {
                 return Err(format!("{prop} is managed by replay mode"));
             }
             effective.insert(prop, value.clone());
@@ -492,12 +556,16 @@ impl Session {
     pub fn prepare(&self) -> Result<(), String> {
         self.ready()?;
         if self.state.borrow()["stage"] != "new" { return Err("gray capture already prepared".into()); }
+        let api = self.api();
+        let is_hdc = self.is_hdc();
+        if is_hdc && api != LayerApi::Gles {
+            return Err("OpenHarmony (hdc) gray-layer session currently supports --api gles only".into());
+        }
         let boot = self.read("boot_identity", "cat /proc/sys/kernel/random/boot_id")?;
         let boot = boot.trim();
         if boot.is_empty() || !boot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             return self.stop("invalid device boot identity".into());
         }
-        let api = self.api();
         let native = self.native_dir()?;
         let mut check_absent = vec![
             api.state_path().to_string(),
@@ -510,13 +578,17 @@ impl Session {
         for path in check_absent {
             if self.present(&path)? { return self.stop(format!("pre-existing installation/session path; refusing overwrite: {path}")); }
         }
-        let api_props = api.layer_properties();
+        let api_props = session_layer_properties(api, is_hdc);
+        let global_prop = session_global_prop(api, is_hdc);
         let mut properties = Map::new();
         for &property in api_props {
             properties.insert(property.into(), json!(self.property(property)?));
         }
-        if properties[api.global_prop()] != "" {
+        if properties[global_prop] != "" {
             return self.stop(format!("global {} layer is already enabled; reconcile it before capture", api.as_str()));
+        }
+        if is_hdc && properties[graylayer::OHOS_GLES_HAP_PROP] != "" {
+            return self.stop("debug.graphic.debug_hap is already set; reconcile it before capture".into());
         }
         let extra_keys: Vec<String> = self
             .startup_knobs
@@ -594,7 +666,7 @@ impl Session {
             return Err(rejection.to_string());
         }
         let api = self.api();
-        let properties = control_properties_for(api, mode)?;
+        let properties = control_properties_for_target(api, mode, self.is_hdc())?;
         self.install_mode(so, false, None, None, false, Some(properties))
     }
 
@@ -602,6 +674,7 @@ impl Session {
         self.ready()?;
         if self.state.borrow()["stage"] != "prepared" { return Err("gray capture must be prepared before install".into()); }
         let api = self.api();
+        let is_hdc = self.is_hdc();
         let local = so.map(str::to_owned).unwrap_or_else(|| api.default_so_path());
         let local = crate::eval::resolve_path(&local).ok_or("layer SO not found")?;
         let metadata = fs::metadata(&local).map_err(|e| e.to_string())?;
@@ -612,9 +685,13 @@ impl Session {
         self.install_owned_layer(&local)?;
         let package = self.package();
         let startup_knobs = self.startup_knobs.borrow().clone();
-        let api_props = api.layer_properties();
-        for (index, &property) in api_props.iter().enumerate().filter(|(_, p)| **p != api.global_prop()) {
-            let value = if property == api.target_prop() {
+        let api_props = session_layer_properties(api, is_hdc);
+        let global_prop = session_global_prop(api, is_hdc);
+        let target_prop = session_target_prop(api, is_hdc);
+        for (index, &property) in api_props.iter().enumerate().filter(|(_, p)| **p != global_prop) {
+            let value = if property == target_prop
+                || (is_hdc && (property == graylayer::OHOS_GLES_HAP_PROP || property == graylayer::OHOS_GLES_LEGACY_TARGET_PROP))
+            {
                 package.as_str()
             } else if let Some(override_val) = startup_knobs.get(property) {
                 override_val.as_str()
@@ -637,7 +714,7 @@ impl Session {
                 self.set_property(property, value)?;
             }
         }
-        self.set_property(api.global_prop(), api.global_value())?;
+        self.set_property(global_prop, session_global_value(api, is_hdc))?;
         self.launch_target(&component, &extras)
     }
 
@@ -700,22 +777,42 @@ impl Session {
         }
         drop(state);
         let api = self.api();
+        let is_hdc = self.is_hdc();
         let so = api.so_name();
         let state_path = api.state_path();
         let remote = self.remote();
         // adb push runs as shell; a root-owned 0755 directory would reject it.
         self.write_update("create_staging", &["shell".into(), format!("mkdir -- {}", q(&remote))], |s| s["staging_created"] = json!(true))?;
-        self.write_update("push_layer", &["push".into(), local.to_string_lossy().into(), format!("{remote}/{so}")], |_| {})?;
+        let push_args: Vec<String> = if is_hdc {
+            vec!["file".into(), "send".into(), local.to_string_lossy().into(), format!("{remote}/{so}")]
+        } else {
+            vec!["push".into(), local.to_string_lossy().into(), format!("{remote}/{so}")]
+        };
+        self.write_update("push_layer", &push_args, |_| {})?;
         let installed = format!("{}/{so}", self.state.borrow()["native_dir"].as_str().unwrap());
         self.root_update("install_layer", &format!("cp -- {} {}", q(&format!("{remote}/{so}")), q(&installed)), |s| s["installation_owned"] = json!(true))?;
-        self.root_write("layer_mode", &format!("chmod 755 {}", q(&installed)))?;
-        self.root_write("layer_owner", &format!("chown system:system {}", q(&installed)))?;
-        self.root_write("layer_context", &format!("chcon u:object_r:apk_data_file:s0 {}", q(&installed)))?;
-        self.expect_presence(&installed, true)?;
-        let mode = self.root_read("layer_metadata", &format!("stat -c '%a %u %g' {}", q(&installed)))?;
-        let context = self.root_read("layer_context_readback", &format!("ls -Zd -- {}", q(&installed)))?;
-        if mode.trim() != "755 1000 1000" || !context.split_whitespace().any(|s| s == "u:object_r:apk_data_file:s0") {
-            return self.stop("installed layer mode/owner/context readback differs".into());
+        if is_hdc {
+            self.root_write("layer_mode", &format!("chmod 644 {}", q(&installed)))?;
+            self.root_write("layer_owner", &format!("chown root:root {}", q(&installed)))?;
+            self.root_write("layer_context", &format!("chcon u:object_r:system_lib_file:s0 {}", q(&installed)))?;
+            self.expect_presence(&installed, true)?;
+            let mode = self.root_read("layer_metadata", &format!("stat -c '%a %u %g' {}", q(&installed)))?;
+            let context = self.root_read("layer_context_readback", &format!("ls -Zd -- {}", q(&installed)))?;
+            if mode.trim() != "644 0 0"
+                || !context.split_whitespace().any(|s| s == "u:object_r:system_lib_file:s0")
+            {
+                return self.stop("installed layer mode/owner/context readback differs".into());
+            }
+        } else {
+            self.root_write("layer_mode", &format!("chmod 755 {}", q(&installed)))?;
+            self.root_write("layer_owner", &format!("chown system:system {}", q(&installed)))?;
+            self.root_write("layer_context", &format!("chcon u:object_r:apk_data_file:s0 {}", q(&installed)))?;
+            self.expect_presence(&installed, true)?;
+            let mode = self.root_read("layer_metadata", &format!("stat -c '%a %u %g' {}", q(&installed)))?;
+            let context = self.root_read("layer_context_readback", &format!("ls -Zd -- {}", q(&installed)))?;
+            if mode.trim() != "755 1000 1000" || !context.split_whitespace().any(|s| s == "u:object_r:apk_data_file:s0") {
+                return self.stop("installed layer mode/owner/context readback differs".into());
+            }
         }
         let registration = format!("{}|{}", self.package(), self.state.borrow()["native_dir"].as_str().unwrap());
         self.root_update("register_layer", &format!("printf '%s\\n' {} > {}", q(&registration), q(state_path)), |s| s["state_owned"] = json!(true))?;
@@ -726,6 +823,16 @@ impl Session {
     }
 
     fn launch_component(&self) -> Result<String, String> {
+        if self.is_hdc() {
+            let dump = self.read("resolve_activity", &format!("bm dump -n {}", q(&self.package())))?;
+            let ability = crate::device::parse_main_ability(&dump);
+            if ability.is_empty()
+                || !ability.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$'))
+            {
+                return Err("could not resolve a main ability for the OpenHarmony target bundle".into());
+            }
+            return Ok(ability);
+        }
         let activity = self.read("resolve_activity", &format!("cmd package resolve-activity --brief {}", q(&self.package())))?;
         let component = activity.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
         if component.split_once('/').is_none_or(|(pkg, class)| pkg != self.package() || class.is_empty()
@@ -735,6 +842,12 @@ impl Session {
         Ok(component.into())
     }
     fn launch_target(&self, component: &str, extras: &[String]) -> Result<(), String> {
+        if self.is_hdc() {
+            return self.write(
+                "launch_target",
+                &format!("aa start -b {} -a {}", q(&self.package()), q(component)),
+            );
+        }
         let extras = extras.iter().map(|arg| q(arg)).collect::<Vec<_>>().join(" ");
         self.write("launch_target", &format!("am start -n {} {extras}", q(component)))
     }
@@ -932,13 +1045,26 @@ impl Session {
         }
     }
 
-    pub fn narrow(&self) -> Result<(), String> { self.set_property(self.api().global_prop(), "") }
+    pub fn narrow(&self) -> Result<(), String> {
+        let api = self.api();
+        let is_hdc = self.is_hdc();
+        self.set_property(session_global_prop(api, is_hdc), "")?;
+        if is_hdc && api == LayerApi::Gles {
+            self.set_property(graylayer::OHOS_GLES_HAP_PROP, "")?;
+        }
+        Ok(())
+    }
     pub fn set_storeop(&self, on: bool) -> Result<(), String> { self.set_property(graylayer::STOREOP_ON_PROP, if on { "1" } else { "0" }) }
     pub fn trigger(&self, go: u32) -> Result<(), String> {
         let api = self.api();
         if api == LayerApi::Gles {
             self.acquire_gles_audit_tag(go)?;
-            return self.set_property(graylayer::GLES_AUDIT_GO_PROP, &go.to_string());
+            let prop = if self.is_hdc() {
+                graylayer::ohos_prop_for(graylayer::GLES_AUDIT_GO_PROP)
+            } else {
+                graylayer::GLES_AUDIT_GO_PROP.to_string()
+            };
+            return self.set_property(&prop, &go.to_string());
         }
         self.set_property(graylayer::FA_GO_PROP, &go.to_string())
     }
@@ -959,7 +1085,7 @@ impl Session {
         }
         let pkg = self.package();
         let token = self.state.borrow()["token"].as_str().unwrap_or("").to_owned();
-        let candidates = gles_audit_tag_paths(&pkg, tag);
+        let candidates = gles_audit_tag_paths_for_target(&pkg, tag, self.is_hdc());
         gles_audit_tag_fits(&self.state.borrow(), &self.dir, tag, &candidates)?;
         let mut new_entries = Vec::with_capacity(candidates.len());
         for path in &candidates {
@@ -1022,32 +1148,46 @@ impl Session {
         }
         Ok(())
     }
-    pub fn tap(&self, x: u32, y: u32) -> Result<(), String> { self.write("tap", &format!("input tap {x} {y}")) }
+    pub fn tap(&self, x: u32, y: u32) -> Result<(), String> {
+        if self.is_hdc() {
+            return self.write("tap", &format!("uitest uiInput click {x} {y}"));
+        }
+        self.write("tap", &format!("input tap {x} {y}"))
+    }
     pub fn swipe(&self, x1: u32, y1: u32, x2: u32, y2: u32, duration_ms: u32) -> Result<(), String> {
         if !(1..=10_000).contains(&duration_ms) { return Err("swipe duration must be 1..10000 ms".into()); }
-        self.mutate("swipe", &["shell".into(), format!("input swipe {x1} {y1} {x2} {y2} {duration_ms}")],
+        let cmd = if self.is_hdc() {
+            let dist = ((f64::from(x2) - f64::from(x1)).hypot(f64::from(y2) - f64::from(y1))).max(1.0);
+            let vel = ((dist / (f64::from(duration_ms) / 1000.0)).round() as u32).clamp(200, 40_000);
+            format!("uitest uiInput swipe {x1} {y1} {x2} {y2} {vel}")
+        } else {
+            format!("input swipe {x1} {y1} {x2} {y2} {duration_ms}")
+        };
+        self.mutate("swipe", &["shell".into(), cmd],
             u64::from(duration_ms) + 30_000, |_| {}).map(|_| ())
     }
 
     pub fn display_rotation(&self) -> Result<u32, String> {
+        if self.is_hdc() {
+            return Ok(0);
+        }
         rotation_from_input(&self.read("display_rotation", "dumpsys input")?)
     }
 
 
     fn json_output(&self, audit: bool, go: Option<u32>) -> Result<Option<Value>, String> {
         let api = self.api();
+        let is_hdc = self.is_hdc();
         let pkg = self.package();
         let audit_stem = api.output_stems()[1];
         let mut candidates: Vec<String> = Vec::new();
         if audit && api == LayerApi::Gles {
             if let Some(expected) = go {
-                candidates.push(format!("/storage/emulated/0/Android/data/{pkg}/files/gles_audit_{expected}.json"));
-                candidates.push(format!("/data/data/{pkg}/gles_audit_{expected}.json"));
-                candidates.push(format!("/data/local/tmp/gles_audit_{expected}.json"));
+                candidates.extend(gles_audit_tag_paths_for_target(&pkg, expected, is_hdc));
             }
         }
         candidates.extend(
-            output_paths_for(&pkg, api)
+            output_paths_for_target(&pkg, api, is_hdc)
                 .into_iter()
                 .filter(|p| p.contains(audit_stem) == audit),
         );
@@ -1070,8 +1210,9 @@ impl Session {
     /// while still failing on any transport or device error.
     pub fn marker_if_valid(&self) -> Result<Option<Value>, String> {
         let api = self.api();
+        let is_hdc = self.is_hdc();
         let audit_stem = api.output_stems()[1];
-        for path in output_paths_for(&self.package(), api).into_iter().filter(|p| !p.contains(audit_stem)) {
+        for path in output_paths_for_target(&self.package(), api, is_hdc).into_iter().filter(|p| !p.contains(audit_stem)) {
             if !self.present(&path)? { continue; }
             let text = self.root_read("capture_json", &format!("cat {}", q(&path)))?;
             if let Ok(value) = serde_json::from_str::<Value>(&text) {
@@ -1088,15 +1229,21 @@ impl Session {
     pub fn set_knob_property(&self, raw_name: &str, value: &str) -> Result<(), String> {
         self.ready()?;
         let api = self.api();
-        let prop = normalize_knob_name(raw_name)?;
+        let is_hdc = self.is_hdc();
+        let prop = normalize_knob_name_for(raw_name, is_hdc)?;
         validate_knob_value(value)?;
+        let managed_base = if api == LayerApi::Gles {
+            if is_hdc { "debug.graphic.knobs.gles_replay_base" } else { "debug.knobs.gles_replay_base" }
+        } else {
+            "debug.knobs.framedump_dir"
+        };
         if self.state.borrow().get("replay_dir").and_then(Value::as_str).is_some()
-            && ((api == LayerApi::Vulkan && prop == "debug.knobs.framedump_dir")
-                || (api == LayerApi::Gles && prop == "debug.knobs.gles_replay_base"))
+            && prop == managed_base
         {
             return Err(format!("{prop} is managed by replay mode"));
         }
-        let tracked = api.layer_properties().contains(&prop.as_str())
+        let api_props = session_layer_properties(api, is_hdc);
+        let tracked = api_props.contains(&prop.as_str())
             || self
                 .state
                 .borrow()
@@ -1196,6 +1343,69 @@ impl Session {
                 "remote file {remote_path} ({expected_size} bytes) exceeds limit ({max_bytes} bytes)"
             ));
         }
+        if self.is_hdc() {
+            let mut args = self.transport_target_args();
+            args.extend([
+                "file".into(),
+                "recv".into(),
+                remote_path.into(),
+                local_path.to_string_lossy().into(),
+            ]);
+            journal(
+                &self.dir,
+                json!({"event":"command_intent","operation":"pull_replay_file","remote":remote_path,"expected_bytes":expected_size}),
+            )?;
+            let result = crate::lease_command::run(
+                &self.lease.borrow(),
+                &self.adb,
+                &args,
+                &self.dir.join("commands"),
+                "pull_replay_file",
+                Duration::from_millis(timeout_ms),
+            );
+            let output = match result {
+                Ok(output) => output,
+                Err(error) => {
+                    let _ = fs::remove_file(local_path);
+                    self.state.borrow_mut()["transport_uncertain"] = json!(true);
+                    let saved = self.save();
+                    let held = self.hold();
+                    return self.stop(format!(
+                        "pull_replay_file: {error}; uncertainty_saved={}; hold_saved={}",
+                        saved.is_ok(),
+                        held.is_ok()
+                    ));
+                }
+            };
+            let actual_bytes = fs::symlink_metadata(local_path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len());
+            journal(
+                &self.dir,
+                json!({"event":"command_result","operation":"pull_replay_file","code":output.code,"bytes":actual_bytes}),
+            )?;
+            if output.code != 0 || output.stdout.contains("[Fail]") {
+                let _ = fs::remove_file(local_path);
+                return Err(format!(
+                    "pull_replay_file {remote_path}: exit {}: {} {}",
+                    output.code,
+                    output.stdout.trim(),
+                    output.stderr.trim()
+                ));
+            }
+            let Some(bytes) = actual_bytes else {
+                let _ = fs::remove_file(local_path);
+                return Err(format!("pull_replay_file {remote_path}: local file missing after hdc file recv"));
+            };
+            if bytes > max_bytes || bytes != expected_size {
+                let _ = fs::remove_file(local_path);
+                return Err(format!(
+                    "pull_replay_file {remote_path}: expected {expected_size} bytes, got {bytes}"
+                ));
+            }
+            return Ok(bytes);
+        }
         let args = vec![
             "-s".into(),
             self.lease.borrow().serial.clone(),
@@ -1265,7 +1475,7 @@ impl Session {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or("session has no managed replay directory")?;
-        if !valid_managed_replay_dir(&self.package(), &replay_dir) {
+        if !valid_managed_replay_dir_for(&self.package(), &replay_dir, self.is_hdc()) {
             return Err("invalid managed replay directory".into());
         }
         let seg_dir = format!("{replay_dir}/{label}");
@@ -1284,6 +1494,30 @@ impl Session {
     }
     pub fn screenshot_bytes(&self) -> Result<Vec<u8>, String> {
         self.ready()?;
+        if self.is_hdc() {
+            let token = self.state.borrow()["token"].as_str().unwrap_or("ohos").to_owned();
+            let ts = stamp()?;
+            let remote_jpg = format!("/data/local/tmp/pf-gray-shot-{token}-{}-{ts}.jpeg", std::process::id());
+            let local_jpg = self.dir.join("commands").join(format!("shot-{}-{ts}.jpeg", std::process::id()));
+            let capture_res = (|| -> Result<Vec<u8>, String> {
+                self.command("screenshot", &["shell".into(), format!("snapshot_display -f {}", q(&remote_jpg))], 30_000)?;
+                self.command("screenshot_recv", &["file".into(), "recv".into(), remote_jpg.clone(), local_jpg.to_string_lossy().into()], 30_000)?;
+                let raw = bounded(&local_jpg, CAP)?;
+                let img = image::load_from_memory(&raw).map_err(|e| format!("failed to decode OpenHarmony screenshot: {e}"))?;
+                let mut png = Vec::new();
+                img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .map_err(|e| format!("failed to encode OpenHarmony screenshot as PNG: {e}"))?;
+                if png.len() as u64 > CAP {
+                    return Err("encoded OpenHarmony screenshot exceeds size limit".into());
+                }
+                Ok(png)
+            })();
+            let _ = fs::remove_file(&local_jpg);
+            if self.ready().is_ok() {
+                let _ = self.command("screenshot_cleanup", &["shell".into(), format!("rm -f -- {}", q(&remote_jpg))], 10_000);
+            }
+            return capture_res;
+        }
         let output = self.command("screenshot", &["exec-out".into(), "screencap".into(), "-p".into()], 30_000)?;
         let bytes = bounded(&output.stdout_path, CAP)?;
         if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Err("screenshot is not a PNG".into()); }
@@ -1382,9 +1616,10 @@ impl Session {
             self.root_write("remove_staging_directory", &format!("rmdir -- {}", q(&self.remote())))?;
         }
         self.expect_presence(&self.remote(), false)?;
+        let is_hdc = self.is_hdc();
         let replay_dir = self.state.borrow().get("replay_dir").and_then(Value::as_str).map(str::to_owned);
         if let Some(dir) = replay_dir {
-            if !valid_managed_replay_dir(&self.package(), &dir) {
+            if !valid_managed_replay_dir_for(&self.package(), &dir, is_hdc) {
                 return self.stop("invalid managed replay directory; recovery refused".into());
             }
             if self.present(&dir)? {
@@ -1395,7 +1630,7 @@ impl Session {
             self.expect_presence(&dir, false)?;
         }
         let originals = self.state.borrow()["properties"].clone();
-        for &property in api.layer_properties() { self.set_property(property, originals[property].as_str().ok_or("missing original property")?)?; }
+        for &property in session_layer_properties(api, is_hdc) { self.set_property(property, originals[property].as_str().ok_or("missing original property")?)?; }
         let extra_originals: Vec<(String, String)> = self
             .state
             .borrow()
@@ -1538,6 +1773,41 @@ impl Session {
 }
 
 fn adb_path() -> Result<PathBuf, String> { crate::device::locate_adb().map(PathBuf::from).ok_or("ADB not available".into()) }
+fn transport_path_for_serial(serial: &str) -> Result<PathBuf, String> {
+    if crate::device::is_hdc_serial(serial) {
+        crate::device::locate_hdc().map(PathBuf::from).ok_or("HDC not available".into())
+    } else {
+        adb_path()
+    }
+}
+fn session_layer_properties(api: LayerApi, is_hdc: bool) -> &'static [&'static str] {
+    if is_hdc && api == LayerApi::Gles {
+        &graylayer::OHOS_GLES_LAYER_PROPERTIES
+    } else {
+        api.layer_properties()
+    }
+}
+fn session_global_prop(api: LayerApi, is_hdc: bool) -> &'static str {
+    if is_hdc && api == LayerApi::Gles {
+        graylayer::OHOS_GLES_LAYER_PROP
+    } else {
+        api.global_prop()
+    }
+}
+fn session_global_value(api: LayerApi, is_hdc: bool) -> &'static str {
+    if is_hdc && api == LayerApi::Gles {
+        graylayer::OHOS_GLES_LAYER_VALUE
+    } else {
+        api.global_value()
+    }
+}
+fn session_target_prop(api: LayerApi, is_hdc: bool) -> &'static str {
+    if is_hdc && api == LayerApi::Gles {
+        graylayer::OHOS_GLES_TARGET_PROP
+    } else {
+        api.target_prop()
+    }
+}
 fn stamp() -> Result<i64, String> { chrono::Utc::now().timestamp_nanos_opt().ok_or("timestamp unavailable".into()) }
 fn split_path(path: &str) -> Result<(String, String), String> {
     if !graylayer::valid_install_dir(path) { return Err("invalid absolute remote path".into()); }
@@ -1575,7 +1845,14 @@ pub(crate) fn marker_rendered_frames(marker: &Value, package: &str) -> Option<u6
 }
 
 pub(crate) fn normalize_knob_name(raw: &str) -> Result<String, String> {
-    let suffix = raw.strip_prefix("debug.knobs.").unwrap_or(raw);
+    normalize_knob_name_for(raw, false)
+}
+
+pub(crate) fn normalize_knob_name_for(raw: &str, is_hdc: bool) -> Result<String, String> {
+    let suffix = raw
+        .strip_prefix("debug.graphic.knobs.")
+        .or_else(|| raw.strip_prefix("debug.knobs."))
+        .unwrap_or(raw);
     if suffix.is_empty()
         || suffix.len() > 64
         || !suffix.as_bytes()[0].is_ascii_alphanumeric()
@@ -1585,8 +1862,9 @@ pub(crate) fn normalize_knob_name(raw: &str) -> Result<String, String> {
     {
         return Err(format!("invalid knob name {raw:?}"));
     }
-    let full = format!("debug.knobs.{suffix}");
-    if full == graylayer::TARGET_PROP || full == graylayer::GLES_TARGET_PROP {
+    let prefix = if is_hdc { "debug.graphic.knobs." } else { "debug.knobs." };
+    let full = format!("{prefix}{suffix}");
+    if matches!(suffix, "target" | "gles_target") {
         return Err(format!("{full} is managed by --package"));
     }
     Ok(full)
@@ -1606,11 +1884,38 @@ pub(crate) fn validate_knob_value(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn ohos_host_files_dir(package: &str) -> String {
+    format!("/data/app/el2/100/base/{package}/haps/entry/files")
+}
+
+fn replay_dir_prop_value(host_dir: &str, package: &str, is_hdc: bool) -> String {
+    if !is_hdc {
+        return host_dir.to_owned();
+    }
+    let host_prefix = ohos_host_files_dir(package);
+    if let Some(rel) = host_dir.strip_prefix(&host_prefix) {
+        format!("/data/storage/el2/base/haps/entry/files{rel}")
+    } else {
+        host_dir.to_owned()
+    }
+}
+
 pub(crate) fn valid_managed_replay_dir(package: &str, dir: &str) -> bool {
-    if !graylayer::valid_package(package) || dir.len() > graylayer::PROP_VALUE_MAX {
+    valid_managed_replay_dir_for(package, dir, false)
+}
+
+pub(crate) fn valid_managed_replay_dir_for(package: &str, dir: &str, is_hdc: bool) -> bool {
+    if !graylayer::valid_package(package) {
         return false;
     }
-    let prefix = format!("/data/data/{package}/files/");
+    if replay_dir_prop_value(dir, package, is_hdc).len() > graylayer::PROP_VALUE_MAX {
+        return false;
+    }
+    let prefix = if is_hdc {
+        format!("{}/", ohos_host_files_dir(package))
+    } else {
+        format!("/data/data/{package}/files/")
+    };
     let Some(name) = dir.strip_prefix(&prefix) else {
         return false;
     };
@@ -1625,21 +1930,30 @@ pub(crate) fn valid_managed_replay_dir(package: &str, dir: &str) -> bool {
 }
 
 fn managed_replay_dir(package: &str, token: &str) -> Result<String, String> {
+    managed_replay_dir_for(package, token, false)
+}
+
+fn managed_replay_dir_for(package: &str, token: &str, is_hdc: bool) -> Result<String, String> {
+    let base = if is_hdc {
+        ohos_host_files_dir(package)
+    } else {
+        format!("/data/data/{package}/files")
+    };
     let tag: String = token
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .take(8)
         .collect();
     let candidate = if tag.is_empty() {
-        format!("/data/data/{package}/files/pfr")
+        format!("{base}/pfr")
     } else {
-        format!("/data/data/{package}/files/pfr_{tag}")
+        format!("{base}/pfr_{tag}")
     };
-    if candidate.len() <= graylayer::PROP_VALUE_MAX {
+    if replay_dir_prop_value(&candidate, package, is_hdc).len() <= graylayer::PROP_VALUE_MAX {
         return Ok(candidate);
     }
-    let fallback = format!("/data/data/{package}/files/pfr");
-    if fallback.len() <= graylayer::PROP_VALUE_MAX {
+    let fallback = format!("{base}/pfr");
+    if replay_dir_prop_value(&fallback, package, is_hdc).len() <= graylayer::PROP_VALUE_MAX {
         return Ok(fallback);
     }
     Err("target package name is too long for managed replay directory property".into())
@@ -1668,12 +1982,33 @@ fn gles_audit_tag_paths(package: &str, tag: u32) -> [String; 3] {
     ]
 }
 
+fn gles_audit_tag_paths_for_target(package: &str, tag: u32, is_hdc: bool) -> Vec<String> {
+    if is_hdc {
+        return vec![
+            format!("{}/gles_audit_{tag}.json", ohos_host_files_dir(package)),
+            format!("/data/local/tmp/gles_audit_{tag}.json"),
+        ];
+    }
+    gles_audit_tag_paths(package, tag).to_vec()
+}
+
 fn output_paths_for(package: &str, api: LayerApi) -> Vec<String> {
     api.output_stems().iter().flat_map(|name| [
         format!("/storage/emulated/0/Android/data/{package}/files/{name}.json"),
         format!("/data/data/{package}/{name}.json"),
         format!("/data/local/tmp/{name}.{package}.json"),
     ]).collect()
+}
+
+fn output_paths_for_target(package: &str, api: LayerApi, is_hdc: bool) -> Vec<String> {
+    if is_hdc {
+        let files_dir = ohos_host_files_dir(package);
+        return api.output_stems().iter().flat_map(|name| [
+            format!("{files_dir}/{name}.json"),
+            format!("/data/local/tmp/{name}.{package}.json"),
+        ]).collect();
+    }
+    output_paths_for(package, api)
 }
 /// Dedicated bounded read limit for `{session}/session.json` shared between
 /// `gray_control::descriptor` and GLES audit tag admission budgeting.
@@ -1759,7 +2094,8 @@ fn launch_marker_path(package: &str, marker: &str) -> String {
 fn session_output_paths(state: &Value) -> Result<Vec<String>, String> {
     let package = state["package"].as_str().ok_or("missing gray package")?;
     let api = session_api(state)?;
-    let mut paths = output_paths_for(package, api);
+    let is_hdc = state["serial"].as_str().is_some_and(crate::device::is_hdc_serial);
+    let mut paths = output_paths_for_target(package, api, is_hdc);
     if let Some(marker) = state["launch_marker"].as_str() {
         if !valid_marker_for_api(marker, api) { return Err("invalid gray launch marker filename".into()); }
         paths.push(launch_marker_path(package, marker));
@@ -1772,7 +2108,7 @@ fn session_output_paths(state: &Value) -> Result<Vec<String>, String> {
             let arr = tags.as_array().ok_or("invalid gles_audit_tags")?;
             for item in arr {
                 let tag = item.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("invalid gles_audit_tags entry")?;
-                paths.extend(gles_audit_tag_paths(package, tag));
+                paths.extend(gles_audit_tag_paths_for_target(package, tag, is_hdc));
             }
         }
     }
@@ -1892,6 +2228,27 @@ fn control_properties(mode: &str) -> Result<[&'static str; 13], String> {
         "debug.knobs.frameaudit_ts" if mode == "frameaudit-ts" => "1",
         _ => "0",
     }))
+}
+
+fn control_properties_for_target(api: LayerApi, mode: &str, is_hdc: bool) -> Result<Vec<&'static str>, String> {
+    if !is_hdc {
+        return control_properties_for(api, mode);
+    }
+    if api != LayerApi::Gles {
+        return Err("OpenHarmony (hdc) gray-layer session currently supports --api gles only".into());
+    }
+    if !matches!(mode, "probe" | "frameaudit" | "replay") {
+        return Err(format!("unsupported GLES gray control mode: {mode}; expected probe, frameaudit, or replay"));
+    }
+    Ok(graylayer::OHOS_GLES_LAYER_PROPERTIES
+        .iter()
+        .map(|&property| match property {
+            graylayer::OHOS_GLES_LAYER_PROP => graylayer::OHOS_GLES_LAYER_VALUE,
+            "debug.graphic.knobs.gles_audit" if mode == "frameaudit" => "1",
+            "debug.graphic.knobs.gles_replay" if mode == "replay" => "1",
+            _ => "",
+        })
+        .collect())
 }
 
 fn control_properties_for(api: LayerApi, mode: &str) -> Result<Vec<&'static str>, String> {
@@ -2081,8 +2438,9 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
             return Err("nonactive gray session contains display override mutations".into());
         }
     }
+    let is_hdc = crate::device::is_hdc_serial(serial);
     if let Some(dir) = state.get("replay_dir") {
-        if dir.as_str().is_none_or(|s| !valid_managed_replay_dir(package, s)) {
+        if dir.as_str().is_none_or(|s| !valid_managed_replay_dir_for(package, s, is_hdc)) {
             return Err("invalid gray session managed replay directory".into());
         }
     }
@@ -2104,13 +2462,13 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
             }
         }
     }
-    let api_props = api.layer_properties();
+    let api_props = session_layer_properties(api, is_hdc);
     if let Some(extra) = state.get("extra_properties") {
         let Some(obj) = extra.as_object() else {
             return Err("invalid gray session extra properties".into());
         };
         for (prop, val) in obj {
-            let normalized = normalize_knob_name(prop)?;
+            let normalized = normalize_knob_name_for(prop, is_hdc)?;
             if normalized != *prop || api_props.contains(&prop.as_str()) {
                 return Err("invalid gray session extra property name".into());
             }
@@ -2130,7 +2488,8 @@ fn validate(state: &Value, dir: &Path, serial: &str) -> Result<(), String> {
             || state["native_dir"].as_str().is_none_or(|s| !graylayer::valid_install_dir(s))
             || state["properties"].as_object().is_none_or(|m| m.len() != api_props.len())
             || api_props.iter().any(|p| state["properties"][*p].as_str().is_none_or(|s| s.len() > graylayer::PROP_VALUE_MAX || s.contains(['\n', '\r', '\0'])))
-            || state["properties"][api.global_prop()] != "" {
+            || state["properties"][session_global_prop(api, is_hdc)] != ""
+            || (is_hdc && api == LayerApi::Gles && state["properties"][graylayer::OHOS_GLES_HAP_PROP] != "") {
             return Err("invalid gray session original values".into());
         }
         let files = state["files"].as_array().ok_or("missing gray session files")?;
@@ -2670,5 +3029,338 @@ mod tests {
             deep_archived_len < CONTROL_SESSION_JSON_LIMIT,
             "deep archived state {deep_archived_len} must remain readable under {CONTROL_SESSION_JSON_LIMIT}"
         );
+    }
+
+    #[test]
+    fn ohos_gles_session_helpers_map_props_and_sandbox_paths() {
+        let pkg = "com.example.ohos";
+        assert_eq!(session_global_prop(LayerApi::Gles, true), graylayer::OHOS_GLES_LAYER_PROP);
+        assert_eq!(session_global_value(LayerApi::Gles, true), graylayer::OHOS_GLES_LAYER_VALUE);
+        assert_eq!(session_target_prop(LayerApi::Gles, true), graylayer::OHOS_GLES_TARGET_PROP);
+        assert_eq!(session_layer_properties(LayerApi::Gles, true), &graylayer::OHOS_GLES_LAYER_PROPERTIES);
+        assert_eq!(
+            normalize_knob_name_for("gles_replay_heights", true).unwrap(),
+            "debug.graphic.knobs.gles_replay_heights"
+        );
+        assert_eq!(
+            normalize_knob_name_for("debug.knobs.gles_replay_heights", true).unwrap(),
+            "debug.graphic.knobs.gles_replay_heights"
+        );
+        assert_eq!(
+            normalize_knob_name_for("debug.graphic.knobs.gles_replay_heights", true).unwrap(),
+            "debug.graphic.knobs.gles_replay_heights"
+        );
+        assert!(normalize_knob_name_for("gles_target", true).is_err());
+        assert!(normalize_knob_name_for("target", true).is_err());
+
+        let host_dir = managed_replay_dir_for(pkg, "abcdef123456", true).unwrap();
+        assert_eq!(host_dir, format!("/data/app/el2/100/base/{pkg}/haps/entry/files/pfr_abcdef12"));
+        assert!(valid_managed_replay_dir_for(pkg, &host_dir, true));
+        assert!(!valid_managed_replay_dir_for(pkg, &host_dir, false));
+        assert_eq!(
+            replay_dir_prop_value(&host_dir, pkg, true),
+            "/data/storage/el2/base/haps/entry/files/pfr_abcdef12"
+        );
+
+        let outs = output_paths_for_target(pkg, LayerApi::Gles, true);
+        assert!(outs.contains(&format!("/data/app/el2/100/base/{pkg}/haps/entry/files/gles_layer_out.json")));
+        assert!(outs.contains(&format!("/data/local/tmp/gles_layer_out.{pkg}.json")));
+        assert!(!outs.iter().any(|p| p.starts_with("/storage/emulated/")));
+
+        let props = control_properties_for_target(LayerApi::Gles, "replay", true).unwrap();
+        assert_eq!(props.len(), graylayer::OHOS_GLES_LAYER_PROPERTIES.len());
+        let replay_idx = graylayer::OHOS_GLES_LAYER_PROPERTIES
+            .iter()
+            .position(|p| *p == "debug.graphic.knobs.gles_replay")
+            .unwrap();
+        assert_eq!(props[replay_idx], "1");
+        assert!(control_properties_for_target(LayerApi::Vulkan, "probe", true).is_err());
+    }
+
+    #[test]
+    fn ohos_gles_session_fake_hdc_replay_lifecycle() {
+        if crate::isolate_fd_test("gray_session::tests::ohos_gles_session_fake_hdc_replay_lifecycle") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "pf-ohos-gles-session-{}-{}",
+            std::process::id(),
+            stamp().unwrap()
+        ));
+        let leases_dir = root.join("leases");
+        let farm_dir = root.join("farm");
+        let out_dir = root.join("out");
+        let dev_root = root.join("devfs");
+        let props_dir = root.join("props");
+        let cmd_log = root.join("hdc.log");
+        let fake_so = root.join("libGLES_layer_refknobs.so");
+        let sample_jpg = root.join("sample.jpeg");
+        for d in [&leases_dir, &farm_dir, &out_dir, &dev_root, &props_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(&fake_so, b"\x7fELFfake-ohos-gles-layer").unwrap();
+        // Create a real tiny 2x2 JPEG so screenshot_bytes() JPEG->PNG transcoding is exercised.
+        let tiny_img = image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]));
+        tiny_img.save_with_format(&sample_jpg, image::ImageFormat::Jpeg).unwrap();
+
+        let pkg = "com.example.ohos";
+        let native_rel = "system/lib64";
+        let files_rel = format!("data/app/el2/100/base/{pkg}/haps/entry/files");
+        fs::create_dir_all(dev_root.join(native_rel)).unwrap();
+        fs::write(dev_root.join(native_rel).join("libiGraphicsCore.z.so"), b"sys").unwrap();
+        fs::create_dir_all(dev_root.join(&files_rel)).unwrap();
+        fs::create_dir_all(dev_root.join("data/local/tmp")).unwrap();
+
+        let fake_hdc = root.join("fake-hdc");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import os, shutil, sys
+
+DEV = {dev:?}
+PROPS = {props:?}
+LOG = {log:?}
+SAMPLE_JPG = {jpg:?}
+PKG = {pkg:?}
+
+args = sys.argv[1:]
+with open(LOG, "a") as f:
+    f.write(" ".join(args) + "\n")
+
+if args and args[0] == "-p":
+    args = args[1:]
+
+if args == ["list", "targets"]:
+    print("FAKEOHOS")
+    sys.exit(0)
+
+if len(args) < 3 or args[0] != "-t" or args[1] != "FAKEOHOS":
+    sys.stderr.write(f"unexpected target args: {{args}}\n")
+    sys.exit(2)
+
+rest = args[2:]
+def map_dev(p):
+    return os.path.join(DEV, p.lstrip("/"))
+
+if rest[0] == "file" and rest[1] == "send":
+    src, dst = rest[2], map_dev(rest[3])
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(src, dst)
+    print("FileTransfer finish")
+    sys.exit(0)
+
+if rest[0] == "file" and rest[1] == "recv":
+    src, dst = map_dev(rest[2]), rest[3]
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(src, dst)
+    print("FileTransfer finish")
+    sys.exit(0)
+
+if rest[0] != "shell":
+    sys.stderr.write(f"unexpected hdc subcmd: {{rest}}\n")
+    sys.exit(2)
+
+cmd = " ".join(rest[1:])
+import shlex
+tokens = shlex.split(cmd)
+
+if cmd == "id -u":
+    print("0")
+elif cmd == "cat /proc/sys/kernel/random/boot_id":
+    print("11111111-2222-3333-4444-555555555555")
+elif cmd.startswith("bm dump -n "):
+    import json as _json
+    print(_json.dumps({{
+        "applicationInfo": {{
+            "codePath": "/data/app/el1/bundle/public/" + PKG,
+            "nativeLibraryPath": "libs/arm64",
+        }},
+        "hapModuleInfos": [{{"mainAbility": "UnityPlayerAbility"}}],
+    }}))
+elif cmd.startswith("param get "):
+    name = tokens[2]
+    p = os.path.join(PROPS, name)
+    if os.path.exists(p):
+        print(open(p).read())
+    else:
+        print(f'Get parameter "{{name}}" fail! errNum is:106!')
+elif cmd.startswith("param set "):
+    name = tokens[2]
+    val = tokens[3] if len(tokens) > 3 else ""
+    with open(os.path.join(PROPS, name), "w") as f:
+        f.write(val)
+    print(f"Set parameter {{name}} {{val}} success")
+elif cmd.startswith("ls -1A -- "):
+    target = map_dev(tokens[3])
+    if not os.path.isdir(target):
+        sys.exit(1)
+    for e in sorted(os.listdir(target)):
+        print(e)
+elif cmd.startswith("mkdir -- "):
+    os.mkdir(map_dev(tokens[2]))
+elif cmd.startswith("rmdir -- "):
+    os.rmdir(map_dev(tokens[2]))
+elif cmd.startswith("cp -- "):
+    shutil.copy2(map_dev(tokens[2]), map_dev(tokens[3]))
+elif cmd.startswith("rm -f -- "):
+    p = map_dev(tokens[3])
+    if os.path.exists(p):
+        os.remove(p)
+elif cmd.startswith("rm -rf -- "):
+    p = map_dev(tokens[3])
+    if os.path.isdir(p):
+        shutil.rmtree(p)
+    elif os.path.exists(p):
+        os.remove(p)
+elif cmd.startswith("chmod ") or cmd.startswith("chown ") or cmd.startswith("chcon "):
+    pass
+elif cmd.startswith("stat -c '%a %u %g' "):
+    print("644 0 0")
+elif cmd.startswith("ls -Zd -- "):
+    print("u:object_r:system_lib_file:s0 " + tokens[3])
+elif cmd.startswith("printf '%s\\n' "):
+    # registration write: printf '%s\n' '<reg>' > '<path>'
+    reg = tokens[2]
+    dst = map_dev(tokens[4])
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "w") as f:
+        f.write(reg + "\n")
+elif cmd.startswith("cat "):
+    p = map_dev(tokens[1])
+    sys.stdout.write(open(p).read())
+elif cmd.startswith("aa force-stop ") or cmd.startswith("aa start "):
+    pass
+elif cmd == "ps -A -o NAME":
+    print("NAME\ninit\nhdcd")
+elif cmd.startswith("uitest uiInput "):
+    pass
+elif cmd.startswith("snapshot_display -f "):
+    dst = map_dev(tokens[2])
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(SAMPLE_JPG, dst)
+else:
+    sys.stderr.write(f"unhandled fake hdc shell cmd: {{cmd}}\n")
+    sys.exit(3)
+"#,
+            dev = dev_root.to_string_lossy(),
+            props = props_dir.to_string_lossy(),
+            log = cmd_log.to_string_lossy(),
+            jpg = sample_jpg.to_string_lossy(),
+            pkg = pkg,
+        );
+        fs::write(&fake_hdc, script).unwrap();
+        let mut perms = fs::metadata(&fake_hdc).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_hdc, perms).unwrap();
+        // Hold a mock .HDCServer.pid record lock in an isolated TMPDIR so fd_lock's
+        // transport proxy takes the fast path instead of spawning a bootstrap per call.
+        let hdc_tmp = root.join("hdc_tmp");
+        fs::create_dir_all(&hdc_tmp).unwrap();
+        let _hdc_mutex = {
+            use std::os::fd::AsRawFd;
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(hdc_tmp.join(".HDCServer.pid"))
+                .unwrap();
+            let fl = libc::flock {
+                l_type: libc::F_WRLCK as i16,
+                l_whence: libc::SEEK_SET as i16,
+                l_start: 0,
+                l_len: 0,
+                l_pid: 0,
+            };
+            assert_eq!(unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &fl) }, 0);
+            f
+        };
+        std::env::set_var("TMPDIR", &hdc_tmp);
+        std::env::set_var("HDC_BIN", &fake_hdc);
+
+        let lease = Lease::acquire(
+            &leases_dir,
+            &farm_dir,
+            "hdc:FAKEOHOS",
+            "ohos-gles-test",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let base = Session::new_control(lease, &out_dir, pkg, "synthetic").unwrap();
+        let parent = crate::gray_eval_session::Parent::new_control(base, "observe").unwrap();
+        let base = &parent.base;
+
+        base.configure_api(LayerApi::Gles).unwrap();
+        assert!(base.configure_display(Some("1080x2400"), None).is_err());
+
+        let mut startup = BTreeMap::new();
+        startup.insert("gles_replay_heights".into(), "720,1080".into());
+        let replay_dir = base.configure_knobs("replay", &startup).unwrap().unwrap();
+        assert!(replay_dir.starts_with(&format!("/data/app/el2/100/base/{pkg}/haps/entry/files/pfr_")));
+
+        base.prepare().unwrap();
+        base.install_control(Some(fake_so.to_str().unwrap()), "replay").unwrap();
+
+        assert_eq!(fs::read_to_string(props_dir.join("debug.graphic.debug_layer")).unwrap(), "GLES_layer_refknobs");
+        assert_eq!(fs::read_to_string(props_dir.join("debug.graphic.debug_hap")).unwrap(), pkg);
+        assert_eq!(fs::read_to_string(props_dir.join("debug.graphic.knobs.gles_target")).unwrap(), pkg);
+        assert_eq!(fs::read_to_string(props_dir.join("debug.graphic.knobs.gles_replay")).unwrap(), "1");
+        assert_eq!(fs::read_to_string(props_dir.join("debug.graphic.knobs.gles_replay_heights")).unwrap(), "720,1080");
+        assert!(
+            fs::read_to_string(props_dir.join("debug.graphic.knobs.gles_replay_base"))
+                .unwrap()
+                .starts_with("/data/storage/el2/base/haps/entry/files/pfr_")
+        );
+
+        base.narrow().unwrap();
+        assert_eq!(fs::read_to_string(props_dir.join("debug.graphic.debug_layer")).unwrap(), "");
+        assert_eq!(fs::read_to_string(props_dir.join("debug.graphic.debug_hap")).unwrap(), "");
+
+        base.set_knob_property("gles_replay_go", "seg1").unwrap();
+        base.set_knob_property("custom_ohos_flag", "42").unwrap();
+        assert_eq!(fs::read_to_string(props_dir.join("debug.graphic.knobs.gles_replay_go")).unwrap(), "seg1");
+        assert_eq!(fs::read_to_string(props_dir.join("debug.graphic.knobs.custom_ohos_flag")).unwrap(), "42");
+
+        // Exercise pull_remote_file via hdc file recv
+        let seg_host = dev_root.join(replay_dir.trim_start_matches('/')).join("seg1");
+        fs::create_dir_all(&seg_host).unwrap();
+        fs::write(seg_host.join("replay.json"), br#"{"ok":true}"#).unwrap();
+        let pulled = root.join("pulled_replay.json");
+        let pulled_bytes = base
+            .pull_remote_file(&format!("{replay_dir}/seg1/replay.json"), &pulled, 11, 1024, 10_000)
+            .unwrap();
+        assert_eq!(pulled_bytes, 11);
+        assert_eq!(fs::read(&pulled).unwrap(), br#"{"ok":true}"#);
+
+        // Exercise input, rotation, and JPEG->PNG screenshot on hdc
+        assert_eq!(base.display_rotation().unwrap(), 0);
+        base.tap(100, 200).unwrap();
+        base.swipe(100, 200, 300, 400, 250).unwrap();
+        let png = base.screenshot_bytes().unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Finish & verify full clean restore
+        let recovery = parent.finish(None).unwrap();
+        assert_eq!(recovery["status"], "reported_complete", "recovery={recovery}");
+        assert!(!dev_root.join(native_rel).join("libGLES_layer_refknobs.so").exists());
+        assert!(dev_root.join(native_rel).join("libiGraphicsCore.z.so").exists());
+        assert!(!dev_root.join(graylayer::GLES_STATE.trim_start_matches('/')).exists());
+        assert!(!dev_root.join(replay_dir.trim_start_matches('/')).exists());
+        for prop in graylayer::OHOS_GLES_LAYER_PROPERTIES {
+            assert_eq!(fs::read_to_string(props_dir.join(prop)).unwrap(), "", "prop {prop} not restored");
+        }
+        assert_eq!(fs::read_to_string(props_dir.join("debug.graphic.knobs.custom_ohos_flag")).unwrap(), "");
+
+        let log = fs::read_to_string(&cmd_log).unwrap();
+        assert!(!log.contains("su -c"), "direct root hdc must not emit su -c:\n{log}");
+        assert!(!log.contains("setprop"), "hdc must not emit setprop:\n{log}");
+        assert!(!log.contains("getprop"), "hdc must not emit getprop:\n{log}");
+        assert!(!log.contains("dumpsys"), "hdc must not emit dumpsys:\n{log}");
+        assert!(!log.contains("am start"), "hdc must not emit am start:\n{log}");
+        assert!(log.contains("aa start -b 'com.example.ohos' -a 'UnityPlayerAbility'"));
+        assert!(log.contains("uitest uiInput click 100 200"));
+        assert!(log.contains("uitest uiInput swipe 100 200 300 400"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

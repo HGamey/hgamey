@@ -79,6 +79,53 @@ pub(crate) const GLES_LAYER_PROPERTIES: [&str; 14] = [
     "debug.knobs.gles_replay_ext_msaa",
 ];
 
+/// OpenHarmony `libEGL.so` (`EglWrapperLayer::DoLoadLayers`) prepends `"lib"` and appends `".so"`
+/// to each colon-separated entry in `debug.graphic.debug_layer` when `bundleInfo.name` matches
+/// `debug.graphic.debug_hap`. HongMeng kernel XPM/fs-verity rejects unsigned `.so` files under
+/// userdata (`el1/bundle`), so layers are placed in `/system/lib64/` (the loader's first search
+/// directory) with `0644 root:root u:object_r:system_lib_file:s0` and removed on restore.
+pub(crate) const OHOS_GLES_INSTALL_DIR: &str = "/system/lib64";
+pub(crate) const OHOS_GLES_LAYER_PROP: &str = "debug.graphic.debug_layer";
+pub(crate) const OHOS_GLES_HAP_PROP: &str = "debug.graphic.debug_hap";
+pub(crate) const OHOS_GLES_LAYER_VALUE: &str = "GLES_layer_refknobs";
+pub(crate) const OHOS_GLES_TARGET_PROP: &str = "debug.graphic.knobs.gles_target";
+pub(crate) const OHOS_GLES_LEGACY_TARGET_PROP: &str = "debug.graphic.knobs.target";
+pub(crate) const OHOS_GLES_LAYER_PROPERTIES: [&str; 21] = [
+    OHOS_GLES_LAYER_PROP,
+    OHOS_GLES_HAP_PROP,
+    OHOS_GLES_TARGET_PROP,
+    OHOS_GLES_LEGACY_TARGET_PROP,
+    "debug.graphic.knobs.gles_audit",
+    "debug.graphic.knobs.gles_audit_go",
+    "debug.graphic.knobs.gles_audit_n",
+    "debug.graphic.knobs.gles_replay",
+    "debug.graphic.knobs.gles_replay_go",
+    "debug.graphic.knobs.gles_replay_stop",
+    "debug.graphic.knobs.gles_replay_base",
+    "debug.graphic.knobs.gles_replay_dir",
+    "debug.graphic.knobs.gles_replay_heights",
+    "debug.graphic.knobs.gles_replay_profile",
+    "debug.graphic.knobs.gles_replay_channels",
+    "debug.graphic.knobs.gles_replay_flip_y",
+    "debug.graphic.knobs.gles_replay_compare",
+    "debug.graphic.knobs.gles_replay_burst",
+    "debug.graphic.knobs.gles_replay_fmt",
+    "debug.graphic.knobs.gles_replay_ext_msaa",
+    "debug.graphic.knobs.gles_replay_trace",
+];
+
+/// Map a canonical Android GLES/knob property name to OpenHarmony's `debug.graphic.*` namespace
+/// (which carries 0777 DAC permissions in `/etc/param/graphic.para.dac`).
+pub(crate) fn ohos_prop_for(prop: &str) -> String {
+    if prop == "debug.gles.layers" {
+        return OHOS_GLES_LAYER_PROP.into();
+    }
+    if let Some(suffix) = prop.strip_prefix("debug.knobs.") {
+        return format!("debug.graphic.knobs.{suffix}");
+    }
+    prop.to_string()
+}
+
 /// Graphics API targeted by a gray-layer session.
 ///
 /// Android's EGL/GLES layer loader (AOSP `egl_layers.cpp`) discovers layers inside
@@ -394,8 +441,16 @@ impl GrayLayer {
         Self { serial: serial.to_string() }
     }
 
+    fn is_hdc(&self) -> bool {
+        crate::device::is_hdc_serial(&self.serial)
+    }
+
     fn ashell(&self, cmd: &str, timeout: u64) -> String {
-        adb(&self.serial, &["shell", cmd], timeout)
+        if let Some(key) = crate::device::hdc_key(&self.serial) {
+            crate::eval::hdc(key, &["shell", cmd], timeout)
+        } else {
+            adb(&self.serial, &["shell", cmd], timeout)
+        }
     }
 
     /// adb 输出剥掉尾部的 `#adb_exit=N` 标记。**判定空与否必须用这个**:
@@ -409,6 +464,10 @@ impl GrayLayer {
     }
 
     fn getprop(&self, prop: &str) -> String {
+        if self.is_hdc() {
+            let out = self.ashell(&format!("param get {}", shell_quote(prop)), 15);
+            return crate::device::parse_oh_param_get(Self::adb_stdout(&out));
+        }
         self.ashell(&format!("getprop {prop}"), 15)
             .trim_end_matches("#adb_exit=0")
             .trim()
@@ -416,6 +475,34 @@ impl GrayLayer {
     }
 
     pub fn status(&self) -> String {
+        if self.is_hdc() {
+            let mut l = Vec::new();
+            for p in OHOS_GLES_LAYER_PROPERTIES {
+                l.push(format!("{p} = [{}]", self.getprop(p)));
+            }
+            let key = crate::device::hdc_key(&self.serial).unwrap_or("");
+            let direct_root = crate::device::hdc_root_mode(key).is_direct();
+            let gst = Self::adb_stdout(
+                &self.ashell(&crate::device::wrap_root_cmd(&format!("cat {GLES_STATE} 2>/dev/null"), direct_root), 15),
+            )
+            .trim()
+            .to_string();
+            if gst.is_empty() {
+                l.push("gles_state = <无>  (未施加)".into());
+            } else {
+                l.push(format!("gles_state = {gst}  (处于施加态)"));
+                match parse_layer_state(&gst) {
+                    Ok((_, dir)) => {
+                        let target = format!("{dir}/{GLES_SO}");
+                        l.push(self.ashell(&root_command_for(&format!("ls -laZ {}", shell_quote(&target)), direct_root), 15));
+                    }
+                    Err(e) => {
+                        l.push(format!("gles_state_check = <无效> ({e})"));
+                    }
+                }
+            }
+            return l.join("\n");
+        }
         let mut l = Vec::new();
         l.push(format!(
             "debug.vulkan.layers = [{}]",
@@ -480,6 +567,21 @@ impl GrayLayer {
     }
 
     pub(crate) fn off_api(&self, expected_pkg: Option<&str>, api: LayerApi) -> Result<DeactivationEvidence, DeactivationFailure> {
+        if let Some(key) = crate::device::hdc_key(&self.serial) {
+            if api != LayerApi::Gles {
+                return Err(DeactivationFailure {
+                    scope: DEACTIVATION_SCOPE,
+                    serial: self.serial.clone(),
+                    package: expected_pkg.map(str::to_owned),
+                    error: "OpenHarmony (hdc) gray-layer deactivation currently supports --api gles only".into(),
+                    game_state_restored: false,
+                    job_recovery_complete: false,
+                    commands: Vec::new(),
+                });
+            }
+            let direct_root = crate::device::hdc_root_mode(key).is_direct();
+            return deactivate_ohos_gles_with_root(&self.serial, expected_pkg, direct_root, |command| self.ashell(command, 30));
+        }
         let direct_root = crate::device::adb_root_mode_cached(&self.serial).is_direct();
         deactivate_api_with_root(&self.serial, expected_pkg, api, direct_root, |command| self.ashell(command, 30))
     }
@@ -618,6 +720,118 @@ fn deactivate_api_with_root(
                 return Err("recorded layer installation remains after deletion".into());
             }
             // Preserve the only installation record until earlier checks pass.
+            run(root_cmd(&format!("rm -f -- {}", shell_quote(state_path))))?;
+        }
+        let listing = run(root_cmd("ls -1A -- /data/local/tmp"))?;
+        if listing.lines().any(|name| name == state_filename) {
+            return Err("layer state still exists or appeared during deactivation".into());
+        }
+        Ok(installation)
+    })();
+    match result {
+        Ok(installation) => Ok(DeactivationEvidence {
+            scope: DEACTIVATION_SCOPE, serial: serial.into(), package: package.unwrap(),
+            recorded_installation_absent: installation.as_ref().map(|_| true),
+            recorded_installation: installation, state_absent: true, processes_absent: true,
+            properties_disabled: true, original_properties_restored: false,
+            unregistered_installations_verified: false, game_state_restored: false,
+            job_recovery_complete: false, commands,
+        }),
+        Err(error) => Err(DeactivationFailure {
+            scope: DEACTIVATION_SCOPE, serial: serial.into(), package, error, game_state_restored: false,
+            job_recovery_complete: false, commands,
+        }),
+    }
+}
+
+fn deactivate_ohos_gles_with_root(
+    serial: &str,
+    expected_pkg: Option<&str>,
+    direct_root: bool,
+    mut shell: impl FnMut(&str) -> String,
+) -> Result<DeactivationEvidence, DeactivationFailure> {
+    let root_cmd = |command: &str| root_command_for(command, direct_root);
+    let mut commands = Vec::new();
+    let mut package = expected_pkg.map(str::to_owned);
+    let so = GLES_SO;
+    let state_path = GLES_STATE;
+    let state_filename = "gles_layer_state";
+    let result: Result<Option<String>, String> = (|| {
+        if expected_pkg.is_some_and(|p| !valid_package(p)) {
+            return Err("invalid explicit target package".into());
+        }
+        let mut run = |command: String| -> Result<String, String> {
+            let output = shell(&command);
+            let success = adb_ok(&output);
+            let body = GrayLayer::adb_stdout(&output).to_owned();
+            commands.push(DeactivationCommand { command: command.clone(), output });
+            if success { Ok(body) } else { Err(format!("command failed or outcome unknown: {command}")) }
+        };
+        let listing = run(root_cmd("ls -1A -- /data/local/tmp"))?;
+        let state = if listing.lines().any(|name| name == state_filename) {
+            Some(parse_layer_state(&run(root_cmd(&format!("cat {}", shell_quote(state_path))))?)?)
+        } else { None };
+        if let Some((recorded_package, _)) = &state {
+            if expected_pkg.is_some_and(|p| p != recorded_package) {
+                return Err("explicit target differs from layer state; no cleanup performed".into());
+            }
+            package = Some(recorded_package.clone());
+        }
+        let target = package.as_deref().ok_or("no layer state or explicit target; cannot verify a target process stopped")?;
+        let layer_raw = run(format!("param get {} 2>&1", shell_quote(OHOS_GLES_LAYER_PROP)))?;
+        let layer = crate::device::parse_oh_param_get(&layer_raw);
+        if !layer.is_empty() && layer != OHOS_GLES_LAYER_VALUE {
+            return Err(format!("{OHOS_GLES_LAYER_PROP} contains a foreign layer ({layer:?}); no cleanup performed"));
+        }
+        let hap_raw = run(format!("param get {} 2>&1", shell_quote(OHOS_GLES_HAP_PROP)))?;
+        let hap = crate::device::parse_oh_param_get(&hap_raw);
+        if !hap.is_empty() && hap != target {
+            return Err(format!("{OHOS_GLES_HAP_PROP} targets another bundle ({hap:?}); no cleanup performed"));
+        }
+        let installation = if let Some((_, dir)) = &state {
+            if dir != OHOS_GLES_INSTALL_DIR {
+                return Err(format!(
+                    "recorded OpenHarmony layer directory ({dir:?}) differs from expected {OHOS_GLES_INSTALL_DIR:?}; preserved"
+                ));
+            }
+            run(root_cmd(&format!("ls -1A -- {}", shell_quote(dir))))?;
+            Some(format!("{dir}/{so}"))
+        } else { None };
+
+        // All target/path/global-layer checks precede the first device write.
+        let stop_cmd = format!(
+            "aa force-stop {} 2>&1 || true; p=$(pidof {} 2>/dev/null); [ -n \"$p\" ] && kill -9 $p 2>/dev/null || true",
+            shell_quote(target),
+            shell_quote(target),
+        );
+        run(root_cmd(&stop_cmd))?;
+        let processes = run(root_cmd("ps -A -o NAME"))?;
+        let mut names = processes.lines().map(str::trim).filter(|line| !line.is_empty());
+        if names.next() != Some("NAME") {
+            return Err("unrecognized process-name readback".into());
+        }
+        if names.any(|name| name == target || name.starts_with(&format!("{target}:"))) {
+            return Err("target process remains after force-stop".into());
+        }
+        // Clear debug.graphic.debug_layer, debug.graphic.debug_hap, and all debug.graphic.knobs.* keys.
+        // Never touches /system or graphics_game.json so system default iGraphicsCore.z remains intact.
+        for &property in OHOS_GLES_LAYER_PROPERTIES.iter() {
+            run(root_cmd(&format!("param set {} ''", shell_quote(property))))?;
+            let readback = crate::device::parse_oh_param_get(&run(format!(
+                "param get {} 2>&1",
+                shell_quote(property)
+            ))?);
+            if !readback.is_empty() {
+                return Err(format!("property readback differs after deactivation: {property}"));
+            }
+        }
+        if let Some(path) = &installation {
+            run(root_cmd(&format!("rm -f -- {}", shell_quote(path))))?;
+            let dir = &state.as_ref().unwrap().1;
+            let listing = run(root_cmd(&format!("ls -1A -- {}", shell_quote(dir))))?;
+            if listing.lines().any(|name| name == so) {
+                return Err("recorded layer installation remains after deletion".into());
+            }
             run(root_cmd(&format!("rm -f -- {}", shell_quote(state_path))))?;
         }
         let listing = run(root_cmd("ls -1A -- /data/local/tmp"))?;
@@ -793,7 +1007,12 @@ pub fn run_gray_layer(args: &[String]) -> i32 {
             Err(e) => { eprintln!("{e}"); return 2; }
         }
     };
-    if adb_path().is_empty() {
+    if crate::device::is_hdc_serial(&serial) {
+        if crate::eval::hdc_path().is_empty() {
+            eprintln!("找不到 hdc");
+            return 2;
+        }
+    } else if adb_path().is_empty() {
         eprintln!("找不到 adb");
         return 2;
     }
@@ -1120,5 +1339,95 @@ mod npuop_props_tests {
         .expect("direct root deactivation should succeed");
         assert!(evidence.state_absent);
         assert!(seen.iter().all(|c| !c.contains("su -c")), "direct root must not emit su -c: {seen:?}");
+    }
+
+    #[test]
+    fn ohos_gles_prop_mapping_and_param_parsing() {
+        use super::{ohos_prop_for, OHOS_GLES_INSTALL_DIR, OHOS_GLES_LAYER_PROP, OHOS_GLES_LAYER_PROPERTIES};
+        use crate::device::parse_oh_param_get;
+
+        assert_eq!(ohos_prop_for("debug.gles.layers"), OHOS_GLES_LAYER_PROP);
+        assert_eq!(ohos_prop_for("debug.knobs.gles_replay_heights"), "debug.graphic.knobs.gles_replay_heights");
+        assert_eq!(ohos_prop_for("debug.graphic.knobs.gles_audit"), "debug.graphic.knobs.gles_audit");
+        assert!(OHOS_GLES_LAYER_PROPERTIES.contains(&"debug.graphic.debug_layer"));
+        assert!(OHOS_GLES_LAYER_PROPERTIES.contains(&"debug.graphic.debug_hap"));
+        assert!(OHOS_GLES_LAYER_PROPERTIES.contains(&"debug.graphic.knobs.gles_replay_burst"));
+        assert_eq!(OHOS_GLES_INSTALL_DIR, "/system/lib64");
+
+        assert_eq!(parse_oh_param_get("Get parameter \"debug.graphic.debug_layer\" fail! errNum is:106!\n"), "");
+        assert_eq!(parse_oh_param_get("GLES_layer_refknobs\n"), "GLES_layer_refknobs");
+    }
+
+    #[test]
+    fn deactivate_ohos_gles_clears_params_and_removes_installed_so_without_su_or_android_cmds() {
+        use super::{deactivate_ohos_gles_with_root, OHOS_GLES_INSTALL_DIR, OHOS_GLES_LAYER_VALUE};
+        let mut seen = Vec::new();
+        let mut installed = true;
+        let mut state_present = true;
+        let mut layer_val = OHOS_GLES_LAYER_VALUE.to_string();
+        let mut hap_val = "com.example.game".to_string();
+        let evidence = deactivate_ohos_gles_with_root("hdc:TESTKEY01", Some("com.example.game"), true, |cmd| {
+            seen.push(cmd.to_string());
+            if cmd.starts_with("ls -1A -- /data/local/tmp") {
+                if state_present { "gles_layer_state\n#adb_exit=0".into() } else { "other\n#adb_exit=0".into() }
+            } else if cmd.starts_with("cat '/data/local/tmp/gles_layer_state'") {
+                format!("com.example.game|{OHOS_GLES_INSTALL_DIR}\n#adb_exit=0")
+            } else if cmd.starts_with("param get 'debug.graphic.debug_layer'") {
+                if layer_val.is_empty() {
+                    "Get parameter \"debug.graphic.debug_layer\" fail! errNum is:106!\n#adb_exit=0".into()
+                } else {
+                    format!("{layer_val}\n#adb_exit=0")
+                }
+            } else if cmd.starts_with("param get 'debug.graphic.debug_hap'") {
+                if hap_val.is_empty() {
+                    "Get parameter \"debug.graphic.debug_hap\" fail! errNum is:106!\n#adb_exit=0".into()
+                } else {
+                    format!("{hap_val}\n#adb_exit=0")
+                }
+            } else if cmd.starts_with("param get ") {
+                "Get parameter \"k\" fail! errNum is:106!\n#adb_exit=0".into()
+            } else if cmd.starts_with("param set 'debug.graphic.debug_layer' ''") {
+                layer_val.clear();
+                "#adb_exit=0".into()
+            } else if cmd.starts_with("param set 'debug.graphic.debug_hap' ''") {
+                hap_val.clear();
+                "#adb_exit=0".into()
+            } else if cmd.starts_with("ls -1A -- '/system/lib64'") {
+                if installed { "libGLES_layer_refknobs.so\nlibiGraphicsCore.z.so\n#adb_exit=0".into() } else { "libiGraphicsCore.z.so\n#adb_exit=0".into() }
+            } else if cmd.starts_with("rm -f -- '/system/lib64/libGLES_layer_refknobs.so'") {
+                installed = false;
+                "#adb_exit=0".into()
+            } else if cmd.starts_with("rm -f -- '/data/local/tmp/gles_layer_state'") {
+                state_present = false;
+                "#adb_exit=0".into()
+            } else if cmd.starts_with("ps -A -o NAME") {
+                "NAME\ninit\n#adb_exit=0".into()
+            } else {
+                "#adb_exit=0".into()
+            }
+        })
+        .expect("OHOS GLES deactivation should succeed");
+        assert!(evidence.state_absent);
+        assert_eq!(evidence.recorded_installation_absent, Some(true));
+        assert_eq!(evidence.recorded_installation.as_deref(), Some("/system/lib64/libGLES_layer_refknobs.so"));
+        assert!(seen.iter().all(|c| !c.contains("su -c") && !c.contains("getprop") && !c.contains("setprop") && !c.contains("dumpsys") && !c.contains("am force-stop")), "{seen:?}");
+
+        // Foreign debug_layer must be refused before any mutation.
+        let mut mutated = false;
+        let err = deactivate_ohos_gles_with_root("hdc:TESTKEY01", Some("com.example.game"), true, |cmd| {
+            if cmd.starts_with("param set") || cmd.starts_with("rm ") || cmd.starts_with("aa force-stop") {
+                mutated = true;
+            }
+            if cmd.starts_with("ls -1A -- /data/local/tmp") {
+                "other\n#adb_exit=0".into()
+            } else if cmd.starts_with("param get 'debug.graphic.debug_layer'") {
+                "ForeignLayer\n#adb_exit=0".into()
+            } else {
+                "#adb_exit=0".into()
+            }
+        })
+        .unwrap_err();
+        assert!(err.error.contains("foreign layer"), "{}", err.error);
+        assert!(!mutated, "must not mutate device when foreign layer is present");
     }
 }
