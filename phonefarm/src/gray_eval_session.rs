@@ -209,10 +209,10 @@ impl Parent {
     fn round_png(&self,label:&str,name:&str,out:&Path)->Result<(),String> {
         self.clear()?;
         let command=format!("{} && cat {}/{}/{}",self.owned()?,q(&self.remote()),q(label),q(name));
-        let args = if self.base.is_direct_root() {
-            ["exec-out".into(),"sh".into(),"-c".into(),command]
+        let args: Vec<String> = if self.base.is_direct_root() {
+            vec!["exec-out".into(), command]
         } else {
-            ["exec-out".into(),"su".into(),"-c".into(),command]
+            vec!["exec-out".into(), "su".into(), "-c".into(), command]
         };
         let result=self.base.eval_transport("eval_sample_png",&args,30_000,false)?;
         new_file(out,&crate::confirmation_transport::bounded(&result.stdout_path,8*1024*1024)?)

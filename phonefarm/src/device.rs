@@ -362,8 +362,67 @@ pub fn wrap_root_cmd(cmd: &str, direct: bool) -> String {
     }
 }
 
+/// 经管道执行一次轻量 root 探测命令, 不写 `/tmp/_cmd.out`, 避免并发截断或跨用户 EACCES。
+/// 仅在子进程正常结束时返回 `Some(stdout)`; 拉起失败或超时返回 `None` (不污染缓存)。
+fn run_adb_probe(bin: &str, serial: Option<&str>, args: &[&str], ms: u64) -> Option<String> {
+    let mut cmd = crate::fd_lock::transport_command(bin);
+    if let Some(s) = serial {
+        cmd.arg("-s").arg(s);
+    }
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stdout.take(64 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    let t0 = Instant::now();
+    let completed = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if t0.elapsed() > Duration::from_millis(ms) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            Ok(None) => sleep(Duration::from_millis(15)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !completed {
+        return None;
+    }
+    let bytes = reader.join().ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn probe_adb_root_mode(bin: &str, serial: Option<&str>) -> Option<RootMode> {
+    let direct_out = run_adb_probe(bin, serial, &["shell", "id", "-u"], 4000)?;
+    if uid_output_is_root(&direct_out) {
+        return Some(RootMode::Direct);
+    }
+    let su_out = run_adb_probe(bin, serial, &["shell", "su", "-c", "id"], 4000)?;
+    if uid_output_is_root(&su_out) {
+        Some(RootMode::Su)
+    } else {
+        Some(RootMode::None)
+    }
+}
+
 /// 按 `(adb_bin, serial)` 缓存 Android 设备的 root 模式, 供不持 `Device` 实例的
 /// `adb -s <serial> shell ...` 路径复用, 避免每次调用都多付一趟 `id -u` 探测。
+/// 探测遇到传输异常或超时时不写入缓存, 避免把瞬时故障永久锁死成无 root。
 pub fn adb_root_mode_cached(serial: &str) -> RootMode {
     let bin = locate_adb().unwrap_or_else(|| "adb".to_string());
     let key = format!("{bin}|{serial}");
@@ -374,9 +433,10 @@ pub fn adb_root_mode_cached(serial: &str) -> RootMode {
             return mode;
         }
     }
-    let serial_opt = if serial.is_empty() { None } else { Some(serial.to_string()) };
-    let tmp = std::env::temp_dir().to_string_lossy().into_owned();
-    let mode = Adb::new(serial_opt, tmp).root_mode();
+    let serial_opt = (!serial.is_empty()).then_some(serial);
+    let Some(mode) = probe_adb_root_mode(&bin, serial_opt) else {
+        return RootMode::None;
+    };
     if let Ok(mut guard) = cache.lock() {
         guard.insert(key, mode);
     }
@@ -428,17 +488,8 @@ impl Adb {
         if let Some(m) = RootMode::from_u8(self.root_mode.load(Ordering::Relaxed)) {
             return m;
         }
-        let direct = uid_output_is_root(&String::from_utf8_lossy(
-            &self.run_timeout(&["shell", "id", "-u"], 4000),
-        ));
-        let mode = if direct {
-            RootMode::Direct
-        } else if uid_output_is_root(&String::from_utf8_lossy(
-            &self.run_timeout(&["shell", "su", "-c", "id"], 4000),
-        )) {
-            RootMode::Su
-        } else {
-            RootMode::None
+        let Some(mode) = probe_adb_root_mode(&self.bin, self.serial.as_deref()) else {
+            return RootMode::None;
         };
         self.root_mode.store(mode.to_u8(), Ordering::Relaxed);
         mode

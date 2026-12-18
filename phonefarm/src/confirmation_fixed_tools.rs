@@ -359,6 +359,7 @@ mod tests {
                     dir: root.clone(),
                     sequence: 0,
                     input_hashes: BTreeMap::new(),
+                    direct_root: None,
                 },
                 root,
                 input,
