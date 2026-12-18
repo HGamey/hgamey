@@ -656,7 +656,10 @@ class Jobs:
             command[command.index('--request') + 1] = self.path(jid, 'in', 'execution-manifest.json')
         if binname == "experiment":  # the code is the pinned commit, unpacked under in/
             checkout = os.path.join(jin, job_experiment.CHECKOUT)
-            job_experiment.materialize(self.experiment_mirror, self.experiment_url, spec["experiment"]["commit"], checkout)
+            if self.connection:
+                job_experiment.materialize_from_center(self, jid, spec["experiment"]["commit"], checkout)
+            else:
+                job_experiment.materialize(self.experiment_mirror, self.experiment_url, spec["experiment"]["commit"], checkout)
             command, cwd = job_experiment.command(checkout, [argv[0]] + [sub(a) for a in argv[1:]]), checkout
         if binding_argument(spec) and "device_binding" in spec and spec.get("device_access") != "recovery":
             # Binding is opaque JSON, not an @in/@out template. Check serial
