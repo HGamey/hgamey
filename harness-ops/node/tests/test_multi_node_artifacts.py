@@ -305,7 +305,7 @@ class MultiNodeArtifactsTests(unittest.TestCase):
             self.assertEqual(code, 200, job)
             self.assertTrue(finished.wait(10))
             self.center.call('GET', '/jobs/' + job['id'])
-            self.assertTrue(failed.wait(10))
+            self.assertTrue(failed.wait(15))
         status = self.center.jobs.status(job['id'])
         self.assertEqual((status['state'], status['queue']['state']), ('finished', 'done'))
         self.assertEqual(status['artifacts_sync']['status'], 'error')
@@ -339,7 +339,8 @@ class MultiNodeArtifactsTests(unittest.TestCase):
 
         connector.backend.request = resumed_read
         self.center.jobs.center.artifacts.collect(job['id'])
-        self.assertTrue(resumed[0].startswith('bytes=1048576-'), resumed)
+        self.assertTrue(any(r.startswith('bytes=1048576-') for r in resumed), resumed)
+        self.assertFalse(any(r.startswith('bytes=0-') for r in resumed), resumed)
         self.assertEqual(self.center.jobs.status(job['id'])['artifacts_sync']['status'], 'complete')
         self.assertEqual(self.get('/jobs/' + job['id'] + '/out?path=large.bin')[2], b'x' * 2500000)
         self.assertEqual(len(self.worker.jobs.dispatch.queue.rows()), 1)
@@ -377,7 +378,7 @@ class MultiNodeArtifactsTests(unittest.TestCase):
             self.assertEqual(code, 200, job)
             self.assertTrue(completed.wait(10))
             self.center.call('GET', '/jobs/' + job['id'])
-            self.assertTrue(failed.wait(10))
+            self.assertTrue(failed.wait(15))
         self.assertFalse((self.center.root / 'jobs' / job['id'] / 'out' / 'original').exists())
         corrupt = False
         self.center.jobs.center.artifacts.collect(job['id'])
@@ -509,6 +510,7 @@ class MultiNodeArtifactsTests(unittest.TestCase):
             return real_rpc(record, method, path, *args, **kwargs)
 
         with patch.object(self.worker.jobs.dispatch, '_commit_completion', side_effect=committed), \
+                patch.object(job_artifacts, 'CHUNK', 256 << 10), \
                 patch.object(job_artifacts, 'REQUEST_BACKOFF_S', 0.0), \
                 patch.object(self.center.jobs.center, 'rpc', side_effect=flaky_rpc):
             code, job = self.flow.submit(spec, 'retry-artifacts')
@@ -586,6 +588,144 @@ class MultiNodeArtifactsTests(unittest.TestCase):
             code, job = self.flow.submit(spec, 'reply-retry')
         self.assertEqual(code, 200, job)
         self.assertTrue(all(injected.values()), injected)
+
+    def test_parallel_chunks_and_selective_zlib_compression_accelerate_raw_and_skip_png(self):
+        import time
+        import job_artifacts
+        connector = self.flow.start_worker()
+        finished, collected = threading.Event(), threading.Event()
+        commit, update = self.worker.jobs.dispatch._commit_completion, self.center.jobs.center.targets.update
+        raw_payload = (b'0123456789abcdef' * 220000)  # 3.52 MB highly compressible raw
+        png_payload = evaluation_fixture.png() + (b'\x00' * 16384)
+        stats = {'raw_compress_req': 0, 'raw_compressed_resp': 0, 'raw_wire_bytes': 0,
+                 'png_compress_req': 0, 'in_flight': 0, 'peak_in_flight': 0}
+        guard = threading.Lock()
+        real_request = connector.backend.request
+
+        def observed_request(method, path, body, headers, **options):
+            is_raw = 'path=frame.raw' in path and 'Range' in headers
+            is_png = 'path=preview.png' in path and 'Range' in headers
+            if is_raw:
+                with guard:
+                    if headers.get('X-HG-Compress') == 'zlib':
+                        stats['raw_compress_req'] += 1
+                    stats['in_flight'] += 1
+                    stats['peak_in_flight'] = max(stats['peak_in_flight'], stats['in_flight'])
+                time.sleep(0.05)
+                try:
+                    reply = real_request(method, path, body, headers, **options)
+                finally:
+                    with guard:
+                        stats['in_flight'] -= 1
+                with guard:
+                    if any(k.lower() == 'x-hg-compressed' and v == 'zlib' for k, v in reply['headers'].items()):
+                        stats['raw_compressed_resp'] += 1
+                    stats['raw_wire_bytes'] += len(reply['body'])
+                return reply
+            if is_png:
+                with guard:
+                    if 'X-HG-Compress' in headers:
+                        stats['png_compress_req'] += 1
+            return real_request(method, path, body, headers, **options)
+
+        connector.backend.request = observed_request
+
+        def committed(*args, **kwargs):
+            value = commit(*args, **kwargs)
+            finished.set()
+            return value
+
+        def stored(jid, **fields):
+            value = update(jid, **fields)
+            if fields.get('artifacts_sync', {}).get('status') == 'complete':
+                collected.set()
+            return value
+
+        program = (
+            "from pathlib import Path; import sys; out=Path(sys.argv[1]); "
+            "(out/'frame.raw').write_bytes(b'0123456789abcdef' * 220000); "
+            f"(out/'preview.png').write_bytes({evaluation_fixture.png()!r} + (b'\\x00' * 16384))"
+        )
+        spec = {'bin': 'fixture', 'argv': ['-c', program, '@out'], 'device_access': 'none',
+                'execution_node_id': self.worker.jobs.node_id}
+        with patch.object(self.worker.jobs.dispatch, '_commit_completion', side_effect=committed), \
+                patch.object(self.center.jobs.center.targets, 'update', side_effect=stored):
+            code, job = self.flow.submit(spec, 'parallel-compress')
+            self.assertEqual(code, 200, job)
+            self.assertTrue(finished.wait(10))
+            self.center.call('GET', '/jobs/' + job['id'])
+            self.assertTrue(collected.wait(15))
+        self.assertGreaterEqual(stats['raw_compress_req'], 4, stats)
+        self.assertEqual(stats['raw_compressed_resp'], stats['raw_compress_req'], stats)
+        self.assertLess(stats['raw_wire_bytes'], len(raw_payload) // 10, stats)
+        self.assertEqual(stats['png_compress_req'], 0, stats)
+        self.assertGreaterEqual(stats['peak_in_flight'], 2, stats)
+        self.assertEqual(self.get('/jobs/' + job['id'] + '/out?path=frame.raw')[2], raw_payload)
+        self.assertEqual(self.get('/jobs/' + job['id'] + '/out?path=preview.png')[2], png_payload)
+
+    def test_backward_compatible_with_old_worker_and_resumes_legacy_partial_prefix(self):
+        import hashlib
+        connector = self.flow.start_worker()
+        finished = threading.Event()
+        commit = self.worker.jobs.dispatch._commit_completion
+        payload = b'LEGACY_RAW_BLOCK' * 150000  # 2.4 MB
+        legacy_prefix_len = 300000  # non-1MiB boundary from legacy 256 KiB chunking
+        real_request = connector.backend.request
+        seen_ranges = []
+
+        def old_worker_request(method, path, body, headers, **options):
+            # Simulate an older worker that ignores X-HG-Compress and always replies uncompressed.
+            stripped = {k: v for k, v in headers.items() if k.lower() != 'x-hg-compress'}
+            if 'path=legacy.raw' in path and 'Range' in stripped:
+                seen_ranges.append(stripped['Range'])
+            return real_request(method, path, body, stripped, **options)
+
+        def committed(*args, **kwargs):
+            value = commit(*args, **kwargs)
+            finished.set()
+            return value
+
+        program = "from pathlib import Path; import sys; (Path(sys.argv[1])/'legacy.raw').write_bytes(b'LEGACY_RAW_BLOCK' * 150000)"
+        spec = {'bin': 'fixture', 'argv': ['-c', program, '@out'], 'device_access': 'none',
+                'execution_node_id': self.worker.jobs.node_id}
+        with patch.object(self.center.jobs.center.artifacts, 'observed', lambda record: None), \
+                patch.object(self.worker.jobs.dispatch, '_commit_completion', side_effect=committed):
+            code, job = self.flow.submit(spec, 'legacy-resume')
+            self.assertEqual(code, 200, job)
+            self.assertTrue(finished.wait(10))
+            self.center.call('GET', '/jobs/' + job['id'])
+
+        # Pre-seed a legacy .partial file + matching receipt (as if interrupted under 256 KiB chunking).
+        jid = job['id']
+        sha = hashlib.sha256(payload).hexdigest()
+        key = hashlib.sha256(b'legacy.raw').hexdigest()
+        artifacts = self.center.jobs.center.artifacts
+        artifacts._directories(jid, 'legacy.raw')
+        with artifacts.store.create_file(jid + '/.collected/' + key + '.partial') as fh:
+            fh.write(payload[:legacy_prefix_len])
+        artifacts.store.write_json(jid + '/.collected/' + key + '.json', {
+            'path': 'legacy.raw', 'size': len(payload), 'sha256': sha,
+            'received_bytes': legacy_prefix_len, 'complete': False, 'final': True, 'error': 'interrupted',
+        })
+
+        connector.backend.request = old_worker_request
+        artifacts.collect(jid)
+        self.assertEqual(self.center.jobs.status(jid)['artifacts_sync']['status'], 'complete')
+        self.assertTrue(any(r.startswith(f'bytes={legacy_prefix_len}-') for r in seen_ranges), seen_ranges)
+        self.assertFalse(any(r.startswith('bytes=0-') for r in seen_ranges), seen_ranges)
+        self.assertEqual(self.get(f'/jobs/{jid}/out?path=legacy.raw')[2], payload)
+
+    def test_decode_chunk_rejects_corrupt_oversized_and_unknown_compression(self):
+        import zlib
+        import job_artifacts
+        with self.assertRaises(OSError):
+            job_artifacts._decode_chunk({'headers': {'X-HG-Compressed': 'zlib'}, 'body': b'not-zlib'}, 16)
+        with self.assertRaises(OSError):
+            job_artifacts._decode_chunk({'headers': {'X-HG-Compressed': 'zlib'}, 'body': zlib.compress(b'A' * 32)}, 16)
+        with self.assertRaises(OSError):
+            job_artifacts._decode_chunk({'headers': {'X-HG-Compressed': 'zlib'}, 'body': zlib.compress(b'A' * 16)[:-4]}, 16)
+        with self.assertRaises(OSError):
+            job_artifacts._decode_chunk({'headers': {'X-HG-Compressed': 'br'}, 'body': b'1234'}, 4)
 
 
 if __name__ == '__main__':

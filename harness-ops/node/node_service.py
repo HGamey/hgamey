@@ -32,7 +32,7 @@ phonefarm/adb/devlock 在 phonefarm 根目录下执行，game_opt_loop 在它自
 import sqlite3
 import shutil
 import node_doctor
-import argparse, errno, hashlib, hmac, io, ipaddress, itertools, json, os, re, signal, subprocess, sys, tarfile, tempfile, threading, time, uuid
+import argparse, errno, hashlib, hmac, io, ipaddress, itertools, json, os, re, signal, subprocess, sys, tarfile, tempfile, threading, time, uuid, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote, quote, urlencode
 from node_read import NodeRead, artifact_page, image_inventory
@@ -2980,10 +2980,33 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     status = 206
             if not is_tar:
                 self._verify_stream_blob(blob, info)
+            buffered_payload = None
+            compressed_alg = None
+            raw_len = end - start
+            if (not is_tar and raw_len > 0 and raw_len <= (4 << 20)
+                    and self.headers.get("X-HG-Compress", "").strip().lower() == "zlib"):
+                blob.seek(start)
+                parts_buf = []
+                need = raw_len
+                while need > 0:
+                    chunk = blob.read(min(need, 256 << 10))
+                    if not chunk:
+                        break
+                    parts_buf.append(chunk)
+                    need -= len(chunk)
+                raw_bytes = b"".join(parts_buf)
+                if len(raw_bytes) == raw_len:
+                    comp = zlib.compress(raw_bytes, level=1)
+                    if len(comp) < raw_len:
+                        buffered_payload = comp
+                        compressed_alg = "zlib"
+                    else:
+                        buffered_payload = raw_bytes
+            wire_len = len(buffered_payload) if buffered_payload is not None else raw_len
             self.send_response(status)
             mime = {"tar": "application/x-tar", "tar.gz": "application/gzip"}.get(info["kind"], "application/octet-stream")
             self.send_header("Content-Type", media_type or mime)
-            self.send_header("Content-Length", str(end - start))
+            self.send_header("Content-Length", str(wire_len))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Disposition", "inline" if media_type else f'attachment; filename="{filename}"' if filename else "attachment")
@@ -2994,9 +3017,15 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             if "sha256" in info:
                 self.send_header("X-Content-SHA256", info["sha256"])
             self.send_header("X-Total-Size", str(size))
+            if compressed_alg is not None:
+                self.send_header("X-HG-Compressed", compressed_alg)
+                self.send_header("X-HG-Raw-Length", str(raw_len))
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
             self.end_headers()
+            if buffered_payload is not None:
+                self.wfile.write(buffered_payload)
+                return
             if is_tar:
                 try:
                     blob.write(self.wfile, start, end)
