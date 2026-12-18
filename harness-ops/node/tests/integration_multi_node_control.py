@@ -210,8 +210,11 @@ if terminal:
         sid = owner['session_id']
         send = self.connector._send
         dropped = threading.Event()
+        lost_path = None
         def lose_reply(method, path, *args, **kwargs):
-            if path.endswith('/reply') and not dropped.is_set():
+            nonlocal lost_path
+            if path.endswith('/reply') and (lost_path is None or path == lost_path):
+                lost_path = path
                 dropped.set()
                 raise ConnectionError('fixture loses only the installation reply')
             return send(method, path, *args, **kwargs)

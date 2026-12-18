@@ -198,7 +198,6 @@ def handle(handler, method, parts, directory, board, upload_limit, center):
                 length = next((value for key, value in response['headers'].items()
                                if key.lower() == 'content-length'), None)
                 if length is not None and int(length) != len(payload):
-                    directory.link.abort(node_id, [call_id])
                     raise DirectoryError(400, 'node response bytes differ from Content-Length')
                 directory.link.reply(node_id, call_id, response['status'], response['headers'], payload)
                 handler._send(200, {'received': True})

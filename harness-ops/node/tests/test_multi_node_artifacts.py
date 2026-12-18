@@ -211,7 +211,10 @@ class MultiNodeArtifactsTests(unittest.TestCase):
                    "(out/'image.png').write_bytes(%r); print('archived-original-log')" % evaluation_fixture.png())
         spec = {'bin': 'fixture', 'argv': ['-c', program, '@out'], 'device_access': 'none',
                 'execution_node_id': self.worker.jobs.node_id}
-        with patch.object(self.worker.jobs.dispatch, '_commit_completion', side_effect=committed), \
+        import job_artifacts
+        with patch.object(job_artifacts, 'ARTIFACT_DEADLINE_S', 2), \
+                patch.object(job_artifacts, 'REQUEST_ATTEMPTS', 1), \
+                patch.object(self.worker.jobs.dispatch, '_commit_completion', side_effect=committed), \
                 patch.object(self.center.jobs.center.targets, 'update', side_effect=stored):
             code, job = self.flow.submit(spec, 'collect-originals')
             self.assertEqual(code, 200, job)
@@ -293,7 +296,10 @@ class MultiNodeArtifactsTests(unittest.TestCase):
                    "(p/'large.bin').write_bytes(b'x'*2500000); (p/'small.json').write_bytes(b'{}')")
         spec = {'bin': 'fixture', 'argv': ['-c', program, '@out'], 'device_access': 'none',
                 'execution_node_id': self.worker.jobs.node_id}
-        with patch.object(self.worker.jobs.dispatch, '_commit_completion', side_effect=committed), \
+        import job_artifacts
+        with patch.object(job_artifacts, 'ARTIFACT_DEADLINE_S', 2), \
+                patch.object(job_artifacts, 'REQUEST_ATTEMPTS', 1), \
+                patch.object(self.worker.jobs.dispatch, '_commit_completion', side_effect=committed), \
                 patch.object(self.center.jobs.center.targets, 'update', side_effect=stored):
             code, job = self.flow.submit(spec, 'partial-originals')
             self.assertEqual(code, 200, job)
@@ -362,7 +368,10 @@ class MultiNodeArtifactsTests(unittest.TestCase):
         spec = {'bin': 'fixture', 'argv': ['-c',
             "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(b'original bytes')", '@out/original'],
             'device_access': 'none', 'execution_node_id': self.worker.jobs.node_id}
-        with patch.object(self.worker.jobs.dispatch, '_commit_completion', side_effect=committed), \
+        import job_artifacts
+        with patch.object(job_artifacts, 'ARTIFACT_DEADLINE_S', 2), \
+                patch.object(job_artifacts, 'REQUEST_ATTEMPTS', 1), \
+                patch.object(self.worker.jobs.dispatch, '_commit_completion', side_effect=committed), \
                 patch.object(self.center.jobs.center.targets, 'update', side_effect=stored):
             code, job = self.flow.submit(spec, 'corrupt-transfer')
             self.assertEqual(code, 200, job)
