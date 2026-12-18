@@ -113,14 +113,19 @@ pub fn run_preflight(args: &[String]) -> i32 {
 
     // ── fan：owner 政策常关（噪音；且风扇自耗电进功耗读数）──
     let fan_node = "/sys/kernel/fan/fan_enable";
-    let fan = phone.shell(&format!("cat {fan_node} 2>/dev/null || su -c 'cat {fan_node}'"), 8000);
+    let fan_cmd = if phone.is_direct_root() {
+        format!("cat {fan_node} 2>/dev/null")
+    } else {
+        format!("cat {fan_node} 2>/dev/null || su -c 'cat {fan_node}'")
+    };
+    let fan = phone.shell(&fan_cmd, 8000);
     let fan = fan.trim();
     if fan.is_empty() {
         checks.push(Check { name: "fan", status: "na".into(), detail: "读不到风扇节点（这台机器没有风扇，或要 root）".into() });
     } else if fan == "0" {
         checks.push(pass("fan", "风扇关着"));
     } else if fix {
-        phone.shell(&format!("su -c 'echo 0 > {fan_node}'"), 8000);
+        phone.root_shell(&format!("echo 0 > {fan_node}"), 8000);
         let after = phone.shell(&format!("cat {fan_node}"), 8000);
         if after.trim() == "0" {
             checks.push(Check { name: "fan", status: "fixed".into(), detail: format!("风扇曾是 {fan} 档开着，已关") });
@@ -174,7 +179,7 @@ pub fn run_preflight(args: &[String]) -> i32 {
 
     // ── charging / screen：只报不查（screen 要 dumpsys，轻量档跳过）──
     let bat = phone.shell("cat /sys/class/power_supply/battery/status 2>/dev/null", 8000);
-    let ce = phone.shell("su -c 'cat /sys/class/qcom-battery/charging_enabled' 2>/dev/null", 8000);
+    let ce = phone.root_shell("cat /sys/class/qcom-battery/charging_enabled 2>/dev/null", 8000);
     checks.push(info(
         "charging",
         format!("电池 {}，charging_enabled={}", bat.trim(), ce.trim()),

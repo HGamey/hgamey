@@ -118,7 +118,7 @@ impl Parent {
     }
     pub fn read(&self, op:&str, command:&str)->Result<String,String> {
         self.clear()?;
-        Ok(self.base.eval_transport(op,&["shell".into(),format!("su -c {}",q(command))],30_000,false)?.stdout)
+        Ok(self.base.eval_transport(op,&["shell".into(),self.base.wrap_root(command)],30_000,false)?.stdout)
     }
     fn mutate(&self, op:&str, args:&[String], ms:u64, done:impl FnOnce(&mut Value))->Result<String,String> {
         self.clear()?;
@@ -128,7 +128,7 @@ impl Parent {
         Ok(result.stdout)
     }
     fn write(&self, op:&str, cmd:&str, done:impl FnOnce(&mut Value))->Result<String,String> {
-        self.mutate(op,&["shell".into(),format!("su -c {}",q(cmd))],30_000,done)
+        self.mutate(op,&["shell".into(),self.base.wrap_root(cmd)],30_000,done)
     }
     fn owned(&self)->Result<String,String> {
         let id=self.base.eval_identity()?;
@@ -176,7 +176,7 @@ impl Parent {
         let timeout=if qualify.is_some() {round_plan(&self.state.borrow(),run)?.duration_ms().max((seconds.unwrap_or(0)+10)*1000)+120_000} else {(seconds.unwrap_or(0)+120)*1000};
         let cmd=format!("setsid sh {d}/worker.sh {d} {token} {boot} {mode} {run}{extra}",d=q(&self.remote()),
             token=q(id["token"].as_str().unwrap()),boot=q(id["boot_id"].as_str().ok_or("missing boot")?),mode=q(mode),run=q(run));
-        let args=["shell".into(),format!("su -c {}",q(&cmd))];
+        let args=["shell".into(),self.base.wrap_root(&cmd)];
         if mutation {self.mutate(mode,&args,timeout,|_|{})}
         else {self.clear()?; Ok(self.base.eval_transport(mode,&args,30_000,false)?.stdout)}
     }
@@ -209,7 +209,12 @@ impl Parent {
     fn round_png(&self,label:&str,name:&str,out:&Path)->Result<(),String> {
         self.clear()?;
         let command=format!("{} && cat {}/{}/{}",self.owned()?,q(&self.remote()),q(label),q(name));
-        let result=self.base.eval_transport("eval_sample_png",&["exec-out".into(),"su".into(),"-c".into(),command],30_000,false)?;
+        let args = if self.base.is_direct_root() {
+            ["exec-out".into(),"sh".into(),"-c".into(),command]
+        } else {
+            ["exec-out".into(),"su".into(),"-c".into(),command]
+        };
+        let result=self.base.eval_transport("eval_sample_png",&args,30_000,false)?;
         new_file(out,&crate::confirmation_transport::bounded(&result.stdout_path,8*1024*1024)?)
     }
     pub fn sample_script(&self,label:&str,seconds:u64,out:&Path,qualify:bool)->Result<(bool,bool,Value),String> {
@@ -622,7 +627,7 @@ impl<'a> ChargeShell<'a> {
         // Successful directory enumeration proves absence. cat errors are never
         // converted into an absent/unsupported candidate.
         if !self.parent.base.eval_present(path)? {return Ok(None);}
-        let value=self.execute(&format!("su -c {}",q(&format!("cat {}",q(path)))),8_000,false)?;
+        let value=self.execute(&self.parent.base.wrap_root(&format!("cat {}",q(path))),8_000,false)?;
         let value=value.trim();
         if value.parse::<i64>().is_err(){return Err(format!("charging node {path} has an invalid value"));}
         Ok(Some(value.into()))
@@ -632,6 +637,7 @@ impl<'a> ChargeShell<'a> {
     }
 }
 impl crate::hwcond::Shell for ChargeShell<'_> {
+    fn direct_root(&self) -> bool { self.parent.base.is_direct_root() }
     fn shell(&self,cmd:&str,ms:u64)->String {self.text_result(self.execute(cmd,ms,false))}
     fn shell_write(&self,cmd:&str,ms:u64)->String {self.text_result(self.execute(cmd,ms,true))}
     fn check(&self)->Result<(),String> {self.ready()}

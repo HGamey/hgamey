@@ -116,9 +116,12 @@ struct State {
     device_binding: Option<DeviceBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lease_scope: Option<String>,
-    /// Root is available (`su -c id -u` printed 0).
+    /// Root is available (direct `uid=0` shell or `su -c id -u` printed 0).
     #[serde(default)]
     root: bool,
+    /// `adb shell` itself runs as `uid=0` (do not wrap privileged commands with `su -c`).
+    #[serde(default)]
+    direct_root: bool,
     /// Root context can reach Android's `package` binder service (`su -c 'service check package'`).
     /// System-service commands (`pm`, `cmd`) default to shell user unless this check succeeds.
     #[serde(default)]
@@ -216,6 +219,7 @@ impl Session {
                 lease_scope: binding.as_ref().map(|_| "device".into()),
                 device_binding: binding,
                 root: false,
+                direct_root: false,
                 pm_root: false,
                 create_rejected: false,
                 magisk: false,
@@ -345,7 +349,7 @@ impl Session {
         if let Err(error) = require_absent(&packages, &self.state.request.recipe.package) {
             let id = module_id(&self.state.request.recipe.package);
             let dir = q(&format!("{MODULES}/{id}"));
-            if self.state.root && self.shell("module_presence", &su(&format!("test -d {dir}")), 30)?.code == 0 {
+            if self.state.root && self.shell("module_presence", &self.root_cmd(&format!("test -d {dir}")), 30)?.code == 0 {
                 return Err(format!("{error}; it was installed by the Magisk module {id}: \
                     uninstall it with `su -c 'touch {MODULES}/{id}/remove'` and a reboot"));
             }
@@ -411,15 +415,22 @@ impl Session {
         }
         let help = self.read("package_manager_capabilities", "pm help")?;
         require_installer(&help)?;
-        // su can exit 0 without root (Magisk's daemon not up): only the printed uid counts.
-        let uid = self.shell("root_identity", "su -c 'id -u' 2>/dev/null", 30)?;
-        self.state.root = uid.code == 0 && uid.stdout.trim() == "0";
+        // Check direct uid=0 adbd shell first, then fall back to su -c (su can exit 0 without root).
+        let direct_uid = self.shell("root_direct_identity", "id -u 2>/dev/null", 30)?;
+        if direct_uid.code == 0 && crate::device::uid_output_is_root(&direct_uid.stdout) {
+            self.state.root = true;
+            self.state.direct_root = true;
+        } else {
+            let uid = self.shell("root_identity", "su -c 'id -u' 2>/dev/null", 30)?;
+            self.state.root = uid.code == 0 && crate::device::uid_output_is_root(&uid.stdout);
+            self.state.direct_root = false;
+        }
         // Some rooted phones run su in a kernel context (e.g. u:r:kernel:s0) that cannot see binder
         // services; only run `pm` as root when root can actually reach the `package` service.
         let pm_root = if self.state.root {
             let check = self.shell(
                 "root_package_service",
-                &su("service check package"),
+                &self.root_cmd("service check package"),
                 30,
             )?;
             let out = check.stdout.trim();
@@ -431,7 +442,7 @@ impl Session {
         let magisk = if self.state.root {
             let check = self.shell(
                 "magisk_modules",
-                &su(&format!("magisk -V && test -d {MODULES} && test -x {BUSYBOX}")),
+                &self.root_cmd(&format!("magisk -V && test -d {MODULES} && test -x {BUSYBOX}")),
                 30,
             )?;
             let version = check.stdout.trim().to_owned();
@@ -599,9 +610,16 @@ impl Session {
         self.state.phase = "settled".into();
         self.save()
     }
+    fn root_cmd(&self, command: &str) -> String {
+        if self.state.direct_root {
+            command.into()
+        } else {
+            su(command)
+        }
+    }
     fn pm(&self, command: &str) -> String {
         if self.state.pm_root {
-            su(command)
+            self.root_cmd(command)
         } else {
             command.into()
         }
@@ -811,7 +829,7 @@ impl Session {
         let id = module_id(&self.state.request.recipe.package);
         let dir = format!("{MODULES}/{id}");
         let app = format!("{dir}/system/app/{id}");
-        if self.shell("module_absent", &su(&format!("test ! -e {0} && test ! -e /data/adb/modules_update/{1}",
+        if self.shell("module_absent", &self.root_cmd(&format!("test ! -e {0} && test ! -e /data/adb/modules_update/{1}",
                 q(&dir), q(&id))), 30)?.code != 0 {
             return Err(format!("a Magisk module {id} already exists; remove it and reboot before installing"));
         }
@@ -839,11 +857,11 @@ impl Session {
              && printf %s {prop} > {d}/module.prop && chown -R 0:0 {d} && find {d} -type d -exec chmod 755 {{}} + \
              && find {d} -type f -exec chmod 644 {{}} + && chcon -R u:object_r:system_file:s0 {d}/system",
             d = q(&dir), a = q(&app), apk = q(&apk), token = q(&self.state.token), prop = q(&prop));
-        let written = self.write("write_magisk_module", &su(&script), 600)?;
+        let written = self.write("write_magisk_module", &self.root_cmd(&script), 600)?;
         if written.code != 0 {
             return Err(format!("writing the Magisk module failed on device (exit {})", written.code));
         }
-        let sha = self.read("module_apk_sha256", &su(&format!("sha256sum {}", q(&format!("{app}/base.apk")))))?;
+        let sha = self.read("module_apk_sha256", &self.root_cmd(&format!("sha256sum {}", q(&format!("{app}/base.apk")))))?;
         if digest(&sha)? != self.state.request.recipe.apk_sha256 {
             return Err("Magisk module APK SHA-256 differs from the request".into());
         }
@@ -918,18 +936,18 @@ impl Session {
         };
         let dir = q(&format!("{MODULES}/{}", module.id));
         let owned = format!("test -f {dir}/.phonefarm-owner && test \"$(cat {dir}/.phonefarm-owner)\" = {}", q(&self.state.token));
-        let present = self.shell("module_present", &su(&format!("test -e {dir}")), 30)?.code == 0;
-        if present && self.shell("module_owner", &su(&owned), 30)?.code != 0 {
+        let present = self.shell("module_present", &self.root_cmd(&format!("test -e {dir}")), 30)?.code == 0;
+        if present && self.shell("module_owner", &self.root_cmd(&owned), 30)?.code != 0 {
             return Err(format!("the Magisk module {} is not this installation's; it was left in place", module.id));
         }
         if present && module.mounted_boot.is_none() {
-            self.checked_write("remove_magisk_module", &su(&format!("rm -r {dir}")))?;
+            self.checked_write("remove_magisk_module", &self.root_cmd(&format!("rm -r {dir}")))?;
         } else if module.mounted_boot.is_some() {
             if present {
-                self.checked_write("mark_magisk_module_removed", &su(&format!("touch {dir}/remove")))?;
+                self.checked_write("mark_magisk_module_removed", &self.root_cmd(&format!("touch {dir}/remove")))?;
             }
             self.reboot("module_removal_reboot")?;
-            if self.shell("module_removed", &su(&format!("test ! -e {dir}")), 30)?.code != 0 {
+            if self.shell("module_removed", &self.root_cmd(&format!("test ! -e {dir}")), 30)?.code != 0 {
                 return Err(format!("the Magisk module {} is still present after the reboot", module.id));
             }
             self.absence()?;

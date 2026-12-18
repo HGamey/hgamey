@@ -427,8 +427,9 @@ impl GrayLayer {
         for p in NPUOP_TUNING_PROPS {
             l.push(format!("{p}  = [{}]", self.getprop(p)));
         }
+        let direct_root = crate::device::adb_root_mode_cached(&self.serial).is_direct();
         let st = Self::adb_stdout(
-            &self.ashell(&format!("su -c 'cat {STATE} 2>/dev/null'"), 15),
+            &self.ashell(&root_command_for(&format!("cat {STATE} 2>/dev/null"), direct_root), 15),
         )
         .trim()
         .to_string();
@@ -439,7 +440,7 @@ impl GrayLayer {
             match parse_layer_state(&st) {
                 Ok((_, dir)) => {
                     let target = format!("{dir}/{SO}");
-                    l.push(self.ashell(&root_command(&format!("ls -laZ {}", shell_quote(&target))), 15));
+                    l.push(self.ashell(&root_command_for(&format!("ls -laZ {}", shell_quote(&target)), direct_root), 15));
                 }
                 Err(e) => {
                     l.push(format!("state_check = <无效> ({e})"));
@@ -451,7 +452,7 @@ impl GrayLayer {
             self.getprop("debug.gles.layers")
         ));
         let gst = Self::adb_stdout(
-            &self.ashell(&format!("su -c 'cat {GLES_STATE} 2>/dev/null'"), 15),
+            &self.ashell(&root_command_for(&format!("cat {GLES_STATE} 2>/dev/null"), direct_root), 15),
         )
         .trim()
         .to_string();
@@ -462,7 +463,7 @@ impl GrayLayer {
             match parse_layer_state(&gst) {
                 Ok((_, dir)) => {
                     let target = format!("{dir}/{GLES_SO}");
-                    l.push(self.ashell(&root_command(&format!("ls -laZ {}", shell_quote(&target))), 15));
+                    l.push(self.ashell(&root_command_for(&format!("ls -laZ {}", shell_quote(&target)), direct_root), 15));
                 }
                 Err(e) => {
                     l.push(format!("gles_state_check = <无效> ({e})"));
@@ -479,7 +480,8 @@ impl GrayLayer {
     }
 
     pub(crate) fn off_api(&self, expected_pkg: Option<&str>, api: LayerApi) -> Result<DeactivationEvidence, DeactivationFailure> {
-        deactivate_api(&self.serial, expected_pkg, api, |command| self.ashell(command, 30))
+        let direct_root = crate::device::adb_root_mode_cached(&self.serial).is_direct();
+        deactivate_api_with_root(&self.serial, expected_pkg, api, direct_root, |command| self.ashell(command, 30))
     }
 
 }
@@ -488,8 +490,12 @@ fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-fn root_command(command: &str) -> String {
-    format!("su -c {}", shell_quote(&format!("{command} 2>&1")))
+fn root_command_for(command: &str, direct_root: bool) -> String {
+    if direct_root {
+        format!("{command} 2>&1")
+    } else {
+        format!("su -c {}", shell_quote(&format!("{command} 2>&1")))
+    }
 }
 
 pub(crate) fn valid_package(package: &str) -> bool {
@@ -523,15 +529,17 @@ fn deactivate(
     expected_pkg: Option<&str>,
     shell: impl FnMut(&str) -> String,
 ) -> Result<DeactivationEvidence, DeactivationFailure> {
-    deactivate_api(serial, expected_pkg, LayerApi::Vulkan, shell)
+    deactivate_api_with_root(serial, expected_pkg, LayerApi::Vulkan, false, shell)
 }
 
-fn deactivate_api(
+fn deactivate_api_with_root(
     serial: &str,
     expected_pkg: Option<&str>,
     api: LayerApi,
+    direct_root: bool,
     mut shell: impl FnMut(&str) -> String,
 ) -> Result<DeactivationEvidence, DeactivationFailure> {
+    let root_cmd = |command: &str| root_command_for(command, direct_root);
     let mut commands = Vec::new();
     let mut package = expected_pkg.map(str::to_owned);
     let so = api.so_name();
@@ -553,9 +561,9 @@ fn deactivate_api(
         };
         // Missing state must be proved by a successful parent listing. A failed
         // cat/test cannot distinguish absence from transport or permission loss.
-        let listing = run(root_command("ls -1A -- /data/local/tmp"))?;
+        let listing = run(root_cmd("ls -1A -- /data/local/tmp"))?;
         let state = if listing.lines().any(|name| name == state_filename) {
-            Some(parse_layer_state(&run(root_command(&format!("cat {}", shell_quote(state_path))))?)?)
+            Some(parse_layer_state(&run(root_cmd(&format!("cat {}", shell_quote(state_path))))?)?)
         } else { None };
         if let Some((recorded_package, _)) = &state {
             if expected_pkg.is_some_and(|p| p != recorded_package) {
@@ -576,13 +584,13 @@ fn deactivate_api(
             if native.len() != 1 || !valid_install_dir(native[0]) || format!("{}/arm64", native[0]) != *dir {
                 return Err("recorded installation differs from the current target native library directory; preserved".into());
             }
-            run(root_command(&format!("ls -1A -- {}", shell_quote(dir))))?;
+            run(root_cmd(&format!("ls -1A -- {}", shell_quote(dir))))?;
             Some(format!("{dir}/{so}"))
         } else { None };
 
         // All target/path/global-layer checks precede the first device write.
         run(format!("am force-stop {} 2>&1", shell_quote(target)))?;
-        let processes = run(root_command("ps -A -o NAME"))?;
+        let processes = run(root_cmd("ps -A -o NAME"))?;
         let mut names = processes.lines().map(str::trim).filter(|line| !line.is_empty());
         if names.next() != Some("NAME") {
             return Err("unrecognized process-name readback".into());
@@ -595,7 +603,7 @@ fn deactivate_api(
             let cmd = if property.starts_with("debug.") && api == LayerApi::Gles {
                 format!("setprop {property} {} 2>&1", shell_quote(value))
             } else {
-                root_command(&format!("setprop {property} {}", shell_quote(value)))
+                root_cmd(&format!("setprop {property} {}", shell_quote(value)))
             };
             run(cmd)?;
             if run(format!("getprop {property} 2>&1"))?.trim() != value {
@@ -603,16 +611,16 @@ fn deactivate_api(
             }
         }
         if let Some(path) = &installation {
-            run(root_command(&format!("rm -f -- {}", shell_quote(path))))?;
+            run(root_cmd(&format!("rm -f -- {}", shell_quote(path))))?;
             let dir = &state.as_ref().unwrap().1;
-            let listing = run(root_command(&format!("ls -1A -- {}", shell_quote(dir))))?;
+            let listing = run(root_cmd(&format!("ls -1A -- {}", shell_quote(dir))))?;
             if listing.lines().any(|name| name == so) {
                 return Err("recorded layer installation remains after deletion".into());
             }
             // Preserve the only installation record until earlier checks pass.
-            run(root_command(&format!("rm -f -- {}", shell_quote(state_path))))?;
+            run(root_cmd(&format!("rm -f -- {}", shell_quote(state_path))))?;
         }
-        let listing = run(root_command("ls -1A -- /data/local/tmp"))?;
+        let listing = run(root_cmd("ls -1A -- /data/local/tmp"))?;
         if listing.lines().any(|name| name == state_filename) {
             return Err("layer state still exists or appeared during deactivation".into());
         }
@@ -1089,5 +1097,28 @@ mod npuop_props_tests {
         assert!(parse_layer_state("com.example.app|../escape").is_err());
         assert!(parse_layer_state("com.example.app|/data/app/../escape").is_err());
         assert!(parse_layer_state("bad pkg|/data/app/x").is_err());
+    }
+
+    #[test]
+    fn deactivate_direct_root_never_emits_su() {
+        use super::{deactivate_api_with_root, LayerApi};
+        let mut seen = Vec::new();
+        let evidence = deactivate_api_with_root("dev", Some("com.example.app"), LayerApi::Vulkan, true, |cmd| {
+            seen.push(cmd.to_string());
+            if cmd.starts_with("ls -1A -- /data/local/tmp") {
+                "other\n__PF_ADB_OK__".into()
+            } else if cmd.starts_with("getprop debug.vulkan.layers") {
+                "\n__PF_ADB_OK__".into()
+            } else if cmd.starts_with("getprop ") {
+                "0\n__PF_ADB_OK__".into()
+            } else if cmd.starts_with("ps -A -o NAME") {
+                "NAME\ninit\n__PF_ADB_OK__".into()
+            } else {
+                "__PF_ADB_OK__".into()
+            }
+        })
+        .expect("direct root deactivation should succeed");
+        assert!(evidence.state_absent);
+        assert!(seen.iter().all(|c| !c.contains("su -c")), "direct root must not emit su -c: {seen:?}");
     }
 }

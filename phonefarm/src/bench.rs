@@ -453,7 +453,7 @@ fn bench(a: &BenchArgs, phone: &crate::bench_session::Session) -> Result<(Value,
         }
     }
     if a.lock && !root {
-        return Err("锁频需要 root (su -c); 无 root 设备请加 --no-lock (标尺不受控, 结果只作参考)".into());
+        return Err("锁频需要 root (uid=0 或 su -c); 无 root 设备请加 --no-lock (标尺不受控, 结果只作参考)".into());
     }
     let model_bytes = std::fs::read(&a.model).map_err(|e| format!("读不到模型 {}: {e}", a.model))?;
     let sha = sha256_hex(&model_bytes);

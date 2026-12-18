@@ -25,9 +25,13 @@ use std::path::{Path, PathBuf};
 pub(crate) trait Shell {
     fn shell(&self, cmd: &str, ms: u64) -> String;
     fn shell_write(&self, cmd: &str, ms: u64) -> String { self.shell(cmd, ms) }
+    fn direct_root(&self) -> bool { false }
+    fn root_cmd(&self, cmd: &str) -> String {
+        crate::device::wrap_root_cmd(cmd, self.direct_root())
+    }
     fn check(&self) -> Result<(), String> { Ok(()) }
     fn charge_node(&self, path: &str) -> Result<Option<String>, String> {
-        let value=self.shell(&format!("su -c 'cat {path} 2>/dev/null'"),8_000);
+        let value = self.shell(&self.root_cmd(&format!("cat {path} 2>/dev/null")), 8_000);
         self.check()?;
         Ok((!value.trim().is_empty()).then(||value.trim().to_owned()))
     }
@@ -39,6 +43,9 @@ pub(crate) trait Shell {
 impl Shell for crate::device::Device {
     fn shell(&self, cmd: &str, ms: u64) -> String {
         crate::device::Device::shell(self, cmd, ms)
+    }
+    fn direct_root(&self) -> bool {
+        crate::device::Device::is_direct_root(self)
     }
 }
 
@@ -200,15 +207,20 @@ pub struct Snapshot {
     pub gpu_freqs: Vec<u64>,
 }
 
-/// 快照命令 (root): 一次 su 往返把 CPU 各簇 / kgsl 档位 / 频率表全采回
+/// 快照命令 (root): 一次 root 往返把 CPU 各簇 / kgsl 档位 / 频率表全采回
 pub fn snapshot_cmd() -> String {
-    format!(
-        "su -c 'for p in {CPUFREQ}/policy*; do echo CPU $p $(cat $p/scaling_governor) $(cat $p/scaling_min_freq) $(cat $p/scaling_max_freq) $(cat $p/scaling_cur_freq) $(cat $p/related_cpus | tr \" \" ,); done; \
+    snapshot_cmd_for(false)
+}
+
+pub fn snapshot_cmd_for(direct_root: bool) -> String {
+    let body = format!(
+        "for p in {CPUFREQ}/policy*; do echo CPU $p $(cat $p/scaling_governor) $(cat $p/scaling_min_freq) $(cat $p/scaling_max_freq) $(cat $p/scaling_cur_freq) $(cat $p/related_cpus | tr \" \" ,); done; \
 K={KGSL}; echo GPU $(cat $K/max_pwrlevel) $(cat $K/min_pwrlevel) $(cat $K/thermal_pwrlevel) $(cat $K/gpuclk) $(cat $K/gpu_model); \
 echo GPUFREQS $(cat $K/gpu_available_frequencies); \
-for b in {}; do d={BUS_DCVS}/$b; [ -d $d ] && echo BUS $b $(cat $d/boost_freq) $(cat $d/hw_max_freq) $(cat $d/cur_freq); done'",
+for b in {}; do d={BUS_DCVS}/$b; [ -d $d ] && echo BUS $b $(cat $d/boost_freq) $(cat $d/hw_max_freq) $(cat $d/cur_freq); done",
         BUS_NODES.join(" ")
-    )
+    );
+    crate::device::wrap_root_cmd(&body, direct_root)
 }
 
 pub fn parse_snapshot(text: &str) -> Snapshot {
@@ -399,14 +411,19 @@ impl PowerSample {
     }
 }
 
-/// 采样命令: 一次 su 往返读一条轨的电压/电流/功率。
+/// 采样命令: 一次 root 往返读一条轨的电压/电流/功率。
 pub fn power_sample_cmd(rail: PowerRail) -> String {
+    power_sample_cmd_for(rail, false)
+}
+
+pub fn power_sample_cmd_for(rail: PowerRail, direct_root: bool) -> String {
     let p = format!("/sys/class/power_supply/{}", rail.as_str());
-    format!(
-        "su -c 'echo PWR $(cat {p}/voltage_now 2>/dev/null || echo 0) \
+    let body = format!(
+        "echo PWR $(cat {p}/voltage_now 2>/dev/null || echo 0) \
 $(cat {p}/current_now 2>/dev/null || echo 0) \
-$(cat {p}/power_now 2>/dev/null || echo NA)'"
-    )
+$(cat {p}/power_now 2>/dev/null || echo NA)"
+    );
+    crate::device::wrap_root_cmd(&body, direct_root)
 }
 
 /// 解析 `PWR <voltage_uv> <current_ua> <power_uw|NA>` 行。
@@ -717,13 +734,19 @@ pub fn classify_supply(o: &SupplyObs) -> SupplyMode {
 pub const USB_SUPPLY_NEED_W: f64 = 6.0;
 
 /// 读 USB 输入上限: `USBLIM <input_current_limit|NA> <current_max|NA> <voltage_now|NA>`。
+#[allow(dead_code)]
 pub fn usb_supply_cmd() -> String {
+    usb_supply_cmd_for(false)
+}
+
+pub fn usb_supply_cmd_for(direct_root: bool) -> String {
     let u = "/sys/class/power_supply/usb";
-    format!(
-        "su -c 'echo USBLIM $(cat {u}/input_current_limit 2>/dev/null || echo NA) \
+    let body = format!(
+        "echo USBLIM $(cat {u}/input_current_limit 2>/dev/null || echo NA) \
 $(cat {u}/current_max 2>/dev/null || echo NA) \
-$(cat {u}/voltage_now 2>/dev/null || echo NA)'"
-    )
+$(cat {u}/voltage_now 2>/dev/null || echo NA)"
+    );
+    crate::device::wrap_root_cmd(&body, direct_root)
 }
 
 /// USB 输入上限检查的结果。
@@ -767,7 +790,7 @@ pub fn usb_supply_check(text: &str, need_w: f64) -> UsbSupplyCheck {
 }
 
 pub fn read_usb_supply(phone: &crate::device::Device, need_w: f64) -> UsbSupplyCheck {
-    usb_supply_check(&phone.shell(&usb_supply_cmd(), 8_000), need_w)
+    usb_supply_check(&phone.shell(&usb_supply_cmd_for(phone.is_direct_root()), 8_000), need_w)
 }
 
 // ══════════════ 电池状态与停充 ══════════════
@@ -818,14 +841,20 @@ impl BatteryState {
     }
 }
 
-/// 一次 su 往返把电池状态读齐。
+/// 一次 root 往返把电池状态读齐。
+#[allow(dead_code)]
 pub fn battery_state_cmd() -> String {
+    battery_state_cmd_for(false)
+}
+
+pub fn battery_state_cmd_for(direct_root: bool) -> String {
     let p = "/sys/class/power_supply/battery";
-    format!(
-        "su -c 'echo BAT $(cat {p}/status 2>/dev/null || echo ?) \
+    let body = format!(
+        "echo BAT $(cat {p}/status 2>/dev/null || echo ?) \
 $(cat {p}/current_now 2>/dev/null || echo NA) \
-$(cat {p}/capacity 2>/dev/null || echo NA)'"
-    )
+$(cat {p}/capacity 2>/dev/null || echo NA)"
+    );
+    crate::device::wrap_root_cmd(&body, direct_root)
 }
 
 /// 解析 `BAT <status> <current_ua|NA> <capacity|NA>`。
@@ -844,7 +873,7 @@ pub fn parse_battery_state(text: &str) -> Option<BatteryState> {
 }
 
 pub fn read_battery_state(phone: &(impl Shell + ?Sized)) -> BatteryState {
-    parse_battery_state(&phone.shell(&battery_state_cmd(), 8_000)).unwrap_or_default()
+    parse_battery_state(&phone.shell(&battery_state_cmd_for(phone.direct_root()), 8_000)).unwrap_or_default()
 }
 
 /// 电量低于这个百分比就不许停充。
@@ -1037,7 +1066,7 @@ impl ChargeSuspend {
             save_state(state_path, &text)?;
             before_write(node.path,&saved,&want)?;
             phone.check()?;
-            phone.shell_write(&format!("su -c 'echo {want} > {}'", node.path), 8_000);
+            phone.shell_write(&phone.root_cmd(&format!("echo {want} > {}", node.path)), 8_000);
 
             phone.check()?;
             // 回读确认**停充真的生效** —— 写进去不代表内核认。
@@ -1141,7 +1170,7 @@ impl ChargeSuspend {
     pub(crate) fn restore_checked(&mut self, phone: &impl Shell) -> Result<bool,String> {
         phone.check()?;
         if self.restored {return Ok(true);}
-        phone.shell_write(&format!("su -c 'echo {} > {}'", self.saved, self.path),8_000);
+        phone.shell_write(&phone.root_cmd(&format!("echo {} > {}", self.saved, self.path)),8_000);
         phone.check()?;
         let back=phone.charge_node(&self.path)?;
         if back.as_deref()==Some(&self.saved) {
@@ -1199,8 +1228,8 @@ pub fn recover_stale_charge_ctl(
     let (path, saved) = parse_charge_ctl_state(&text)
         .ok_or_else(|| format!("invalid charge recovery record {}; preserved", state_path.display()))?;
     progress("charge", &format!("发现上次遗留的停充状态 {path}, 先恢复充电"));
-    phone.shell_write(&format!("su -c 'echo {saved} > {path}'", ), 8_000);
-    let back = phone.shell(&format!("su -c 'cat {path} 2>/dev/null'"), 8_000);
+    phone.shell_write(&phone.root_cmd(&format!("echo {saved} > {path}")), 8_000);
+    let back = phone.shell(&phone.root_cmd(&format!("cat {path} 2>/dev/null")), 8_000);
     let ok = back.trim() == saved;
     if ok {
         clear_state(state_path)?;
@@ -1211,11 +1240,14 @@ pub fn recover_stale_charge_ctl(
 // ══════════════ 设备操作 ══════════════
 
 pub fn root_ok(phone: &impl Shell) -> bool {
-    phone.shell("su -c id", 8000).contains("uid=0(")
+    if crate::device::uid_output_is_root(&phone.shell("id -u", 8000)) {
+        return true;
+    }
+    crate::device::uid_output_is_root(&phone.shell("su -c id", 8000))
 }
 
 pub fn read_snapshot(phone: &impl Shell) -> Snapshot {
-    parse_snapshot(&phone.shell(&snapshot_cmd(), 15000))
+    parse_snapshot(&phone.shell(&snapshot_cmd_for(phone.direct_root()), 15000))
 }
 
 pub fn read_thermal(phone: &impl Shell) -> Vec<(String, i64)> {
@@ -1226,7 +1258,7 @@ pub fn read_thermal(phone: &impl Shell) -> Vec<(String, i64)> {
 }
 
 pub fn read_power(phone: &impl Shell, rail: PowerRail) -> Option<PowerSample> {
-    parse_power_samples(&phone.shell(&power_sample_cmd(rail), 8000))
+    parse_power_samples(&phone.shell(&power_sample_cmd_for(rail, phone.direct_root()), 8000))
         .into_iter()
         .next()
 }
@@ -1349,28 +1381,29 @@ fn restored_text_matches(before: &Snapshot, text: &str) -> bool {
 
 /// 把快照里的调速器与 kgsl 档位写回设备; 返回回读是否一致
 pub fn restore_snapshot(phone: &impl Shell, before: &Snapshot) -> bool {
-    let mut cmd = String::from("su -c '");
+    let mut body = String::new();
     for p in &before.cpu {
-        cmd.push_str(&format!("echo {} > {}/scaling_governor; ", p.governor, p.path));
+        body.push_str(&format!("echo {} > {}/scaling_governor; ", p.governor, p.path));
     }
     // 恢复顺序: 先 min(数值大) 再 max, 与 kgsl 钳位规则一致
     if let (Some(mx), Some(mn)) = (before.gpu_max_level, before.gpu_min_level) {
-        cmd.push_str(&format!(
+        body.push_str(&format!(
             "K={KGSL}; echo {mn} > $K/min_pwrlevel; echo {mx} > $K/max_pwrlevel; "
         ));
     }
     for b in &before.bus {
-        cmd.push_str(&format!(
+        body.push_str(&format!(
             "echo {} > {BUS_DCVS}/{}/boost_freq; ",
             b.floor_khz, b.name
         ));
     }
-    cmd.push_str("echo RESTORED'");
+    body.push_str("echo RESTORED");
+    let cmd = phone.root_cmd(&body);
     let out = phone.shell_write(&cmd, 15000);
     if !out.contains("RESTORED") {
         return false;
     }
-    restored_text_matches(before, &phone.shell(&snapshot_cmd(), 15000))
+    restored_text_matches(before, &phone.shell(&snapshot_cmd_for(phone.direct_root()), 15000))
 }
 
 /// 上次异常退出遗留的锁态: 状态文件在就按它回滚。返回 Some(是否回滚成功); 无遗留 None
@@ -1404,22 +1437,23 @@ impl Lock {
         let text = snapshot_text(&before);
         recovery_snapshot(&text).map_err(|e| format!("不能保存完整锁频恢复快照: {e}; 未改设备"))?;
         save_state(state_path, &text)?;
-        let mut cmd = String::from("su -c '");
+        let mut body = String::new();
         for p in &before.cpu {
-            cmd.push_str(&format!("echo performance > {}/scaling_governor; ", p.path));
+            body.push_str(&format!("echo performance > {}/scaling_governor; ", p.path));
         }
         // 先 max 再 min 再 max: kgsl 的 store 互相钳位 (max<=min, min>=max), 这个顺序对任意目标档都成立
-        cmd.push_str(&format!(
+        body.push_str(&format!(
             "K={KGSL}; echo {level} > $K/max_pwrlevel; echo {level} > $K/min_pwrlevel; echo {level} > $K/max_pwrlevel; "
         ));
         // 总线钉在 hw_max_freq: 访存算子的时延不再随 DDR/LLCC DCVS 漂移
         for b in &before.bus {
-            cmd.push_str(&format!(
+            body.push_str(&format!(
                 "echo {} > {BUS_DCVS}/{}/boost_freq; ",
                 b.max_khz, b.name
             ));
         }
-        cmd.push_str("echo LOCKED'");
+        body.push_str("echo LOCKED");
+        let cmd = phone.root_cmd(&body);
         let out = phone.shell_write(&cmd, 15000);
         let lock = Lock {
             before,
@@ -2029,5 +2063,40 @@ mod tests {
         // 读不到就不判, 但说清楚
         let c = usb_supply_check("garbage", USB_SUPPLY_NEED_W);
         assert!(!c.short && c.note.contains("读不到"));
+    }
+
+    #[test]
+    fn root_ok_accepts_direct_uid_zero_without_calling_su() {
+        struct MockShell {
+            direct: bool,
+            seen: std::cell::RefCell<Vec<String>>,
+        }
+        impl Shell for MockShell {
+            fn direct_root(&self) -> bool { self.direct }
+            fn shell(&self, cmd: &str, _ms: u64) -> String {
+                self.seen.borrow_mut().push(cmd.to_string());
+                if self.direct && cmd == "id -u" {
+                    "0\n".into()
+                } else if !self.direct && cmd == "id -u" {
+                    "2000\n".into()
+                } else if !self.direct && cmd == "su -c id" {
+                    "uid=0(root) gid=0(root)\n".into()
+                } else {
+                    String::new()
+                }
+            }
+        }
+
+        let direct_phone = MockShell { direct: true, seen: Default::default() };
+        assert!(root_ok(&direct_phone));
+        assert_eq!(direct_phone.seen.borrow().as_slice(), ["id -u"]);
+        assert!(!snapshot_cmd_for(true).contains("su -c"));
+        assert!(!power_sample_cmd_for(PowerRail::Usb, true).contains("su -c"));
+        assert!(!usb_supply_cmd_for(true).contains("su -c"));
+        assert!(!battery_state_cmd_for(true).contains("su -c"));
+
+        let su_phone = MockShell { direct: false, seen: Default::default() };
+        assert!(root_ok(&su_phone));
+        assert_eq!(su_phone.seen.borrow().as_slice(), ["id -u", "su -c id"]);
     }
 }

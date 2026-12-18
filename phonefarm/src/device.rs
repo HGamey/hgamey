@@ -2,9 +2,10 @@
 //! 后端由 Device enum 统一分发,serial 带 "hdc:" 前缀走 OpenHarmony,其余走 Android。
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use std::collections::HashMap;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -306,13 +307,89 @@ fn shell_quote_input(text: &str) -> String {
     out
 }
 
+/// 设备 shell 的 root 权限模式:
+/// - `Direct`: `adb shell` / `hdc shell` 本身已是 `uid=0`, 提权命令直接执行, 不套 `su -c`
+/// - `Su`: 普通 shell 用户, 需通过 `su -c` 提权
+/// - `None`: 无 root 权限
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootMode {
+    None,
+    Su,
+    Direct,
+}
+
+impl RootMode {
+    pub fn is_root(self) -> bool { !matches!(self, Self::None) }
+    pub fn is_direct(self) -> bool { matches!(self, Self::Direct) }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::None => 1,
+            Self::Su => 2,
+            Self::Direct => 3,
+        }
+    }
+
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::None),
+            2 => Some(Self::Su),
+            3 => Some(Self::Direct),
+            _ => None,
+        }
+    }
+}
+
+/// 识别 `id -u` ("0") 或 `id` ("uid=0(root) ...") 输出是否为 root。
+pub fn uid_output_is_root(text: &str) -> bool {
+    text.lines().any(|line| {
+        let t = line.trim();
+        t == "0" || shell_uid_is_root(t)
+    })
+}
+
+/// POSIX 单引号转义, 供 `su -c '...'` 包装使用。
+pub fn root_shell_quote(cmd: &str) -> String {
+    format!("'{}'", cmd.replace('\'', "'\\''"))
+}
+
+/// 按 root 模式包装提权命令: direct uid=0 直接执行, 其余走 `su -c '...'`。
+pub fn wrap_root_cmd(cmd: &str, direct: bool) -> String {
+    if direct {
+        cmd.to_string()
+    } else {
+        format!("su -c {}", root_shell_quote(cmd))
+    }
+}
+
+/// 按 `(adb_bin, serial)` 缓存 Android 设备的 root 模式, 供不持 `Device` 实例的
+/// `adb -s <serial> shell ...` 路径复用, 避免每次调用都多付一趟 `id -u` 探测。
+pub fn adb_root_mode_cached(serial: &str) -> RootMode {
+    let bin = locate_adb().unwrap_or_else(|| "adb".to_string());
+    let key = format!("{bin}|{serial}");
+    static CACHE: OnceLock<Mutex<HashMap<String, RootMode>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&mode) = guard.get(&key) {
+            return mode;
+        }
+    }
+    let serial_opt = if serial.is_empty() { None } else { Some(serial.to_string()) };
+    let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+    let mode = Adb::new(serial_opt, tmp).root_mode();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, mode);
+    }
+    mode
+}
+
 pub struct Adb {
     bin: String, // 定位到的 adb 路径(构造时解析,见 locate_adb)
     serial: Option<String>,
     tmp: String,
     frozen: AtomicBool, // --freeze-on-done: 置位后不再发"写"动作,只放行观测
     gamepad: std::sync::Mutex<Option<crate::gamepad::Gamepad>>,
-    is_root: AtomicBool, // 标记设备是否具备 root 特权 (su -c 或 direct uid=0)
+    root_mode: AtomicU8, // 0=未探测, 1=None, 2=Su, 3=Direct
     pub(crate) receipt: crate::platform::ReceiptCell, // 写命令回执, 见 platform::Receipt
 }
 
@@ -329,7 +406,7 @@ impl Adb {
                     tmp,
                     frozen: AtomicBool::new(false),
                     gamepad: std::sync::Mutex::new(None),
-                    is_root: AtomicBool::new(false),
+                    root_mode: AtomicU8::new(0),
                     receipt: Default::default(),
                 };
             }
@@ -341,9 +418,30 @@ impl Adb {
             tmp,
             frozen: AtomicBool::new(false),
             gamepad: std::sync::Mutex::new(None),
-            is_root: AtomicBool::new(false),
+            root_mode: AtomicU8::new(0),
             receipt: Default::default(),
         }
+    }
+
+    /// 探测并缓存设备的 root 模式: 优先 `id -u` 判直连 `uid=0`, 否则回退 `su -c id`。
+    pub fn root_mode(&self) -> RootMode {
+        if let Some(m) = RootMode::from_u8(self.root_mode.load(Ordering::Relaxed)) {
+            return m;
+        }
+        let direct = uid_output_is_root(&String::from_utf8_lossy(
+            &self.run_timeout(&["shell", "id", "-u"], 4000),
+        ));
+        let mode = if direct {
+            RootMode::Direct
+        } else if uid_output_is_root(&String::from_utf8_lossy(
+            &self.run_timeout(&["shell", "su", "-c", "id"], 4000),
+        )) {
+            RootMode::Su
+        } else {
+            RootMode::None
+        };
+        self.root_mode.store(mode.to_u8(), Ordering::Relaxed);
+        mode
     }
 
     /// --freeze-on-done: 置位后本后端不再对设备发"写"动作(手势/键/force-stop/launch),
@@ -706,10 +804,7 @@ impl Adb {
     /// 遥测开局(Telemetry Spec): root 探测一次 + 采集脚本上载(整批命令一趟 shell 跑完)。
     /// 返回是否 root(root 层字段的开关,非 root 自动跳过)。
     pub fn telemetry_setup(&self, pkg: &str) -> bool {
-        let is_root_direct = String::from_utf8_lossy(&self.run_timeout(&["shell", "id"], 4000)).contains("uid=0");
-        let is_root_su = !is_root_direct && String::from_utf8_lossy(&self.run_timeout(&["shell", "su", "-c", "id"], 4000)).contains("uid=0");
-        let root = is_root_direct || is_root_su;
-        self.is_root.store(root, Ordering::Relaxed);
+        let root = self.root_mode().is_root();
         let l1 = format!("{}/_pf_t1.sh", self.tmp);
         let l2 = format!("{}/_pf_t2.sh", self.tmp);
         if std::fs::write(&l1, tele_script_a(pkg, root, false)).is_ok() {
@@ -724,13 +819,13 @@ impl Adb {
     /// 遥测采集: 高频脚本每步,heavy=true 时重量级脚本并跑(仍是一趟 shell 往返)。
     /// 限时,失败返空文本(解析层对空输入产出全 None——采不到留空,不装)。
     pub fn telemetry_collect(&self, heavy: bool) -> String {
-        let root = self.is_root.load(Ordering::Relaxed);
+        let mode = RootMode::from_u8(self.root_mode.load(Ordering::Relaxed)).unwrap_or(RootMode::None);
         let cmd = if heavy {
             "sh /data/local/tmp/pf_t1.sh 2>/dev/null; sh /data/local/tmp/pf_t2.sh 2>/dev/null"
         } else {
             "sh /data/local/tmp/pf_t1.sh 2>/dev/null"
         };
-        let out = if root {
+        let out = if matches!(mode, RootMode::Su) {
             self.run_timeout(&["shell", "su", "-c", cmd], 10000)
         } else {
             self.run_timeout(&["shell", cmd], 10000)
@@ -924,7 +1019,7 @@ impl Adb {
 pub struct Hdc {
     key: Option<String>, // hdc -t <connect key>
     tmp: String,
-    is_root: AtomicBool, // 设备 shell 的实际权限;零权限指标必须留空
+    root_mode: AtomicU8, // 0=未探测, 1=None, 3=Direct; 零权限指标必须留空
     /// 分辨率缓存: OH 无 wm size,取尺寸要付一趟截屏+回传;物理屏不会中途变,采一次终身用
     size_cache: OnceLock<(i32, i32)>,
     /// uiInput inputText 需要坐标(点哪输哪): 记最近一次 tap 落点。契约里 type 紧跟在
@@ -943,10 +1038,29 @@ pub struct Hdc {
 
 impl Hdc {
     pub fn new(key: Option<String>, tmp: String) -> Self {
-        Hdc { key, tmp, is_root: AtomicBool::new(false), size_cache: OnceLock::new(),
+        Hdc { key, tmp, root_mode: AtomicU8::new(0), size_cache: OnceLock::new(),
               last_tap: (AtomicI32::new(-1), AtomicI32::new(-1)),
               fg_cache: std::sync::Mutex::new(None),
               frozen: AtomicBool::new(false), receipt: Default::default() }
+    }
+
+    pub fn root_mode(&self) -> RootMode {
+        if let Some(m) = RootMode::from_u8(self.root_mode.load(Ordering::Relaxed)) {
+            return m;
+        }
+        let id = self.run_timeout(&["shell", "id", "-u"], 4000, "id");
+        let mode = if uid_output_is_root(&String::from_utf8_lossy(&id)) {
+            RootMode::Direct
+        } else {
+            let id_full = self.run_timeout(&["shell", "id"], 4000, "id");
+            if uid_output_is_root(&String::from_utf8_lossy(&id_full)) {
+                RootMode::Direct
+            } else {
+                RootMode::None
+            }
+        };
+        self.root_mode.store(mode.to_u8(), Ordering::Relaxed);
+        mode
     }
 
     pub fn set_frozen(&self) { self.frozen.store(true, Ordering::Relaxed); }
@@ -1257,9 +1371,7 @@ impl Hdc {
     /// 此时仍采集公开指标,但跳过需要 root 的 /proc 与 dmesg 字段。
     /// 脚本文件承载整批命令——绕开 hdc 参数按空白切分的通道限制(inputText 实测教训)。
     pub fn telemetry_setup(&self, pkg: &str) -> bool {
-        let id = self.run_timeout(&["shell", "id"], 4000, "id");
-        let root = shell_uid_is_root(&String::from_utf8_lossy(&id));
-        self.is_root.store(root, Ordering::Relaxed);
+        let root = self.root_mode().is_root();
         let l1 = format!("{}/_pf_t1.sh", self.tmp);
         let l2 = format!("{}/_pf_t2.sh", self.tmp);
         if std::fs::write(&l1, tele_script_oh(pkg, root, false)).is_ok() {
@@ -1287,7 +1399,11 @@ impl Hdc {
 
     pub fn telemetry(&self, heavy: bool, _pkg: &str) -> crate::telemetry::Telemetry {
         let mut t = crate::telemetry::from_oh(&self.telemetry_collect(heavy));
-        t.root = Some(self.is_root.load(Ordering::Relaxed));
+        t.root = Some(
+            RootMode::from_u8(self.root_mode.load(Ordering::Relaxed))
+                .map(|m| m.is_root())
+                .unwrap_or(false),
+        );
         t
     }
 
@@ -1371,6 +1487,13 @@ impl Device {
     }
     pub fn telemetry_setup(&self, pkg: &str) -> bool { self.b.telemetry_setup(pkg) }
     pub fn telemetry(&self, heavy: bool, pkg: &str) -> crate::telemetry::Telemetry { self.b.telemetry(heavy, pkg) }
+    pub fn root_mode(&self) -> RootMode { self.b.root_mode() }
+    pub fn is_direct_root(&self) -> bool { self.root_mode().is_direct() }
+    pub fn root_cmd(&self, cmd: &str) -> String { wrap_root_cmd(cmd, self.is_direct_root()) }
+    pub fn root_shell(&self, cmd: &str, ms: u64) -> String {
+        let wrapped = self.root_cmd(cmd);
+        self.shell(&wrapped, ms)
+    }
     pub fn shell(&self, cmd: &str, ms: u64) -> String { self.b.shell(cmd, ms) }
     /// 流式 shell(CTS Harness): 长生命周期管道,逐行消费由调用方负责
     pub fn stream_shell(&self, cmd: &str) -> std::io::Result<std::process::Child> { self.b.stream_shell(cmd) }
@@ -1990,6 +2113,91 @@ mod tests {
         assert!(!shell_uid_is_root("uid=2000(shell) gid=2000(shell)"));
         assert!(!shell_uid_is_root("permission denied"));
         assert!(!shell_uid_is_root("uid=2000(shell) root=0"));
+        assert!(uid_output_is_root("0\r\n"));
+        assert!(uid_output_is_root("uid=0(root) gid=0(root)\n"));
+        assert!(!uid_output_is_root("2000\n"));
+        assert!(!uid_output_is_root("uid=2000(shell) root=0"));
+    }
+
+    #[test]
+    fn wrap_root_cmd_omits_su_for_direct_root() {
+        assert_eq!(wrap_root_cmd("setprop foo 'bar'", true), "setprop foo 'bar'");
+        assert_eq!(
+            wrap_root_cmd("setprop foo 'bar'", false),
+            "su -c 'setprop foo '\\''bar'\\'''"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_direct_root_skips_su_for_mode_and_telemetry() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pf_direct_root_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("adb.log");
+        let fake = dir.join("fakeadb.sh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"shell\" ] && [ \"$2\" = \"id\" ] && [ \"$3\" = \"-u\" ]; then\n  echo 0\n  exit 0\nfi\nif [ \"$1\" = \"shell\" ] && [ \"$2\" = \"su\" ]; then\n  echo \"su: not found\" >&2\n  exit 127\nfi\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let d = Adb {
+            bin: fake.to_string_lossy().into_owned(),
+            serial: None,
+            tmp: dir.to_string_lossy().into_owned(),
+            frozen: AtomicBool::new(false),
+            gamepad: std::sync::Mutex::new(None),
+            root_mode: AtomicU8::new(0),
+            receipt: Default::default(),
+        };
+        assert_eq!(d.root_mode(), RootMode::Direct);
+        assert!(d.telemetry_setup("com.example"));
+        let _ = d.telemetry_collect(false);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(!calls.contains("su -c"), "direct uid=0 device must never invoke su -c: {calls}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adb_su_root_falls_back_when_shell_is_not_uid_zero() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pf_su_root_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("adb.log");
+        let fake = dir.join("fakeadb.sh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"shell\" ] && [ \"$2\" = \"id\" ] && [ \"$3\" = \"-u\" ]; then\n  echo 2000\n  exit 0\nfi\nif [ \"$1\" = \"shell\" ] && [ \"$2\" = \"su\" ] && [ \"$3\" = \"-c\" ] && [ \"$4\" = \"id\" ]; then\n  echo \"uid=0(root) gid=0(root)\"\n  exit 0\nfi\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let d = Adb {
+            bin: fake.to_string_lossy().into_owned(),
+            serial: None,
+            tmp: dir.to_string_lossy().into_owned(),
+            frozen: AtomicBool::new(false),
+            gamepad: std::sync::Mutex::new(None),
+            root_mode: AtomicU8::new(0),
+            receipt: Default::default(),
+        };
+        assert_eq!(d.root_mode(), RootMode::Su);
+        assert!(d.telemetry_setup("com.example"));
+        let _ = d.telemetry_collect(false);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("shell su -c sh /data/local/tmp/pf_t1.sh"), "su root device should use su -c: {calls}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2068,7 +2276,7 @@ mod tests {
             tmp: dir.to_string_lossy().into_owned(),
             frozen: AtomicBool::new(false),
             gamepad: std::sync::Mutex::new(None),
-            is_root: AtomicBool::new(false),
+            root_mode: AtomicU8::new(0),
             receipt: Default::default(),
         };
         assert!(!d.frozen(), "新建默认不冻结");

@@ -1244,7 +1244,7 @@ fn run_arm(s: &Session, c: &Cond, label: &str, dir: &Path, load: &Load, remote_s
     let sampler = crate::fd_lock::transport_command(adb_path())
         .args(["-s", serial, "shell"])
         // 第三个参数: ftrace_capture.sh 采完才写 trace_raw.txt, 一出现采样就停 (审计 #3); 时长只是上限
-        .arg(format!("su -c 'sh {DEV_TMP}/sample_env.sh {} 1 {REMOTE_DIR}/trace_raw.txt'", c.capdur_s + 20))
+        .arg(crate::eval::root_shell_cmd(serial, &format!("sh {DEV_TMP}/sample_env.sh {} 1 {REMOTE_DIR}/trace_raw.txt", c.capdur_s + 20)))
         .stdout(env_file)
         .stderr(std::process::Stdio::null())
         .spawn();

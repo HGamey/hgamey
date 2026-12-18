@@ -207,14 +207,22 @@ pub fn layer_rows(serial: &str, root: Option<bool>, online: bool) -> (&'static s
         std::env::temp_dir().to_string_lossy().to_string(),
     );
     let platform = backend.platform();
-    let rows = backend
-        .layers()
+    let layer_defs = if platform == "openharmony" && root == Some(true) {
+        crate::platform::OPENHARMONY_LAYERS_ROOTED.to_vec()
+    } else {
+        backend.layers()
+    };
+    let rows = layer_defs
         .into_iter()
         .map(|l| {
             let blocked_by = if !online {
                 Some("设备不在线: 这一层既没法核实也没法用".to_string())
             } else if root == Some(false) && l.needs.contains("root") {
-                Some("这台机器拿不到 root (su 不可用)".to_string())
+                if platform == "openharmony" {
+                    Some("这台机器拿不到 root (id -u 非 0)".to_string())
+                } else {
+                    Some("这台机器拿不到 root (id -u 非 0 且 su 不可用)".to_string())
+                }
             } else if l.layer == crate::platform::Layer::Measure && serial.starts_with("emulator-") {
                 // 框架自己的硬规矩: 性能测量必须上真机 (AGENTS「测试环境约束」)。
                 // 模拟器的帧时与功耗没有意义, 声明成 yes 会让人当真。
@@ -431,11 +439,11 @@ pub fn policy_ok_android(timeout: &str, stayon: &str) -> bool {
     timeout.trim() == "2147483647" && !so.is_empty() && so != "0" && so != "null"
 }
 
-/// `su -c 'id -u'` 的回包里有没有 uid 0。
+/// `id -u` 或 `su -c 'id -u'` 的回包里有没有 uid 0。
 ///
-/// 只认干净的 `0`: 没有 su 的机器回的是 `su: not found` 之类, 里面也可能带数字。
+/// 只认干净的 `0` 或 `uid=0`: 没有 su 的机器回的是 `su: not found` 之类, 里面也可能带数字。
 pub fn parse_root(text: &str) -> bool {
-    text.lines().any(|l| l.trim() == "0")
+    crate::device::uid_output_is_root(text)
 }
 
 /// 一行 `getprop` 回包: 空串与 `unknown` 都算没读到。
@@ -490,14 +498,14 @@ pub fn parse_lock_event(line: &str) -> Option<LockEvent> {
 /// 不该让整段脚本报错。
 fn probe_script_android() -> &'static str {
     r#"echo "-----PF:props-----"; getprop ro.product.model; getprop ro.product.brand; getprop ro.build.version.release; getprop ro.build.version.sdk
-echo "-----PF:root-----"; su -c 'id -u' 2>/dev/null
+echo "-----PF:root-----"; if [ "$(id -u 2>/dev/null)" = 0 ]; then echo 0; else su -c 'id -u' 2>/dev/null; fi
 echo "-----PF:uptime-----"; cat /proc/uptime 2>/dev/null
 echo "-----PF:battery-----"; dumpsys battery 2>/dev/null
 echo "-----PF:thermal-----"; for z in /sys/class/thermal/thermal_zone*; do echo "$(cat $z/type 2>/dev/null) $(cat $z/temp 2>/dev/null)"; done
 echo "-----PF:power-----"; dumpsys power 2>/dev/null | grep -m1 mWakefulness=
 echo "-----PF:focus-----"; dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp'
 echo "-----PF:ka-----"; settings get system screen_off_timeout 2>/dev/null; settings get global stay_on_while_plugged_in 2>/dev/null
-echo "-----PF:fan-----"; for f in /sys/kernel/fan/fan_enable /sys/kernel/fan/fan_speed_level; do echo "$f=$(cat $f 2>/dev/null || su -c "cat $f" 2>/dev/null)"; done
+echo "-----PF:fan-----"; for f in /sys/kernel/fan/fan_enable /sys/kernel/fan/fan_speed_level; do echo "$f=$(cat $f 2>/dev/null || ([ "$(id -u 2>/dev/null)" != 0 ] && su -c "cat $f" 2>/dev/null))"; done
 echo "-----PF:end-----""#
 }
 
@@ -551,7 +559,7 @@ pub fn parse_sysfs_battery(text: &str) -> Battery {
 /// 采不到的字段照常留空并进 `unknown`。**不要**按安卓的字段名硬套 OH 的输出。
 fn probe_script_oh() -> &'static str {
     r#"echo "-----PF:props-----"; param get const.product.model 2>/dev/null; param get const.product.brand 2>/dev/null; param get const.ohos.fullname 2>/dev/null; echo ""
-echo "-----PF:root-----"; id -u 2>/dev/null
+echo "-----PF:root-----"; id -u 2>/dev/null || id 2>/dev/null
 echo "-----PF:uptime-----"; cat /proc/uptime 2>/dev/null
 echo "-----PF:battery-----"; hidumper -s BatteryService -a -i 2>/dev/null
 echo "-----PF:thermal-----"; for z in /sys/class/thermal/thermal_zone*; do echo "$(cat $z/type 2>/dev/null) $(cat $z/temp 2>/dev/null)"; done
@@ -828,7 +836,7 @@ fn card_from_oh_depth(serial: &str, raw: &str, probe_ms: u64, depth: &'static st
         });
     }
 
-    let root = sec(&ss, "root").map(|r| r.trim() == "0");
+    let root = ss.iter().find(|(k, _)| k == "root").map(|(_, v)| parse_root(v));
     let (platform, mut layers) = layer_rows(serial, root, true);
     // 声明说鸿蒙量测靠 HiSmartPerf, 但这台机器上 shell 权限取不到电量/温度, SP_daemon 也不出数。
     // 测不了就没有「能测」的证据 —— 不能因为平台声明是 yes 就当它 now 可用。
@@ -1764,5 +1772,46 @@ mod tests {
         let s = render_text(&fleet);
         assert!(s.contains("sysparam=no"), "{s}");
         assert!(s.contains("measure=yes"), "{s}");
+    }
+
+    #[test]
+    fn android_direct_root_script_and_layers() {
+        let script = probe_script_android();
+        assert!(script.contains("id -u 2>/dev/null"), "{script}");
+        assert!(script.contains("su -c 'id -u'"), "{script}");
+        let raw = "-----PF:props-----\nTEST-MODEL\nTEST-BRAND\n12\n31\n-----PF:root-----\n0\n";
+        let card = card_from_android("dev1", "device", raw, 10, "full");
+        assert_eq!(card.root, Some(true));
+        for layer in ["sysparam", "gray", "measure"] {
+            let row = card.layers.iter().find(|l| l.layer == layer).unwrap();
+            assert!(row.blocked_by.is_none(), "direct root must not block {layer}: {:?}", row.blocked_by);
+        }
+    }
+
+    #[test]
+    fn oh_rooted_device_unlocks_hardcoded_no_root_layer_declarations() {
+        let raw_rooted = "-----PF:props-----\nOH-DEV\nTEST-BRAND\nOpenHarmony 5.0\n\
+-----PF:root-----\n0\n\
+-----PF:battery-----\ncapacity: 90\nvoltage: 4200000\ntemperature: 300\n\
+-----PF:thermal-----\nsoc-thermal 41000\n";
+        let card = card_from_oh("hdc:dev1", raw_rooted, 5);
+        assert_eq!(card.root, Some(true));
+        let sysparam = card.layers.iter().find(|l| l.layer == "sysparam").unwrap();
+        assert_eq!(sysparam.support, "unknown");
+        assert!(sysparam.blocked_by.is_none(), "{:?}", sysparam.blocked_by);
+        assert!(!sysparam.why.contains("拿不到 root"), "{}", sysparam.why);
+        let gray = card.layers.iter().find(|l| l.layer == "gray").unwrap();
+        assert_eq!(gray.support, "unknown");
+        assert!(gray.blocked_by.is_none(), "{:?}", gray.blocked_by);
+
+        let raw_shell = "-----PF:props-----\nOH-DEV\nTEST-BRAND\nOpenHarmony 5.0\n\
+-----PF:root-----\n2000\n\
+-----PF:battery-----\ncapacity: 90\nvoltage: 4200000\ntemperature: 300\n\
+-----PF:thermal-----\nsoc-thermal 41000\n";
+        let non_root = card_from_oh("hdc:dev2", raw_shell, 5);
+        assert_eq!(non_root.root, Some(false));
+        let sysparam_nr = non_root.layers.iter().find(|l| l.layer == "sysparam").unwrap();
+        assert_eq!(sysparam_nr.support, "no");
+        assert!(sysparam_nr.blocked_by.is_some());
     }
 }

@@ -599,7 +599,7 @@ pub fn inspect_device(serial: &str) -> Capabilities {
     );
     let backend = phone.backend_name().to_string();
     let root = crate::hwcond::root_ok(&phone);
-    let trace = root && phone.shell("su -c 'test -r /sys/kernel/tracing/events/kgsl/adreno_cmdbatch_submitted/format && test -r /sys/kernel/tracing/events/kgsl/adreno_cmdbatch_retired/format && echo TRACE_AVAILABLE'",8_000).contains("TRACE_AVAILABLE");
+    let trace = root && phone.root_shell("test -r /sys/kernel/tracing/events/kgsl/adreno_cmdbatch_submitted/format && test -r /sys/kernel/tracing/events/kgsl/adreno_cmdbatch_retired/format && echo TRACE_AVAILABLE",8_000).contains("TRACE_AVAILABLE");
     let measurement = if backend == "hdc" {
         crate::perfsrc::version_looks_present(&phone.shell("SP_daemon --version", 8_000))
     } else {

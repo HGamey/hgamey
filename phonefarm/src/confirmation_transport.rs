@@ -252,9 +252,11 @@ impl Transport {
         cap: u64,
         lease: Option<&Lease>,
     ) -> Result<Receipt, String> {
+        let direct = crate::device::adb_root_mode_cached(&self.target).is_direct();
+        let wrapped = crate::device::wrap_root_cmd(command, direct);
         self.run(
             op,
-            &["shell".into(), format!("su -c {}", quote(command))],
+            &["shell".into(), wrapped],
             input,
             Duration::from_secs(timeout),
             cap,

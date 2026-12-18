@@ -192,6 +192,9 @@ pub trait Backend: Send + Sync {
     fn launch(&self, pkg: &str, comp: &str) -> Option<i64>;
 
     // ── 遥测 ──
+    fn root_mode(&self) -> crate::device::RootMode {
+        crate::device::RootMode::None
+    }
     fn telemetry_setup(&self, pkg: &str) -> bool;
     fn telemetry(&self, heavy: bool, pkg: &str) -> crate::telemetry::Telemetry;
 
@@ -287,13 +290,13 @@ pub const ANDROID_LAYERS: [LayerSupport; 4] = [
     },
 ];
 
-/// OpenHarmony 上三层的可行性。
+/// OpenHarmony (非 root) 上三层的可行性。
 pub const OPENHARMONY_LAYERS: [LayerSupport; 4] = [
     LayerSupport {
         layer: Layer::Sysparam,
         support: Support::No,
         needs: "root",
-        why: "国内鸿蒙商用机拿不到 root, hdc shell 是普通用户, sysfs 频率/调度节点写不进去",
+        why: "当前 hdc shell 不是 uid=0 (无 root), sysfs 频率/调度节点写不进去",
     },
     LayerSupport {
         layer: Layer::Gray,
@@ -312,6 +315,35 @@ pub const OPENHARMONY_LAYERS: [LayerSupport; 4] = [
         support: Support::Yes,
         needs: "HiSmartPerf (SP_daemon)",
         why: "帧率/功耗/温度走 HiSmartPerf, 不需要 root; 只能测不能改",
+    },
+];
+
+/// OpenHarmony (已获 hdc 直连 uid=0 root) 上三层的可行性:
+/// 不再写死「拿不到 root」, 如实标注已获 root、图形层/sysfs 节点待设备验证。
+pub const OPENHARMONY_LAYERS_ROOTED: [LayerSupport; 4] = [
+    LayerSupport {
+        layer: Layer::Sysparam,
+        support: Support::Unknown,
+        needs: "root (已具备 uid=0) + 可写 sysfs/param 节点 (待设备验证)",
+        why: "hdc shell 已具备 uid=0 root; 具体频率/调度/温控写口待设备实测验证",
+    },
+    LayerSupport {
+        layer: Layer::Gray,
+        support: Support::Unknown,
+        needs: "root (已具备 uid=0) + 图形层加载机制 (待设备验证)",
+        why: "已具备 uid=0 root; OpenHarmony 图形栈是否暴露等价 Vulkan/GLES layer 加载开关待设备验证",
+    },
+    LayerSupport {
+        layer: Layer::Shader,
+        support: Support::Unknown,
+        needs: "白盒载体或 ② 的挂层通路 (待设备验证)",
+        why: "已具备 uid=0 root; 黑盒游戏依赖 ② 的挂层通路验证结果, 白盒载体亦待适配",
+    },
+    LayerSupport {
+        layer: Layer::Measure,
+        support: Support::Yes,
+        needs: "HiSmartPerf (SP_daemon) / root sysfs",
+        why: "已具备 uid=0 root, 可通过 HiSmartPerf 与 sysfs/proc 采集帧率、功耗与温度",
     },
 ];
 
@@ -346,6 +378,7 @@ macro_rules! forward_required {
         fn home(&self) { Self::home(self) }
         fn force_stop(&self, pkg: &str) { Self::force_stop(self, pkg) }
         fn launch(&self, pkg: &str, comp: &str) -> Option<i64> { Self::launch(self, pkg, comp) }
+        fn root_mode(&self) -> crate::device::RootMode { Self::root_mode(self) }
         fn telemetry_setup(&self, pkg: &str) -> bool { Self::telemetry_setup(self, pkg) }
         fn telemetry(&self, heavy: bool, pkg: &str) -> crate::telemetry::Telemetry { Self::telemetry(self, heavy, pkg) }
     };

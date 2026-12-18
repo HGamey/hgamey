@@ -5,7 +5,7 @@ use crate::{
     graylayer::{self, LayerApi, LAYER_NAME, LAYER_PROPERTIES, SO, STATE},
 };
 use serde_json::{json, Map, Value};
-use std::{cell::RefCell, collections::{BTreeMap, HashSet}, fs, path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashSet}, fs, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 const LEGACY_SCHEMA: &str = "phonefarm/gray-capture-session@1";
 const SCHEMA: &str = "phonefarm/gray-capture-session@2";
@@ -55,6 +55,7 @@ pub(crate) struct Session {
     stopped: RefCell<Option<String>>,
     known_dirs: RefCell<HashSet<String>>,
     startup_knobs: RefCell<BTreeMap<String, String>>,
+    direct_root: Cell<Option<bool>>,
 }
 
 impl Session {
@@ -118,7 +119,7 @@ impl Session {
         }
         let session = Self { lease:RefCell::new(lease), adb:adb_path()?, dir,
             state:RefCell::new(state), stopped:RefCell::new(None), known_dirs:RefCell::new(HashSet::new()),
-            startup_knobs:RefCell::new(BTreeMap::new()) };
+            startup_knobs:RefCell::new(BTreeMap::new()), direct_root:Cell::new(None) };
         session.save()?;
         Ok(session)
     }
@@ -160,7 +161,7 @@ impl Session {
         };
         Ok(Self {lease:RefCell::new(lease), adb:adb_path()?, dir, state:RefCell::new(state),
             stopped:RefCell::new(None), known_dirs:RefCell::new(HashSet::new()),
-            startup_knobs:RefCell::new(BTreeMap::new())})
+            startup_knobs:RefCell::new(BTreeMap::new()), direct_root:Cell::new(None)})
     }
 
     fn save(&self) -> Result<(), String> {
@@ -219,8 +220,34 @@ impl Session {
         self.ready()?;
         Ok(self.command(operation, &["shell".into(), command.into()], 30_000)?.stdout)
     }
+    pub(crate) fn is_direct_root(&self) -> bool {
+        if let Some(v) = self.direct_root.get() {
+            return v;
+        }
+        let args = vec![
+            "-s".into(),
+            self.lease.borrow().serial.clone(),
+            "shell".into(),
+            "id -u".into(),
+        ];
+        let direct = crate::lease_command::run(
+            &self.lease.borrow(),
+            &self.adb,
+            &args,
+            &self.dir.join("commands"),
+            "root_direct_probe",
+            Duration::from_millis(4_000),
+        )
+        .ok()
+        .is_some_and(|out| out.code == 0 && crate::device::uid_output_is_root(&out.stdout));
+        self.direct_root.set(Some(direct));
+        direct
+    }
+    pub(crate) fn wrap_root(&self, command: &str) -> String {
+        crate::device::wrap_root_cmd(command, self.is_direct_root())
+    }
     fn root_read(&self, operation: &str, command: &str) -> Result<String, String> {
-        self.read(operation, &format!("su -c {}", q(command)))
+        self.read(operation, &self.wrap_root(command))
     }
     fn write_update(&self, operation: &str, args: &[String], update: impl FnOnce(&mut Value)) -> Result<(), String> {
         self.mutate(operation, args, 120_000, update).map(|_| ())
@@ -251,10 +278,10 @@ impl Session {
         self.write_update(operation, &["shell".into(), command.into()], |_| {})
     }
     fn root_write(&self, operation: &str, command: &str) -> Result<(), String> {
-        self.write(operation, &format!("su -c {}", q(command)))
+        self.write(operation, &self.wrap_root(command))
     }
     fn root_update(&self, operation: &str, command: &str, update: impl FnOnce(&mut Value)) -> Result<(), String> {
-        self.write_update(operation, &["shell".into(), format!("su -c {}", q(command))], update)
+        self.write_update(operation, &["shell".into(), self.wrap_root(command)], update)
     }
 
     /// Internal identity only: token must never enter the public descriptor.
@@ -808,7 +835,7 @@ impl Session {
     fn refbench_raw(&self, paths: impl IntoIterator<Item=String>) -> Result<Option<RefbenchOutput>, String> {
         for path in paths {
             if !self.present(&path)? { continue; }
-            let output = self.command("refbench_output", &["shell".into(), format!("su -c {}", q(&format!("cat {}", q(&path))))], 30_000)?;
+            let output = self.command("refbench_output", &["shell".into(), self.wrap_root(&format!("cat {}", q(&path)))], 30_000)?;
             return Ok(Some(RefbenchOutput { bytes: bounded(&output.stdout_path, CAP)?, source_path: path }));
         }
         Ok(None)
@@ -1173,7 +1200,7 @@ impl Session {
             "-s".into(),
             self.lease.borrow().serial.clone(),
             "exec-out".into(),
-            format!("su -c {}", q(&format!("cat {}", q(remote_path)))),
+            self.wrap_root(&format!("cat {}", q(remote_path))),
         ];
         journal(
             &self.dir,
@@ -1271,7 +1298,7 @@ impl Session {
             bounded(Path::new(&prior), CAP).map_err(|e| format!("recorded archive unreadable: {e}"))?;
             return Ok(());
         }
-        let output = self.command("archive_output", &["shell".into(), format!("su -c {}", q(&format!("cat {}", q(path))))], 30_000)?;
+        let output = self.command("archive_output", &["shell".into(), self.wrap_root(&format!("cat {}", q(path)))], 30_000)?;
         let generation = self.state.borrow()["generation"].as_u64().unwrap_or(0);
         let name = format!("output-g{generation}-{index}-{}-{}.raw", std::process::id(), stamp()?);
         let destination = self.dir.join(name);
