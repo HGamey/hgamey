@@ -9,12 +9,22 @@ class NodeLink:
         self._condition = threading.Condition()
         self._calls = {}
         self._pending = {}
+        self._poll_gen = {}
         self._closed = False
 
-    def poll(self, node_id, wait=25):
+    def poll(self, node_id, wait=15):
         with self._condition:
+            gen = self._poll_gen.get(node_id, 0) + 1
+            self._poll_gen[node_id] = gen
+            # Wake any older superseded poller immediately so a stale/half-open socket cannot steal pending calls.
+            self._condition.notify_all()
             pending = self._pending.setdefault(node_id, {})
-            self._condition.wait_for(lambda: self._closed or pending, wait)
+            self._condition.wait_for(
+                lambda: self._closed or self._poll_gen.get(node_id) != gen or pending,
+                wait,
+            )
+            if self._closed or self._poll_gen.get(node_id) != gen:
+                return []
             commands = []
             for call_id, call in pending.items():
                 if call['deliver'] is not None and not call['deliver']():
@@ -24,6 +34,18 @@ class NodeLink:
             pending.clear()
             self._condition.notify_all()
             return commands
+
+    def abort(self, node_id, call_ids):
+        """Wake callers whose delivery or reply already failed instead of waiting out the full deadline."""
+        with self._condition:
+            changed = False
+            for call_id in call_ids:
+                call = self._calls.get(call_id)
+                if call is not None and call['node_id'] == node_id and call['response'] is None:
+                    call['cancelled'] = True
+                    changed = True
+            if changed:
+                self._condition.notify_all()
 
     def call(self, node_id, request, body=b'', deadline=None, *, deliver=None):
         call_id = secrets.token_hex(16)

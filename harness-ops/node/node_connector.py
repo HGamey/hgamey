@@ -190,9 +190,13 @@ class NodeConnector:
     def _poll(self):
         while not self._stop.is_set():
             try:
-                for command in self._json('/node-connect/poll', {})['commands']:
+                payload = self._json('/node-connect/poll', {})
+                commands = payload.get('commands') if isinstance(payload, dict) else None
+                if not isinstance(commands, list):
+                    raise ValueError('invalid poll response from center')
+                for command in commands:
                     self._spawn(self._execute, command)
-            except (OSError, ValueError, http.client.HTTPException) as error:
+            except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
                 if not self._stop.is_set():
                     logging.warning('node connection interrupted: %s', error)
                     self._stop.wait(1)
@@ -204,7 +208,7 @@ class NodeConnector:
                 self.backend.acknowledge()
                 if self.backend.has_more:
                     continue
-            except (OSError, ValueError, http.client.HTTPException) as error:
+            except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
                 if not self._stop.is_set():
                     logging.warning('node observation upload failed: %s', error)
             self._stop.wait(REFRESH_S)
@@ -231,6 +235,17 @@ class NodeConnector:
             failures = 0
         return bytes(body)
 
+    def _send_reply(self, path, body, headers, *, attempts=3, backoff_s=0.5):
+        for attempt in range(max(1, int(attempts))):
+            try:
+                response = self._send('POST', path + '/reply', body, headers)
+                if response['status'] < 500 or attempt + 1 >= attempts:
+                    return response
+            except (OSError, http.client.HTTPException):
+                if attempt + 1 >= attempts or self._stop.is_set():
+                    raise
+            self._stop.wait(min(2.0, backoff_s * (2 ** attempt)))
+
     def _execute(self, command):
         try:
             path = '/node-connect/calls/' + command['id']
@@ -241,14 +256,14 @@ class NodeConnector:
                 except InputTransferFailed as error:
                     logging.warning('%s', error)
                     failure = json.dumps({'code': 'input_transfer_failed', 'error': str(error)}, ensure_ascii=False).encode()
-                    self._send('POST', path + '/reply', failure, {'X-Node-Response': json.dumps({
+                    self._send_reply(path, failure, {'X-Node-Response': json.dumps({
                         'status': 502, 'headers': {'Content-Type': 'application/json'}})})
                     return
                 if body is None:
                     return  # The caller left before execution started.
             response = self.backend.request(command['method'], command['path'], body, command['headers'],
                                             max_bytes=command['max_bytes'])
-            self._send('POST', path + '/reply', response['body'], {'X-Node-Response': json.dumps({
+            self._send_reply(path, response['body'], {'X-Node-Response': json.dumps({
                 'status': response['status'], 'headers': response['headers']})})
         except (OSError, ValueError, http.client.HTTPException) as error:
             if not self._stop.is_set():

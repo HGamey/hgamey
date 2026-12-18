@@ -464,6 +464,119 @@ class MultiNodeArtifactsTests(unittest.TestCase):
         self.assertEqual(input_status['preparation']['status'], 'ready')
         self.assertEqual(input_status['node_id'], self.center.jobs.node_id)
 
+    def test_artifact_sync_retries_transient_unknown_rpc_and_completes(self):
+        import job_artifacts
+        connector = self.flow.start_worker()
+        self.addCleanup(connector.close)
+        finished = threading.Event()
+        commit = self.worker.jobs.dispatch._commit_completion
+
+        def committed(*args, **kwargs):
+            value = commit(*args, **kwargs)
+            finished.set()
+            return value
+
+        payload = b'z' * (600 << 10)
+        program = ("from pathlib import Path; import sys; "
+                   "Path(sys.argv[1]).write_bytes(b'z' * (600 << 10))")
+        spec = {'bin': 'fixture', 'argv': ['-c', program, '@out/blob.bin'], 'device_access': 'none',
+                'execution_node_id': self.worker.jobs.node_id}
+        real_rpc = self.center.jobs.center.rpc
+        injected = {'source': False, 'chunk0': False, 'chunk1': False}
+
+        def flaky_rpc(record, method, path, *args, **kwargs):
+            if path.endswith('/source') and not injected['source']:
+                injected['source'] = True
+                raise ConnectionError('node call result is unknown; query the original operation')
+            hdrs = kwargs.get('headers') or {}
+            if 'path=blob.bin' in path and hdrs.get('Range', '').startswith('bytes=0-') and not injected['chunk0']:
+                injected['chunk0'] = True
+                raise ConnectionError('node call result is unknown; query the original operation')
+            if ('path=blob.bin' in path
+                    and hdrs.get('Range', '').startswith(f'bytes={job_artifacts.CHUNK}-')
+                    and not injected['chunk1']):
+                injected['chunk1'] = True
+                return {'status': 503, 'headers': {}, 'body': b'transient'}
+            return real_rpc(record, method, path, *args, **kwargs)
+
+        with patch.object(self.worker.jobs.dispatch, '_commit_completion', side_effect=committed), \
+                patch.object(job_artifacts, 'REQUEST_BACKOFF_S', 0.0), \
+                patch.object(self.center.jobs.center, 'rpc', side_effect=flaky_rpc):
+            code, job = self.flow.submit(spec, 'retry-artifacts')
+            self.assertEqual(code, 200, job)
+            self.assertTrue(finished.wait(10))
+            self.center.call('GET', '/jobs/' + job['id'])
+            self.center.jobs.center.artifacts.collect(job['id'])
+
+        self.assertTrue(all(injected.values()), injected)
+        self.assertEqual(self.center.jobs.status(job['id'])['artifacts_sync']['status'], 'complete')
+        self.assertEqual(self.get('/jobs/' + job['id'] + '/out?path=blob.bin')[2], payload)
+
+    def test_newer_poll_evicts_stale_poller_without_stealing_pending_call(self):
+        import time
+        from node_link import NodeLink
+        link = NodeLink()
+        first_result = []
+        second_result = []
+        first_entered = threading.Event()
+        second_entered = threading.Event()
+
+        def poller(out, entered):
+            entered.set()
+            out.append(link.poll('node-a', wait=5))
+
+        t1 = threading.Thread(target=poller, args=(first_result, first_entered))
+        t1.start()
+        self.assertTrue(first_entered.wait(2))
+        time.sleep(0.05)
+
+        t2 = threading.Thread(target=poller, args=(second_result, second_entered))
+        t2.start()
+        self.assertTrue(second_entered.wait(2))
+        t1.join(timeout=2)
+        self.assertFalse(t1.is_alive(), 'stale poller should wake immediately when superseded')
+        self.assertEqual(first_result, [[]])
+
+        def caller():
+            try:
+                link.call('node-a', {'method': 'GET', 'path': '/ping', 'headers': {}, 'max_bytes': 1024},
+                          deadline=time.monotonic() + 2)
+            except ConnectionError:
+                pass
+
+        tc = threading.Thread(target=caller)
+        tc.start()
+        t2.join(timeout=2)
+        self.assertEqual(len(second_result), 1)
+        self.assertEqual(len(second_result[0]), 1)
+        self.assertEqual(second_result[0][0]['path'], '/ping')
+        link.abort('node-a', [second_result[0][0]['id']])
+        tc.join(timeout=2)
+        link.close()
+
+    def test_connector_reply_retries_transient_error(self):
+        import node_connector
+        connector = self.flow.start_worker()
+        self.addCleanup(connector.close)
+        real_send = connector._send
+        injected = {'err': False, 's503': False}
+
+        def flaky_send(method, path, body=b'', headers=None, max_bytes=2 << 20):
+            if method == 'POST' and path.endswith('/reply'):
+                if not injected['err']:
+                    injected['err'] = True
+                    raise OSError('transient reply reset')
+                if not injected['s503']:
+                    injected['s503'] = True
+                    return {'status': 503, 'headers': {}, 'body': b'transient'}
+            return real_send(method, path, body, headers, max_bytes=max_bytes)
+
+        with patch.object(connector, '_send', side_effect=flaky_send):
+            spec = {'bin': 'fixture', 'argv': ['-c', 'print("ok")'], 'device_access': 'none',
+                    'execution_node_id': self.worker.jobs.node_id}
+            code, job = self.flow.submit(spec, 'reply-retry')
+        self.assertEqual(code, 200, job)
+        self.assertTrue(all(injected.values()), injected)
 
 
 if __name__ == '__main__':
