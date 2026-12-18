@@ -69,9 +69,12 @@ class MultiNodeRemoteTests(unittest.TestCase):
                 raise ConnectionError('fixture drops one completed reply')
             return original(method, path, *args, **kwargs)
 
+        from unittest.mock import patch
+        import job_center
         self.connector._send = drop
-        code, outcome = self.request('POST', self.worker, '/tap', {
-            'request_id': 'tap-once', 'session_id': sid, 'frame_id': 'frame', 'x': 0, 'y': 0})
+        with patch.object(job_center, 'DEADLINE_S', 2):
+            code, outcome = self.request('POST', self.worker, '/tap', {
+                'request_id': 'tap-once', 'session_id': sid, 'frame_id': 'frame', 'x': 0, 'y': 0})
         self.assertEqual(code, 503, outcome)
         self.assertTrue(outcome['query_required'])
         before = self.worker.backend.mutations()

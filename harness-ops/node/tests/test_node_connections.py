@@ -259,6 +259,60 @@ class NodeConnectionsTests(unittest.TestCase):
             closer.join(10)
         self.assertFalse(closer.is_alive())
 
+    def test_connector_reuses_keepalive_socket_and_recovers_from_idle_close(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        seen_ports = []
+        server_sockets = []
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                if length:
+                    self.rfile.read(length)
+                seen_ports.append(self.client_address[1])
+                server_sockets.append(self.connection)
+                payload = b'{"commands":[]}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), KeepAliveHandler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        connector = NodeConnector(
+            {'url': f'http://127.0.0.1:{server.server_port}', 'token': 'tok', 'center_id': 'center'},
+            LocalHTTP(self.env.url, self.env.admin, self.env.jobs.node_id))
+        self.addCleanup(connector.close)
+
+        first = connector._json('/node-connect/poll', {})
+        second = connector._json('/node-connect/poll', {})
+        self.assertEqual(first, {'commands': []})
+        self.assertEqual(second, {'commands': []})
+        self.assertEqual(len(seen_ports), 2)
+        self.assertEqual(seen_ports[0], seen_ports[1], 'expected consecutive polls to reuse the keep-alive TCP socket')
+
+        # Simulate proxy/server closing the idle keep-alive socket between polls.
+        server_sockets[-1].shutdown(socket.SHUT_RDWR)
+        server_sockets[-1].close()
+        third = connector._json('/node-connect/poll', {})
+        self.assertEqual(third, {'commands': []})
+        self.assertEqual(len(seen_ports), 3)
+        self.assertNotEqual(seen_ports[2], seen_ports[1], 'expected transparent reconnect on a new TCP socket')
+
+        connector.close()
+        self.assertEqual(len(connector._connections), 0)
+        self.assertEqual(len(connector._pool._idle), 0)
+
 
 if __name__ == '__main__':
     unittest.main()
