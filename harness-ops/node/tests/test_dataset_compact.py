@@ -242,6 +242,113 @@ def compact_manifest(args):
 '''
 
 
+FIXTURE_REPACK_COMPACT = r'''#!/usr/bin/env python3
+import argparse, hashlib, json, os, sys
+from pathlib import Path
+import numpy as np
+from PIL import Image
+
+def frame_name(entry, number):
+    return f"{entry['job'][:8]}-{entry['frame']}"
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--old-manifest", required=True)
+    ap.add_argument("--src-stage", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--archive-prefix", required=True)
+    ap.add_argument("--out-manifest", required=True)
+    ap.add_argument("--out-readme", required=True)
+    ap.add_argument("--out-report", required=True)
+    ap.add_argument("--workers", type=int, default=1)
+    args = ap.parse_args()
+
+    src_stage = Path(args.src_stage).resolve()
+    out_dir = Path(args.out_dir).resolve()
+    if src_stage == out_dir:
+        sys.exit("--out-dir must differ from --src-stage")
+    prefix = args.archive_prefix.strip("/")
+    if not prefix or ".." in prefix.split("/"):
+        sys.exit(f"invalid --archive-prefix: {args.archive_prefix!r}")
+
+    doc = json.loads(Path(args.old_manifest).read_text(encoding="utf-8"))
+    rewritten = 0
+    reused = 0
+    old_total = 0
+    new_total = 0
+    tm_old = 0
+    tm_new = 0
+    for number, entry in enumerate(doc["frames"], 1):
+        name = frame_name(entry, number)
+        for tier, chs in entry["tiers"].items():
+            for ch, item in chs.items():
+                old_total += item["bytes"]
+                if ch != "tonemapped":
+                    reused += 1
+                    new_total += item["bytes"]
+                    continue
+                src_p = src_stage / name / tier / "tonemapped.png"
+                raw = src_p.read_bytes()
+                if len(raw) != item["bytes"] or hashlib.sha256(raw).hexdigest() != item["sha256"]:
+                    sys.exit(f"{name}/{tier}: source digest mismatch")
+                with Image.open(src_p) as img:
+                    if img.mode != "RGBA":
+                        sys.exit(f"{name}/{tier}: expected RGBA, got {img.mode}")
+                    arr = np.asarray(img)
+                if list(arr.shape[:2][::-1]) != item["size"]:
+                    sys.exit(f"{name}/{tier}: size mismatch")
+                if not (arr[..., 3] == 0).all():
+                    sys.exit(f"{name}/{tier}: non-zero alpha found")
+                rgb = arr[..., :3].copy()
+                dst = out_dir / name / tier / "tonemapped.png"
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dst.with_suffix(".png.tmp")
+                Image.fromarray(rgb, mode="RGB").save(tmp, format="PNG", compress_level=6)
+                os.replace(tmp, dst)
+                with Image.open(dst) as back:
+                    if back.mode != "RGB" or np.asarray(back).tobytes() != rgb.tobytes():
+                        sys.exit(f"{name}/{tier}: readback mismatch")
+                new_bytes = dst.read_bytes()
+                tm_old += item["bytes"]
+                tm_new += len(new_bytes)
+                new_total += len(new_bytes)
+                item["path"] = f"archive:{prefix}/{name}/{tier}/tonemapped.png"
+                item["bytes"] = len(new_bytes)
+                item["sha256"] = hashlib.sha256(new_bytes).hexdigest()
+                item["format"] = "PNG 8 位 RGB"
+                item["alpha_omitted_constant"] = 0
+                item["meaning"] = "成品画面 (tonemap 之后); 8-bit RGB，原 A 恒为 0 已无损剥离"
+                rewritten += 1
+
+    doc.setdefault("channels", {})["tonemapped"] = "PNG 8 位 RGB"
+    doc["size_bytes"] = new_total
+    raw_sz = (doc.get("compact") or {}).get("raw_size_bytes") or old_total
+    doc.setdefault("compact", {}).update({
+        "compact_size_bytes": new_total,
+        "ratio": round(raw_sz / new_total, 4) if new_total else 1.0,
+    })
+    Path(args.out_manifest).write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    Path(args.out_readme).write_text("# Compact Dataset README\nVulkan NDC: P[1,1] < 0; alpha_omitted_constant: 0\n", encoding="utf-8")
+    Path(args.out_report).write_text(json.dumps({
+        "verified_files": rewritten + reused,
+        "rewritten_files": rewritten,
+        "reused_files": reused,
+        "total_files": rewritten + reused,
+        "frames": len(doc["frames"]),
+        "old_bytes": old_total,
+        "new_bytes": new_total,
+        "tonemapped_old_bytes": tm_old,
+        "tonemapped_new_bytes": tm_new,
+        "alpha_constant": 0,
+        "bit_exact": True,
+        "archive_prefix": prefix,
+    }, indent=2) + "\n", encoding="utf-8")
+
+if __name__ == "__main__":
+    main()
+'''
+
+
 def wait_for_job(jobs, jid, timeout=60.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -281,6 +388,7 @@ class DatasetCompactTests(unittest.TestCase):
         (exp_src / "dataset").mkdir(parents=True)
         (exp_src / "dataset" / "export_compact.py").write_text(FIXTURE_EXPORT_COMPACT, encoding="utf-8")
         (exp_src / "dataset" / "release.py").write_text(FIXTURE_RELEASE, encoding="utf-8")
+        (exp_src / "dataset" / "repack_compact.py").write_text(FIXTURE_REPACK_COMPACT, encoding="utf-8")
         git("init", "-q", "-b", "main", str(exp_src))
         git("add", ".", cwd=exp_src)
         git("commit", "-qm", "compact tools", cwd=exp_src)
@@ -721,6 +829,232 @@ class DatasetCompactTests(unittest.TestCase):
             self.assertTrue(len(tf.getnames()) > 0)
         self.assertEqual(self.jobs.export_cache.inspect(CAPTURE)["count"], 0)
         self.assertEqual(list(Path(self.jobs.path(CAPTURE)).glob(".outcache-*")), [])
+
+    def test_repack_compact_from_center_cold_fallback_and_fail_closed(self):
+        """`mode=repack_compact` losslessly rewrites RGBA(A=0) tonemapped.png to RGB under a
+        non-colliding `repack/<rid>/frames/...` prefix, reuses untouched EXR archive files,
+        reads cold-stored sources transparently via `HG_DATASET_STORAGE_CONFIG`, preserves
+        old versions immutably, and fails closed on non-zero alpha."""
+        import dataset_compact
+        import dataset_storage
+        import numpy as np
+
+        # 0. Naming & argv validation helpers (64-char limit + --mode support)
+        long64 = "roco-gles-native-multires-starfrost-cliff-burst-20261216-compact"
+        self.assertEqual(len(long64), 64)
+        self.assertLessEqual(len(dataset_compact.default_repack_result_id(long64)), 64)
+        self.assertTrue(dataset_compact.default_repack_result_id(long64).endswith("-v2"))
+        self.assertEqual(dataset_compact.default_repack_result_id("ds-compact"), "ds-compact-v2")
+        dataset_compact.validate_compact_argv([
+            "--source-result", "ds-a", "--target-result", "ds-a-v2",
+            "--experiment-commit", self.exp_commit, "--workers", "2",
+            "--out", "@out", "--supersede", "--mode", "repack_compact",
+        ])
+        with self.assertRaises(ValueError):
+            dataset_compact.validate_compact_argv([
+                "--source-result", "ds-a", "--target-result", "ds-a-v2",
+                "--experiment-commit", self.exp_commit, "--workers", "2",
+                "--out", "@out", "--supersede", "--mode", "bad_mode",
+            ])
+
+        # Helper: create a compact archive dataset with specified alpha byte (0 or 128) on tonemapped.png.
+        def create_compact_fixture(rid, frame_tag, alpha_val, index_jid, *, on_cold_only=False, cold_dir=None):
+            name = f"{CAPTURE[:8]}-{frame_tag}"
+            base_root = cold_dir if on_cold_only else self.archive
+            tiers_doc = {}
+            total_sz = 0
+            raw_sz = 0
+            orig_rgb = {}
+            for w, h in TIERS:
+                tname = f"{w}x{h}"
+                rgb = np.zeros((h, w, 3), dtype=np.uint8)
+                for y in range(h):
+                    for x in range(w):
+                        rgb[y, x] = [(x * 13 + y * 5) % 256, (x * 7 + y * 19) % 256, (x * 23 + y * 3) % 256]
+                rgba = np.concatenate([rgb, np.full((h, w, 1), alpha_val, dtype=np.uint8)], axis=2)
+                orig_rgb[tname] = rgb
+                tm_rel = f"frames/{name}/{tname}/tonemapped.png"
+                tm_path = base_root / tm_rel
+                tm_path.parent.mkdir(parents=True, exist_ok=True)
+                Image.fromarray(rgba, mode="RGBA").save(tm_path, compress_level=6)
+                tm_bytes = tm_path.read_bytes()
+
+                exr_rel = f"frames/{name}/{tname}/lit_hdr.exr"
+                exr_path = base_root / exr_rel
+                exr_bytes = f"fake-exr-{rid}-{tname}".encode()
+                exr_path.write_bytes(exr_bytes)
+
+                total_sz += len(tm_bytes) + len(exr_bytes)
+                raw_sz += w * h * 4 * 2
+                tiers_doc[tname] = {
+                    "tonemapped": {
+                        "path": f"archive:{tm_rel}",
+                        "bytes": len(tm_bytes),
+                        "sha256": hashlib.sha256(tm_bytes).hexdigest(),
+                        "format": "PNG 8 位 RGBA",
+                        "size": [w, h],
+                        "row_order": "top_first",
+                        "meaning": "成品画面 RGBA",
+                        "raw": {"format": "R8G8B8A8_SRGB(43)", "bytes": w * h * 4, "sha256": "a" * 64,
+                                "row_order": "top_first", "path": f"job:{CAPTURE}:raw/{frame_tag}_{tname}_t.raw"},
+                    },
+                    "lit_hdr": {
+                        "path": f"archive:{exr_rel}",
+                        "bytes": len(exr_bytes),
+                        "sha256": hashlib.sha256(exr_bytes).hexdigest(),
+                        "format": "OpenEXR ZIP, R G B half",
+                        "size": [w, h],
+                        "row_order": "top_first",
+                        "meaning": "线性光照",
+                        "raw": {"format": "B10G11R11_UFLOAT_PACK32(122)", "bytes": w * h * 4, "sha256": "b" * 64,
+                                "row_order": "top_first", "path": f"job:{CAPTURE}:raw/{frame_tag}_{tname}_l.raw"},
+                    },
+                }
+            manifest_doc = {
+                "schema": "hgamey/dataset-manifest@1",
+                "dataset": rid,
+                "version": "20261216",
+                "game_id": "com.example.game",
+                "source_kind": "gles_replay",
+                "pairing": "real",
+                "scenes": ["lake"],
+                "scene_frame_counts": {"lake": 1},
+                "jobs": [CAPTURE],
+                "channels": {"tonemapped": "PNG 8 位 RGBA", "lit_hdr": "OpenEXR ZIP, R G B half"},
+                "tiers": [f"{w}x{h}" for w, h in TIERS],
+                "limitations": [],
+                "frames": [{"job": CAPTURE, "frame": frame_tag, "scene": "lake", "tiers": tiers_doc}],
+                "size_bytes": total_sz,
+                "compact": {"raw_size_bytes": raw_sz, "compact_size_bytes": total_sz, "bit_exact": True},
+            }
+            out_dir = Path(self.jobs.dir) / index_jid / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (Path(self.jobs.dir) / index_jid / "meta.json").write_text(
+                json.dumps({"id": index_jid, "state": "finished", "outcome": "succeeded"}), encoding="utf-8"
+            )
+            (out_dir / "dataset-manifest.json").write_text(json.dumps(manifest_doc, indent=2), encoding="utf-8")
+            res_doc = {
+                "schema": "phonefarm/result@1",
+                "result_id": rid,
+                "title": f"Fixture {rid}",
+                "job_id": index_jid,
+                "labels": {"game_id": "com.example.game", "game_version": "1.0", "device": "TEST"},
+                "origin": {"observed_at": 1797321940},
+                "outcome": "unknown",
+                "sources": [{"name": "dataset-manifest", "kind": "job_output", "job_id": index_jid, "path": "dataset-manifest.json"}],
+                "metrics": [],
+                "claims": ["orig compact"],
+                "limitations": [],
+                "dataset": {"name": rid, "version": "20261216", "pairing": "real", "purpose": "test",
+                            "frames": 1, "scenes": 1, "size_bytes": total_sz, "location": "archive"},
+            }
+            code, reg = self.cli("POST", f"/results?expected_node_id={self.node_id}", res_doc)
+            self.assertEqual(code, 201, reg)
+            return name, orig_rgb
+
+        # Configure a local cold archive_frames storage target on center so open_archive_fallback works.
+        cold_dir = self.tmp / "cold-500g"
+        cold_dir.mkdir(parents=True)
+        cfg_path = self.tmp / "storage.json"
+        cfg_path.write_text(json.dumps({
+            "schema": "hgamey/dataset-storage@1",
+            "targets": [{
+                "id": "cold-500g",
+                "name": "Cold 500G",
+                "role": "cold",
+                "kind": "directory",
+                "layout": "archive_frames",
+                "path": str(cold_dir),
+            }],
+        }), encoding="utf-8")
+        self.jobs.dataset_storage_config = str(cfg_path)
+        self.jobs.dataset_storage = dataset_storage.DatasetStorage(self.jobs, self.jobs.dataset_compact.results, str(cfg_path))
+
+        # 1. Center-disk repack: RGBA(A=0) -> RGB under archive:repack/<target_rid>/frames/...
+        name1, rgb1 = create_compact_fixture("ds-a0-compact", "f1001", 0, "c10000000001")
+        code, start1 = self.cli("POST", "/results/ds-a0-compact/compact", {
+            "mode": "repack_compact", "workers": 2,
+        })
+        self.assertEqual(code, 202, start1)
+        self.assertEqual(start1["target_result_id"], "ds-a0-compact-v2")
+        done1 = wait_for_job(self.jobs, start1["job"]["id"])
+        self.assertEqual(done1.get("outcome"), "succeeded", done1)
+
+        # Verify new result registered, supersedes old, README updated, and tar download is RGB bit-exact.
+        code, v2_rec = self.cli("GET", "/results/ds-a0-compact-v2")
+        self.assertEqual(code, 200, v2_rec)
+        self.assertEqual(v2_rec["manifest"].get("supersedes"), "ds-a0-compact")
+        self.assertTrue((self.archive / "frames" / "README.md").is_file())
+        self.assertIn("Vulkan NDC", (self.archive / "frames" / "README.md").read_text(encoding="utf-8"))
+
+        conn = http.client.HTTPConnection(*self.address, timeout=30)
+        try:
+            conn.request("GET", "/results/ds-a0-compact-v2/download", headers={"Authorization": f"Bearer {core.ADMIN}"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            tar_bytes = resp.read()
+        finally:
+            conn.close()
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+            fj = json.loads(tf.extractfile(f"ds-a0-compact-v2/{name1}/frame.json").read().decode("utf-8"))
+            for w, h in TIERS:
+                tname = f"{w}x{h}"
+                self.assertEqual(fj["tiers"][tname]["tonemapped"]["alpha_omitted_constant"], 0)
+                self.assertEqual(fj["tiers"][tname]["tonemapped"]["format"], "PNG 8 位 RGB")
+                self.assertTrue(fj["tiers"][tname]["tonemapped"]["path"].startswith("archive:repack/ds-a0-compact-v2/frames/"))
+                self.assertTrue(fj["tiers"][tname]["lit_hdr"]["path"].startswith("archive:frames/"))
+                with Image.open(tf.extractfile(f"ds-a0-compact-v2/{name1}/{tname}/tonemapped.png")) as img:
+                    self.assertEqual(img.mode, "RGB")
+                    self.assertEqual(np.asarray(img).tobytes(), rgb1[tname].tobytes())
+
+        # Old version remains 100% intact and downloadable (immutable, no 409 dataset_file_changed).
+        conn = http.client.HTTPConnection(*self.address, timeout=30)
+        try:
+            conn.request("GET", "/results/ds-a0-compact/download", headers={"Authorization": f"Bearer {core.ADMIN}"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            old_tar = resp.read()
+        finally:
+            conn.close()
+        with tarfile.open(fileobj=io.BytesIO(old_tar), mode="r:") as tf:
+            with Image.open(tf.extractfile(f"ds-a0-compact/{name1}/8x4/tonemapped.png")) as img:
+                self.assertEqual(img.mode, "RGBA")
+
+        # 2. Cold-storage-only source (center=0, cold-500g has files): transparent fallback repack!
+        name2, rgb2 = create_compact_fixture(
+            "ds-cold-compact", "f1002", 0, "c10000000002", on_cold_only=True, cold_dir=cold_dir
+        )
+        self.assertFalse((self.archive / "frames" / name2).exists())
+        code, start2 = self.cli("POST", "/results/ds-cold-compact/compact", {
+            "mode": "repack_compact", "result_id": "ds-cold-repack-v2", "workers": 1,
+        })
+        self.assertEqual(code, 202, start2)
+        done2 = wait_for_job(self.jobs, start2["job"]["id"])
+        self.assertEqual(done2.get("outcome"), "succeeded", done2)
+        conn = http.client.HTTPConnection(*self.address, timeout=30)
+        try:
+            conn.request("GET", "/results/ds-cold-repack-v2/download", headers={"Authorization": f"Bearer {core.ADMIN}"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            cold_tar = resp.read()
+        finally:
+            conn.close()
+        with tarfile.open(fileobj=io.BytesIO(cold_tar), mode="r:") as tf:
+            with Image.open(tf.extractfile(f"ds-cold-repack-v2/{name2}/16x8/tonemapped.png")) as img:
+                self.assertEqual(img.mode, "RGB")
+                self.assertEqual(np.asarray(img).tobytes(), rgb2["16x8"].tobytes())
+
+        # 3. Fail-closed on non-zero alpha: job fails, no target registered, no orphan repack/ dir!
+        create_compact_fixture("ds-bad-alpha-compact", "f1003", 128, "c10000000003")
+        code, start3 = self.cli("POST", "/results/ds-bad-alpha-compact/compact", {
+            "mode": "repack_compact", "workers": 1,
+        })
+        self.assertEqual(code, 202, start3)
+        done3 = wait_for_job(self.jobs, start3["job"]["id"])
+        self.assertEqual(done3.get("outcome"), "failed", done3)
+        code, _ = self.cli("GET", "/results/ds-bad-alpha-compact-v2")
+        self.assertEqual(code, 404)
+        self.assertFalse((self.archive / "repack" / "ds-bad-alpha-compact-v2").exists())
 
 
 if __name__ == "__main__":

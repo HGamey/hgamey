@@ -3412,6 +3412,163 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
         self.assertEqual(st_rp["history"][0]["removed_target_files"], 4)
         self.assertIsNone(dataset_storage._load_cold_delete_resume(self.jobs.dataset_storage.db_path, "rp-old", "cold-share"))
 
+    def test_repacked_version_protects_shared_exr_on_center_move_and_cold_delete(self):
+        """When an active repacked version (`*-v2`) shares `archive:frames/...` EXR channels with a
+        superseded old compact version and stores only its rewritten `tonemapped.png` under
+        `archive:repack/<v2>/frames/...`, moving or deleting the superseded old version on center OR
+        cold storage MUST protect every shared EXR while cleanly removing old broken tonemapped PNGs."""
+
+        def register_repack_pair(old_rid, new_rid, frame_tag, idx_old, idx_new, *, old_on_cold_only=False):
+            name = f"{CAPTURE[:8]}-{frame_tag}"
+            base_old = self.cold_dir if old_on_cold_only else self.archive
+            old_tiers = {}
+            new_tiers = {}
+            old_total = 0
+            new_total = 0
+            for tname in ("8x4", "16x8"):
+                old_tm_rel = f"frames/{name}/{tname}/tonemapped.png"
+                new_tm_rel = f"repack/{new_rid}/frames/{name}/{tname}/tonemapped.png"
+                exr_rel = f"frames/{name}/{tname}/lit_hdr.exr"
+
+                old_tm_data = f"old-rgba-a0-{old_rid}-{tname}".encode()
+                new_tm_data = f"new-rgb-{new_rid}-{tname}".encode()
+                exr_data = f"shared-exr-{frame_tag}-{tname}".encode()
+
+                p_old_tm = base_old / old_tm_rel
+                p_old_tm.parent.mkdir(parents=True, exist_ok=True)
+                p_old_tm.write_bytes(old_tm_data)
+
+                p_exr = base_old / exr_rel
+                p_exr.write_bytes(exr_data)
+
+                p_new_tm = self.archive / new_tm_rel
+                p_new_tm.parent.mkdir(parents=True, exist_ok=True)
+                p_new_tm.write_bytes(new_tm_data)
+
+                old_total += len(old_tm_data) + len(exr_data)
+                new_total += len(new_tm_data) + len(exr_data)
+                old_tiers[tname] = {
+                    "tonemapped": {"path": f"archive:{old_tm_rel}", "bytes": len(old_tm_data),
+                                   "sha256": hashlib.sha256(old_tm_data).hexdigest(), "format": "PNG 8 位 RGBA"},
+                    "lit_hdr": {"path": f"archive:{exr_rel}", "bytes": len(exr_data),
+                                "sha256": hashlib.sha256(exr_data).hexdigest(), "format": "OpenEXR ZIP"},
+                }
+                new_tiers[tname] = {
+                    "tonemapped": {"path": f"archive:{new_tm_rel}", "bytes": len(new_tm_data),
+                                   "sha256": hashlib.sha256(new_tm_data).hexdigest(), "format": "PNG 8 位 RGB",
+                                   "alpha_omitted_constant": 0},
+                    "lit_hdr": {"path": f"archive:{exr_rel}", "bytes": len(exr_data),
+                                "sha256": hashlib.sha256(exr_data).hexdigest(), "format": "OpenEXR ZIP"},
+                }
+
+            for rid, idx_jid, tiers_doc, total, sup in [
+                (old_rid, idx_old, old_tiers, old_total, None),
+                (new_rid, idx_new, new_tiers, new_total, old_rid),
+            ]:
+                m_doc = {
+                    "schema": "hgamey/dataset-manifest@1",
+                    "dataset": rid,
+                    "version": "20261216",
+                    "game_id": "com.example.game",
+                    "pairing": "real",
+                    "scenes": ["lake"],
+                    "frames": [{"job": CAPTURE, "frame": frame_tag, "scene": "lake", "tiers": tiers_doc}],
+                    "size_bytes": total,
+                }
+                jdir = Path(self.jobs.dir) / idx_jid
+                (jdir / "out").mkdir(parents=True, exist_ok=True)
+                (jdir / "meta.json").write_text(json.dumps({"id": idx_jid, "state": "finished", "outcome": "succeeded"}))
+                (jdir / "out" / "dataset-manifest.json").write_text(json.dumps(m_doc, indent=2))
+                res = {
+                    "schema": "phonefarm/result@1",
+                    "result_id": rid,
+                    "title": rid,
+                    "job_id": idx_jid,
+                    "labels": {"game_id": "com.example.game", "game_version": "1.0", "device": "TEST"},
+                    "origin": {"observed_at": 1797321940},
+                    "outcome": "unknown",
+                    "sources": [{"name": "dataset-manifest", "kind": "job_output", "job_id": idx_jid, "path": "dataset-manifest.json"}],
+                    "metrics": [],
+                    "claims": [rid],
+                    "limitations": [],
+                    "dataset": {"name": rid, "version": "20261216", "pairing": "real", "purpose": "test",
+                                "frames": 1, "scenes": 1, "size_bytes": total},
+                }
+                if sup:
+                    res["supersedes"] = sup
+                code, reg = self.cli("POST", f"/results?expected_node_id={self.node_id}", res)
+                self.assertEqual(code, 201, reg)
+            return name
+
+        # --- Guardrail A & B: both rk-old & rk-v2 start on center ---
+        name_a = register_repack_pair("rk-old", "rk-v2", "f8001", "888800000001", "888800000002")
+        # Move rk-old to cold while rk-v2 is still on center:
+        # old tonemapped.png is removed from center, shared lit_hdr.exr MUST stay on center!
+        self._run_storage("rk-old", "move", "cold-share", confirm=True)
+        for tname in ("8x4", "16x8"):
+            self.assertFalse((self.archive / "frames" / name_a / tname / "tonemapped.png").exists())
+            self.assertTrue((self.archive / "frames" / name_a / tname / "lit_hdr.exr").is_file())
+            self.assertTrue((self.archive / "repack" / "rk-v2" / "frames" / name_a / tname / "tonemapped.png").is_file())
+        code, vr = self.cli("GET", "/results/rk-v2/storage/verify-read")
+        self.assertEqual(code, 200, vr)
+        self.assertTrue(vr["ok"], vr)
+
+        # Sync rk-v2 to lan-replica AND to cold-share (keeping rk-v2 on center so cold-delete preconditions pass),
+        # then delete superseded rk-old from cold: old tonemapped.png removed, shared EXR & rk-v2 repack PNG protected!
+        self._run_storage("rk-v2", "sync", "lan-replica")
+        self._run_storage("rk-v2", "sync", "cold-share")
+        self._run_storage("rk-old", "delete", "cold-share", confirm=True)
+        for tname in ("8x4", "16x8"):
+            self.assertFalse((self.cold_dir / "frames" / name_a / tname / "tonemapped.png").exists())
+            self.assertTrue((self.cold_dir / "frames" / name_a / tname / "lit_hdr.exr").is_file())
+            self.assertTrue((self.cold_dir / "repack" / "rk-v2" / "frames" / name_a / tname / "tonemapped.png").is_file())
+
+        # Now move rk-v2 itself off center to cold-share: its exclusive repack/ files are removed from center
+        # and verify-read succeeds cleanly from cold-share!
+        self._run_storage("rk-v2", "move", "cold-share", confirm=True)
+        for tname in ("8x4", "16x8"):
+            self.assertFalse((self.archive / "repack" / "rk-v2" / "frames" / name_a / tname / "tonemapped.png").exists())
+            self.assertTrue((self.cold_dir / "repack" / "rk-v2" / "frames" / name_a / tname / "tonemapped.png").is_file())
+            self.assertTrue((self.cold_dir / "frames" / name_a / tname / "lit_hdr.exr").is_file())
+        code, vr2 = self.cli("GET", "/results/rk-v2/storage/verify-read")
+        self.assertEqual(code, 200, vr2)
+        self.assertTrue(vr2["ok"], vr2)
+
+        # --- Guardrail C: cold delete of rk2-old while another dataset (rk2-fallback-v2, NOT present on cold)
+        #     relies on cold EXRs via open_archive_fallback (center_ok=False) ---
+        name_b = register_repack_pair("rk2-old", "rk2-fallback-v2", "f8002", "888800000003", "888800000004")
+        # Separate complete replacement for rk2-old on center + lan-replica so cold delete precondition passes
+        self._register_shared_frame_dataset("rk2-rep", ["f8099"], index_jid="888800000005", version="20261217", supersedes=["rk2-old"])
+        self._run_storage("rk2-old", "move", "cold-share", confirm=True)
+        # Simulate center EXRs already absent for rk2-fallback-v2 (like cold-moved novice-lake repacked into v2):
+        for tname in ("8x4", "16x8"):
+            (self.archive / "frames" / name_b / tname / "lit_hdr.exr").unlink()
+        self._run_storage("rk2-rep", "sync", "lan-replica")
+        # Also remove rk2-fallback-v2's supersedes link? No: cold delete checks ALL direct replacements of rk2-old;
+        # so verify cold-delete FAILS CLOSED while rk2-fallback-v2 is incomplete on center!
+        code_blocked, resp_blocked = self.cli(
+            "POST", "/results/rk2-old/storage/delete",
+            {"target_id": "cold-share", "confirm_result_id": "rk2-old"},
+        )
+        self.assertEqual(code_blocked, 409, resp_blocked)
+        self.assertEqual(resp_blocked["code"], "cold_delete_replacement_unverified_center")
+        # Directly verify _protected_cold_items protects shared EXRs (not old tonemapped.png) for rk2-fallback-v2:
+        root_fd, _ = dataset_storage._open_cold_target_root(str(self.cold_dir), "cold-share")
+        try:
+            prot_rels, _ = dataset_storage._protected_cold_items(
+                self.jobs.dataset_storage.results, self.jobs.dataset_storage.db_path,
+                next(t for t in self.jobs.dataset_storage._targets if t["id"] == "cold-share"),
+                "rk2-old", self.jobs.dir, str(self.archive), active_jobs=[], root_fd=root_fd,
+            )
+        finally:
+            os.close(root_fd)
+        for tname in ("8x4", "16x8"):
+            self.assertIn(f"frames/{name_b}/{tname}/lit_hdr.exr", prot_rels)
+            self.assertNotIn(f"frames/{name_b}/{tname}/tonemapped.png", prot_rels)
+        code, vr4 = self.cli("GET", "/results/rk2-fallback-v2/storage/verify-read")
+        self.assertEqual(code, 200, vr4)
+        self.assertTrue(vr4["ok"], vr4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,6 +51,12 @@ def default_compact_result_id(rid):
     return f"{rid[:56]}-compact"
 
 
+def default_repack_result_id(rid):
+    if len(rid) + len("-v2") <= 64:
+        return f"{rid}-v2"
+    return f"{rid[:61]}-v2"
+
+
 def _human_bytes(n):
     if n is None:
         return "0 B"
@@ -181,14 +187,66 @@ class _WorkerCenter:
         return None
 
 
+class _WorkerArchiveFallback:
+    """Minimal read-only archive fallback over configured `directory + archive_frames` targets."""
+
+    def __init__(self, target_paths):
+        self._paths = [p for p in target_paths if p and os.path.isdir(p)]
+
+    def has_archive_fallback(self):
+        return bool(self._paths)
+
+    def open_archive_fallback(self, rel):
+        clean = relative_path(rel)
+        for base in self._paths:
+            try:
+                root = SafeRoot(base)
+            except OSError:
+                continue
+            try:
+                return root.open_file(clean)
+            except FileNotFoundError:
+                continue
+            finally:
+                root.close()
+        raise FileNotFoundError(clean)
+
+    def resolve_path(self, rel):
+        clean = relative_path(rel)
+        for base in self._paths:
+            candidate = Path(base) / clean
+            try:
+                st = os.lstat(candidate)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                return candidate
+        return None
+
+
+def _load_archive_fallback_paths(storage_config):
+    if not storage_config or not os.path.isfile(storage_config):
+        return []
+    import dataset_storage
+
+    targets = dataset_storage.load_storage_config(storage_config)
+    return [
+        t["path"]
+        for t in targets
+        if t.get("kind") == "directory" and t.get("layout") == "archive_frames" and t.get("path")
+    ]
+
+
 class _WorkerJobs:
-    def __init__(self, data_root, jobs_dir, history_dirs, archive_root):
+    def __init__(self, data_root, jobs_dir, history_dirs, archive_root, storage_config=None):
         self.data_root = data_root
         self.dir = jobs_dir
         self._out_guard = threading.Lock()
         self._sha_cache = {}
         self.dataset_archive = SafeRoot(archive_root)
         self.center = _WorkerCenter(_WorkerArtifacts(jobs_dir, history_dirs))
+        fallback_paths = _load_archive_fallback_paths(storage_config)
+        self.dataset_storage = _WorkerArchiveFallback(fallback_paths) if fallback_paths else None
 
     def close(self):
         self.dataset_archive.close()
@@ -276,6 +334,347 @@ def _build_compact_result_manifest(source_manifest, compact_manifest_doc, report
         doc["supersedes"] = source_manifest["result_id"]
     validate_result_manifest(doc)
     return doc
+
+
+def _resolve_archive_file(rel, archive_root, fallback_storage):
+    clean = relative_path(rel)
+    candidate = Path(archive_root) / clean
+    try:
+        st = os.lstat(candidate)
+        if stat.S_ISREG(st.st_mode):
+            return candidate
+    except FileNotFoundError:
+        pass
+    if fallback_storage is not None:
+        found = fallback_storage.resolve_path(clean)
+        if found is not None:
+            return found
+    raise CompactError(f"找不到归档文件 archive:{clean}（中心盘和冷存储回退目标均不存在）")
+
+
+def _stage_repack_tonemapped(ds, stage_dir, archive_root, fallback_storage):
+    """Stage existing compact `tonemapped` PNGs as `<stage_dir>/<frame>/<tier>/tonemapped.png` symlinks."""
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged_files = 0
+    for name, (_, files) in ds.frames.items():
+        for f in files:
+            if f["job"] is not None:
+                raise CompactError(f"{name}/{f['tier']}/{f['channel']}: repack_compact 仅支持 archive: 精简集，遇到 job: 路径")
+            src = _resolve_archive_file(f["path"], archive_root, fallback_storage)
+            if os.lstat(src).st_size != f["bytes"]:
+                raise CompactError(f"{name}/{f['tier']}/{f['channel']}: 归档文件大小与清单不符（{f['path']}）")
+            if f["channel"] != "tonemapped":
+                continue
+            dst = stage_dir / name / f["file"]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.is_symlink():
+                os.symlink(src, dst)
+            staged_files += 1
+    if staged_files == 0:
+        raise CompactError("源精简集不包含可重打包的 tonemapped 通道")
+    return staged_files
+
+
+def _build_repack_result_manifest(source_manifest, new_manifest_doc, report, repack_job_id, target_rid, supersede, has_readme):
+    """Build the phonefarm/result@1 document for a losslessly repacked compact dataset version."""
+    short_commit = (report.get("experiment_commit") or "")[:8]
+    repack = report.get("repack") or {}
+    rewritten = repack.get("rewritten_files", 0)
+    reused = repack.get("reused_files", 0)
+    old_bytes = repack.get("old_bytes") or report["compact_bytes"]
+    new_bytes = report["compact_bytes"]
+    claim = (
+        f"无损重打包精简版（作业 {repack_job_id}，experiments {short_commit}，源自 {source_manifest['result_id']}）："
+        f"重编码 {rewritten} 个 tonemapped.png（RGBA A=0 → 8-bit RGB，逐位回读校验一致），"
+        f"复享 {reused} 个未改通道文件；总量 {_human_bytes(old_bytes)} → {_human_bytes(new_bytes)}。"
+    )
+    sources = []
+    for src in source_manifest.get("sources") or []:
+        if src.get("kind") == "imported_json":
+            continue
+        if src.get("name") in ("dataset-manifest", "compact-report", "readme"):
+            continue
+        sources.append(dict(src))
+    sources.append({"name": "dataset-manifest", "kind": "job_output", "job_id": repack_job_id, "path": "dataset-manifest.json"})
+    if len(sources) < 64:
+        sources.append({"name": "compact-report", "kind": "job_output", "job_id": repack_job_id, "path": "compact-report.json"})
+    if has_readme and len(sources) < 64:
+        sources.append({"name": "readme", "kind": "job_output", "job_id": repack_job_id, "path": "README.md"})
+    source_names = {s["name"] for s in sources}
+
+    metrics = []
+    for m in source_manifest.get("metrics") or []:
+        ref = m.get("source")
+        if ref is not None and (ref.get("name") not in source_names or ref.get("name") in ("dataset-manifest", "compact-report")):
+            continue
+        metrics.append(dict(m))
+    if "compact-report" in source_names:
+        repack_metrics = [
+            {"name": "compact_verified_files", "value": report["verified_files"], "unit": "files",
+             "scope": "unknown", "method": "measured", "source": {"name": "compact-report", "pointer": "/verified_files"}},
+            {"name": "compact_size_bytes", "value": report["compact_bytes"], "unit": "bytes",
+             "scope": "unknown", "method": "measured", "source": {"name": "compact-report", "pointer": "/compact_bytes"}},
+            {"name": "compact_raw_size_bytes", "value": report["raw_bytes"], "unit": "bytes",
+             "scope": "unknown", "method": "measured", "source": {"name": "compact-report", "pointer": "/raw_bytes"}},
+            {"name": "compact_ratio", "value": report["ratio"], "unit": "ratio",
+             "scope": "unknown", "method": "derived", "source": {"name": "compact-report", "pointer": "/ratio"}},
+        ]
+        for cm in repack_metrics:
+            if len(metrics) < 256:
+                metrics.append(cm)
+
+    dataset = dict(source_manifest["dataset"])
+    dataset["size_bytes"] = new_manifest_doc["size_bytes"]
+    dataset["frames"] = len(new_manifest_doc["frames"])
+    if isinstance(new_manifest_doc.get("scenes"), list):
+        dataset["scenes"] = len(new_manifest_doc["scenes"])
+    dataset["location"] = (
+        f"精简存档 repack/{target_rid}/frames/ + 复享原 frames/（见 dataset-manifest.json 的 archive: 路径和 sha256，"
+        f"由作业 {repack_job_id} / experiments {short_commit} 无损重打包并逐位校验）"
+    )
+
+    claims = [claim, *(source_manifest.get("claims") or [])][:64]
+    doc = {
+        "schema": "phonefarm/result@1",
+        "result_id": target_rid,
+        "title": source_manifest["title"],
+        "job_id": repack_job_id,
+        "labels": dict(source_manifest.get("labels") or {}),
+        "origin": dict(source_manifest.get("origin") or {}),
+        "outcome": source_manifest.get("outcome", "unknown"),
+        "source_outcome": source_manifest.get("source_outcome"),
+        "sources": sources,
+        "metrics": metrics,
+        "claims": claims,
+        "limitations": list(source_manifest.get("limitations") or []),
+        "dataset": dataset,
+    }
+    if supersede:
+        doc["supersedes"] = source_manifest["result_id"]
+    validate_result_manifest(doc)
+    return doc
+
+
+def run_repack_compact_job(source_rid, target_rid, experiment_commit, workers, supersede, out_dir,
+                           data_root, jobs_dir, archive_root, node_id, job_id, checkout_dir,
+                           history_dirs=(), storage_config=None):
+    """Losslessly repack an existing compact (`archive:`) dataset via `dataset/repack_compact.py` without
+    mutating any existing archive files or duplicating untouched channels."""
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    start_all = time.monotonic()
+    checkout = Path(checkout_dir)
+    repack_script = checkout / "dataset" / "repack_compact.py"
+    if not repack_script.is_file():
+        raise CompactError(f"experiments 提交 {experiment_commit} 缺少 dataset/repack_compact.py")
+
+    worker_jobs = _WorkerJobs(data_root, jobs_dir, history_dirs, archive_root, storage_config=storage_config)
+    tmp_repack_dir = None
+    try:
+        results = NodeResults(worker_jobs, node_id)
+        source_manifest = results.manifest(source_rid)
+        if not source_manifest.get("dataset"):
+            raise CompactError(f"{source_rid}: 不是数据集结果")
+        ds = dataset_download.Dataset(results, source_rid)
+        out_path = Path(out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        out_manifest_path = out_path / "dataset-manifest.json"
+        out_readme_path = out_path / "README.md"
+
+        archive_prefix = f"repack/{target_rid}/frames"
+        repack_parent = Path(archive_root) / "repack"
+        repack_parent.mkdir(parents=True, exist_ok=True)
+        final_target_root = repack_parent / target_rid
+        final_repack_dir = Path(archive_root) / archive_prefix
+        if final_repack_dir.exists():
+            raise CompactError(f"目标重打包目录已存在，拒绝覆写：{archive_prefix}")
+
+        tmp_repack_dir = repack_parent / f".{target_rid}.{job_id}.tmp"
+        if tmp_repack_dir.exists():
+            shutil.rmtree(tmp_repack_dir)
+        tmp_repack_dir.mkdir(parents=True, exist_ok=True)
+
+        with tempfile.TemporaryDirectory(prefix=f"repack-{job_id}-") as work_tmp:
+            work = Path(work_tmp)
+            old_manifest_path = work / "old-dataset-manifest.json"
+            old_manifest_path.write_bytes(ds.manifest)
+            stage_dir = work / "stage"
+            repack_report_path = work / "repack-report.json"
+
+            staged_files = _stage_repack_tonemapped(ds, stage_dir, archive_root, worker_jobs.dataset_storage)
+            print(
+                f"无损重打包任务 {job_id}: {source_rid} -> {target_rid} | experiments={experiment_commit[:12]} | "
+                f"共 {len(ds.frames)} 帧（重编码 {staged_files} 个 tonemapped，并发 {workers}）",
+                flush=True,
+            )
+
+            repack_cmd = [
+                sys.executable, "-u", str(repack_script),
+                "--old-manifest", str(old_manifest_path),
+                "--src-stage", str(stage_dir),
+                "--out-dir", str(tmp_repack_dir),
+                "--archive-prefix", archive_prefix,
+                "--out-manifest", str(out_manifest_path),
+                "--out-readme", str(out_readme_path),
+                "--out-report", str(repack_report_path),
+                "--workers", str(workers),
+            ]
+            done = subprocess.run(repack_cmd)
+            if done.returncode != 0:
+                raise CompactError(f"repack_compact.py 退出码 {done.returncode}")
+            if not out_manifest_path.is_file() or not repack_report_path.is_file():
+                raise CompactError("repack_compact.py 未生成预期的 dataset-manifest.json 或报告文件")
+
+            repack_stats = json.loads(repack_report_path.read_text(encoding="utf-8"))
+            if not repack_stats.get("bit_exact"):
+                raise CompactError("repack_compact.py 未报告 bit_exact=true，拒绝登记")
+            new_manifest = json.loads(out_manifest_path.read_text(encoding="utf-8"))
+
+            # Verify every rewritten file under archive_prefix exists in tmp_repack_dir at declared byte size,
+            # and every untouched file still resolves at declared byte size before publishing.
+            prefix_slash = archive_prefix + "/"
+            rewritten_checked = 0
+            reused_checked = 0
+            for number, entry in enumerate(new_manifest["frames"], 1):
+                name = frame_name(entry, number)
+                for tier, channels in entry["tiers"].items():
+                    for ch, item in channels.items():
+                        m = ARCHIVE_REF.match(item.get("path", ""))
+                        if not m:
+                            raise CompactError(f"{name}/{tier}/{ch}: 重打包清单出现非 archive: 路径 {item.get('path')!r}")
+                        rel = relative_path(m.group(1))
+                        if rel.startswith(prefix_slash):
+                            sub = rel[len(prefix_slash):]
+                            p = tmp_repack_dir / sub
+                            if not p.is_file() or p.is_symlink() or p.stat().st_size != item["bytes"]:
+                                raise CompactError(f"重打包产物缺失或大小不符：{rel}")
+                            rewritten_checked += 1
+                        else:
+                            src = _resolve_archive_file(rel, archive_root, worker_jobs.dataset_storage)
+                            if os.lstat(src).st_size != item["bytes"]:
+                                raise CompactError(f"复享归档文件大小不符：{rel}")
+                            reused_checked += 1
+
+        # Atomically move verified repacked files into archive_root/repack/<target_rid>/frames.
+        final_target_root.mkdir(parents=True, exist_ok=True)
+        os.rename(tmp_repack_dir, final_repack_dir)
+        tmp_repack_dir = None
+
+        # Atomically update center frames/README.md if repack_compact generated one.
+        has_readme = out_readme_path.is_file() and out_readme_path.stat().st_size > 0
+        if has_readme:
+            frames_root = Path(archive_root) / "frames"
+            frames_root.mkdir(parents=True, exist_ok=True)
+            readme_tmp = frames_root / f".README.md.{job_id}.tmp"
+            readme_tmp.write_bytes(out_readme_path.read_bytes())
+            os.replace(readme_tmp, frames_root / "README.md")
+
+        # Enrich manifest metadata & write compact-report.json.
+        verified_files = 0
+        channel_totals = {}
+        formats_seen = {}
+        for frame in new_manifest["frames"]:
+            for members in frame["tiers"].values():
+                for ch, item in members.items():
+                    verified_files += 1
+                    cb = item["bytes"]
+                    rb = (item.get("raw") or {}).get("bytes", cb)
+                    totals = channel_totals.setdefault(ch, [0, 0, 0])
+                    totals[0] += rb
+                    totals[1] += cb
+                    totals[2] += 1
+                    if item.get("format"):
+                        formats_seen[ch] = item["format"]
+
+        compact_total = new_manifest["size_bytes"]
+        raw_total = (new_manifest.get("compact") or {}).get("raw_size_bytes")
+        if raw_total is None:
+            raw_total = sum(v[0] for v in channel_totals.values())
+        ratio = round(raw_total / compact_total, 4) if compact_total else 1.0
+        duration_s = round(time.monotonic() - start_all, 3)
+
+        new_manifest.setdefault("compact", {}).update({
+            "job_id": job_id,
+            "source_result_id": source_rid,
+            "experiment_commit": experiment_commit,
+            "mode": "repack_compact",
+            "bit_exact": True,
+            "total_frames": len(new_manifest["frames"]),
+            "verified_files": verified_files,
+            "rewritten_files": rewritten_checked,
+            "reused_files": reused_checked,
+            "archive_prefix": archive_prefix,
+            "alpha_constant": repack_stats.get("alpha_constant", 0),
+            "raw_size_bytes": raw_total,
+            "compact_size_bytes": compact_total,
+            "ratio": ratio,
+        })
+        if formats_seen:
+            new_manifest["channels"] = {**new_manifest.get("channels", {}), **formats_seen}
+        out_manifest_path.write_text(json.dumps(new_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        report = {
+            "schema": "hgamey/dataset-compact-report@1",
+            "mode": "repack_compact",
+            "job_id": job_id,
+            "experiment_commit": experiment_commit,
+            "source_result_id": source_rid,
+            "target_result_id": target_rid,
+            "bit_exact": True,
+            "total_frames": len(new_manifest["frames"]),
+            "converted_frames": len(new_manifest["frames"]),
+            "skipped_frames": 0,
+            "already_archived_frames": len(new_manifest["frames"]),
+            "verified_files": verified_files,
+            "raw_bytes": raw_total,
+            "compact_bytes": compact_total,
+            "ratio": ratio,
+            "repack": {
+                "rewritten_files": rewritten_checked,
+                "reused_files": reused_checked,
+                "old_bytes": repack_stats.get("old_bytes"),
+                "new_bytes": compact_total,
+                "tonemapped_old_bytes": repack_stats.get("tonemapped_old_bytes"),
+                "tonemapped_new_bytes": repack_stats.get("tonemapped_new_bytes"),
+                "alpha_constant": repack_stats.get("alpha_constant", 0),
+                "archive_prefix": archive_prefix,
+            },
+            "channels": {
+                ch: {
+                    "raw_bytes": vals[0],
+                    "compact_bytes": vals[1],
+                    "files": vals[2],
+                    "ratio": round(vals[0] / vals[1], 4) if vals[1] else 1.0,
+                    "format": formats_seen.get(ch),
+                }
+                for ch, vals in sorted(channel_totals.items())
+            },
+            "duration_s": duration_s,
+            "completed_at": time.time(),
+        }
+        (out_path / "compact-report.json").write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+        result_doc = _build_repack_result_manifest(
+            source_manifest, new_manifest, report, job_id, target_rid, supersede, has_readme
+        )
+        (out_path / "result.json").write_text(
+            json.dumps(result_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        results.register(result_doc)
+        print(
+            f"完成并已登记重打包版 {target_rid}：重编码 {rewritten_checked}、复享 {reused_checked}，"
+            f"总量 {_human_bytes(compact_total)}（相对原 raw {ratio:.2f}x），耗时 {duration_s:.1f}s",
+            flush=True,
+        )
+        return report
+    finally:
+        if tmp_repack_dir is not None and tmp_repack_dir.exists():
+            shutil.rmtree(tmp_repack_dir, ignore_errors=True)
+        worker_jobs.close()
 
 
 def run_compact_job(source_rid, target_rid, experiment_commit, workers, supersede, out_dir,
@@ -922,9 +1321,12 @@ class DatasetCompact:
         options = options or {}
         if not isinstance(options, dict):
             raise ValueError("compact request must be a JSON object")
-        unknown = set(options) - {"result_id", "workers", "supersede", "experiment_commit"}
+        unknown = set(options) - {"result_id", "workers", "supersede", "experiment_commit", "mode"}
         if unknown:
             raise ValueError("unsupported compact option(s): " + ", ".join(sorted(unknown)))
+        mode = options.get("mode") or "compact"
+        if mode not in ("compact", "repack_compact"):
+            raise ValueError(f"unsupported compact mode: {mode!r}")
         if self.jobs.dataset_archive is None:
             raise ResultError(409, "dataset_archive_unset", "中心未配置 --dataset-archive，不能生成精简版")
         src_manifest = self.results.manifest(rid)
@@ -932,10 +1334,15 @@ class DatasetCompact:
             raise ResultError(409, "not_a_dataset", "该结果不是数据集")
         ds = dataset_download.Dataset(self.results, rid)
         has_job_files = any(f["job"] is not None for _, files in ds.frames.values() for f in files)
-        if not has_job_files:
-            raise ResultError(409, "already_compact", "该版本已经是精简版，没有可转换的原始帧")
-
-        target_rid = identifier(options["result_id"]) if options.get("result_id") else default_compact_result_id(rid)
+        has_archive_files = any(f["job"] is None for _, files in ds.frames.values() for f in files)
+        if mode == "compact":
+            if not has_job_files:
+                raise ResultError(409, "already_compact", "该版本已经是精简版，没有可转换的原始帧")
+            target_rid = identifier(options["result_id"]) if options.get("result_id") else default_compact_result_id(rid)
+        else:
+            if has_job_files or not has_archive_files:
+                raise ResultError(409, "not_compact", "repack_compact 仅适用于已精简（archive:）数据集")
+            target_rid = identifier(options["result_id"]) if options.get("result_id") else default_repack_result_id(rid)
         if target_rid == rid:
             raise ValueError("target result_id must differ from the source result_id")
         try:
@@ -971,10 +1378,13 @@ class DatasetCompact:
             "--out", "@out",
             "--supersede" if supersede else "--no-supersede",
         ]
+        if mode == "repack_compact":
+            argv.extend(["--mode", "repack_compact"])
+        label_prefix = "无损重打包" if mode == "repack_compact" else "生成精简版"
         spec = {
             "bin": "dataset_compact",
             "argv": argv,
-            "label": f"生成精简版：{rid} → {target_rid}",
+            "label": f"{label_prefix}：{rid} → {target_rid}",
             "device_access": "none",
             "resources": [f"dataset-compact:{rid}"],
             **({"actor_id": actor} if actor else {}),
@@ -1003,7 +1413,7 @@ class DatasetCompact:
 
 def validate_compact_argv(argv):
     """Validate argv for built-in bin `dataset_compact` so arbitrary scripts/paths cannot be executed."""
-    if not isinstance(argv, list) or len(argv) != 11:
+    if not isinstance(argv, list) or len(argv) not in (11, 13):
         raise ValueError("dataset_compact requires exact internal arguments")
     if (
         argv[0] != "--source-result"
@@ -1015,6 +1425,8 @@ def validate_compact_argv(argv):
         or argv[10] not in ("--supersede", "--no-supersede")
     ):
         raise ValueError("invalid dataset_compact arguments")
+    if len(argv) == 13 and (argv[11] != "--mode" or argv[12] not in ("compact", "repack_compact")):
+        raise ValueError("invalid dataset_compact mode arguments")
     identifier(argv[1])
     identifier(argv[3])
     if not job_experiment.COMMIT.fullmatch(argv[5]):
@@ -1037,6 +1449,7 @@ def _main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--supersede", action="store_true", default=True)
     ap.add_argument("--no-supersede", dest="supersede", action="store_false")
+    ap.add_argument("--mode", choices=("compact", "repack_compact"), default="compact")
     args = ap.parse_args(argv)
 
     data_root = os.environ.get("HG_DATA_ROOT")
@@ -1050,22 +1463,41 @@ def _main(argv=None):
     checkout_dir = os.path.join(job_in, job_experiment.CHECKOUT)
     history_raw = os.environ.get("HG_HISTORY_ROOTS")
     history_dirs = json.loads(history_raw) if history_raw else []
+    storage_config = os.environ.get("HG_DATASET_STORAGE_CONFIG")
     try:
-        run_compact_job(
-            args.source_result,
-            args.target_result,
-            args.experiment_commit,
-            args.workers,
-            args.supersede,
-            args.out,
-            data_root,
-            jobs_dir,
-            archive_root,
-            node_id,
-            job_id,
-            checkout_dir,
-            history_dirs=history_dirs,
-        )
+        if args.mode == "repack_compact":
+            run_repack_compact_job(
+                args.source_result,
+                args.target_result,
+                args.experiment_commit,
+                args.workers,
+                args.supersede,
+                args.out,
+                data_root,
+                jobs_dir,
+                archive_root,
+                node_id,
+                job_id,
+                checkout_dir,
+                history_dirs=history_dirs,
+                storage_config=storage_config,
+            )
+        else:
+            run_compact_job(
+                args.source_result,
+                args.target_result,
+                args.experiment_commit,
+                args.workers,
+                args.supersede,
+                args.out,
+                data_root,
+                jobs_dir,
+                archive_root,
+                node_id,
+                job_id,
+                checkout_dir,
+                history_dirs=history_dirs,
+            )
     except (CompactError, ResultError, OSError, ValueError) as exc:
         sys.exit(f"dataset_compact: {exc}")
 
