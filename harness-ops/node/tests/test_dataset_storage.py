@@ -3569,6 +3569,28 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
         self.assertEqual(code, 200, vr4)
         self.assertTrue(vr4["ok"], vr4)
 
+        # --- Guardrail D: syncing cold-backed rk2-fallback-v2 (center=partial, EXRs only on cold)
+        #     to lan-replica succeeds transparently via archive fallback, and fails closed if a cold file is missing ---
+        code_st, st_fb = self.cli("GET", "/results/rk2-fallback-v2/storage")
+        self.assertEqual(code_st, 200, st_fb)
+        self.assertEqual(st_fb["center"]["status"], "partial")
+        rep_entry = next(t for t in st_fb["targets"] if t["id"] == "lan-replica")
+        self.assertTrue(rep_entry["can_sync"], rep_entry)
+        self._run_storage("rk2-fallback-v2", "sync", "lan-replica")
+        for tname in ("8x4", "16x8"):
+            self.assertTrue((self.replica_dir / "rk2-fallback-v2" / name_b / tname / "tonemapped.png").is_file())
+            self.assertTrue((self.replica_dir / "rk2-fallback-v2" / name_b / tname / "lit_hdr.exr").is_file())
+        # Remove one cold EXR and verify sync fails closed with 409 dataset_source_incomplete:
+        missing_exr = self.cold_dir / "frames" / name_b / "8x4" / "lit_hdr.exr"
+        saved_bytes = missing_exr.read_bytes()
+        try:
+            missing_exr.unlink()
+            code_fail, resp_fail = self.cli("POST", "/results/rk2-fallback-v2/storage/sync", {"target_id": "lan-replica"})
+            self.assertEqual(code_fail, 409, resp_fail)
+            self.assertEqual(resp_fail["code"], "dataset_source_incomplete")
+        finally:
+            missing_exr.write_bytes(saved_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
