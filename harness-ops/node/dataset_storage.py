@@ -449,7 +449,7 @@ def _estimate_write_bytes(ds, target, archive_root=None):
         for name, (entry, files) in ds.frames.items():
             folder = dst_frames / name
             for f in files:
-                p = folder / f["file"]
+                p = dst_base / _archive_frames_rel(name, f)
                 try:
                     if p.is_file() and not p.is_symlink() and p.stat().st_size == f["bytes"]:
                         continue
@@ -487,6 +487,18 @@ def _estimate_write_bytes(ds, target, archive_root=None):
             needed += frames_txt_len
         return needed
     return _expected_counts(ds)["data_bytes"]
+
+
+def _archive_frames_rel(name, f):
+    """Relative path under a `directory + archive_frames` target for manifest file `f`.
+
+    Standard compact archive files already carry `frames/<name>/<tier>/<channel>.<ext>`, while
+    repacked archive files carry non-colliding `repack/<target_rid>/frames/<name>/<tier>/<channel>.<ext>`
+    so both `open_archive_fallback(f['path'])` and cold-storage protection match exact paths.
+    """
+    if f["job"] is None:
+        return relative_path(f["path"])
+    return f"frames/{name}/{f['file']}"
 
 
 def _expected_counts(ds):
@@ -901,19 +913,25 @@ def _sync_directory_archive_frames(ds, target, archive_root):
         folder = dst_frames / name
         folder.mkdir(parents=True, exist_ok=True)
         listed = json.loads(json.dumps(entry))
+        has_custom_rel = False
         for f in files:
             listed["tiers"][f["tier"]][f["channel"]]["file"] = f["file"]
-            dst_file = folder / f["file"]
+            rel = _archive_frames_rel(name, f)
+            if rel != f"frames/{name}/{f['file']}":
+                has_custom_rel = True
+            dst_file = dst_base / rel
             if dst_file.is_file() and not dst_file.is_symlink() and dst_file.stat().st_size == f["bytes"]:
                 continue
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
             with ds.open(f) as stream:
                 _copy_stream(stream, dst_file, f["bytes"])
-        # Preserve original archive frame.json if present; if already moved off center, keep valid destination frame.json.
-        src_fj = Path(archive_root) / "frames" / name / "frame.json" if archive_root else None
+        # Preserve original archive frame.json if present (and no repacked custom paths in this frame);
+        # otherwise write fresh frame.json from the dataset manifest so updated metadata is reflected.
+        src_fj = Path(archive_root) / "frames" / name / "frame.json" if (archive_root and not has_custom_rel) else None
         dst_fj = folder / "frame.json"
         if src_fj is not None and src_fj.is_file():
             shutil.copyfile(src_fj, dst_fj)
-        elif not (dst_fj.is_file() and not dst_fj.is_symlink() and dst_fj.stat().st_size > 0):
+        elif has_custom_rel or not (dst_fj.is_file() and not dst_fj.is_symlink() and dst_fj.stat().st_size > 0):
             dst_fj.write_text(
                 json.dumps({"dataset": ds.rid, "name": name, **listed}, ensure_ascii=False, indent=1) + "\n",
                 encoding="utf-8",
@@ -929,7 +947,7 @@ def _sync_directory_archive_frames(ds, target, archive_root):
         if src_readme.is_file() and not (dst_base / "README.md").exists():
             shutil.copyfile(src_readme, dst_base / "README.md")
 
-    # Independent verification pass: check every expected frame & file under dst_frames.
+    # Independent verification pass: check every expected frame & file under dst_base.
     actual_files = 0
     actual_bytes = 0
     all_match = True
@@ -941,7 +959,7 @@ def _sync_directory_archive_frames(ds, target, archive_root):
         else:
             all_match = False
         for f in files:
-            p = folder / f["file"]
+            p = dst_base / _archive_frames_rel(name, f)
             if p.is_file() and not p.is_symlink():
                 sz = p.stat().st_size
                 actual_files += 1
@@ -1387,6 +1405,14 @@ def _adopt_replica_frames(ds, cold, replica, db_path):
     if row is None or row["status"] != "synced" or not row["verified"]:
         print(f"同卷收编：{replica['name']} 上没有该版本的已核对副本，直接从中心拷贝", flush=True)
         return {"moved": 0, "dedup": 0, "mismatch": 0, "skipped": 0}
+    has_custom_rel = any(
+        _archive_frames_rel(name, f) != f"frames/{name}/{f['file']}"
+        for name, (_, files) in ds.frames.items()
+        for f in files
+    )
+    if has_custom_rel:
+        print("同卷收编：该版本包含重打包非标准路径（repack/），跳过改名收编并直接按清单拷贝", flush=True)
+        return {"moved": 0, "dedup": 0, "mismatch": 0, "skipped": len(ds.frames)}
     names = list(ds.frames)
     for n in names:
         if not _FRAME_NAME.fullmatch(n):
@@ -1507,7 +1533,7 @@ def _move_coverage(ds, target, jobs_dir, archive_root):
     missing_both_files = 0
     jobs_root = Path(jobs_dir)
     arch_root = Path(archive_root) if archive_root else None
-    dst_frames = Path(target["path"]) / "frames"
+    dst_base = Path(target["path"])
 
     for name, (_, files) in ds.frames.items():
         for f in files:
@@ -1519,7 +1545,7 @@ def _move_coverage(ds, target, jobs_dir, archive_root):
             if cpath is not None and cpath.is_file() and not cpath.is_symlink() and cpath.stat().st_size == f["bytes"]:
                 center_present_files += 1
                 continue
-            tpath = dst_frames / name / f["file"]
+            tpath = dst_base / _archive_frames_rel(name, f)
             if tpath.is_file() and not tpath.is_symlink() and tpath.stat().st_size == f["bytes"]:
                 covered_from_target_files += 1
             else:
@@ -1596,7 +1622,7 @@ def _remove_moved_sources(ds, results, jobs_dir, archive_root, *, db_path=None, 
         if frame_had_archive and not frame_had_protected:
             touched_archive_frames.add(name)
 
-    # Clean up archive frame.json and empty dirs for fully moved archive frames.
+    # Clean up archive frame.json and empty dirs for fully moved archive frames (and empty repack subdirs).
     if arch_root is not None:
         for name in touched_archive_frames:
             frame_dir = arch_root / "frames" / name
@@ -1609,6 +1635,11 @@ def _remove_moved_sources(ds, results, jobs_dir, archive_root, *, db_path=None, 
             ]
             if not remaining_data:
                 shutil.rmtree(frame_dir, ignore_errors=True)
+        repack_dir = arch_root / "repack" / ds.rid
+        if repack_dir.is_dir():
+            remaining_repack = [p for p in repack_dir.rglob("*") if p.is_file()]
+            if not remaining_repack:
+                shutil.rmtree(repack_dir, ignore_errors=True)
 
     still_linked_files = len(still_linked_inodes)
     still_linked_bytes = sum(still_linked_inodes.values())
@@ -2083,16 +2114,7 @@ def _verify_replica_live(ds, target, *, ssh_timeout_s=30):
                             if not stat.S_ISREG(fj_st.st_mode) or fj_st.st_size <= 0:
                                 return False, f"替代版本 {rid} 在副本 {target['name']} 上缺少有效 frame.json"
                             for f in files:
-                                parts = f["file"].split("/")
-                                if len(parts) != 2:
-                                    return False, f"替代版本 {rid} 清单文件路径非法"
-                                tier_fd = _open_dir_nofollow(frame_fd, parts[0])
-                                try:
-                                    st = os.lstat(parts[1], dir_fd=tier_fd)
-                                finally:
-                                    os.close(tier_fd)
-                                if not stat.S_ISREG(st.st_mode) or st.st_size != f["bytes"]:
-                                    return False, f"替代版本 {rid} 在副本 {target['name']} 上文件缺失或大小不符"
+                                _check_cold_rel_matches(root_fd, _archive_frames_rel(name, f), f["bytes"])
                         finally:
                             os.close(frame_fd)
                 finally:
@@ -2209,6 +2231,61 @@ def _read_cold_frames_txt_verified(root_fd, rid, ds):
             os.close(rid_fd)
         if ds_fd is not None:
             os.close(ds_fd)
+
+
+def _check_cold_rel_matches(root_fd, rel, expected_bytes):
+    """Verify `<root>/<rel>` exists as a regular non-symlink with exact `expected_bytes` (step-by-step nofollow)."""
+    clean = relative_path(rel)
+    parts = clean.split("/")
+    if len(parts) < 2:
+        raise StorageError(f"非法的冷存储文件路径：{rel!r}")
+    for seg in parts:
+        _safe_component(seg, "冷存储路径段")
+    opened = []
+    cur_fd = root_fd
+    try:
+        try:
+            for seg in parts[:-1]:
+                nxt = _open_dir_nofollow(cur_fd, seg)
+                opened.append(nxt)
+                cur_fd = nxt
+            st = os.lstat(parts[-1], dir_fd=cur_fd)
+        except FileNotFoundError as exc:
+            raise StorageError(
+                f"冷存储卷缺少预期文件 {clean}（可能冷盘未挂载或卷内容不一致），拒绝继续"
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise StorageError(
+                f"冷存储路径 {clean} 不是普通文件（符号链接或特殊文件），拒绝继续"
+            )
+        if st.st_size != expected_bytes:
+            raise StorageError(
+                f"冷存储文件 {clean} 大小不符"
+                f"（实际 {st.st_size} B，清单声明 {expected_bytes} B），拒绝继续"
+            )
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+
+
+def _stat_cold_rel_exists(root_fd, rel):
+    """True if `<root>/<rel>` still exists via nofollow traversal; False on FileNotFoundError."""
+    clean = relative_path(rel)
+    parts = clean.split("/")
+    opened = []
+    cur_fd = root_fd
+    try:
+        for seg in parts[:-1]:
+            nxt = _open_dir_nofollow(cur_fd, seg)
+            opened.append(nxt)
+            cur_fd = nxt
+        os.lstat(parts[-1], dir_fd=cur_fd)
+        return True
+    except FileNotFoundError:
+        return False
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
 
 
 def _check_cold_file_matches(frames_fd, name, rel_in_frame, expected_bytes):
@@ -2344,12 +2421,13 @@ def _verify_cold_version_on_disk(root_fd, root_stat, db_path, target, rid, ds, c
             by_rel = {}
             for name, (_, files) in ds.frames.items():
                 for f in files:
-                    by_rel[f"frames/{name}/{f['file']}"] = (name, f["file"], f["bytes"])
+                    rel = _archive_frames_rel(name, f)
+                    by_rel[rel] = f["bytes"]
             for rel in remaining:
-                item = by_rel.get(rel)
-                if item is None:
+                exp_bytes = by_rel.get(rel)
+                if exp_bytes is None:
                     raise StorageError(f"冷存储版本 {rid} 的续删清单包含未知路径 {rel}，拒绝继续")
-                _check_cold_file_matches(frames_fd, item[0], item[1], item[2])
+                _check_cold_rel_matches(root_fd, rel, exp_bytes)
             return {
                 "marker_stat": marker_stat,
                 "frames_stat": frames_stat,
@@ -2362,7 +2440,7 @@ def _verify_cold_version_on_disk(root_fd, root_stat, db_path, target, rid, ds, c
             # Fresh verified copy on cold: EVERY declared file must exist on the mounted volume.
             for name, (_, files) in ds.frames.items():
                 for f in files:
-                    _check_cold_file_matches(frames_fd, name, f["file"], f["bytes"])
+                    _check_cold_rel_matches(root_fd, _archive_frames_rel(name, f), f["bytes"])
             return {
                 "marker_stat": marker_stat,
                 "frames_stat": frames_stat,
@@ -2377,7 +2455,7 @@ def _verify_cold_version_on_disk(root_fd, root_stat, db_path, target, rid, ds, c
         for name, (_, files) in ds.frames.items():
             for f in files:
                 try:
-                    _check_cold_file_matches(frames_fd, name, f["file"], f["bytes"])
+                    _check_cold_rel_matches(root_fd, _archive_frames_rel(name, f), f["bytes"])
                     found_any = True
                     break
                 except StorageError as exc:
@@ -2834,17 +2912,14 @@ def _protected_cold_items(results, db_path, target, exclude_rid, jobs_dir, archi
                 if present_on_target:
                     for name, (_, files) in other_ds.frames.items():
                         for f in files:
-                            protected_rel_paths.add(f"frames/{name}/{f['file']}")
-                            if f["job"] is None:
-                                protected_rel_paths.add(f["path"])
+                            protected_rel_paths.add(_archive_frames_rel(name, f))
                 else:
                     has_arch, center_ok = _center_archive_files_complete_strict(other_ds, archive_root)
                     if has_arch and not center_ok:
                         for name, (_, files) in other_ds.frames.items():
                             for f in files:
                                 if f["job"] is None:
-                                    protected_rel_paths.add(f"frames/{name}/{f['file']}")
-                                    protected_rel_paths.add(f["path"])
+                                    protected_rel_paths.add(_archive_frames_rel(name, f))
 
             cursor = page.get("next_cursor")
             if not cursor:
@@ -3094,75 +3169,71 @@ def _delete_directory_cold_archive_frames(
                     frame_had_protected = name in protected_frames
                     touched_frame = False
                     absent_in_frame = False
-                    frame_fd = None
-                    try:
+                    for f in files:
+                        rel = _archive_frames_rel(name, f)
+                        if rel in protected_rel_paths or name in protected_frames:
+                            protected_files += 1
+                            frame_had_protected = True
+                            continue
+                        parts = rel.split("/")
+                        if len(parts) < 2:
+                            raise StorageError(f"非法的冷存储文件路径：{rel!r}")
+                        for seg in parts:
+                            _safe_component(seg, "冷存储路径段")
+                        filename = parts[-1]
+                        dir_chain = []
+                        cur_fd = root_fd
+                        missing_parent = False
                         try:
-                            frame_fd = _open_dir_nofollow(frames_fd, name)
-                        except FileNotFoundError:
-                            frame_fd = None
-
-                        for f in files:
-                            rel = f"frames/{name}/{f['file']}"
-                            if rel in protected_rel_paths or name in protected_frames:
-                                protected_files += 1
-                                frame_had_protected = True
-                                continue
-                            if frame_fd is None:
+                            for seg in parts[:-1]:
+                                try:
+                                    nxt = _open_dir_nofollow(cur_fd, seg)
+                                except FileNotFoundError:
+                                    missing_parent = True
+                                    break
+                                dir_chain.append((cur_fd, seg, nxt))
+                                cur_fd = nxt
+                            if missing_parent:
                                 already_absent_rels.add(rel)
+                                if parts[0] == "frames":
+                                    absent_in_frame = True
                                 continue
-                            parts = f["file"].split("/")
-                            if len(parts) != 2:
-                                raise StorageError(f"非法的冷存储帧文件路径：{f['file']!r}")
-                            tier, filename = _safe_component(parts[0], "档位目录名"), _safe_component(parts[1], "文件名")
-                            tier_fd = None
                             try:
-                                try:
-                                    tier_fd = _open_dir_nofollow(frame_fd, tier)
-                                except FileNotFoundError:
-                                    already_absent_rels.add(rel)
+                                st = os.lstat(filename, dir_fd=cur_fd)
+                            except FileNotFoundError:
+                                already_absent_rels.add(rel)
+                                if parts[0] == "frames":
                                     absent_in_frame = True
-                                    continue
-                                try:
-                                    st = os.lstat(filename, dir_fd=tier_fd)
-                                except FileNotFoundError:
-                                    already_absent_rels.add(rel)
-                                    absent_in_frame = True
-                                    os.close(tier_fd)
-                                    tier_fd = None
+                                continue
+                            if not stat.S_ISREG(st.st_mode):
+                                raise StorageError(
+                                    f"冷存储路径 {rel} 不是普通文件（符号链接或特殊文件），拒绝删除"
+                                )
+                            if st.st_size != f["bytes"]:
+                                raise StorageError(
+                                    f"冷存储文件 {rel} 大小不符"
+                                    f"（实际 {st.st_size} B，清单声明 {f['bytes']} B），拒绝删除"
+                                )
+                            in_flight_item = (rel, f["bytes"])
+                            os.unlink(filename, dir_fd=cur_fd)
+                            with _defer_sigint():
+                                unlinked_rels.add(rel)
+                                removed_files += 1
+                                removed_bytes += f["bytes"]
+                                if parts[0] == "frames":
+                                    touched_frame = True
+                                in_flight_item = None
+                        finally:
+                            # Close opened dir fds from deepest outward and prune empty leaf dirs (never top-level frames/ or repack/).
+                            for idx_d in range(len(dir_chain) - 1, -1, -1):
+                                p_fd, seg, child_fd = dir_chain[idx_d]
+                                os.close(child_fd)
+                                if idx_d >= 1 and (parts[0] != "frames" or idx_d >= 2):
                                     try:
-                                        os.rmdir(tier, dir_fd=frame_fd)
+                                        os.rmdir(seg, dir_fd=p_fd)
                                     except OSError as exc:
                                         if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY):
                                             raise
-                                    continue
-                                if not stat.S_ISREG(st.st_mode):
-                                    raise StorageError(
-                                        f"冷存储路径 frames/{name}/{tier}/{filename} 不是普通文件（符号链接或特殊文件），拒绝删除"
-                                    )
-                                if st.st_size != f["bytes"]:
-                                    raise StorageError(
-                                        f"冷存储文件 frames/{name}/{tier}/{filename} 大小不符"
-                                        f"（实际 {st.st_size} B，清单声明 {f['bytes']} B），拒绝删除"
-                                    )
-                                in_flight_item = (name, tier, filename, rel, f["bytes"])
-                                os.unlink(filename, dir_fd=tier_fd)
-                                with _defer_sigint():
-                                    unlinked_rels.add(rel)
-                                    removed_files += 1
-                                    removed_bytes += f["bytes"]
-                                    touched_frame = True
-                                    in_flight_item = None
-                            finally:
-                                if tier_fd is not None:
-                                    os.close(tier_fd)
-                            try:
-                                os.rmdir(tier, dir_fd=frame_fd)
-                            except OSError as exc:
-                                if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY):
-                                    raise
-                    finally:
-                        if frame_fd is not None:
-                            os.close(frame_fd)
 
                     if (touched_frame or absent_in_frame) and not frame_had_protected and name not in protected_frames:
                         _prune_empty_cold_frame_dir(frames_fd, name)
@@ -3268,26 +3339,16 @@ def _delete_directory_cold_archive_frames(
             raise
         with _defer_sigint(reraise=False):
             # Reconcile any unlink interrupted right after the syscall succeeded (or inside a hook).
-            if in_flight_item is not None and frames_fd is not None:
-                in_name, in_tier, in_fname, in_rel, in_bytes = in_flight_item
+            if in_flight_item is not None and root_fd is not None:
+                in_rel, in_bytes = in_flight_item
                 if in_rel not in unlinked_rels:
-                    chk_frame_fd = None
-                    chk_tier_fd = None
                     try:
-                        chk_frame_fd = _open_dir_nofollow(frames_fd, in_name)
-                        chk_tier_fd = _open_dir_nofollow(chk_frame_fd, in_tier)
-                        os.lstat(in_fname, dir_fd=chk_tier_fd)
-                    except FileNotFoundError:
-                        unlinked_rels.add(in_rel)
-                        removed_files += 1
-                        removed_bytes += in_bytes
+                        if not _stat_cold_rel_exists(root_fd, in_rel):
+                            unlinked_rels.add(in_rel)
+                            removed_files += 1
+                            removed_bytes += in_bytes
                     except (OSError, StorageError):
                         pass
-                    finally:
-                        if chk_tier_fd is not None:
-                            os.close(chk_tier_fd)
-                        if chk_frame_fd is not None:
-                            os.close(chk_frame_fd)
                 in_flight_item = None
             rep_removed_f = final_removed_files if marker_mutated else removed_files
             rep_removed_b = final_removed_bytes if marker_mutated else removed_bytes
@@ -3316,7 +3377,7 @@ def _delete_directory_cold_archive_frames(
                     if name in protected_frames:
                         continue
                     for f in files:
-                        rel = f"frames/{name}/{f['file']}"
+                        rel = _archive_frames_rel(name, f)
                         if rel in unlinked_rels or rel in already_absent_rels or rel in protected_rel_paths:
                             continue
                         if prior_remaining_set is not None and rel not in prior_remaining_set:
