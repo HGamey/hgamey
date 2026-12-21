@@ -1677,7 +1677,8 @@
           row.append(jbtn);
         }
 
-        const canSync = t.available && t.status !== 'running' && info.center?.status === 'present';
+        const canSync = t.available && t.status !== 'running'
+          && (t.can_sync ?? (info.center?.status === 'present'));
         const canMove = t.available && t.status !== 'running' && t.modes?.includes('move')
           && (t.can_move ?? (info.center?.status === 'present'));
         if (canSync && t.modes?.includes('sync')) {

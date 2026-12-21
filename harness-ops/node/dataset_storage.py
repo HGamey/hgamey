@@ -744,14 +744,45 @@ class _WorkerCenter:
         return None
 
 
+class _WorkerArchiveFallback:
+    """Minimal read-only archive fallback over configured `directory + archive_frames` targets."""
+
+    def __init__(self, target_paths):
+        self._paths = [p for p in target_paths if p and os.path.isdir(p)]
+
+    def has_archive_fallback(self):
+        return bool(self._paths)
+
+    def open_archive_fallback(self, rel):
+        clean = relative_path(rel)
+        for base in self._paths:
+            try:
+                root = SafeRoot(base)
+            except OSError:
+                continue
+            try:
+                return root.open_file(clean)
+            except FileNotFoundError:
+                continue
+            finally:
+                root.close()
+        raise FileNotFoundError(clean)
+
+
 class _WorkerJobs:
-    def __init__(self, data_root, jobs_dir, history_dirs, archive_root):
+    def __init__(self, data_root, jobs_dir, history_dirs, archive_root, targets=None):
         self.data_root = data_root
         self.dir = jobs_dir
         self._out_guard = threading.Lock()
         self._sha_cache = {}
         self.dataset_archive = SafeRoot(archive_root) if archive_root else None
         self.center = _WorkerCenter(_WorkerArtifacts(jobs_dir, history_dirs))
+        fallback_paths = [
+            t["path"]
+            for t in (targets or ())
+            if t.get("kind") == "directory" and t.get("layout") == "archive_frames" and t.get("path")
+        ]
+        self.dataset_storage = _WorkerArchiveFallback(fallback_paths) if fallback_paths else None
 
     def close(self):
         if self.dataset_archive is not None:
@@ -3454,7 +3485,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
             raise StorageError("中心结果或存储数据库缺失，为防误删拒绝清理冷存储")
     db_path = _open_ops_db(data_root)
 
-    worker_jobs = _WorkerJobs(data_root, jobs_dir, history_dirs, archive_root)
+    worker_jobs = _WorkerJobs(data_root, jobs_dir, history_dirs, archive_root, targets=targets_list)
     result_committed = False
     try:
         results = NodeResults(worker_jobs, node_id)
@@ -4466,6 +4497,9 @@ class DatasetStorage:
         merged = []
         seen_ids = set()
         arch_root = self.jobs.dataset_archive.path if self.jobs.dataset_archive else None
+        sync_readable = None
+        if ds is not None and center is not None:
+            sync_readable = (center["status"] == "present") or self._all_files_readable_with_fallback(ds)
         for t in self._targets:
             space = self.probe_space(t, fresh=refresh)
             pub = public_target(t, space=space)
@@ -4474,6 +4508,12 @@ class DatasetStorage:
             saved = saved_by_target.get(tid)
             auto_rec = auto_by_target.get(tid)
             active = active_by_target.get(tid)
+            can_sync = bool(
+                ds is not None
+                and sync_readable
+                and pub["available"]
+                and "sync" in pub["modes"]
+            )
             can_move = False
             move_already_on_target = 0
             if (
@@ -4539,6 +4579,7 @@ class DatasetStorage:
                 "status": effective_status,
                 "mode": active["mode"] if active else (saved["mode"] if saved else ("sync" if effective_status == "deferred_space" else None)),
                 "actor": effective_actor,
+                "can_sync": can_sync,
                 "can_move": can_move,
                 "move_already_on_target_files": move_already_on_target,
                 "verified": bool(saved["verified"]) if saved else False,
@@ -4878,7 +4919,7 @@ class DatasetStorage:
             except ResultError:
                 return None
             center = self._center_presence(ds)
-            if center["kind"] != "archive" or not center["verified"]:
+            if center["kind"] != "archive" or not (center["verified"] or self._all_files_readable_with_fallback(ds)):
                 return None
 
             with self._db(write=True) as db:
@@ -5127,6 +5168,19 @@ class DatasetStorage:
                     probe_failed_targets.add(tid)
         return outcomes
 
+    def _all_files_readable_with_fallback(self, ds):
+        """True when every manifest file of `ds` opens with exact declared byte size via center or cold fallback."""
+        if not self.has_archive_fallback():
+            return False
+        try:
+            for _, files in ds.frames.values():
+                for f in files:
+                    with ds.open(f):
+                        pass
+            return True
+        except (FileNotFoundError, ResultError, OSError, ValueError):
+            return False
+
     def start(self, rid, target_id, mode, *, confirm_result_id=None, actor="admin", request_id=None):
         rid = identifier(rid)
         if not isinstance(target_id, str) or not TARGET_ID.fullmatch(target_id):
@@ -5162,7 +5216,9 @@ class DatasetStorage:
             center = self._center_presence(ds)
             if center["status"] != "present":
                 can_complete_move = False
-                if mode == "move" and target["kind"] == "directory" and target["layout"] == "archive_frames":
+                if mode == "sync" and self._all_files_readable_with_fallback(ds):
+                    can_complete_move = True
+                elif mode == "move" and target["kind"] == "directory" and target["layout"] == "archive_frames":
                     cov = _move_coverage(ds, target, self.jobs.dir, arch_root)
                     if cov["complete"]:
                         can_complete_move = True
