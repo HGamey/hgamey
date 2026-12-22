@@ -81,7 +81,106 @@ def _comparison_answer(jobs, request, answers):
     return {"picked": []}
 
 
-def duties(jobs, name, now=None):
+def build_snapshot(jobs, *, min_checkin_at=None, include_unbounded=True):
+    """Read research state and duty-relevant job rows once so callers rendering many agents
+    (such as `/dash/api/home`) do not re-scan SQLite or re-parse JSON per agent."""
+    with jobs.research._db() as db:
+        head = jobs.research._upper(db)
+        studies = [(row, json.loads(row["data"]), json.loads(row["audit"])) for row in _latest(db, "research")]
+        all_notes = [(row, json.loads(row["data"]), json.loads(row["audit"])) for row in _latest(db, "note")]
+        all_requests = [(row, json.loads(row["data"]), json.loads(row["audit"])) for row in _latest(db, "request")]
+        feedback = {}
+        for row in db.execute("SELECT request_id, sequence, data FROM revisions WHERE kind='feedback' ORDER BY sequence").fetchall():
+            feedback.setdefault(row["request_id"], []).append({"sequence": row["sequence"], "data": json.loads(row["data"])})
+        directions_by_research = {}
+        for row in _latest(db, "direction"):
+            directions_by_research.setdefault(row["research_id"], []).append((row["id"], row["state"]))
+        reopened = [
+            (row, json.loads(row["data"]))
+            for row in db.execute("""SELECT cur.research_id,cur.sequence,cur.data FROM revisions cur
+                JOIN revisions prev ON prev.kind=cur.kind AND prev.id=cur.id AND prev.revision=cur.revision-1
+                WHERE cur.kind='research' AND json_extract(cur.data,'$.state')='active'
+                  AND json_extract(prev.data,'$.state') IN ('closed','delivered') ORDER BY cur.sequence""").fetchall()
+        ]
+        reopen_reasons = {row["research_id"]: data.get("state_reason") for row, data in reopened}
+        owners_by_research = {}
+        for row in db.execute("SELECT id, json_extract(data,'$.owner') AS owner FROM revisions WHERE kind='research'"):
+            if row["owner"] is not None:
+                owners_by_research.setdefault(row["id"], set()).add(row["owner"])
+        prev_owner_by_research = {}
+        for row, data, _ in studies:
+            if row["revision"] > 1:
+                prev = db.execute("SELECT json_extract(data,'$.owner') AS owner FROM revisions "
+                                  "WHERE kind='research' AND id=? AND revision=?",
+                                  (row["id"], row["revision"] - 1)).fetchone()
+                if prev is not None:
+                    prev_owner_by_research[row["id"]] = prev["owner"]
+
+    center = jobs.center
+    if hasattr(center, "duty_task_rows"):
+        task_rows = center.duty_task_rows(since=min_checkin_at, include_unbounded=include_unbounded)
+    else:
+        task_rows = center.task_rows()
+
+    rows_by_actor = {}
+    rows_by_research = {}
+    for idx, row in enumerate(task_rows):
+        spec = row.get("spec") or {}
+        actor = spec.get("actor_id")
+        if actor is not None:
+            rows_by_actor.setdefault(actor, []).append((idx, row))
+        rid = spec.get("research_id")
+        if rid is not None:
+            rows_by_research.setdefault(rid, []).append((idx, row))
+
+    return {
+        "head": head,
+        "studies": studies,
+        "all_notes": all_notes,
+        "all_requests": all_requests,
+        "feedback": feedback,
+        "directions_by_research": directions_by_research,
+        "reopened": reopened,
+        "reopen_reasons": reopen_reasons,
+        "owners_by_research": owners_by_research,
+        "prev_owner_by_research": prev_owner_by_research,
+        "rows_by_actor": rows_by_actor,
+        "rows_by_research": rows_by_research,
+    }
+
+
+def _row_status_summary(jobs, row, *, need_outcome, need_recovery):
+    """Extract `(outcome, has_storage_error, recovery_required)` from SQLite projection/observation
+    when available, falling back to `jobs.status()` only for legacy rows lacking committed facts."""
+    if "observation" in row:
+        obs = row["observation"]
+        if isinstance(obs, dict):
+            return (
+                obs.get("outcome"),
+                bool(obs.get("storage_error")),
+                (obs.get("recovery") or {}).get("status") == "required",
+            )
+        return None, False, False
+    state_reason = row.get("state_reason")
+    has_storage_error = isinstance(state_reason, dict) and state_reason.get("kind") == "durability"
+    proj = row.get("status_projection")
+    if isinstance(proj, dict):
+        return (
+            proj.get("outcome"),
+            has_storage_error,
+            proj.get("recovery_status") == "required",
+        )
+    if not need_outcome and not need_recovery and not has_storage_error and row["state"] == "done":
+        return None, False, False
+    meta = jobs.status(row["job_id"])
+    return (
+        meta.get("outcome"),
+        bool(meta.get("storage_error")),
+        (meta.get("recovery") or {}).get("status") == "required",
+    )
+
+
+def duties(jobs, name, now=None, *, snapshot=None):
     """Compute duties for agent `name`; reads only."""
     now = time.time() if now is None else now
     entry = jobs.agents.get(name)
@@ -91,41 +190,33 @@ def duties(jobs, name, now=None):
     loop_hashes = _loop_hashes()
     loop = ["[新] " + step if previous_loop_hashes is not None and digest not in previous_loop_hashes else step
             for step, digest in zip(LOOP, loop_hashes)]
-    with jobs.research._db() as db:
-        head = jobs.research._upper(db)
-        studies = [(row, json.loads(row["data"])) for row in _latest(db, "research")]
-        owned = {row["id"]: data for row, data in studies if data.get("owner") == name}
-        mine = {rid: data for rid, data in owned.items() if data["state"] in OPEN_RESEARCH}
-        all_notes = [(row, json.loads(row["data"]), json.loads(row["audit"])) for row in _latest(db, "note")]
-        # Who answers for each task it owns: itself and the task's earlier owners (a handover keeps their replies).
-        lineage = {rid: jobs.research._owners(db, rid) | {name} for rid in owned}
-        addressed = {row["id"] for row, data, audit in all_notes if data.get("to") == name}
-        notes = [(row, data, audit) for row, data, audit in all_notes
-                 if row["research_id"] in owned or data.get("to") == name or data.get("reply_to") in addressed]
-        requests = []
-        for row in _latest(db, "request"):
-            data, audit = json.loads(row["data"]), json.loads(row["audit"])
-            evaluation = data.get("type") == "evaluation"
-            if ((row["research_id"] in owned and not evaluation)
-                    or (row["research_id"] in owned and evaluation and audit.get("actor_label") == name)):
-                requests.append((row, data, audit))
-        feedback = {}
-        for row in db.execute("SELECT request_id, sequence, data FROM revisions WHERE kind='feedback' ORDER BY sequence").fetchall():
-            feedback.setdefault(row["request_id"], []).append({"sequence": row["sequence"], "data": json.loads(row["data"])})
-        directions = {}
-        for row in _latest(db, "direction"):
-            if row["research_id"] in owned:
-                directions.setdefault(row["research_id"], []).append((row["id"], row["state"]))
-        reopened = db.execute("""SELECT cur.research_id,cur.sequence,cur.data FROM revisions cur
-            JOIN revisions prev ON prev.kind=cur.kind AND prev.id=cur.id AND prev.revision=cur.revision-1
-            WHERE cur.kind='research' AND json_extract(cur.data,'$.state')='active'
-              AND json_extract(prev.data,'$.state') IN ('closed','delivered') ORDER BY cur.sequence""").fetchall()
-        reopen_reasons = {row["research_id"]: json.loads(row["data"]).get("state_reason") for row in reopened}
-        # 只有前一版负责人不是本人、这一版是本人才算改派：人改目标、关任务都不动 owner，不算指派。
-        prev_owner = {row["id"]: json.loads(prev["data"]).get("owner") for row, data in studies
-                      if data.get("owner") == name
-                      for prev in [db.execute("SELECT data FROM revisions WHERE kind='research' AND id=? AND revision=?",
-                                              (row["id"], row["revision"] - 1)).fetchone()] if prev is not None}
+    if snapshot is None:
+        snapshot = build_snapshot(jobs, min_checkin_at=last, include_unbounded=(last is None))
+
+    head = snapshot["head"]
+    studies = snapshot["studies"]
+    owned = {row["id"]: data for row, data, _ in studies if data.get("owner") == name}
+    mine = {rid: data for rid, data in owned.items() if data["state"] in OPEN_RESEARCH}
+    all_notes = snapshot["all_notes"]
+    # Who answers for each task it owns: itself and the task's earlier owners (a handover keeps their replies).
+    owners_by_research = snapshot["owners_by_research"]
+    lineage = {rid: owners_by_research.get(rid, set()) | {name} for rid in owned}
+    addressed = {row["id"] for row, data, _ in all_notes if data.get("to") == name}
+    notes = [(row, data, audit) for row, data, audit in all_notes
+             if row["research_id"] in owned or data.get("to") == name or data.get("reply_to") in addressed]
+    requests = []
+    for row, data, audit in snapshot["all_requests"]:
+        evaluation = data.get("type") == "evaluation"
+        if ((row["research_id"] in owned and not evaluation)
+                or (row["research_id"] in owned and evaluation and audit.get("actor_label") == name)):
+            requests.append((row, data, audit))
+    feedback = snapshot["feedback"]
+    directions = {rid: snapshot["directions_by_research"][rid] for rid in owned if rid in snapshot["directions_by_research"]}
+    reopened = snapshot["reopened"]
+    reopen_reasons = snapshot["reopen_reasons"]
+    # 只有前一版负责人不是本人、这一版是本人才算改派：人改目标、关任务都不动 owner，不算指派。
+    prev_owner = {rid: snapshot["prev_owner_by_research"][rid]
+                  for rid in owned if rid in snapshot["prev_owner_by_research"]}
 
     owed, waiting = [], []
     ours = lambda row, audit: audit.get("actor_label") in lineage.get(row["research_id"], {name})
@@ -146,10 +237,10 @@ def duties(jobs, name, now=None):
                                 "--decision adopt|defer|reject"})
         urgent_ids.add(row["id"])
     # 指派也进待办：上次签到之后任务被改派到这个 agent 名下（owner 从别人变成自己；本人认领不算），下次签到就要看到。
-    for row, data in studies:
+    for row, data, audit in studies:
         if data.get("owner") != name or row["sequence"] <= seen or prev_owner.get(row["id"]) == name:
             continue
-        if json.loads(row["audit"]).get("actor_label") == name:
+        if audit.get("actor_label") == name:
             continue
         owed.append({"kind": "assigned_task", "research_id": row["id"], "target": row["id"], "unread": True,
                      "text": f"任务 {row['id']}（{data['title']}）指派给你；先看任务和已有方向，再写计划",
@@ -182,10 +273,10 @@ def duties(jobs, name, now=None):
                      "text": f"{speaker} 在 {row['research_id']} 留言：{data['text'][:200]}",
                      "command": f"pf-node research note {row['research_id']} \"<回复>\" --reply-to {row['id']} "
                                 "--decision adopt|defer|reject"})
-    for row in reopened:
+    for row, data in reopened:
         if row["research_id"] not in owned or row["sequence"] <= seen:
             continue
-        reason = json.loads(row["data"]).get("state_reason") or "未记录原因"
+        reason = data.get("state_reason") or "未记录原因"
         owed.append({"kind": "research_reopened", "research_id": row["research_id"], "target": row["research_id"],
                      "unread": True, "text": f"任务 {row['research_id']} 重新打开了，原因：{reason}",
                      "command": f"pf-node research show research {row['research_id']}"})
@@ -210,34 +301,43 @@ def duties(jobs, name, now=None):
                             "overdue": data["due_at"] is not None and data["due_at"] < now})
 
     active, blocked, finished = [], [], []
-    for row in jobs.center.task_rows():
+    candidate_by_idx = {}
+    for idx, row in snapshot["rows_by_actor"].get(name, ()):
+        candidate_by_idx[idx] = row
+    for rid in owned:
+        for idx, row in snapshot["rows_by_research"].get(rid, ()):
+            candidate_by_idx[idx] = row
+    for _, row in sorted(candidate_by_idx.items()):
         research_id = row["spec"].get("research_id")
-        if row["spec"].get("actor_id") != name and research_id not in owned:
-            continue
         item = {"job_id": row["job_id"], "label": row["spec"].get("label"), "bin": row["spec"].get("bin"),
                 "research_id": research_id}
         if row["state"] not in {"blocked", "done"}:
             active.append({**item, "state": row["state"]})
             continue
         changed = last is None or (row.get("status_committed_at") or 0) > last
+        need_outcome = row["state"] == "blocked" or (last is not None and changed)
+        need_recovery = row["state"] == "done" and changed
         if row["state"] == "blocked":
             blocked.append(item)
         elif last is not None and changed:
             finished.append(item)
         try:
-            meta = jobs.status(row["job_id"])
+            outcome, has_storage_error, recovery_required = _row_status_summary(
+                jobs, row, need_outcome=need_outcome, need_recovery=need_recovery,
+            )
         except (OSError, ValueError, KeyError):
             continue
-        item["outcome"] = meta.get("outcome")
+        if need_outcome:
+            item["outcome"] = outcome
         if row["state"] == "blocked":
             owed.insert(0, {"kind": "reset_job", "target": row["job_id"],
                             "text": f"任务 {row['job_id']} 的执行范围待核查；运行名额已释放，原独占范围保留到 reset",
                             "command": f"pf-node reset {row['job_id']} --note \"<停止与核查说明>\""})
-        elif meta.get("storage_error"):
+        elif has_storage_error:
             owed.insert(0, {"kind": "reset_job", "target": row["job_id"],
                             "text": f"任务 {row['job_id']} 已结束并释放资源，但结果保存失败；修复存储后 reset 重存",
                             "command": f"pf-node reset {row['job_id']} --note \"<存储修复说明>\""})
-        if row["state"] == "done" and changed and (meta.get("recovery") or {}).get("status") == "required":
+        if need_recovery and recovery_required:
             owed.append({"kind": "restore_device", "target": row["job_id"],
                          "text": f"任务 {row['job_id']} 已结束、资源已释放；设备恢复仍待核查，用原 session 恢复或 adb 还原",
                          "command": f"pf-node status {row['job_id']}"})
@@ -269,7 +369,7 @@ def duties(jobs, name, now=None):
                                  "command": f"pf-node research conclude {did} verified|no_gain|rejected|deferred "
                                             "--reason \"<依据>\" [--evidence job:<任务>:<路径>]"})
     # A 我来当一次 Agent task is there for its own temporary identity only, which has the task's name.
-    unclaimed = [{"research_id": row["id"], "title": data["title"]} for row, data in studies
+    unclaimed = [{"research_id": row["id"], "title": data["title"]} for row, data, _ in studies
                  if data.get("owner") is None and data["state"] == "active"
                  and (not row["id"].startswith(TOUR_PREFIX) or row["id"] == name)]
     return {"schema": SCHEMA, "node_id": jobs.agents.local_node_id, "agent": name, "at": now,

@@ -68,6 +68,8 @@ class JobQueue:
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,
                 job_id TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
                 at REAL NOT NULL, committed_status TEXT NOT NULL, UNIQUE(job_id,revision))""")
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state)")
+            db.execute("CREATE INDEX IF NOT EXISTS jobs_committed_at ON jobs(status_committed_at)")
             db.execute("CREATE INDEX IF NOT EXISTS job_events_by_job ON job_events(job_id,sequence)")
             db.execute("CREATE TABLE IF NOT EXISTS host_capacity (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)")
             self._configure_capacity(db, host_capacity, default_cpu)
@@ -281,3 +283,22 @@ class JobQueue:
                 slots = ",".join("?" for _ in states)
                 rows = db.execute(f"SELECT * FROM jobs WHERE state IN ({slots}) ORDER BY sequence", tuple(states))
             return [self._row(row) for row in rows]
+
+    def duty_rows(self, *, since=None, include_unbounded=True):
+        """Return only local rows that can affect agent check-in / dashboard duties:
+        non-done jobs, durability-error jobs, done jobs committed after `since`, and (when an
+        agent has never checked in) done jobs requiring device recovery or lacking a projection."""
+        clauses = [
+            "state != 'done'",
+            "(state_reason IS NOT NULL AND json_extract(state_reason, '$.kind') = 'durability')",
+        ]
+        params = []
+        if include_unbounded:
+            clauses.append("status_projection IS NULL")
+            clauses.append("json_extract(status_projection, '$.recovery_status') = 'required'")
+        if since is not None:
+            clauses.append("status_committed_at > ?")
+            params.append(since)
+        sql = f"SELECT * FROM jobs WHERE {' OR '.join(clauses)} ORDER BY sequence"
+        with self._transaction() as db:
+            return [self._row(row) for row in db.execute(sql, tuple(params))]

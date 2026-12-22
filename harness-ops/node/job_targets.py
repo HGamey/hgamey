@@ -27,6 +27,43 @@ class JobTargets:
         with self.queue._transaction() as db:
             return [self._value(row) for row in db.execute('SELECT value FROM job_targets')]
 
+    def active_rows(self, states=('queued', 'claimed', 'blocked', 'unknown')):
+        """SQL-filtered remote job targets matching `states` (avoids deserializing historical done rows)."""
+        states = tuple(states)
+        if not states:
+            return []
+        slots = ','.join('?' for _ in states)
+        clauses = [f"json_extract(value, '$.observation.queue.state') IN ({slots})"]
+        params = list(states)
+        if 'unknown' in states or 'done' in states:
+            clauses.append("json_extract(value, '$.observation') IS NULL")
+        sql = f"SELECT value FROM job_targets WHERE {' OR '.join(clauses)}"
+        with self.queue._transaction() as db:
+            return [self._value(row) for row in db.execute(sql, tuple(params))]
+
+    def duty_rows(self, local_node_id, *, since=None, include_unbounded=True):
+        """SQL-filtered remote job targets that can affect agent check-in / dashboard duties."""
+        clauses = [
+            "json_extract(value, '$.observation') IS NULL",
+            "json_extract(value, '$.observation.queue.state') != 'done'",
+            "json_extract(value, '$.observation.storage_error') IS NOT NULL",
+        ]
+        params = [local_node_id]
+        if include_unbounded:
+            clauses.append("json_extract(value, '$.observation.recovery.status') = 'required'")
+        if since is not None:
+            clauses.append(
+                "COALESCE(json_extract(value, '$.status_observed_at'), json_extract(value, '$.observed_at'), 0) > ?"
+            )
+            params.append(since)
+        sql = (
+            "SELECT value FROM job_targets "
+            "WHERE json_extract(value, '$.execution_node_id') != ? "
+            f"AND ({' OR '.join(clauses)})"
+        )
+        with self.queue._transaction() as db:
+            return [self._value(row) for row in db.execute(sql, tuple(params))]
+
     def reserve(self, value):
         with self.queue._transaction(write=True) as db:
             previous = self._value(db.execute('SELECT value FROM job_targets WHERE request_id=?', (value['request_id'],)).fetchone())

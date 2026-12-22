@@ -996,7 +996,13 @@ class Dash:
         center = getattr(self.job_service, "center", None)
         try:
             tasks = {item["id"]: item for item in self._every_task(research)[0]}
-            rows = center.task_rows() if center is not None else queue.rows() if queue is not None else []
+            if center is not None:
+                rows = (center.active_task_rows(("queued", "claimed", "blocked", "unknown"))
+                        if hasattr(center, "active_task_rows") else center.task_rows())
+            elif queue is not None:
+                rows = queue.rows(("queued", "claimed", "blocked"))
+            else:
+                rows = []
         except (OSError, ValueError, sqlite3.Error, DirectoryError):
             return []
         jobs = collections.defaultdict(list)
@@ -1113,9 +1119,28 @@ class Dash:
             return []
         try:
             out, latest = [], node_agents.activity(self.job_service)
-            for entry in registry.list():
+            entries = registry.list()
+            enabled = [e for e in entries if e.get("enabled", True)]
+            checkins = [(e.get("checkin") or {}).get("at") for e in enabled]
+            include_unbounded = any(c is None for c in checkins)
+            numeric_checkins = [c for c in checkins if isinstance(c, (int, float))]
+            min_checkin_at = min(numeric_checkins) if numeric_checkins else None
+            snap = (
+                agent_duties.build_snapshot(
+                    self.job_service,
+                    min_checkin_at=min_checkin_at,
+                    include_unbounded=include_unbounded,
+                )
+                if enabled
+                else None
+            )
+            for entry in entries:
                 shown = node_agents.annotate(entry, latest)
-                owed = agent_duties.duties(self.job_service, entry["name"]) if entry.get("enabled", True) else None
+                owed = (
+                    agent_duties.duties(self.job_service, entry["name"], snapshot=snap)
+                    if entry.get("enabled", True)
+                    else None
+                )
                 out.append({"name": entry["name"], "note": entry.get("note") or None, "checkin_at": (entry.get("checkin") or {}).get("at"),
                             "status": entry.get("status"), "owes": [duty["kind"] for duty in owed["duties"]] if owed else [],
                             "research": [item["research_id"] for item in owed["research"]["mine"]] if owed else [],
@@ -1266,7 +1291,11 @@ class Dash:
         it sent there (the phone it chose, the state last reported), so nothing is asked of those computers."""
         center = getattr(self.job_service, "center", None) if self.job_service else None
         try:
-            records = center.targets.rows() if center is not None else []
+            if center is not None:
+                records = (center.targets.active_rows(("claimed", "blocked"))
+                           if hasattr(center.targets, "active_rows") else center.targets.rows())
+            else:
+                records = []
         except (OSError, ValueError, sqlite3.Error):
             return {}
         held = {}
