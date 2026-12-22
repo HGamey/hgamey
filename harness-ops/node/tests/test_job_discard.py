@@ -4189,6 +4189,94 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertFalse((self.cold_dir / "job-outputs" / j_xp_before).exists())
         self.assertFalse((Path(self.jobs.dir) / j_xp_before / "output_offloaded.json").exists())
 
+    def test_stale_active_lease_receipt_after_crash_allows_discard_when_host_leases_clear(self):
+        """A crashed/rebooted job leaves an `"active"` receipt in `out/lease-receipts/`; once
+        finished/reset and absent from an authoritative live host lease snapshot, it must be
+        eligible for listing and discard, while unknown snapshots, live matches, and `"retained"`
+        receipts stay fail-closed."""
+        jid = "fa11deadbeef"
+        lease_id = "lease-999999-1797852740734740450"
+        self._make_job(
+            jid,
+            {
+                "partial_capture.raw": b"P" * 16384,
+                f"lease-receipts/{lease_id}.json": json.dumps({
+                    "schema": "phonefarm/job-lease@1",
+                    "job_id": jid,
+                    "lease_id": lease_id,
+                    "serial": "FAKE0099",
+                    "label": f"job-{jid}-capture@FAKE0099",
+                    "state": "active",
+                    "updated_at": 1700000100.0,
+                    "recovery": {"status": "not_reported"},
+                }),
+            },
+            state="finished",
+            outcome="interrupted",
+            queue_state="done",
+            label="crashed-active-receipt",
+        )
+
+        # 1. Fail-closed when host lease snapshot is unknown / unavailable:
+        self.lease_snapshot = {"status": "unknown", "entries": [], "error": "lease status unavailable"}
+        code, body = self.cli("POST", f"/jobs/{jid}/discard-output", {"confirm_job_id": jid})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "job_holds_lease", body)
+
+        # 2. Fail-closed when host lease snapshot still lists matching lease_id or job-<jid> owner:
+        self.lease_snapshot = {
+            "status": "held",
+            "entries": [{"lease_id": lease_id, "owner": f"job-{jid}-capture@FAKE0099", "serial": "FAKE0099"}],
+            "error": None,
+        }
+        code, body = self.cli("POST", f"/jobs/{jid}/discard-output", {"confirm_job_id": jid})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "job_holds_lease", body)
+
+        # 3. Allowed when host lease snapshot is authoritative (clear or only another job holds a lease):
+        self.lease_snapshot = {
+            "status": "held",
+            "entries": [{"lease_id": "lease-other", "job_id": "1234567890ab", "serial": "FAKE0002"}],
+            "error": None,
+        }
+        code_ls, ls_body = self.cli("GET", "/jobs/unreferenced-outputs?min_bytes=0")
+        self.assertEqual(code_ls, 200, ls_body)
+        listed_ids = {item["job_id"] for item in ls_body["items"]}
+        self.assertIn(jid, listed_ids, ls_body)
+
+        code_ok, ok_body = self.cli("POST", f"/jobs/{jid}/discard-output", {
+            "confirm_job_id": jid,
+            "note": "release crashed output after reboot",
+        })
+        self.assertEqual(code_ok, 200, ok_body)
+        self.assertFalse((Path(self.jobs.dir) / jid / "out" / "partial_capture.raw").exists())
+
+        # 4. Explicit `"retained"` receipt MUST remain blocked even when host leases are clear:
+        jid_ret = "fb22deadbeef"
+        self._make_job(
+            jid_ret,
+            {
+                "partial.raw": b"R" * 4096,
+                "lease-receipts/lease-retained-1.json": json.dumps({
+                    "schema": "phonefarm/job-lease@1",
+                    "job_id": jid_ret,
+                    "lease_id": "lease-retained-1",
+                    "serial": "FAKE0099",
+                    "label": f"job-{jid_ret}",
+                    "state": "retained",
+                    "updated_at": 1700000100.0,
+                    "recovery": {"status": "required", "reason": "needs recovery"},
+                }),
+            },
+            state="finished",
+            outcome="failed",
+            queue_state="done",
+        )
+        self.lease_snapshot = {"status": "clear", "entries": [], "error": None}
+        code_ret, body_ret = self.cli("POST", f"/jobs/{jid_ret}/discard-output", {"confirm_job_id": jid_ret})
+        self.assertEqual(code_ret, 409, body_ret)
+        self.assertEqual(body_ret["code"], "job_holds_lease", body_ret)
+
 
 if __name__ == "__main__":
     unittest.main()

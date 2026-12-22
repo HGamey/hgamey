@@ -28,6 +28,7 @@ import job_runtime
 import node_lease
 
 JOB_ID_RE = re.compile(r"[0-9a-f]{12}\Z")
+JOB_OWNER_RE = re.compile(r"^job-([0-9a-f]{12})(?:\Z|[^0-9a-f])")
 JOB_REF_RE = re.compile(r"job:([0-9a-f]{12}):")
 ARCHIVE_PATH_REF_RE = re.compile(r"archive:([^\s\"']+)")
 FREE_JOB_ID_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-f]{12})(?![0-9a-fA-F])")
@@ -2029,20 +2030,72 @@ class JobDiscard:
         refs, unknown, _ = self._analyze_references()
         return refs, unknown
 
-    def _lease_holder_jobs(self, *, refresh=False):
+    def _read_lease_snapshot(self, *, refresh=False):
+        """Return `(authoritative, holder_jobs, holder_lease_ids)` from live host leases.
+
+        `authoritative` is True only when `phonefarm lease status` returned a valid non-unknown
+        snapshot with no error; callers must fail closed on active receipts when `authoritative` is False."""
         holders = set()
+        lease_ids = set()
         try:
             snap = self.jobs.leases.snapshot(refresh=refresh)
         except Exception:
-            return holders
-        for entry in (snap or {}).get("entries") or []:
+            return False, holders, lease_ids
+        if not isinstance(snap, dict):
+            return False, holders, lease_ids
+        entries = snap.get("entries")
+        authoritative = (
+            snap.get("status") in ("clear", "held", "blocked")
+            and not snap.get("error")
+            and isinstance(entries, list)
+        )
+        for entry in (entries if isinstance(entries, list) else ()):
             if not isinstance(entry, dict):
                 continue
-            for key in ("job_id", "owner", "holder"):
+            lid = entry.get("lease_id")
+            if isinstance(lid, str) and lid:
+                lease_ids.add(lid)
+            for key in ("job_id", "owner", "holder", "label"):
                 val = entry.get(key)
-                if isinstance(val, str) and JOB_ID_RE.fullmatch(val):
+                if not isinstance(val, str):
+                    continue
+                if JOB_ID_RE.fullmatch(val):
                     holders.add(val)
+                else:
+                    m = JOB_OWNER_RE.match(val)
+                    if m:
+                        holders.add(m.group(1))
+        return authoritative, holders, lease_ids
+
+    def _lease_holder_jobs(self, *, refresh=False):
+        _, holders, _ = self._read_lease_snapshot(refresh=refresh)
         return holders
+
+    def _blocking_lease_reason(self, jid, *, refresh=False, lease_state=None):
+        """Return a human-readable block reason if `jid` still holds or retains a lease, else None.
+
+        Static `out/lease-receipts/*.json` files with `state == "active"` are left behind if the
+        host crashes or reboots mid-job; once the job is confirmed finished and the live host lease
+        table is authoritatively readable without `jid` or that `lease_id`, a stale `"active"`
+        receipt does not block discard. Explicit `"retained"` receipts and unreadable/unknown host
+        lease snapshots remain fail-closed."""
+        if lease_state is None:
+            lease_state = self._read_lease_snapshot(refresh=refresh)
+        authoritative, holders, holder_lease_ids = lease_state
+        if jid in holders:
+            return "作业当前持有宿主设备租约，不能丢弃输出"
+        receipts = node_lease.job_lease_receipts(self.jobs._read_root, jid)
+        for entry in receipts.get("entries") or []:
+            st = entry.get("state")
+            lid = entry.get("lease_id")
+            if st == "retained":
+                return f"作业仍持有或保留设备租约（{lid or st}），不能丢弃输出"
+            if st == "active":
+                if not authoritative:
+                    return f"无法确认宿主设备租约状态，作业存在未关闭租约回执（{lid or st}），不能丢弃输出"
+                if lid and lid in holder_lease_ids:
+                    return f"作业仍持有宿主设备租约（{lid}），不能丢弃输出"
+        return None
 
     def _check_active_or_leased(self, jid):
         """Raise DiscardError(409) if `jid` is active, queued, blocked, syncing, or holds a lease."""
@@ -2077,16 +2130,9 @@ class JobDiscard:
             if sync_st in ("pending", "copying"):
                 raise DiscardError(409, "job_syncing", "作业输出仍在同步中，不能丢弃输出")
 
-        receipts = node_lease.job_lease_receipts(self.jobs._read_root, jid)
-        for entry in receipts.get("entries") or []:
-            if entry.get("state") in ("active", "retained"):
-                raise DiscardError(
-                    409, "job_holds_lease",
-                    f"作业仍持有或保留设备租约（{entry.get('lease_id') or entry.get('state')}），不能丢弃输出",
-                )
-
-        if jid in self._lease_holder_jobs(refresh=True):
-            raise DiscardError(409, "job_holds_lease", "作业当前持有宿主设备租约，不能丢弃输出")
+        lease_block = self._blocking_lease_reason(jid, refresh=True)
+        if lease_block is not None:
+            raise DiscardError(409, "job_holds_lease", lease_block)
 
     def _cold_copies_to_discard(self, jid):
         """Return list of `(target_id, rel_path, active_offload_or_None)` for every cold target
@@ -3990,7 +4036,8 @@ class JobDiscard:
         ended_before_ts = _parse_ended_before(ended_before)
 
         refs, unknown_refs, detail = self._analyze_references()
-        lease_holders = self._lease_holder_jobs(refresh=False)
+        lease_state = self._read_lease_snapshot(refresh=True)
+        lease_holders = lease_state[1]
         active_offload_jobs, busy_offload_jids = self._active_offload_jobs()
         raw_cold_targets = self._cold_targets()
         cold_by_id = {c["id"]: c for c in raw_cold_targets}
@@ -4145,9 +4192,8 @@ class JobDiscard:
                 ost = None
             has_valid_out = ost is not None and stat.S_ISDIR(ost.st_mode) and not stat.S_ISLNK(ost.st_mode)
 
-            # Check active/retained lease receipts.
-            receipts = node_lease.job_lease_receipts(self.jobs._read_root, jid)
-            if any(e.get("state") in ("active", "retained") for e in (receipts.get("entries") or [])):
+            # Check active/retained lease receipts cross-checked against live host leases.
+            if self._blocking_lease_reason(jid, lease_state=lease_state) is not None:
                 active_count += 1
                 continue
 

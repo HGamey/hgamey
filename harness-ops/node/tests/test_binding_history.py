@@ -108,6 +108,86 @@ class BindingHistory(unittest.TestCase):
             finally:
                 jobs._read_root.close()
 
+    def test_nontyped_bound_job_recovery_inherits_binding_when_omitted(self):
+        with tempfile.TemporaryDirectory() as root:
+            jobs = Jobs(root, {"phonefarm": ("/usr/bin/true", root), "experiment": ("/usr/bin/true", root)})
+            try:
+                parent_id = "abcdef012345"
+                child1_id = "bcdef0123456"
+                rows = {
+                    parent_id: {
+                        "job_id": parent_id,
+                        "spec": {
+                            "bin": "experiment",
+                            "argv": ["dataset/gi_replay.py", "--serial", "usb-a"],
+                            "device_access": "write",
+                            "device_binding": self.current,
+                        },
+                        "resources": ["device:a"],
+                    },
+                }
+                jobs.dispatch.queue.get = Mock(side_effect=lambda jid: rows.get(jid))
+                jobs.dispatch.submit = Mock(side_effect=lambda spec, *_args, **_kw: spec)
+                jobs.validate_bound_recovery = Mock(side_effect=AssertionError("must not call typed validator"))
+
+                # Recovery omitting device_binding (as pf-node CLI sends) inherits parent's binding & resources.
+                rec_spec = {
+                    "bin": "phonefarm",
+                    "argv": ["gray-layer", "off", "--serial", "usb-a"],
+                    "device_access": "recovery",
+                    "recovery_for": parent_id,
+                }
+                saved = jobs.start(rec_spec, b"", "nontyped-rec-1")
+                self.assertEqual(saved["device_binding"], self.current)
+                self.assertEqual(saved["resources"], ["device:a"])
+                jobs.validate_bound_recovery.assert_not_called()
+
+                # Launch-time validate_prepared_scope also allows non-typed phonefarm recovery cleanly.
+                jobs.validate_prepared_scope(
+                    {"job_id": child1_id, "spec": saved},
+                    {"command": ["/usr/bin/true", "gray-layer", "off", "--serial", "usb-a"], "cwd": root},
+                )
+
+                # Chained recovery of that non-typed recovery also inherits binding without typed validator.
+                rows[child1_id] = {"job_id": child1_id, "spec": saved, "resources": saved["resources"]}
+                saved2 = jobs.start(
+                    {"bin": "phonefarm", "argv": ["gray-layer", "off", "--serial", "usb-a"],
+                     "device_access": "recovery", "recovery_for": child1_id},
+                    b"", "nontyped-rec-2",
+                )
+                self.assertEqual(saved2["device_binding"], self.current)
+                self.assertEqual(saved2["resources"], ["device:a"])
+
+                # Typed bound parent (gray-layer session) omitting device_binding MUST still be rejected.
+                typed_id = "cdef01234567"
+                rows[typed_id] = {
+                    "job_id": typed_id,
+                    "spec": {
+                        "bin": "phonefarm",
+                        "argv": ["gray-layer", "session", "--serial", "usb-a"],
+                        "device_access": "write",
+                        "device_binding": self.current,
+                    },
+                    "resources": ["device:a"],
+                }
+                with self.assertRaisesRegex(ValueError, "recovery must inherit the original device binding"):
+                    jobs.start(
+                        {"bin": "phonefarm", "argv": ["gray-layer", "session-recover"],
+                         "device_access": "recovery", "recovery_for": typed_id},
+                        b"", "typed-rec-missing-binding",
+                    )
+
+                # Explicit mismatched device_binding on recovery MUST still be rejected.
+                other_binding = {**self.current, "device_id": "b", "serial": "usb-b"}
+                with self.assertRaisesRegex(ValueError, "recovery must inherit the original device binding"):
+                    jobs.start(
+                        {"bin": "phonefarm", "argv": ["gray-layer", "session-recover", "--session", "/x", "--serial", "usb-b"],
+                         "device_access": "recovery", "recovery_for": parent_id, "device_binding": other_binding},
+                        b"", "mismatched-binding",
+                    )
+            finally:
+                jobs._read_root.close()
+
     def test_replaying_old_request_uses_original_fingerprint_without_rewriting(self):
         with tempfile.TemporaryDirectory() as root:
             jobs = Jobs(root, {"phonefarm": ("/usr/bin/true", root)})
