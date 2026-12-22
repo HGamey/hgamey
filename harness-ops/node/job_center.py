@@ -416,18 +416,46 @@ class JobCenter:
         return {jid for jid in os.listdir(self.local.dir) if re.fullmatch(r'[0-9a-f]{12}', jid)} | {
             row['job_id'] for row in rows} | {row['id'] for row in targets}
 
+    @staticmethod
+    def _remote_task_row(record):
+        status = record.get('observation') or {'queue': {'state': (
+            'done' if record.get('stop') and record.get('sent_at') is None else 'unknown')}}
+        # Check-in cursors are local: the worker may have committed before
+        # the previous check-in, while its report arrived afterwards.
+        return {'job_id': record['id'], 'spec': record['request']['spec'],
+                'state': status['queue']['state'],
+                'status_committed_at': record.get('status_observed_at', record.get('observed_at')),
+                'observation': record.get('observation')}
+
     def task_rows(self):
         rows = self.local.dispatch.queue.rows()
         for record in self.targets.rows():
             if record['execution_node_id'] == self.local.node_id:
                 continue
-            status = record.get('observation') or {'queue': {'state': (
-                'done' if record.get('stop') and record.get('sent_at') is None else 'unknown')}}
-            # Check-in cursors are local: the worker may have committed before
-            # the previous check-in, while its report arrived afterwards.
-            rows.append({'job_id': record['id'], 'spec': record['request']['spec'],
-                         'state': status['queue']['state'],
-                         'status_committed_at': record.get('status_observed_at', record.get('observed_at'))})
+            rows.append(self._remote_task_row(record))
+        return rows
+
+    def active_task_rows(self, states=('queued', 'claimed', 'blocked', 'unknown')):
+        """Only active/non-done rows across local queue and remote targets (no historical done scan)."""
+        local_states = tuple(s for s in states if s in ('preparing', 'queued', 'claimed', 'blocked', 'done'))
+        rows = self.local.dispatch.queue.rows(local_states) if local_states else []
+        state_set = set(states)
+        for record in self.targets.active_rows(states):
+            if record['execution_node_id'] == self.local.node_id:
+                continue
+            row = self._remote_task_row(record)
+            if row['state'] in state_set:
+                rows.append(row)
+        return rows
+
+    def duty_task_rows(self, *, since=None, include_unbounded=True):
+        """Only rows that can contribute to agent duties (filtered in SQL across local and remote tables)."""
+        rows = self.local.dispatch.queue.duty_rows(since=since, include_unbounded=include_unbounded)
+        for record in self.targets.duty_rows(
+                self.local.node_id, since=since, include_unbounded=include_unbounded):
+            if record['execution_node_id'] == self.local.node_id:
+                continue
+            rows.append(self._remote_task_row(record))
         return rows
 
     def queue_snapshot(self):
