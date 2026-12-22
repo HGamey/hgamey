@@ -3961,6 +3961,92 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
             self.assertEqual(code_v2, 200, vr_v2)
             self.assertTrue(vr_v2["ok"], vr_v2)
 
+    def test_cold_delete_never_holds_ref_commit_lock_during_disk_or_protected_scans(self):
+        """Regression test: slow precondition disk verification and `_protected_cold_items` scans
+        MUST execute outside `RefCommitLock` (both on initial verification and on mid-delete /
+        pre-finalize generation refreshes) so concurrent `/results`, `/gray-layers`, and
+        `/jobs/.../discard-output` requests are never starved by SMB/CIFS per-file stats."""
+        import fcntl
+
+        lock_path = Path(self.jobs.data_root) / "_results" / ".ref_commit.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.touch(exist_ok=True)
+
+        def _assert_ref_lock_free(where):
+            fd = os.open(str(lock_path), os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise AssertionError(f"RefCommitLock was held during slow scan in {where}") from exc
+                finally:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            finally:
+                os.close(fd)
+
+        self._register_shared_frame_dataset("rl-old", ["f9301", "f9302"], index_jid="930000000001", version="20261210")
+        self._register_shared_frame_dataset("rl-new", ["f9301"], index_jid="930000000002", version="20261214", supersedes=["rl-old"])
+        self._run_storage("rl-old", "move", "cold-share", confirm=True)
+        self._run_storage("rl-new", "sync", "lan-replica")
+
+        orig_eval = dataset_storage._evaluate_cold_delete_preconditions
+        orig_prot = dataset_storage._protected_cold_items
+        orig_gen = dataset_storage._cold_delete_generation
+        eval_calls = []
+        prot_calls = []
+        mid_injected = [False]
+        fin_injected = [False]
+
+        def spy_eval(*args, **kwargs):
+            _assert_ref_lock_free("_evaluate_cold_delete_preconditions")
+            eval_calls.append((kwargs.get("verify_cold_disk"), kwargs.get("verify_replica_live"), kwargs.get("verify_replica_live_local_only")))
+            return orig_eval(*args, **kwargs)
+
+        def spy_prot(*args, **kwargs):
+            _assert_ref_lock_free("_protected_cold_items")
+            prot_calls.append(True)
+            return orig_prot(*args, **kwargs)
+
+        # Force generation bumps: once right before frame 2 (mid-loop refresh) and once right before finalize!
+        gen_count = [0]
+
+        def spy_gen(*args, **kwargs):
+            val = orig_gen(*args, **kwargs)
+            gen_count[0] += 1
+            # Call 1 = outer initial, Call 2 = under lock initial, Call 3 = frame 1 under lock,
+            # Call 4 = frame 2 under lock -> register rl-extra so frame 2 must refresh outside lock & protect f9302!
+            if gen_count[0] == 4 and not mid_injected[0]:
+                mid_injected[0] = True
+                return (*val, "synthetic-mid-bump")
+            # Also force one finalize generation refresh right after frame 2 finishes.
+            if gen_count[0] == 7 and not fin_injected[0]:
+                fin_injected[0] = True
+                return (*val, "synthetic-fin-bump")
+            return val
+
+        with self._claimed_cold_delete_job("rl-old", "cold-share", "930000000081", guarded_replacements=["rl-new"]) as jid:
+            with (
+                mock.patch.object(dataset_storage, "_evaluate_cold_delete_preconditions", side_effect=spy_eval),
+                mock.patch.object(dataset_storage, "_protected_cold_items", side_effect=spy_prot),
+                mock.patch.object(dataset_storage, "_cold_delete_generation", side_effect=spy_gen),
+            ):
+                rep = dataset_storage.run_storage_job(
+                    "rl-old", "cold-share", "delete",
+                    str(Path(self.jobs.dir) / jid / "out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive),
+                    str(self.config_path), self.jobs.node_id, jid, "admin",
+                )
+
+        self.assertEqual(rep["status"], "deleted", rep)
+        self.assertTrue(mid_injected[0], "mid-loop refresh branch was not exercised")
+        self.assertTrue(fin_injected[0], "finalize refresh branch was not exercised")
+        # Expect 3 _evaluate calls (initial + mid-loop + finalize) and 2 _protected calls (initial + mid-loop), ALL outside RefCommitLock!
+        self.assertGreaterEqual(len(eval_calls), 3, eval_calls)
+        self.assertGreaterEqual(len(prot_calls), 2, prot_calls)
+
 
 if __name__ == "__main__":
     unittest.main()
