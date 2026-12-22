@@ -309,6 +309,13 @@ def _pid_alive(pid):
         return False
 
 
+def _is_typed_bound_job(spec):
+    if not isinstance(spec, dict) or spec.get("bin") != "phonefarm":
+        return False
+    argv = spec.get("argv") or []
+    return binding_argument(spec) or argv[:2] in (["gray-layer", "session-recover"], ["game-deploy", "recover"])
+
+
 def _job_lock_args(argv, owner):
     """An explicit CLI label must not turn separate jobs into nested owners."""
     result, i = [], 0
@@ -554,14 +561,17 @@ class Jobs:
         if (access == "write" and not device_binding and recovery_for is None and scope_serial
                 and not (binname == "phonefarm" and argv[:1] == ["game-deploy"])):
             device_binding = self.device_scopes.registered(scope_serial, registry)
+        typed_parent = False
         if access == "recovery":
             self.path(recovery_for)
             parent = self.dispatch.queue.get(recovery_for)
             if not parent:
                 raise KeyError(recovery_for)
-            if not same_binding(parent["spec"].get("device_binding"), device_binding):
+            parent_binding = parent["spec"].get("device_binding")
+            typed_parent = _is_typed_bound_job(parent["spec"]) or self._recovery_has_typed_parent(parent["spec"])
+            if (typed_parent or device_binding is not None) and not same_binding(parent_binding, device_binding):
                 raise ValueError("recovery must inherit the original device binding")
-            device_binding = parent["spec"].get("device_binding")
+            device_binding = parent_binding
             resources = parent["resources"]
         elif recovery_for is not None:
             raise ValueError("recovery_for requires device_access=recovery")
@@ -590,7 +600,7 @@ class Jobs:
                 **({"recovery_for": recovery_for} if recovery_for else {}),
                 **({"device_binding": device_binding} if device_binding else {}),
                 **({"exe": spec["exe"]} if spec.get("exe") else {})}
-        if device_binding and access == "recovery":
+        if device_binding and access == "recovery" and (_is_typed_bound_job(spec) or typed_parent):
             self.validate_bound_recovery(spec)
         original_admit = admit
         def admit():
@@ -738,14 +748,29 @@ class Jobs:
         if self.connection and spec['argv'][:3] == ['game-deploy', '--request', '@in/manifest.json']:
             argv[argv.index('--request') + 1] = self.path(jid, 'in', 'execution-manifest.json')
         if spec.get("device_access") == "recovery":
-            try:
-                self.validate_bound_recovery(spec)
-            except DeploymentError as error:
-                raise ValueError(str(error)) from error
+            if _is_typed_bound_job(spec) or self._recovery_has_typed_parent(spec):
+                try:
+                    self.validate_bound_recovery(spec)
+                except DeploymentError as error:
+                    raise ValueError(str(error)) from error
         elif binding_argument(spec):
             argv += ["--device-binding", json.dumps(spec["device_binding"], separators=(",", ":"))]
         if prepared["command"] != [exe, *argv] or prepared["cwd"] != cwd:
             raise ValueError("prepared scoped command differs from its frozen job binding")
+
+    def _recovery_has_typed_parent(self, spec):
+        seen = set()
+        current = spec.get("recovery_for") if isinstance(spec, dict) else None
+        while isinstance(current, str) and current and current not in seen:
+            seen.add(current)
+            row = self.dispatch.queue.get(current)
+            if not row:
+                return False
+            parent_spec = row.get("spec") or {}
+            if _is_typed_bound_job(parent_spec):
+                return True
+            current = parent_spec.get("recovery_for")
+        return False
 
     def validate_bound_recovery(self, spec):
         if spec["argv"][:2] == ["game-deploy", "recover"]:
