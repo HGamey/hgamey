@@ -1487,6 +1487,47 @@ def _verified_moved_results(db_path, target_id):
     return {r["result_id"] for r in rows}
 
 
+def _verified_cold_deleted_results(db_path):
+    """Result IDs that already have a verified `deleted` record on a `role='cold'` target."""
+    if not db_path:
+        return set()
+    with _db_tx(db_path, write=False) as db:
+        rows = db.execute(
+            "SELECT DISTINCT result_id FROM dataset_storage_locations "
+            "WHERE target_role='cold' AND status='deleted' AND verified=1"
+        ).fetchall()
+    return {r["result_id"] for r in rows}
+
+
+def _retired_superseded_replacements_map(results, db_path):
+    """Map each superseded dataset that already has a verified cold-storage deletion record
+    to its validated set of terminal replacement result IDs. Fails closed (omits any entry whose
+    supersession chain is missing, cyclic, or non-dataset)."""
+    cold_deleted = _verified_cold_deleted_results(db_path)
+    if not cold_deleted:
+        return {}
+    out = {}
+    for cand in cold_deleted:
+        is_sup, replacements, sup_code, _ = _terminal_replacements(results, cand)
+        if is_sup and sup_code is None and replacements:
+            out[cand] = set(replacements)
+    return out
+
+
+def _retired_superseded_exempt_for(retired_map, exclude_rid, moved_on_target):
+    """Superseded cold-deleted datasets whose every terminal replacement is either `exclude_rid`
+    (being moved now) or already verified-moved onto the destination target."""
+    if not retired_map:
+        return set()
+    covered = set(moved_on_target)
+    if exclude_rid:
+        covered.add(exclude_rid)
+    return {
+        cand for cand, reps in retired_map.items()
+        if cand != exclude_rid and reps and reps.issubset(covered)
+    }
+
+
 def _is_compact_result_manifest(rid, res_manifest):
     """True when a registered result's own metadata identifies it as a compact/archive dataset."""
     if isinstance(rid, str) and rid.endswith("-compact"):
@@ -1501,10 +1542,14 @@ def _is_compact_result_manifest(rid, res_manifest):
 
 def _protected_source_items(results, exclude_rid, *, db_path=None, target_id=None):
     """All (job_or_none, rel_path) files referenced by any OTHER registered dataset (including
-    superseded versions) that has NOT yet been verified as moved onto `target_id`.
+    superseded versions) that has NOT yet been verified as moved onto `target_id` and is NOT a
+    formally retired (superseded + verified cold-deleted) predecessor whose terminal replacements
+    are all covered by `exclude_rid` or `moved_on_target`.
     Fails closed (raises StorageError) whenever another dataset's local dataset-manifest is missing
     or unreadable, or a compact/archive dataset lacks a local dataset-manifest."""
     moved_on_target = _verified_moved_results(db_path, target_id)
+    retired_map = _retired_superseded_replacements_map(results, db_path)
+    retired_exempt = _retired_superseded_exempt_for(retired_map, exclude_rid, moved_on_target)
     protected = set()
     cursor = None
     while True:
@@ -1514,7 +1559,7 @@ def _protected_source_items(results, exclude_rid, *, db_path=None, target_id=Non
         page = results.list(query)
         for item in page["items"]:
             other = item["result_id"]
-            if other == exclude_rid or other in moved_on_target:
+            if other == exclude_rid or other in moved_on_target or other in retired_exempt:
                 continue
             try:
                 res_manifest = results.manifest(other)
@@ -1820,7 +1865,19 @@ def _held_cold_delete_guards(jobs_dir, db_path, job_id, rid, target_id, actor):
         for r in res_list
         if isinstance(r, str) and r.startswith("dataset-storage-guard:")
     }
-    return (queue_guards & grant_guards) if grant_guards is not None else queue_guards
+    effective_guards = (queue_guards & grant_guards) if grant_guards is not None else queue_guards
+    # Every cold-to-cold handoff guard must ALSO hold its per-version and delete-lock queue resources
+    # on the destination cold target so no concurrent sync/move/delete can mutate the handoff copy.
+    for g in list(effective_guards):
+        if g.startswith("handoff:"):
+            dst_tid = g[len("handoff:"):]
+            if (
+                not dst_tid
+                or f"dataset-storage:{rid}:{dst_tid}" not in res_list
+                or f"cold-delete-lock:{dst_tid}" not in res_list
+            ):
+                effective_guards.discard(g)
+    return effective_guards
 
 
 def _consume_cold_delete_grant(db_path, job_id):
@@ -2596,6 +2653,90 @@ def _center_archive_files_complete_strict(ds, archive_root):
         arch_safe.close()
 
 
+def _find_verified_handoff_cold_target(
+    db_path, targets, source_target, rid, ds, active_jobs, *,
+    locations_by_pair=None, strict_disk=True, verify_live=False, dedup_per_dataset=None,
+):
+    """Return another disjoint `role='cold', kind='directory', layout='archive_frames'` target that
+    holds a verified copy of `rid` (and passes live on-disk verification when `verify_live=True`)
+    with no conflicting active storage job on that destination target. Always fails closed."""
+    if not targets or not _is_cold_archive_delete_target(source_target):
+        return None
+    source_id = source_target["id"]
+    source_disk_members = set(_disk_component_for_list(targets, source_target))
+    try:
+        source_dev = os.stat(source_target["path"]).st_dev
+    except OSError:
+        return None
+
+    def _get_loc(result_id, target_id):
+        if locations_by_pair is not None:
+            return locations_by_pair.get((result_id, target_id))
+        with _db_tx(db_path, write=False) as db:
+            row = db.execute(
+                "SELECT * FROM dataset_storage_locations WHERE result_id=? AND target_id=?",
+                (result_id, target_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    counts = _expected_counts(ds) if ds is not None else None
+    if counts is not None and counts["data_files"] <= 0:
+        return None
+
+    for dst in targets:
+        dst_id = dst["id"]
+        if dst_id == source_id or not _is_cold_archive_delete_target(dst):
+            continue
+        if dst_id in source_disk_members:
+            continue
+        available, _ = _target_availability(dst)
+        if not available:
+            continue
+        try:
+            dst_dev = os.stat(dst["path"]).st_dev
+        except OSError:
+            continue
+        if dst_dev == source_dev:
+            continue
+        # Fail closed if ANY delete job is active on `dst` (could unlink shared frames)
+        # or if ANY storage job is active for `(rid, dst_id)`.
+        if any(
+            (aj.get("target_id") == dst_id and aj.get("mode") == "delete")
+            or (aj.get("result_id") == rid and aj.get("target_id") == dst_id)
+            for aj in (active_jobs or ())
+        ):
+            continue
+        dloc = _get_loc(rid, dst_id)
+        if not dloc or dloc.get("status") not in ("synced", "moved") or not bool(dloc.get("verified")):
+            continue
+        if counts is not None:
+            if (
+                dloc.get("actual_files") != counts["archive_frame_files"]
+                or dloc.get("expected_files") != counts["archive_frame_files"]
+                or dloc.get("actual_bytes") != counts["data_bytes"]
+                or dloc.get("expected_bytes") != counts["data_bytes"]
+            ):
+                continue
+        else:
+            if (
+                dloc.get("expected_files") is None
+                or dloc.get("actual_files") != dloc.get("expected_files")
+                or dloc.get("actual_bytes") != dloc.get("expected_bytes")
+            ):
+                continue
+            entry = (dedup_per_dataset or {}).get(rid)
+            if entry is not None and dloc.get("expected_bytes") != entry.get("expected_bytes"):
+                continue
+        if verify_live:
+            if ds is None:
+                continue
+            live_ok, _ = _verify_replica_live(ds, dst)
+            if not live_ok:
+                continue
+        return dst
+    return None
+
+
 def _evaluate_cold_delete_preconditions(
     results, db_path, targets, target, rid, jobs_dir, archive_root, *,
     active_jobs=None, exclude_job_id=None, dedup_per_dataset=None, strict_disk=True,
@@ -2603,7 +2744,7 @@ def _evaluate_cold_delete_preconditions(
     verify_replica_live_local_only=False, ssh_timeout_s=30, root_fd=None, root_stat=None,
 ):
     """Evaluate ALL fail-closed preconditions for deleting dataset version `rid` from cold `archive_frames` target.
-    Returns dict with keys: eligible, code, reason, replacements, required_replicas, cold_disk_state."""
+    Returns dict with keys: eligible, code, reason, replacements, required_replicas, handoff_cold_target, cold_disk_state."""
     def _deny(code, reason, replacements=()):
         return {
             "eligible": False,
@@ -2611,6 +2752,7 @@ def _evaluate_cold_delete_preconditions(
             "reason": reason,
             "replacements": list(replacements),
             "required_replicas": [],
+            "handoff_cold_target": None,
             "cold_disk_state": None,
         }
 
@@ -2681,23 +2823,48 @@ def _evaluate_cold_delete_preconditions(
             if own_root and cur_root_fd is not None:
                 os.close(cur_root_fd)
 
-    is_sup, replacements, sup_code, sup_err = _terminal_replacements(results, rid)
-    if not is_sup or sup_code is not None:
-        return _deny(sup_code or "cold_delete_not_superseded", sup_err or "该版本尚未被新版本取代")
-
-    required_replicas = _required_replica_targets(targets)
-    if not required_replicas:
-        return _deny(
-            "cold_delete_no_replica_target",
-            "中心未配置任何副本目标（role=replica），无法确认替代版本已有独立副本，拒绝删除冷存储",
-            replacements,
-        )
-
     if active_jobs is None:
         try:
             active_jobs = _active_storage_jobs_from_queue(jobs_dir, exclude_job_id=exclude_job_id)
         except StorageError as exc:
-            return _deny("cold_delete_queue_unreadable", str(exc), replacements)
+            return _deny("cold_delete_queue_unreadable", str(exc))
+
+    def _try_handoff_or_deny(code, reason, reps=()):
+        # Corrupt/cyclic supersession metadata must never fall through to handoff.
+        if code != "cold_delete_replacement_invalid":
+            handoff_dst = _find_verified_handoff_cold_target(
+                db_path, targets, target, rid, ds, active_jobs,
+                locations_by_pair=locations_by_pair,
+                strict_disk=strict_disk,
+                verify_live=(verify_replica_live or verify_replica_live_local_only),
+                dedup_per_dataset=dedup_per_dataset,
+            )
+            if handoff_dst is not None:
+                return {
+                    "eligible": True,
+                    "code": None,
+                    "reason": None,
+                    "replacements": [],
+                    "required_replicas": [],
+                    "handoff_cold_target": handoff_dst["id"],
+                    "cold_disk_state": cold_disk_state,
+                }
+        return _deny(code, reason, reps)
+
+    is_sup, replacements, sup_code, sup_err = _terminal_replacements(results, rid)
+    if not is_sup or sup_code is not None:
+        return _try_handoff_or_deny(
+            sup_code or "cold_delete_not_superseded",
+            sup_err or "该版本尚未被新版本取代",
+        )
+
+    required_replicas = _required_replica_targets(targets)
+    if not required_replicas:
+        return _try_handoff_or_deny(
+            "cold_delete_no_replica_target",
+            "中心未配置任何副本目标（role=replica），无法确认替代版本已有独立副本，拒绝删除冷存储",
+            replacements,
+        )
 
     for rep in replacements:
         try:
@@ -2718,7 +2885,7 @@ def _evaluate_cold_delete_preconditions(
                 return _deny("cold_delete_replacement_invalid", f"替代版本 {rep} 没有有效数据文件", replacements)
             center_state = _center_presence_strict(rep_ds, jobs_dir, archive_root)
             if not center_state["verified"]:
-                return _deny(
+                return _try_handoff_or_deny(
                     "cold_delete_replacement_unverified_center",
                     f"替代版本 {rep} 在中心未完成在盘校验（当前 {center_state['present_files']}/{center_state['expected_files']}）",
                     replacements,
@@ -2733,7 +2900,7 @@ def _evaluate_cold_delete_preconditions(
                 or entry.get("present_files") != entry.get("expected_files")
                 or entry.get("present_bytes") != entry.get("expected_bytes")
             ):
-                return _deny(
+                return _try_handoff_or_deny(
                     "cold_delete_replacement_unverified_center",
                     f"替代版本 {rep} 在中心未完成在盘校验",
                     replacements,
@@ -2744,7 +2911,7 @@ def _evaluate_cold_delete_preconditions(
         # Fail closed if replacement is currently being moved off center.
         for aj in active_jobs:
             if aj.get("result_id") == rep and aj.get("mode") == "move":
-                return _deny(
+                return _try_handoff_or_deny(
                     "cold_delete_replacement_replica_busy",
                     f"替代版本 {rep} 正在执行挪动作业 {aj.get('job_id') or ''}，暂不能删除冷存储旧版",
                     replacements,
@@ -2753,14 +2920,14 @@ def _evaluate_cold_delete_preconditions(
         for rt in required_replicas:
             for aj in active_jobs:
                 if aj.get("result_id") == rep and aj.get("target_id") == rt["id"] and aj.get("mode") == "delete":
-                    return _deny(
+                    return _try_handoff_or_deny(
                         "cold_delete_replacement_replica_busy",
                         f"替代版本 {rep} 正在从副本 {rt['name']} 删除（作业 {aj.get('job_id') or ''}），暂不能删除冷存储旧版",
                         replacements,
                     )
             rloc = _get_loc(rep, rt["id"])
             if not rloc or rloc.get("status") != "synced" or not bool(rloc.get("verified")):
-                return _deny(
+                return _try_handoff_or_deny(
                     "cold_delete_replacement_unverified_replica",
                     f"替代版本 {rep} 在副本 {rt['name']} 尚未完成同步核对（当前状态：{(rloc or {}).get('status') or 'none'}）",
                     replacements,
@@ -2773,7 +2940,7 @@ def _evaluate_cold_delete_preconditions(
                     or rloc.get("actual_bytes") != rep_expected_bytes
                     or rloc.get("expected_bytes") != rep_expected_bytes
                 ):
-                    return _deny(
+                    return _try_handoff_or_deny(
                         "cold_delete_replacement_unverified_replica",
                         f"替代版本 {rep} 在副本 {rt['name']} 的核对记录与当前清单不一致，拒绝删除冷存储",
                         replacements,
@@ -2785,7 +2952,7 @@ def _evaluate_cold_delete_preconditions(
                     or rloc.get("actual_bytes") != rloc.get("expected_bytes")
                     or rloc.get("expected_bytes") != rep_expected_bytes
                 ):
-                    return _deny(
+                    return _try_handoff_or_deny(
                         "cold_delete_replacement_unverified_replica",
                         f"替代版本 {rep} 在副本 {rt['name']} 的核对记录与当前清单不一致",
                         replacements,
@@ -2799,7 +2966,7 @@ def _evaluate_cold_delete_preconditions(
                         return _deny("cold_delete_replacement_invalid", f"无法读取替代版本 {rep} 的清单：{exc}", replacements)
                 live_ok, live_err = _verify_replica_live(rep_ds, rt, ssh_timeout_s=ssh_timeout_s)
                 if not live_ok:
-                    return _deny(
+                    return _try_handoff_or_deny(
                         "cold_delete_replacement_unverified_replica",
                         live_err or f"替代版本 {rep} 在副本 {rt['name']} 上未通过当前在盘核对",
                         replacements,
@@ -2811,6 +2978,7 @@ def _evaluate_cold_delete_preconditions(
         "reason": None,
         "replacements": replacements,
         "required_replicas": [rt["id"] for rt in required_replicas],
+        "handoff_cold_target": None,
         "cold_disk_state": cold_disk_state,
     }
 
@@ -2836,7 +3004,10 @@ def _cold_delete_generation(results, db_path, jobs_dir, *, exclude_job_id=None):
     return (r_cnt, r_seq, s_cnt, op_cnt, op_at, loc_cnt, loc_at, rp_cnt, active_key)
 
 
-def _protected_cold_items(results, db_path, target, exclude_rid, jobs_dir, archive_root, *, active_jobs, root_fd):
+def _protected_cold_items(
+    results, db_path, target, exclude_rid, jobs_dir, archive_root, *,
+    active_jobs, root_fd, targets=(), handoff_cold_target=None,
+):
     """Compute `(protected_rel_paths, protected_frames)` on cold target `target` (`archive_frames`).
     Fail-closed on any unreadable manifest/result, symlink under `datasets/`, or unreadable unknown `frames.txt`.
 
@@ -2947,10 +3118,18 @@ def _protected_cold_items(results, db_path, target, exclude_rid, jobs_dir, archi
                 else:
                     has_arch, center_ok = _center_archive_files_complete_strict(other_ds, archive_root)
                     if has_arch and not center_ok:
-                        for name, (_, files) in other_ds.frames.items():
-                            for f in files:
-                                if f["job"] is None:
-                                    protected_rel_paths.add(_archive_frames_rel(name, f))
+                        other_handoff = None
+                        if handoff_cold_target:
+                            handoff_candidates = [t for t in (targets or ()) if t["id"] == handoff_cold_target]
+                            other_handoff = _find_verified_handoff_cold_target(
+                                db_path, handoff_candidates, target, other, other_ds, active_jobs,
+                                strict_disk=True, verify_live=True,
+                            )
+                        if other_handoff is None:
+                            for name, (_, files) in other_ds.frames.items():
+                                for f in files:
+                                    if f["job"] is None:
+                                        protected_rel_paths.add(_archive_frames_rel(name, f))
 
             cursor = page.get("next_cursor")
             if not cursor:
@@ -3101,12 +3280,15 @@ def _delete_directory_cold_archive_frames(
     protected_frames = set()
     in_flight_item = None  # (name, tier, filename, rel, expected_bytes) during os.unlink
 
-    def _require_guarded_replacements(reps, context_msg):
-        unguarded = sorted(set(reps) - held_guards)
+    def _require_guarded_state(cur_pre, context_msg):
+        expected = set(cur_pre["replacements"])
+        if cur_pre.get("handoff_cold_target"):
+            expected.add(f"handoff:{cur_pre['handoff_cold_target']}")
+        unguarded = sorted(expected - held_guards)
         if unguarded:
             raise StorageError(
-                f"{context_msg}（替代版本已变更为 {', '.join(unguarded)}，"
-                "当前作业未持有新替代版本的队列保护资源，请重新提交冷存储删除）"
+                f"{context_msg}（替代或交接保护已变更为 {', '.join(unguarded)}，"
+                "当前作业未持有新保护目标的队列保护资源，请重新提交冷存储删除）"
             )
 
     try:
@@ -3124,7 +3306,7 @@ def _delete_directory_cold_archive_frames(
             )
             if not pre_live["eligible"]:
                 raise StorageError(pre_live["reason"] or "冷存储删除前提不满足，拒绝删除")
-            _require_guarded_replacements(pre_live["replacements"], "冷存储删除前替代版本已变更")
+            _require_guarded_state(pre_live, "冷存储删除前替代版本已变更")
 
             with ref_lock:
                 _verify_cold_root_unchanged(target["path"], root_stat, target["name"])
@@ -3137,10 +3319,11 @@ def _delete_directory_cold_archive_frames(
                 )
                 if not pre["eligible"]:
                     raise StorageError(pre["reason"] or "冷存储删除前提不满足，拒绝删除")
-                _require_guarded_replacements(pre["replacements"], "冷存储删除前替代版本已变更")
+                _require_guarded_state(pre, "冷存储删除前替代版本已变更")
                 if (
                     pre["replacements"] == pre_live["replacements"]
                     and pre["required_replicas"] == pre_live["required_replicas"]
+                    and pre.get("handoff_cold_target") == pre_live.get("handoff_cold_target")
                 ):
                     disk_state = pre.get("cold_disk_state") or {}
                     marker_stat = disk_state.get("marker_stat")
@@ -3151,7 +3334,8 @@ def _delete_directory_cold_archive_frames(
                         prior_remaining_set = set(resume_meta["remaining_files"])
                     protected_rel_paths, protected_frames = _protected_cold_items(
                         results, db_path, target, rid, jobs_dir, archive_root,
-                        active_jobs=active_jobs, root_fd=root_fd,
+                        active_jobs=active_jobs, root_fd=root_fd, targets=targets,
+                        handoff_cold_target=pre.get("handoff_cold_target"),
                     )
                     gen = _cold_delete_generation(results, db_path, jobs_dir, exclude_job_id=job_id)
                     break
@@ -3188,12 +3372,13 @@ def _delete_directory_cold_archive_frames(
                         )
                         if not pre["eligible"]:
                             raise StorageError(f"删除中途前提变化，已停止：{pre['reason']}")
-                        _require_guarded_replacements(pre["replacements"], "删除中途替代版本已变更")
+                        _require_guarded_state(pre, "删除中途替代版本已变更")
                         if has_ssh_replica and pre["replacements"] != prev_reps:
                             raise StorageError("删除中途替代版本发生变化，需重新在线核对远端副本后继续")
                         protected_rel_paths, protected_frames = _protected_cold_items(
                             results, db_path, target, rid, jobs_dir, archive_root,
-                            active_jobs=active_jobs, root_fd=root_fd,
+                            active_jobs=active_jobs, root_fd=root_fd, targets=targets,
+                            handoff_cold_target=pre.get("handoff_cold_target"),
                         )
                         gen = cur_gen
 
@@ -3290,7 +3475,7 @@ def _delete_directory_cold_archive_frames(
                 )
                 if not pre["eligible"]:
                     raise StorageError(f"解除冷存储登记前前提变化，已停止：{pre['reason']}")
-                _require_guarded_replacements(pre["replacements"], "解除冷存储登记前替代版本已变更")
+                _require_guarded_state(pre, "解除冷存储登记前替代版本已变更")
                 if has_ssh_replica and pre["replacements"] != prev_reps:
                     raise StorageError("解除冷存储登记前替代版本发生变化，需重新在线核对远端副本后继续")
 
@@ -3363,6 +3548,7 @@ def _delete_directory_cold_archive_frames(
             "already_absent": False,
             "replacements": pre["replacements"],
             "required_replicas": pre["required_replicas"],
+            "handoff_cold_target": pre.get("handoff_cold_target"),
             "duration_s": duration_s,
         }
     except BaseException as exc:
@@ -3512,6 +3698,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
                     "already_absent": bool(res.get("already_absent")),
                     "replacements": res["replacements"],
                     "required_replicas": res["required_replicas"],
+                    "handoff_cold_target": res.get("handoff_cold_target"),
                     "duration_s": res["duration_s"],
                 }
                 out_path = Path(out_dir)
@@ -4366,6 +4553,7 @@ class DatasetStorage:
         target = self._by_id.get(target_id)
         is_archive_frames = bool(target and target.get("layout") == "archive_frames")
         moved_on_target = _verified_moved_results(self.db_path, target_id)
+        retired_map = _retired_superseded_replacements_map(self.results, self.db_path)
 
         unreadable_unmoved = [(rid, err) for rid, err in idx["unreadable_datasets"] if rid not in moved_on_target]
         if unreadable_unmoved:
@@ -4380,13 +4568,17 @@ class DatasetStorage:
         file_meta = idx["file_meta"]
         out = {}
         for rid, info in idx["ds_entries"].items():
+            retired_exempt = _retired_superseded_exempt_for(retired_map, rid, moved_on_target)
             blocking = set()
             protected_files = 0
             protected_inodes = {}
             unprotected_inodes = {}  # ino -> [sz, nlink, set[fkey], file_count]
 
             for fkey, sz in info["present_keys"]:
-                other_unmoved = [o for o in refs_all.get(fkey, ()) if o != rid and o not in moved_on_target]
+                other_unmoved = [
+                    o for o in refs_all.get(fkey, ())
+                    if o != rid and o not in moved_on_target and o not in retired_exempt
+                ]
                 meta = file_meta.get(fkey)
                 if meta is None:
                     continue
@@ -5257,12 +5449,22 @@ class DatasetStorage:
                         409, pre["code"] or "cold_delete_blocked",
                         pre["reason"] or "冷存储删除前提不满足，拒绝删除",
                     )
+                handoff_tid = pre.get("handoff_cold_target")
                 disk_key = self.disk_resource_key(target)
-                resources = [f"dataset-storage:{rid}:{target_id}", f"storage-write:{disk_key}"] + [
-                    f"dataset-storage-guard:{rep}" for rep in pre["replacements"]
+                resources = [
+                    f"dataset-storage:{rid}:{target_id}",
+                    f"storage-write:{disk_key}",
+                    f"cold-delete-lock:{target_id}",
                 ]
-                cold_job_id = secrets.token_hex(6)
                 guarded_reps = list(pre["replacements"])
+                if handoff_tid:
+                    resources.append(f"dataset-storage:{rid}:{handoff_tid}")
+                    resources.append(f"cold-delete-lock:{handoff_tid}")
+                    resources.append(f"dataset-storage-guard:handoff:{handoff_tid}")
+                    guarded_reps.append(f"handoff:{handoff_tid}")
+                else:
+                    resources.extend(f"dataset-storage-guard:{rep}" for rep in pre["replacements"])
+                cold_job_id = secrets.token_hex(6)
                 admit_cb = lambda: _record_cold_delete_grant(
                     self.db_path, cold_job_id, rid, target_id, actor,
                     guarded_replacements=guarded_reps,
