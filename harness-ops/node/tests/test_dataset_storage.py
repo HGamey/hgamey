@@ -2314,13 +2314,14 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
         return done
 
     @contextmanager
-    def _claimed_cold_delete_job(self, rid, target_id, job_id, *, guarded_replacements, actor="admin"):
+    def _claimed_cold_delete_job(self, rid, target_id, job_id, *, guarded_replacements, actor="admin", extra_resources=()):
         """Reserve and claim a real queue row + runner.lock + admin grant for direct worker tests."""
         target = self.jobs.dataset_storage._by_id[target_id]
         disk_key = self.jobs.dataset_storage.disk_resource_key(target)
         resources = sorted(set(
             [f"dataset-storage:{rid}:{target_id}", f"storage-write:{disk_key}"]
             + [f"dataset-storage-guard:{rep}" for rep in guarded_replacements]
+            + list(extra_resources)
         ))
         spec = {
             "bin": "dataset_storage",
@@ -3590,6 +3591,375 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
             self.assertEqual(resp_fail["code"], "dataset_source_incomplete")
         finally:
             missing_exr.write_bytes(saved_bytes)
+
+    def test_move_unlocks_frames_from_retired_cold_deleted_superseded_predecessors(self):
+        # Add a second cold target `cold-new` so we can verify moving a current dataset to a new cold target
+        # is NOT deadlocked by superseded predecessors that were already verified-deleted on `cold-share`.
+        cold_new_dir = self.tmp / "cold-new"
+        cold_new_dir.mkdir(parents=True)
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        cfg["targets"].append({
+            "id": "cold-new", "name": "新冷存储", "role": "cold", "kind": "directory",
+            "modes": ["sync", "move"], "layout": "archive_frames", "path": str(cold_new_dir),
+            "disk_group": "cold-new-disk", "min_free_bytes": 0,
+        })
+        self.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.jobs.dataset_storage._targets = dataset_storage.load_storage_config(str(self.config_path))
+        self.jobs.dataset_storage._by_id = {t["id"]: t for t in self.jobs.dataset_storage._targets}
+
+        # Linear supersession chain: ret-v1 -> ret-v2 -> ret-cur sharing frame f9101.
+        self._register_shared_frame_dataset("ret-v1", ["f9101", "f9102"], index_jid="910000000001", version="20261210")
+        self._register_shared_frame_dataset("ret-v2", ["f9101", "f9103"], index_jid="910000000002", version="20261212", supersedes=["ret-v1"])
+        self._register_shared_frame_dataset("ret-cur", ["f9101"], index_jid="910000000003", version="20261214", supersedes=["ret-v2"])
+
+        # Before ret-v1/ret-v2 are cold-deleted, moving ret-cur to cold-new MUST protect f9101 (fail-closed).
+        est_before = self.jobs.dataset_storage.estimate_move_release("cold-new", refresh=True)["ret-cur"]
+        self.assertEqual(est_before["release_bytes"], 0, est_before)
+        self.assertEqual(est_before["blocking_datasets"], ["ret-v1", "ret-v2"])
+
+        # Mark ONLY ret-v1 as verified cold-deleted on cold-share; ret-v2 is NOT cold-deleted yet -> still blocked by ret-v2!
+        now = time.time()
+        dataset_storage._record_storage_result(self.jobs.dataset_storage.db_path, {
+            "result_id": "ret-v1", "target_id": "cold-share", "target_name": "冷存储",
+            "target_role": "cold", "status": "deleted", "mode": "delete", "verified": True,
+            "verified_at": now, "actual_files": 0, "expected_files": 0, "actual_bytes": 0, "expected_bytes": 0,
+            "job_id": "910000000091", "removed_source_files": 0, "removed_source_bytes": 0,
+            "protected_files": 0, "removed_target_files": 1, "removed_target_bytes": 1,
+            "error": None, "updated_at": now, "actor": "admin",
+        })
+        est_half = self.jobs.dataset_storage.estimate_move_release("cold-new", refresh=True)["ret-cur"]
+        self.assertEqual(est_half["release_bytes"], 0, est_half)
+        self.assertEqual(est_half["blocking_datasets"], ["ret-v2"])
+
+        # Unverified cold delete (verified=0) on ret-v2 must STILL fail closed!
+        dataset_storage._record_storage_result(self.jobs.dataset_storage.db_path, {
+            "result_id": "ret-v2", "target_id": "cold-share", "target_name": "冷存储",
+            "target_role": "cold", "status": "deleted", "mode": "delete", "verified": False,
+            "verified_at": None, "actual_files": 0, "expected_files": 0, "actual_bytes": 0, "expected_bytes": 0,
+            "job_id": "910000000092", "removed_source_files": 0, "removed_source_bytes": 0,
+            "protected_files": 0, "removed_target_files": 0, "removed_target_bytes": 0,
+            "error": "interrupted", "updated_at": now, "actor": "admin",
+        })
+        est_unver = self.jobs.dataset_storage.estimate_move_release("cold-new", refresh=True)["ret-cur"]
+        self.assertEqual(est_unver["release_bytes"], 0, est_unver)
+        self.assertEqual(est_unver["blocking_datasets"], ["ret-v2"])
+
+        # Now mark ret-v2 as verified cold-deleted as well (and remove its culled unique frame f9103 so ret-v2 is partial,
+        # matching real center state where ret-v2 can never be moved to cold-new).
+        dataset_storage._record_storage_result(self.jobs.dataset_storage.db_path, {
+            "result_id": "ret-v2", "target_id": "cold-share", "target_name": "冷存储",
+            "target_role": "cold", "status": "deleted", "mode": "delete", "verified": True,
+            "verified_at": now, "actual_files": 0, "expected_files": 0, "actual_bytes": 0, "expected_bytes": 0,
+            "job_id": "910000000093", "removed_source_files": 0, "removed_source_bytes": 0,
+            "protected_files": 0, "removed_target_files": 1, "removed_target_bytes": 1,
+            "error": None, "updated_at": now, "actor": "admin",
+        })
+        shutil.rmtree(self.archive / "frames" / f"{CAPTURE[:8]}-f9103")
+
+        # Both estimate_move_release AND actual move to cold-new now unlock ret-cur and free 100% of f9101 on center!
+        est_unlocked = self.jobs.dataset_storage.estimate_move_release("cold-new", refresh=True)["ret-cur"]
+        self.assertGreater(est_unlocked["release_bytes"], 0, est_unlocked)
+        self.assertEqual(est_unlocked["blocking_datasets"], [], est_unlocked)
+
+        done = self._run_storage("ret-cur", "move", "cold-new", confirm=True)
+        rep = json.loads((Path(self.jobs.dir) / done["id"] / "out" / "storage-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep["protected_files"], 0, rep)
+        self.assertEqual(rep["removed_source_bytes"], est_unlocked["release_bytes"], rep)
+        self.assertFalse((self.archive / "frames" / f"{CAPTURE[:8]}-f9101").exists())
+        code, vr = self.cli("GET", "/results/ret-cur/storage/verify-read")
+        self.assertEqual(code, 200, vr)
+        self.assertTrue(vr["ok"], vr)
+
+        # Branching supersession guardrail: ret-br-old (verified cold-deleted) -> ret-br-a AND ret-br-b sharing f9104.
+        # Moving ret-br-a while ret-br-b is still un-moved MUST fail closed and protect f9104!
+        self._register_shared_frame_dataset("ret-br-old", ["f9104"], index_jid="910000000004", version="20261210")
+        self._register_shared_frame_dataset("ret-br-a", ["f9104"], index_jid="910000000005", version="20261214", supersedes=["ret-br-old"])
+        self._register_shared_frame_dataset("ret-br-b", ["f9104"], index_jid="910000000006", version="20261214b", supersedes=["ret-br-old"])
+        dataset_storage._record_storage_result(self.jobs.dataset_storage.db_path, {
+            "result_id": "ret-br-old", "target_id": "cold-share", "target_name": "冷存储",
+            "target_role": "cold", "status": "deleted", "mode": "delete", "verified": True,
+            "verified_at": now, "actual_files": 0, "expected_files": 0, "actual_bytes": 0, "expected_bytes": 0,
+            "job_id": "910000000094", "removed_source_files": 0, "removed_source_bytes": 0,
+            "protected_files": 0, "removed_target_files": 1, "removed_target_bytes": 1,
+            "error": None, "updated_at": now, "actor": "admin",
+        })
+        est_br_a = self.jobs.dataset_storage.estimate_move_release("cold-new", refresh=True)["ret-br-a"]
+        self.assertEqual(est_br_a["release_bytes"], 0, est_br_a)
+        self.assertIn("ret-br-b", est_br_a["blocking_datasets"])
+        self.assertIn("ret-br-old", est_br_a["blocking_datasets"])
+        self._run_storage("ret-br-a", "move", "cold-new", confirm=True)
+        self.assertTrue((self.archive / "frames" / f"{CAPTURE[:8]}-f9104").is_dir())
+        # Moving ret-br-b now covers both terminal replacements -> f9104 is cleanly released!
+        done_b = self._run_storage("ret-br-b", "move", "cold-new", confirm=True)
+        rep_b = json.loads((Path(self.jobs.dir) / done_b["id"] / "out" / "storage-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(rep_b["protected_files"], 0, rep_b)
+        self.assertGreater(rep_b["removed_source_bytes"], 0, rep_b)
+        self.assertFalse((self.archive / "frames" / f"{CAPTURE[:8]}-f9104").exists())
+
+    def test_cold_to_cold_handoff_delete_fail_closed_and_shared_frame_protection(self):
+        # Configure two cold directory/archive_frames targets with distinct disk_groups.
+        cold_new_dir = self.tmp / "cold-new-handoff"
+        cold_new_dir.mkdir(parents=True)
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        for t in cfg["targets"]:
+            if t["id"] == "cold-share":
+                t["disk_group"] = "old-cold-disk"
+        cfg["targets"].insert(0, {
+            "id": "cold-new", "name": "10T 新冷存储", "role": "cold", "kind": "directory",
+            "modes": ["sync", "move"], "layout": "archive_frames", "path": str(cold_new_dir),
+            "disk_group": "new-cold-disk", "min_free_bytes": 0,
+        })
+        self.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.jobs.dataset_storage._targets = dataset_storage.load_storage_config(str(self.config_path))
+        self.jobs.dataset_storage._by_id = {t["id"]: t for t in self.jobs.dataset_storage._targets}
+
+        real_stat = os.stat
+        cold_new_str = str(cold_new_dir)
+
+        def fake_disjoint_stat(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            if isinstance(path, (str, os.PathLike)) and str(path).startswith(cold_new_str):
+                # Distinct st_dev simulating a separate mounted volume/SMB share for cold-new.
+                return os.stat_result((
+                    st.st_mode, st.st_ino, st.st_dev + 99999, st.st_nlink,
+                    st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+                ))
+            return st
+
+        # 1. Non-superseded current dataset moved to cold-share (no replica copy!).
+        self._register_shared_frame_dataset("hh-cur", ["f9201"], index_jid="920000000001", version="20261215")
+        self._run_storage("hh-cur", "move", "cold-share", confirm=True)
+        self.assertFalse((self.archive / "frames" / f"{CAPTURE[:8]}-f9201").exists())
+
+        # Before syncing to cold-new, deleting from cold-share MUST fail closed (cold_delete_not_superseded).
+        code, err = self.cli("POST", "/results/hh-cur/storage/delete", {"target_id": "cold-share", "confirm_result_id": "hh-cur"})
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "cold_delete_not_superseded")
+
+        # Sync hh-cur from cold-share -> cold-new via archive fallback.
+        self._run_storage("hh-cur", "sync", "cold-new")
+        self.assertTrue((cold_new_dir / "datasets" / "hh-cur" / "frames.txt").is_file())
+
+        # 2. Same physical st_dev (unpatched os.stat -> both tempdirs on same FS) MUST fail closed even with distinct disk_group!
+        code_same_dev, err_same_dev = self.cli(
+            "POST", "/results/hh-cur/storage/delete", {"target_id": "cold-share", "confirm_result_id": "hh-cur"}
+        )
+        self.assertEqual(code_same_dev, 409, err_same_dev)
+        self.assertEqual(err_same_dev["code"], "cold_delete_not_superseded")
+
+        # 3. With disjoint st_dev, test fail-closed fault injections BEFORE allowing delete:
+        cold_new_file = next((cold_new_dir / "frames" / f"{CAPTURE[:8]}-f9201").rglob("*.png"))
+        saved_png = cold_new_file.read_bytes()
+        with mock.patch.object(dataset_storage.os, "stat", side_effect=fake_disjoint_stat):
+            # 3a. Same disk_group must fail closed even when st_dev differs!
+            orig_dg = self.jobs.dataset_storage._by_id["cold-new"]["disk_group"]
+            try:
+                self.jobs.dataset_storage._by_id["cold-new"]["disk_group"] = "old-cold-disk"
+                code_dg, err_dg = self.cli(
+                    "POST", "/results/hh-cur/storage/delete", {"target_id": "cold-share", "confirm_result_id": "hh-cur"}
+                )
+                self.assertEqual(code_dg, 409, err_dg)
+            finally:
+                self.jobs.dataset_storage._by_id["cold-new"]["disk_group"] = orig_dg
+
+            # 3b. Missing file on cold-new (stale SQLite verified=1) -> live check fails closed!
+            cold_new_file.unlink()
+            try:
+                code_miss, err_miss = self.cli(
+                    "POST", "/results/hh-cur/storage/delete", {"target_id": "cold-share", "confirm_result_id": "hh-cur"}
+                )
+                self.assertEqual(code_miss, 409, err_miss)
+            finally:
+                cold_new_file.write_bytes(saved_png)
+
+            # 3c. Symlink on cold-new -> live check fails closed!
+            symlink_target = self.tmp / "outside_png.bin"
+            symlink_target.write_bytes(saved_png)
+            cold_new_file.unlink()
+            os.symlink(symlink_target, cold_new_file)
+            try:
+                code_sym, err_sym = self.cli(
+                    "POST", "/results/hh-cur/storage/delete", {"target_id": "cold-share", "confirm_result_id": "hh-cur"}
+                )
+                self.assertEqual(code_sym, 409, err_sym)
+            finally:
+                cold_new_file.unlink()
+                cold_new_file.write_bytes(saved_png)
+
+            # 3d. Active delete job on cold-new -> fails closed!
+            pre_busy = dataset_storage._evaluate_cold_delete_preconditions(
+                self.jobs.results, self.jobs.dataset_storage.db_path, self.jobs.dataset_storage._targets,
+                self.jobs.dataset_storage._by_id["cold-share"], "hh-cur", self.jobs.dir, str(self.archive),
+                active_jobs=[{"job_id": "deadbeef0001", "result_id": "other-ds", "target_id": "cold-new", "mode": "delete"}],
+                strict_disk=True, verify_cold_disk=True, verify_replica_live=True,
+            )
+            self.assertFalse(pre_busy["eligible"], pre_busy)
+
+            # 3e. Forged queue row missing cold-delete-lock:cold-new -> _held_cold_delete_guards strips handoff guard and worker aborts!
+            with self._claimed_cold_delete_job(
+                "hh-cur", "cold-share", "920000000081",
+                guarded_replacements=["handoff:cold-new"],
+                extra_resources=["dataset-storage:hh-cur:cold-new"],  # missing cold-delete-lock:cold-new!
+            ) as forged_jid:
+                with self.assertRaises(dataset_storage.StorageError):
+                    dataset_storage.run_storage_job(
+                        "hh-cur", "cold-share", "delete",
+                        str(Path(self.jobs.dir) / forged_jid / "out"),
+                        self.jobs.data_root, self.jobs.dir, str(self.archive),
+                        str(self.config_path), self.jobs.node_id, forged_jid, "admin",
+                    )
+            self.assertTrue((self.cold_dir / "datasets" / "hh-cur" / "frames.txt").is_file())
+
+            # 4. Positive handoff delete: status() reports eligible, worker with proper queue locks deletes cold-share cleanly!
+            code_st, st_doc = self.cli("GET", "/results/hh-cur/storage")
+            self.assertEqual(code_st, 200, st_doc)
+            cs_entry = next(t for t in st_doc["targets"] if t["id"] == "cold-share")
+            self.assertTrue(cs_entry["delete_eligible"], cs_entry)
+
+            with self._claimed_cold_delete_job(
+                "hh-cur", "cold-share", "920000000082",
+                guarded_replacements=["handoff:cold-new"],
+                extra_resources=[
+                    "cold-delete-lock:cold-share",
+                    "cold-delete-lock:cold-new",
+                    "dataset-storage:hh-cur:cold-new",
+                ],
+            ) as jid_ok:
+                rep_ok = dataset_storage.run_storage_job(
+                    "hh-cur", "cold-share", "delete",
+                    str(Path(self.jobs.dir) / jid_ok / "out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive),
+                    str(self.config_path), self.jobs.node_id, jid_ok, "admin",
+                )
+            self.assertEqual(rep_ok["status"], "deleted", rep_ok)
+            self.assertEqual(rep_ok["handoff_cold_target"], "cold-new", rep_ok)
+            self.assertGreater(rep_ok["removed_target_files"], 0, rep_ok)
+            self.assertFalse((self.cold_dir / "datasets" / "hh-cur" / "frames.txt").exists())
+            self.assertFalse((self.cold_dir / "frames" / f"{CAPTURE[:8]}-f9201").exists())
+
+            # Dataset stays 100% readable via cold-new fallback, and deleting from cold-new is DENIED (never lose last copy)!
+            code_vr, vr_ok = self.cli("GET", "/results/hh-cur/storage/verify-read")
+            self.assertEqual(code_vr, 200, vr_ok)
+            self.assertTrue(vr_ok["ok"], vr_ok)
+            code_last, err_last = self.cli(
+                "POST", "/results/hh-cur/storage/delete", {"target_id": "cold-new", "confirm_result_id": "hh-cur"}
+            )
+            self.assertEqual(code_last, 409, err_last)
+            self.assertEqual(err_last["code"], "cold_delete_not_superseded")
+
+            # 5. Shared-frame protection with a partial replacement (hh-old -> hh-v2):
+            #    hh-old is on cold-share, hh-v2 is partial on center (repack PNG on center, shared EXR on cold-share).
+            #    Sync ONLY hh-old to cold-new -> deleting hh-old from cold-share MUST keep shared EXR on cold-share!
+            exr_bytes = b"EXR-HANDOFF-SHARED" * 16
+            png_old = b"PNG-OLD-RGBA-A0" * 8
+            png_new = b"PNG-NEW-RGB-ONLY" * 8
+            f9202 = f"{CAPTURE[:8]}-f9202"
+            for rel, payload in (
+                (f"frames/{f9202}/8x4/lit_hdr.exr", exr_bytes),
+                (f"frames/{f9202}/8x4/tonemapped.png", png_old),
+                (f"repack/hh-v2/frames/{f9202}/8x4/tonemapped.png", png_new),
+            ):
+                p = self.archive / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(payload)
+            (self.archive / "frames" / f9202 / "frame.json").write_text('{"frame":"f9202"}\n', encoding="utf-8")
+
+            def _reg_one(rid, png_rel, png_data, jid_str, supersedes=None):
+                doc = {
+                    "schema": "hgamey/dataset-manifest@1", "dataset": rid, "version": "20261222",
+                    "game_id": "com.example.game", "pairing": "real", "scenes": ["s1"], "jobs": [CAPTURE],
+                    "frames": [{"frame": "f9202", "job": CAPTURE, "scene": "s1", "tiers": {"8x4": {
+                        "lit_hdr": {"path": f"archive:frames/{f9202}/8x4/lit_hdr.exr", "size": [8, 4], "format": "EXR",
+                                    "bytes": len(exr_bytes), "sha256": hashlib.sha256(exr_bytes).hexdigest()},
+                        "tonemapped": {"path": f"archive:{png_rel}", "size": [8, 4], "format": "PNG",
+                                       "bytes": len(png_data), "sha256": hashlib.sha256(png_data).hexdigest()},
+                    }}}],
+                    "size_bytes": len(exr_bytes) + len(png_data),
+                }
+                jdir = Path(self.jobs.dir) / jid_str
+                (jdir / "out").mkdir(parents=True, exist_ok=True)
+                (jdir / "out" / "dataset-manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+                self.jobs._write_meta(jid_str, {
+                    "id": jid_str, "bin": "fixture", "argv": [], "started": 1.0, "ended": 2.0,
+                    "state": "finished", "phase": "finished", "outcome": "succeeded", "exit": 0,
+                })
+                payload_req = {
+                    "schema": "phonefarm/result@1", "result_id": rid, "title": rid, "job_id": jid_str,
+                    "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+                    "dataset": {"name": rid, "version": "20261222", "pairing": "real"},
+                    "sources": [{"kind": "job_output", "name": "dataset-manifest", "job_id": jid_str, "path": "dataset-manifest.json"}],
+                }
+                if supersedes:
+                    payload_req["supersedes"] = supersedes
+                c_r, r_r = self.cli("POST", "/results", payload_req)
+                self.assertEqual(c_r, 201, r_r)
+
+            _reg_one("hh-old", f"frames/{f9202}/8x4/tonemapped.png", png_old, "920000000002")
+            _reg_one("hh-v2", f"repack/hh-v2/frames/{f9202}/8x4/tonemapped.png", png_new, "920000000003", supersedes=["hh-old"])
+            self._run_storage("hh-old", "move", "cold-share", confirm=True)
+            # Remove center EXR so hh-v2 is partial (depends on cold fallback for EXR).
+            (self.archive / "frames" / f9202 / "8x4" / "lit_hdr.exr").unlink()
+            self._run_storage("hh-old", "sync", "cold-new")
+
+            # Before hh-v2 is synced to cold-new, _protected_cold_items MUST protect shared EXR on cold-share!
+            root_fd, _ = dataset_storage._open_cold_target_root(str(self.cold_dir), "cold-share")
+            try:
+                prot_before, _ = dataset_storage._protected_cold_items(
+                    self.jobs.results, self.jobs.dataset_storage.db_path,
+                    self.jobs.dataset_storage._by_id["cold-share"], "hh-old",
+                    self.jobs.dir, str(self.archive), active_jobs=[], root_fd=root_fd,
+                    targets=self.jobs.dataset_storage._targets,
+                    handoff_cold_target="cold-new",
+                )
+            finally:
+                os.close(root_fd)
+            self.assertIn(f"frames/{f9202}/8x4/lit_hdr.exr", prot_before)
+            self.assertNotIn(f"frames/{f9202}/8x4/tonemapped.png", prot_before)
+
+            # Now sync hh-v2 to cold-new too -> without handoff_cold_target it stays fail-closed,
+            # while with locked handoff_cold_target="cold-new" it unlocks the shared EXR!
+            self._run_storage("hh-v2", "sync", "cold-new")
+            root_fd, _ = dataset_storage._open_cold_target_root(str(self.cold_dir), "cold-share")
+            try:
+                prot_no_lock, _ = dataset_storage._protected_cold_items(
+                    self.jobs.results, self.jobs.dataset_storage.db_path,
+                    self.jobs.dataset_storage._by_id["cold-share"], "hh-old",
+                    self.jobs.dir, str(self.archive), active_jobs=[], root_fd=root_fd,
+                    targets=self.jobs.dataset_storage._targets,
+                )
+                prot_after, _ = dataset_storage._protected_cold_items(
+                    self.jobs.results, self.jobs.dataset_storage.db_path,
+                    self.jobs.dataset_storage._by_id["cold-share"], "hh-old",
+                    self.jobs.dir, str(self.archive), active_jobs=[], root_fd=root_fd,
+                    targets=self.jobs.dataset_storage._targets,
+                    handoff_cold_target="cold-new",
+                )
+            finally:
+                os.close(root_fd)
+            self.assertIn(f"frames/{f9202}/8x4/lit_hdr.exr", prot_no_lock)
+            self.assertNotIn(f"frames/{f9202}/8x4/lit_hdr.exr", prot_after)
+
+            with self._claimed_cold_delete_job(
+                "hh-old", "cold-share", "920000000083",
+                guarded_replacements=["handoff:cold-new"],
+                extra_resources=[
+                    "cold-delete-lock:cold-share",
+                    "cold-delete-lock:cold-new",
+                    "dataset-storage:hh-old:cold-new",
+                ],
+            ) as jid_old:
+                rep_old = dataset_storage.run_storage_job(
+                    "hh-old", "cold-share", "delete",
+                    str(Path(self.jobs.dir) / jid_old / "out"),
+                    self.jobs.data_root, self.jobs.dir, str(self.archive),
+                    str(self.config_path), self.jobs.node_id, jid_old, "admin",
+                )
+            self.assertEqual(rep_old["status"], "deleted", rep_old)
+            self.assertEqual(rep_old["protected_files"], 0, rep_old)
+            self.assertFalse((self.cold_dir / "frames" / f9202).exists())
+            code_v2, vr_v2 = self.cli("GET", "/results/hh-v2/storage/verify-read")
+            self.assertEqual(code_v2, 200, vr_v2)
+            self.assertTrue(vr_v2["ok"], vr_v2)
 
 
 if __name__ == "__main__":
