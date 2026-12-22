@@ -4277,6 +4277,80 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
         self.assertEqual(code_ret, 409, body_ret)
         self.assertEqual(body_ret["code"], "job_holds_lease", body_ret)
 
+        # 5. Remote-node jobs with an `"active"` receipt MUST stay fail-closed even when the
+        #    center's own local lease table is clear (both via meta execution_node_id and center.remote):
+        jid_rem_meta = "fc33deadbeef"
+        jdir_rem_meta = self._make_job(
+            jid_rem_meta,
+            {
+                "remote_capture.raw": b"M" * 4096,
+                "lease-receipts/lease-remote-1.json": json.dumps({
+                    "schema": "phonefarm/job-lease@1",
+                    "job_id": jid_rem_meta,
+                    "lease_id": "lease-remote-1",
+                    "serial": "REMOTE01",
+                    "label": f"job-{jid_rem_meta}",
+                    "state": "active",
+                    "updated_at": 1700000100.0,
+                    "recovery": {"status": "not_reported"},
+                }),
+            },
+            state="finished",
+            outcome="interrupted",
+            queue_state="done",
+        )
+        meta_rem = json.loads((jdir_rem_meta / "meta.json").read_text(encoding="utf-8"))
+        meta_rem["execution_node_id"] = "11111111111111111111111111111111"
+        (jdir_rem_meta / "meta.json").write_text(json.dumps(meta_rem), encoding="utf-8")
+
+        jid_rem_route = "fd44deadbeef"
+        self._make_job(
+            jid_rem_route,
+            {
+                "remote_capture2.raw": b"N" * 4096,
+                "lease-receipts/lease-remote-2.json": json.dumps({
+                    "schema": "phonefarm/job-lease@1",
+                    "job_id": jid_rem_route,
+                    "lease_id": "lease-remote-2",
+                    "serial": "REMOTE02",
+                    "label": f"job-{jid_rem_route}",
+                    "state": "active",
+                    "updated_at": 1700000100.0,
+                    "recovery": {"status": "not_reported"},
+                }),
+            },
+            state="finished",
+            outcome="interrupted",
+            queue_state="done",
+        )
+        orig_remote = self.jobs.center.remote
+        orig_status = self.jobs.status
+        self.jobs.center.remote = lambda j: (
+            {"job_id": j, "execution_node_id": "22222222222222222222222222222222"}
+            if j == jid_rem_route else orig_remote(j)
+        )
+        self.jobs.status = lambda j: (
+            {"id": j, "state": "finished", "execution": {"worker_alive": False},
+             "execution_node_id": "22222222222222222222222222222222"}
+            if j == jid_rem_route else orig_status(j)
+        )
+        try:
+            self.lease_snapshot = {"status": "clear", "entries": [], "error": None}
+            code_ls2, ls_body2 = self.cli("GET", "/jobs/unreferenced-outputs?min_bytes=0")
+            self.assertEqual(code_ls2, 200, ls_body2)
+            listed_ids2 = {item["job_id"] for item in ls_body2["items"]}
+            self.assertNotIn(jid_rem_meta, listed_ids2, ls_body2)
+            self.assertNotIn(jid_rem_route, listed_ids2, ls_body2)
+
+            for rjid in (jid_rem_meta, jid_rem_route):
+                code_r, body_r = self.cli("POST", f"/jobs/{rjid}/discard-output", {"confirm_job_id": rjid})
+                self.assertEqual(code_r, 409, f"{rjid}: {body_r}")
+                self.assertEqual(body_r["code"], "job_holds_lease", f"{rjid}: {body_r}")
+                self.assertTrue((Path(self.jobs.dir) / rjid / "out").is_dir())
+        finally:
+            self.jobs.center.remote = orig_remote
+            self.jobs.status = orig_status
+
 
 if __name__ == "__main__":
     unittest.main()

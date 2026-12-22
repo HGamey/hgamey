@@ -2071,14 +2071,47 @@ class JobDiscard:
         _, holders, _ = self._read_lease_snapshot(refresh=refresh)
         return holders
 
-    def _blocking_lease_reason(self, jid, *, refresh=False, lease_state=None):
+    def _is_remote_job(self, jid, *, status=None):
+        """Return True if `jid` executed on (or cannot be confirmed local to) another node.
+
+        Fail-closed when center routing marks `jid` remote, when `status` or `meta.json` names a
+        different `execution_node_id`, or when an existing `meta.json` cannot be read cleanly."""
+        local_node_id = getattr(self.jobs, "node_id", None)
+        center = getattr(self.jobs, "center", None)
+        if center is not None:
+            try:
+                if center.remote(jid):
+                    return True
+            except Exception:
+                return True
+        if isinstance(status, dict):
+            exec_nid = status.get("execution_node_id")
+            if exec_nid and local_node_id and exec_nid != local_node_id:
+                return True
+        meta_path = os.path.join(self.jobs.dir, jid, "meta.json")
+        try:
+            with open(meta_path, encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except FileNotFoundError:
+            meta = None
+        except (OSError, ValueError):
+            return True
+        if isinstance(meta, dict):
+            exec_nid = meta.get("execution_node_id")
+            if exec_nid and local_node_id and exec_nid != local_node_id:
+                return True
+        elif meta is not None:
+            return True
+        return False
+
+    def _blocking_lease_reason(self, jid, *, refresh=False, lease_state=None, status=None):
         """Return a human-readable block reason if `jid` still holds or retains a lease, else None.
 
         Static `out/lease-receipts/*.json` files with `state == "active"` are left behind if the
-        host crashes or reboots mid-job; once the job is confirmed finished and the live host lease
-        table is authoritatively readable without `jid` or that `lease_id`, a stale `"active"`
-        receipt does not block discard. Explicit `"retained"` receipts and unreadable/unknown host
-        lease snapshots remain fail-closed."""
+        host crashes or reboots mid-job; once a center-local job is confirmed finished and the live
+        center host lease table is authoritatively readable without `jid` or that `lease_id`, a
+        stale `"active"` receipt does not block discard. Remote-node jobs, explicit `"retained"`
+        receipts, and unreadable/unknown host lease snapshots remain fail-closed."""
         if lease_state is None:
             lease_state = self._read_lease_snapshot(refresh=refresh)
         authoritative, holders, holder_lease_ids = lease_state
@@ -2091,6 +2124,8 @@ class JobDiscard:
             if st == "retained":
                 return f"作业仍持有或保留设备租约（{lid or st}），不能丢弃输出"
             if st == "active":
+                if self._is_remote_job(jid, status=status):
+                    return f"远端执行节点作业存在未关闭设备租约回执（{lid or st}），中心不以本机租约表放行，不能丢弃输出"
                 if not authoritative:
                     return f"无法确认宿主设备租约状态，作业存在未关闭租约回执（{lid or st}），不能丢弃输出"
                 if lid and lid in holder_lease_ids:
@@ -2130,7 +2165,7 @@ class JobDiscard:
             if sync_st in ("pending", "copying"):
                 raise DiscardError(409, "job_syncing", "作业输出仍在同步中，不能丢弃输出")
 
-        lease_block = self._blocking_lease_reason(jid, refresh=True)
+        lease_block = self._blocking_lease_reason(jid, refresh=True, status=status)
         if lease_block is not None:
             raise DiscardError(409, "job_holds_lease", lease_block)
 
