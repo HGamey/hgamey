@@ -144,12 +144,36 @@ class JobDispatch:
                 "lock_mode": "management" if name == "devlock" else "devlock_run" if name in {"adb", "fetch_apk"} else "internal_or_helper",
                 "recovery": {"status": "not_needed", "reason": "command has not started"}}
 
+    def _prepare_lock_path(self, jid):
+        return os.path.join(self.jobs.dir, f".prepare-{jid}.lock")
+
+    def _acquire_prepare_lock(self, jid):
+        fd = os.open(self._prepare_lock_path(jid), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _release_prepare_lock(self, jid, fd, *, unlink=False):
+        try:
+            if unlink:
+                try:
+                    os.unlink(self._prepare_lock_path(jid))
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+
     def submit(self, spec, body, request_id, *, job_id=None, admit=None):
         key = self.request_key(uuid.uuid4().hex if request_id is None else request_id)
         with self._intake_cond:
             if self._draining:
                 raise ServiceDraining("node service is restarting; retry with the same request_id")
             self._intake_active += 1
+        prep_fd = None
+        jid = None
         try:
             with file_lock(self.intake_path):
                 prior = self.queue.by_request(key)
@@ -179,22 +203,38 @@ class JobDispatch:
                     if not parent or parent["state"] not in {"blocked", "done"}:
                         raise RequestConflict("recovery_for must name a finished job")
                 row, created = self.queue.reserve(key, fingerprint, spec, spec["resources"], job_id=job_id)
-                if created:
-                    jid = row["job_id"]
-                    try:
-                        self.jobs._prepare(row, body)
-                        ready = self.queue.ready(jid)
-                        if ready["state"] == "done":
-                            self.finish_unstarted(row, "cancelled", "cancelled before execution")
-                    except (OSError, ValueError, tarfile.TarError) as error:
-                        self.finish_unstarted(row, "failed", f"input preparation failed: {error}", input_preparation_expected=True)
                 jid = row["job_id"]
+                if created:
+                    # Acquire the per-job prepare lock before releasing node-wide intake.lock so
+                    # tick() can distinguish live concurrent _prepare() calls from crashed orphans
+                    # without blocking other devices' submissions during slow network fetches.
+                    try:
+                        prep_fd = self._acquire_prepare_lock(jid)
+                    except OSError as error:
+                        self.finish_unstarted(row, "failed", f"input preparation failed: {error}", input_preparation_expected=True)
+                        created = False
+            if created:
+                transitioned = False
+                try:
+                    self.jobs._prepare(row, body)
+                    ready = self.queue.ready(jid)
+                    if ready["state"] == "done":
+                        self.finish_unstarted(row, "cancelled", "cancelled before execution")
+                    transitioned = True
+                except (OSError, ValueError, tarfile.TarError) as error:
+                    self.finish_unstarted(row, "failed", f"input preparation failed: {error}", input_preparation_expected=True)
+                    transitioned = True
+                finally:
+                    self._release_prepare_lock(jid, prep_fd, unlink=transitioned)
+                    prep_fd = None
             with self._intake_cond:
                 draining = self._draining
             if not draining:
                 self.start()
             return self.jobs.status(jid)
         finally:
+            if prep_fd is not None and jid is not None:
+                self._release_prepare_lock(jid, prep_fd, unlink=False)
             with self._intake_cond:
                 self._intake_active -= 1
                 if self._intake_active == 0:
@@ -447,10 +487,23 @@ class JobDispatch:
     def tick(self):
         groups = {}
         self._refresh_host_capacity(groups)
-        with file_lock(self.intake_path, blocking=False) as acquired:
-            if acquired:
-                for row in self.queue.rows(("preparing",)):
-                    self.finish_unstarted(row, "failed", "input preparation was interrupted; submit a new request")
+        if self.queue.rows(("preparing",)):
+            with file_lock(self.intake_path, blocking=False) as acquired:
+                if acquired:
+                    for row in self.queue.rows(("preparing",)):
+                        jid = row["job_id"]
+                        with file_lock(self._prepare_lock_path(jid), blocking=False) as prep_acquired:
+                            if prep_acquired:
+                                current = self.queue.get(jid)
+                                if current and current["state"] == "preparing":
+                                    self.finish_unstarted(
+                                        current, "failed",
+                                        "input preparation was interrupted; submit a new request",
+                                    )
+                                try:
+                                    os.unlink(self._prepare_lock_path(jid))
+                                except OSError:
+                                    pass
         for row in self.queue.rows(("claimed",)):
             if self._closed.is_set():
                 return
