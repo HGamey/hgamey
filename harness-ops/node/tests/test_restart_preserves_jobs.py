@@ -887,27 +887,24 @@ class EndToEndRestartSurvivalTests(unittest.TestCase):
         ns_src = ns_src.replace("RESPONSE_FLUSH_CAP_S = 5.0", "RESPONSE_FLUSH_CAP_S = 0.5", 1)
         ns_file.write_text(ns_src, encoding="utf-8")
 
-        # Hold intake.lock in job B's prepare for 1.2s (just past INTAKE_DRAIN_CAP_S=1.0s)
+        # Hold intake.lock inside job B's intake section for 1.2s (just past INTAKE_DRAIN_CAP_S=1.0s)
         # so B releases intake.lock right AFTER begin_close() sets _closed.
-        prep_file = node_dir / "job_preparation.py"
-        prep_file.write_text(
-            prep_file.read_text(encoding="utf-8")
-            + f"\n_orig_prepare = prepare\n"
-            + f"def prepare(*args, **kwargs):\n"
-            + f"    import pathlib, time\n"
-            + f"    jobs_obj, jid = args[0], args[1]\n"
-            + f"    row = jobs_obj.dispatch.queue.get(jid)\n"
-            + f"    if isinstance(row, dict) and (row.get('spec') or {{}}).get('label') == 'slow-b':\n"
-            + f"        pathlib.Path({str(prep_b_entered)!r}).write_text('b-in-prep')\n"
-            + f"        time.sleep(1.2)\n"
-            + f"    return _orig_prepare(*args, **kwargs)\n",
-            encoding="utf-8",
-        )
-
-        # Make job A's launch() block on intake.lock only once job B is in prepare,
-        # and signal right before launch(A) enters file_lock(self.intake_path).
         jd_file = node_dir / "job_dispatch.py"
         jd_src = jd_file.read_text(encoding="utf-8")
+        submit_needle = "        try:\n            with file_lock(self.intake_path):"
+        self.assertIn(submit_needle, jd_src)
+        jd_src = jd_src.replace(
+            submit_needle,
+            f"        try:\n"
+            f"            with file_lock(self.intake_path):\n"
+            f"                if spec.get('label') == 'slow-b':\n"
+            f"                    import pathlib as _p; _p.Path({str(prep_b_entered)!r}).write_text('b-in-intake')\n"
+            f"                    time.sleep(1.2)",
+            1,
+        )
+
+        # Make job A's launch() block on intake.lock only once job B holds intake.lock,
+        # and signal right before launch(A) enters file_lock(self.intake_path).
         jd_needle = "    def launch(self, row):\n        with file_lock(self.intake_path):"
         self.assertIn(jd_needle, jd_src)
         jd_file.write_text(
