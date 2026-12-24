@@ -30,7 +30,7 @@
   POST /dash/api/run/human|stop            改 human.md / 停止（掌舵密码）
   POST /dash/api/goal/draft|confirm        新目标起草 / 确认并开跑（掌舵密码）
 """
-import collections, glob, hashlib, hmac, json, os, re, threading, time
+import collections, glob, hashlib, hmac, json, os, re, stat, threading, time
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from device_scope import scope as device_scope
 from device_registry import DeviceRegistry, RegistryError
@@ -90,6 +90,22 @@ def _versioned_links(html):
     return ASSET_LINK.sub(link, html.decode()).encode()
 STATIC_TYPES = {".json": "application/json; charset=utf-8", ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+MEETING_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+}
+MEETING_CACHE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".svg"})
+MEETING_MAX_BYTES = 64 << 20
 # The command view (/dash/command) and the showcase story (/dash/showcase), plus three.js r186 flattened for the CSP.
 SHOWCASE_STATIC = frozenset((
     "command.css", "command.js", "command-util.js", "command-layout.js", "command-camera.js", "command-timeline.js",
@@ -100,7 +116,7 @@ SHOWCASE_STATIC = frozenset((
     "three-luminosity-high-pass-shader.js", "three-output-shader.js", "three-rounded-box-geometry.js", "three-css2d-renderer.js"))
 TARGET_PAGES = {"/dash", "/dash/gol", "/dash/jobs", "/dash/games", "/dash/fleet", "/dash/control", "/dash/live", "/dash/maint", "/dash/results", "/dash/datasets", "/dash/requirements", "/dash/research", "/dash/doctor", "/dash/approvals", "/dash/structure", "/dash/research/report", "/dash/research/flow", "/dash/research/open"}
 # Where a login may return to: a dashboard page, or any same-site dashboard-readable path, with its query and fragment.
-LOGIN_PAGES = TARGET_PAGES | {"/dash/command", "/dash/showcase", "/dash/showcase/command", "/dash/tour", "/dash/tour/replay"}
+LOGIN_PAGES = TARGET_PAGES | {"/dash/command", "/dash/showcase", "/dash/showcase/command", "/dash/tour", "/dash/tour/replay", "/dash/meeting"}
 
 # Read-only endpoints exposed to view-password dashboard sessions (under /dash/api/<...> and direct browser GET).
 DASH_READ_TOP = frozenset({
@@ -248,6 +264,8 @@ class Dash:
         self.shot_dir = os.path.join(os.path.dirname(jobs_dir.rstrip("/")), "_dash", "screens")
         # Node-local, read-only snapshot for the showcase: data.json and screen-<BRAND>.jpg. Not in the repo.
         self.showcase_dir = os.path.join(os.path.dirname(jobs_dir.rstrip("/")), "_dash", "showcase")
+        # Node-local, read-only static bundle for /dash/meeting/ (MEETING.html, meeting.js, images). Not in the repo.
+        self.meeting_dir = os.path.join(os.path.dirname(jobs_dir.rstrip("/")), "_dash", "meeting")
         self.last_view = 0.0
         self.monitor = fleet or FleetState(self.pf_root, None, self.shot_dir,
                                           lease_state=jobs.leases if jobs else None)
@@ -359,6 +377,12 @@ class Dash:
             return self._login_redirect(h)
         if dash_live.handle(self, h, sub, query):  # /dash/live 与 /dash/api/live/*
             return
+        if sub and sub[0] == "meeting":
+            raw_path = urlparse(h.path).path
+            if sub == ["meeting"] and not raw_path.endswith("/"):
+                loc = "/dash/meeting/" + ("?" + query if query else "")
+                return h._send(302, b"", "text/plain", {**HEADERS, "Location": loc})
+            return self._meeting(h, raw_path)
         if sub in (["gol"], ["jobs"], ["fleet"], ["games"], ["results"], ["datasets"], ["requirements"], ["research"], ["doctor"], ["structure"], ["export"], ["import"], ["approvals"]):
             return self._static(h, sub[0] + ".html")
         if sub == ["research", "report"]:
@@ -776,6 +800,59 @@ class Dash:
                     walk(child, out)
             return out
         return roots, {r: walk(r, []) for r in set(roots.values())}
+
+    def _meeting(self, h, raw_path):
+        """Serve node-local read-only meeting bundle files under self.meeting_dir."""
+        prefix = "/dash/meeting/"
+        if not raw_path.startswith(prefix):
+            return self._send(h, 404, {"error": "not found"})
+        suffix = raw_path[len(prefix):]
+        if not suffix:
+            rel_segs = ["MEETING.html"]
+        else:
+            rel_segs = []
+            for raw_seg in suffix.split("/"):
+                if not raw_seg or raw_seg in (".", "..") or "\\" in raw_seg or "\x00" in raw_seg:
+                    return self._send(h, 404, {"error": "not found"})
+                seg = unquote(raw_seg)
+                if (not seg or seg in (".", "..") or "/" in seg or "\\" in seg
+                        or any(ord(c) < 32 or ord(c) == 127 for c in seg)):
+                    return self._send(h, 404, {"error": "not found"})
+                rel_segs.append(seg)
+        ext = os.path.splitext(rel_segs[-1])[1].lower()
+        if ext not in MEETING_TYPES:
+            return self._send(h, 404, {"error": "not found"})
+        root = getattr(self, "meeting_dir", None)
+        if not root or not os.path.isdir(root):
+            return self._send(h, 404, {"error": "not found"})
+        real_root = os.path.realpath(root)
+        real_target = os.path.realpath(os.path.join(real_root, *rel_segs))
+        try:
+            if os.path.commonpath([real_root, real_target]) != real_root or real_target == real_root:
+                return self._send(h, 404, {"error": "not found"})
+        except ValueError:
+            return self._send(h, 404, {"error": "not found"})
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(real_target, flags)
+        except OSError:
+            return self._send(h, 404, {"error": "not found"})
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MEETING_MAX_BYTES:
+                return self._send(h, 404, {"error": "not found"})
+            with os.fdopen(fd, "rb") as f:
+                fd = None
+                data = f.read(MEETING_MAX_BYTES + 1)
+        except OSError:
+            return self._send(h, 404, {"error": "not found"})
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if len(data) > MEETING_MAX_BYTES:
+            return self._send(h, 404, {"error": "not found"})
+        extra = {"Cache-Control": "private, max-age=3600"} if ext in MEETING_CACHE_EXTS else None
+        self._send(h, 200, data, MEETING_TYPES[ext], extra=extra)
 
     def _showcase(self, h, brand=None):
         """Serve the node-local showcase snapshot as written; this node's own state is not consulted."""
