@@ -455,9 +455,23 @@ def _build_repack_result_manifest(source_manifest, new_manifest_doc, report, rep
     return doc
 
 
+def _job_actor_from_meta(jobs_dir, job_id):
+    if not jobs_dir or not job_id:
+        return None
+    try:
+        meta = json.loads((Path(jobs_dir) / job_id / "meta.json").read_text(encoding="utf-8"))
+        if isinstance(meta, dict):
+            act = meta.get("actor_id") or ((meta.get("spec") or {}).get("actor_id") if isinstance(meta.get("spec"), dict) else None)
+            if isinstance(act, str) and act.strip():
+                return act.strip()
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def run_repack_compact_job(source_rid, target_rid, experiment_commit, workers, supersede, out_dir,
                            data_root, jobs_dir, archive_root, node_id, job_id, checkout_dir,
-                           history_dirs=(), storage_config=None):
+                           history_dirs=(), storage_config=None, actor=None):
     """Losslessly repack an existing compact (`archive:`) dataset via `dataset/repack_compact.py` without
     mutating any existing archive files or duplicating untouched channels."""
     try:
@@ -664,7 +678,8 @@ def run_repack_compact_job(source_rid, target_rid, experiment_commit, workers, s
         (out_path / "result.json").write_text(
             json.dumps(result_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
-        results.register(result_doc)
+        reg_actor = actor or _job_actor_from_meta(jobs_dir, job_id)
+        results.register(result_doc, actor=reg_actor)
         print(
             f"完成并已登记重打包版 {target_rid}：重编码 {rewritten_checked}、复享 {reused_checked}，"
             f"总量 {_human_bytes(compact_total)}（相对原 raw {ratio:.2f}x），耗时 {duration_s:.1f}s",
@@ -678,7 +693,7 @@ def run_repack_compact_job(source_rid, target_rid, experiment_commit, workers, s
 
 
 def run_compact_job(source_rid, target_rid, experiment_commit, workers, supersede, out_dir,
-                    data_root, jobs_dir, archive_root, node_id, job_id, checkout_dir, history_dirs=()):
+                    data_root, jobs_dir, archive_root, node_id, job_id, checkout_dir, history_dirs=(), actor=None):
     """Orchestrate compaction using the materialized experiments checkout (`export_compact.py` + `release.py`)."""
     try:
         os.nice(10)
@@ -830,7 +845,8 @@ def run_compact_job(source_rid, target_rid, experiment_commit, workers, supersed
         (out_path / "result.json").write_text(
             json.dumps(result_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
-        results.register(result_doc)
+        reg_actor = actor or _job_actor_from_meta(jobs_dir, job_id)
+        results.register(result_doc, actor=reg_actor)
         print(
             f"完成并已登记精简版 {target_rid}：{_human_bytes(raw_total)} -> {_human_bytes(compact_total)} "
             f"({ratio:.2f}x)，逐位校验 {verified_files} 个文件，耗时 {duration_s:.1f}s",

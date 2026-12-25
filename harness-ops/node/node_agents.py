@@ -22,6 +22,8 @@ ARCHIVE_AFTER_S = 3 * 86400
 ACTIVE_WITHIN_S = 30 * 60
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 TOKEN = re.compile(r"hgag_([0-9a-f]{8})_[A-Za-z0-9_-]{43}\Z")
+VALID_ROLES = ("producer", "redteam", "delivery_admin", "readonly")
+DEFAULT_ROLE = "producer"
 
 
 class AgentError(ValueError):
@@ -37,7 +39,7 @@ def _name(value):
 
 
 def _fields(body):
-    if not isinstance(body, dict) or set(body) - {"name", "note", "tags", "enabled"}:
+    if not isinstance(body, dict) or set(body) - {"name", "note", "tags", "enabled", "role"}:
         raise AgentError(400, "unsupported agent fields")
     out = dict(body)
     if "name" in out:
@@ -51,6 +53,9 @@ def _fields(body):
         out["tags"] = list(dict.fromkeys(out["tags"]))
     if "enabled" in out and type(out["enabled"]) is not bool:
         raise AgentError(400, "enabled must be a boolean")
+    if "role" in out:
+        if not isinstance(out["role"], str) or out["role"] not in VALID_ROLES:
+            raise AgentError(400, f"role must be one of {', '.join(VALID_ROLES)}")
     return out
 
 
@@ -140,7 +145,11 @@ class NodeAgents:
                 yield self._read()
 
     def _public(self, entry):
-        return {**{k: v for k, v in entry.items() if k != "credential"}, "credential_present": "credential" in entry}
+        return {
+            **{k: v for k, v in entry.items() if k != "credential"},
+            "role": entry.get("role", DEFAULT_ROLE),
+            "credential_present": "credential" in entry,
+        }
 
     def _entry(self, state, name):
         entry = next((e for e in state["agents"] if e["name"] == name), None)
@@ -218,8 +227,22 @@ class NodeAgents:
             self._store.write_json("registry.json", state)
             return {"node_id": self.local_node_id, "agent": self._public(entry), "token": token}
 
-    def verify(self, token):
-        """Name of the enabled agent this token belongs to, or None."""
+    def role_of(self, name):
+        """Return least-privilege RBAC role for a registered agent (defaults to 'producer')."""
+        if not name:
+            return None
+        with self._locked() as state:
+            entry = next((e for e in state["agents"] if e["name"] == name), None)
+            if entry is None:
+                return None
+            role = entry.get("role", DEFAULT_ROLE)
+            return role if role in VALID_ROLES else DEFAULT_ROLE
+
+    def verify_identity(self, token):
+        """Return `(name, role)` for the exact matched enabled agent token entry, or None.
+
+        Binds the role directly to the authenticated token entry (never a secondary lookup by mutable name).
+        """
         match = TOKEN.fullmatch(token or "")
         if not match:
             return None
@@ -229,8 +252,14 @@ class NodeAgents:
                 credential = entry.get("credential") or {}
                 if (credential.get("id") == match.group(1) and entry.get("enabled", True)
                         and hmac.compare_digest(credential["sha256"], digest)):
-                    return entry["name"]
+                    role = entry.get("role", DEFAULT_ROLE)
+                    return entry["name"], (role if role in VALID_ROLES else DEFAULT_ROLE)
         return None
+
+    def verify(self, token):
+        """Name of the enabled agent this token belongs to, or None."""
+        ident = self.verify_identity(token)
+        return ident[0] if ident is not None else None
 
     def record_checkin(self, name, seen_event_seq, loop_hashes):
         """Remember when the agent last checked in and which research events and loop steps it saw."""
@@ -269,7 +298,7 @@ class NodeAgents:
         if any(entry["name"] == fields["name"] for entry in state["agents"]):
             raise AgentError(409, "an agent with this name is already registered")
         now = time.time()
-        entry = {"tags": [], "note": "", "enabled": True,
+        entry = {"tags": [], "note": "", "enabled": True, "role": DEFAULT_ROLE,
                  **fields, "revision": 1, "node_id": self.local_node_id,
                  "created_at": now, "updated_at": now}
         state["agents"].append(entry)
@@ -287,6 +316,10 @@ class NodeAgents:
                 raise AgentError(404, "registered agent was not found")
             if revision != entry["revision"]:
                 raise AgentError(409, "agent revision changed; read it again")
+            new_name = fields.get("name")
+            if new_name is not None and new_name != name:
+                if any(other is not entry and other["name"] == new_name for other in state["agents"]):
+                    raise AgentError(409, "an agent with this name is already registered")
             entry.update(fields)
             entry["revision"] += 1
             entry["updated_at"] = time.time()

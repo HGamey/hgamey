@@ -68,6 +68,7 @@ class FleetState:
         self._error = self._deferred = None
         self._refreshing = False
         self._history = collections.deque(maxlen=720)
+        self._device_history = {}
         # When each phone was last online in a sample (serial: epoch seconds), kept across restarts in seen_log.
         self._seen_log = seen_log
         try:
@@ -138,6 +139,13 @@ class FleetState:
     def history(self):
         with self._condition:
             return list(self._history)
+
+    def device_history(self, serial=None):
+        """Per-device telemetry history across all phones on this node (not just the first online phone)."""
+        with self._condition:
+            if serial is not None:
+                return list(self._device_history.get(serial, ()))
+            return {s: list(dq) for s, dq in self._device_history.items()}
 
     def close(self):
         with self._condition:
@@ -277,10 +285,50 @@ class FleetState:
             pass   # Only the record across restarts is lost; this run still knows.
 
     def _record(self, fleet):
-        device = next((d for d in fleet["devices"] if d.get("online")), None)
-        if device:
-            battery, thermal = device.get("battery") or {}, device.get("thermal") or {}
-            self._history.append(dict(t=int(self._sampled_at), soc=thermal.get("soc_max_c"),
-                                      gpu=thermal.get("gpu_c"), bat=battery.get("level_pct"),
-                                      bat_c=battery.get("temp_c"),
-                                      held=bool((fleet.get("lock") or {}).get("held_by"))))
+        now_t = int(self._sampled_at if self._sampled_at is not None else time.time())
+        held = bool((fleet.get("lock") or {}).get("held_by"))
+        per_dev = {}
+        first_online = None
+        for dev in fleet.get("devices") or []:
+            if not isinstance(dev, dict):
+                continue
+            serial = dev.get("serial")
+            online = bool(dev.get("online"))
+            battery, thermal = dev.get("battery") or {}, dev.get("thermal") or {}
+            sample = dict(
+                t=now_t,
+                serial=serial,
+                online=online,
+                soc=thermal.get("soc_max_c"),
+                gpu=thermal.get("gpu_c"),
+                bat=battery.get("level_pct"),
+                bat_c=battery.get("temp_c"),
+                charging=battery.get("charging") if "charging" in battery else battery.get("plugged"),
+                held=held,
+            )
+            if serial:
+                dq = self._device_history.get(serial)
+                if dq is None:
+                    dq = collections.deque(maxlen=720)
+                    self._device_history[serial] = dq
+                dq.append(sample)
+                per_dev[serial] = {
+                    "online": online,
+                    "bat": sample["bat"],
+                    "bat_c": sample["bat_c"],
+                    "soc": sample["soc"],
+                    "gpu": sample["gpu"],
+                    "charging": sample["charging"],
+                }
+            if online and first_online is None:
+                first_online = sample
+        if first_online is not None:
+            self._history.append(dict(
+                t=now_t,
+                soc=first_online["soc"],
+                gpu=first_online["gpu"],
+                bat=first_online["bat"],
+                bat_c=first_online["bat_c"],
+                held=held,
+                devices=per_dev,
+            ))

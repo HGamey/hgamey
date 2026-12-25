@@ -451,16 +451,21 @@ class NodeResults:
                 db.executemany("INSERT OR IGNORE INTO supersessions VALUES (?,?,?)", [(rid, old, time.time()) for old in ids])
                 return {"schema_version": 1, "node_id": self.node_id, "result_id": rid, **self._supersessions(db, rid)}
 
-    def register(self, payload):
+    def register(self, payload, *, actor=None):
         value = manifest(payload)
         provenance = {"kind": "registration", "import_id": None}
+        if isinstance(actor, str) and actor.strip():
+            provenance["registered_by"] = actor.strip()
         source = self.jobs.center.remote(value["job_id"]) if value["job_id"] else None
         if source:
             provenance["execution_node_id"] = source["execution_node_id"]
         with self._db() as db:
             old = self._find(db, value["result_id"])
         if old:
-            if old["manifest"] != encoded(value) or old["provenance"] != encoded(provenance):
+            old_prov = json.loads(old["provenance"] or "{}")
+            old_cmp = {k: v for k, v in old_prov.items() if k != "registered_by"}
+            new_cmp = {k: v for k, v in provenance.items() if k != "registered_by"}
+            if old["manifest"] != encoded(value) or old_cmp != new_cmp:
                 raise ResultError(409, "result_conflict", "result ID already has different immutable content")
             return self.get(value["result_id"])
         self._job_exists(value["job_id"])

@@ -202,8 +202,14 @@ def collect(results, specs_svc, win_root=None, names=None):
         cursor = page.get("next_cursor")
         if not cursor:
             break
+    signoff_svc = getattr(getattr(results, "jobs", None), "redteam_signoff", None)
+    signoff_map = signoff_svc.status_summary_map() if signoff_svc is not None else {}
+    filtered_items = [
+        it for it in items
+        if (signoff_map.get(it["result_id"]) or {}).get("audit_status") not in ("vetoed", "quarantined")
+    ]
     specs, limits = {}, {}
-    for it in items:
+    for it in filtered_items:
         if it.get("superseded_by") or not it.get("dataset"):
             continue
         rid = it["result_id"]
@@ -216,7 +222,7 @@ def collect(results, specs_svc, win_root=None, names=None):
             limits[rid] = (results.get(rid).get("manifest") or {}).get("limitations") or []
         except Exception:  # noqa: BLE001
             limits[rid] = []
-    return build(items, specs, limits, win_root=win_root, names=names)
+    return build(filtered_items, specs, limits, win_root=win_root, names=names)
 
 
 if __name__ == "__main__":
