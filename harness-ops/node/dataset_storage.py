@@ -4872,7 +4872,7 @@ class DatasetStorage:
             }
             for r in op_rows
         ]
-        return {
+        out = {
             "schema_version": 1,
             "result_id": rid,
             "has_manifest": has_manifest,
@@ -4881,6 +4881,13 @@ class DatasetStorage:
             "targets": merged,
             "history": history,
         }
+        signoff_svc = getattr(self.jobs, "redteam_signoff", None)
+        if signoff_svc is not None:
+            try:
+                out["redteam_signoff"] = signoff_svc.get(rid)
+            except ResultError:
+                out["redteam_signoff"] = None
+        return out
 
     def all_datasets(self, *, refresh=False):
         """Fast summary of per-version external storage states (from SQLite + active storage jobs)."""
@@ -5137,6 +5144,19 @@ class DatasetStorage:
             center = self._center_presence(ds)
             if center["kind"] != "archive" or not (center["verified"] or self._all_files_readable_with_fallback(ds)):
                 return None
+
+            signoff_svc = getattr(self.jobs, "redteam_signoff", None)
+            if signoff_svc is not None and target["role"] == "replica":
+                allowed, code, reason, _ = signoff_svc.check_replica_allowed(rid)
+                if not allowed:
+                    if is_retry and code == "dataset_vetoed":
+                        with self._db(write=True) as db:
+                            db.execute(
+                                "UPDATE dataset_storage_auto_sync SET status='skipped_vetoed', error=?, at=? "
+                                "WHERE result_id=? AND target_id=? AND status='deferred_space'",
+                                (reason, time.time(), rid, tid),
+                            )
+                    return None
 
             with self._db(write=True) as db:
                 loc = db.execute(
@@ -5425,6 +5445,18 @@ class DatasetStorage:
         src_manifest = self.results.manifest(rid)
         if not src_manifest.get("dataset"):
             raise ResultError(409, "not_a_dataset", "该结果不是数据集")
+        if mode == "sync" and target["role"] == "replica":
+            signoff_svc = getattr(self.jobs, "redteam_signoff", None)
+            if signoff_svc is not None:
+                allowed, code, reason, rec = signoff_svc.check_replica_allowed(rid)
+                if not allowed:
+                    status_code = 403 if code in ("redteam_signoff_required", "self_signoff_forbidden") else 409
+                    raise ResultError(
+                        status_code,
+                        code or "redteam_signoff_required",
+                        reason or "该数据集尚未获得独立红队签字 PASS，禁止同步至交付副本",
+                        extra={"audit_status": rec.get("audit_status"), "verdict": rec.get("verdict")},
+                    )
         ds = None
         arch_root = self.jobs.dataset_archive.path if self.jobs.dataset_archive else None
         if mode != "delete":

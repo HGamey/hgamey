@@ -12,7 +12,8 @@ from artifact_io import relative_path
 from node_directory import DirectoryError
 
 CHUNK = 1 << 20
-CHUNK_WORKERS = 6
+CHUNK_WORKERS = 2
+MAX_CONCURRENT_PER_NODE = 1
 COMPRESS_MIN_BYTES = 4096
 INCOMPRESSIBLE_EXTS = frozenset({
     '.png', '.exr', '.jpg', '.jpeg', '.webp', '.avif',
@@ -57,12 +58,25 @@ def _decode_chunk(response, expected_len):
 
 
 class JobArtifacts:
-    def __init__(self, executor):
+    def __init__(self, executor, *, max_concurrent_per_node=None):
         self.executor = executor
         self.store = executor._read_root
         self._guard = threading.Lock()
         self._files, self._threads = {}, {}
+        self._node_semaphores = {}
+        self.max_concurrent_per_node = max(
+            1, int(MAX_CONCURRENT_PER_NODE if max_concurrent_per_node is None else max_concurrent_per_node)
+        )
         self._closed = False
+
+    def _node_semaphore(self, node_id):
+        key = node_id or ""
+        with self._guard:
+            sem = self._node_semaphores.get(key)
+            if sem is None:
+                sem = threading.Semaphore(self.max_concurrent_per_node)
+                self._node_semaphores[key] = sem
+            return sem
 
     @property
     def center(self):
@@ -423,13 +437,24 @@ class JobArtifacts:
                 or sync.get('status') == 'complete' or sync.get('final')):
             return
         jid = record['id']
+        node_id = record.get('execution_node_id') or ''
+        sem = self._node_semaphore(node_id)
 
         def run():
+            acquired = False
             try:
+                while not self._closed:
+                    if sem.acquire(timeout=0.25):
+                        acquired = True
+                        break
+                if self._closed:
+                    return
                 self.collect(jid)
             finally:
+                if acquired:
+                    sem.release()
                 with self._guard:
-                    self._threads.pop(jid)
+                    self._threads.pop(jid, None)
 
         with self._guard:
             if self._closed or jid in self._threads:

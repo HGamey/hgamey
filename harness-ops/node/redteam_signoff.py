@@ -1,0 +1,479 @@
+"""Platform-enforced red-team signoff registry and delivery replica gate.
+
+Enforces hard separation of duties (signer_actor != producer_actor) and fails closed
+for replica delivery targets (e.g. office-win) until an independent red-team signer
+records a PASS verdict bound to the dataset's exact manifest SHA-256.
+"""
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+
+from artifact_io import SafeRoot
+from node_results import ResultError, encoded, identifier
+
+SCHEMA_VERSION = 1
+VALID_VERDICTS = ("PASS", "VETO", "PENDING_VLM")
+VERDICT_TO_STATUS = {
+    "PASS": "approved",
+    "VETO": "vetoed",
+    "PENDING_VLM": "pending_vlm",
+}
+DEFAULT_AUDIT_STATUS = "pending_redteam"
+BLOCKING_GATE_VALUES = frozenset({"FAIL", "VETO", "ERROR", "REJECT"})
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
+GATE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+GATE_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/ -]{0,63}$")
+
+
+def compute_manifest_sha256(results, rid):
+    """Compute canonical SHA-256 for a registered dataset result.
+
+    Uses the exact bytes of the registered `dataset-manifest` job output when present
+    (matching offline audit tools' `dataset-manifest.json` hash), falling back to the
+    canonical encoded result manifest JSON when no `dataset-manifest` source exists.
+    """
+    rid = identifier(rid)
+    try:
+        stream, _ = results.source(rid, "dataset-manifest")
+    except ResultError as err:
+        if err.code != "source_not_found":
+            raise
+        raw = encoded(results.manifest(rid)).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+    digest = hashlib.sha256()
+    with stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _job_actor(jobs, jid):
+    if not jid or jobs is None:
+        return None
+    try:
+        row = jobs.dispatch.queue.get(jid)
+        if row and isinstance(row.get("spec"), dict) and row["spec"].get("actor_id"):
+            return str(row["spec"]["actor_id"]).strip() or None
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        center = getattr(jobs, "center", None)
+        target = center.targets.get(jid) if center is not None else None
+        spec = ((target or {}).get("request") or {}).get("spec") or {}
+        if spec.get("actor_id"):
+            return str(spec["actor_id"]).strip() or None
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _source_compact_parent(results, rid):
+    try:
+        stream, info = results.source(rid, "dataset-manifest")
+    except ResultError:
+        return None
+    with stream:
+        if info.get("size", 0) > (64 << 20):
+            return None
+        try:
+            doc = json.loads(stream.read().decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+    compact = doc.get("compact") if isinstance(doc, dict) else None
+    src_rid = compact.get("source_result_id") if isinstance(compact, dict) else None
+    return src_rid if isinstance(src_rid, str) and src_rid.strip() else None
+
+
+class RedTeamSignoff:
+    """Durable red-team signoff and audit log backed by `_results/dataset_ops.sqlite3`."""
+
+    def __init__(self, jobs, results):
+        self.jobs = jobs
+        self.results = results
+        self._lock = threading.RLock()
+        root = SafeRoot(jobs.data_root)
+        try:
+            root.mkdir("_results")
+        finally:
+            root.close()
+        self.db_path = os.path.join(jobs.data_root, "_results", "dataset_ops.sqlite3")
+        with self._db(True) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS dataset_redteam_signoffs (
+                result_id TEXT PRIMARY KEY,
+                audit_status TEXT NOT NULL,
+                verdict TEXT,
+                signer_actor TEXT,
+                producer_actor TEXT,
+                manifest_sha256 TEXT,
+                audit_git_commit TEXT,
+                gate_verdicts_json TEXT,
+                note TEXT,
+                updated_at REAL NOT NULL
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS dataset_redteam_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                result_id TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                audit_status TEXT NOT NULL,
+                signer_actor TEXT NOT NULL,
+                producer_actor TEXT,
+                manifest_sha256 TEXT NOT NULL,
+                audit_git_commit TEXT NOT NULL,
+                gate_verdicts_json TEXT NOT NULL,
+                note TEXT,
+                at REAL NOT NULL
+            )""")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS dataset_redteam_audit_by_result "
+                "ON dataset_redteam_audit_log(result_id, id DESC)"
+            )
+
+    @contextmanager
+    def _ref_commit_lock_ctx(self):
+        lock = getattr(self.jobs, "_ref_commit_lock", None)
+        if lock is None:
+            yield
+            return
+        with lock:
+            yield
+
+    @contextmanager
+    def _db(self, write=False):
+        db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def producer_actors(self, rid):
+        """Return ordered list of all known producer actors for `rid` (including compact parent chain)."""
+        rid = identifier(rid)
+        seen = []
+
+        def add(actor):
+            if isinstance(actor, str):
+                clean = actor.strip()
+                if clean and clean not in ("auto",) and clean not in seen:
+                    seen.append(clean)
+
+        with self._db() as db:
+            row = db.execute(
+                "SELECT producer_actor FROM dataset_redteam_signoffs WHERE result_id=?", (rid,)
+            ).fetchone()
+            if row and row["producer_actor"]:
+                add(row["producer_actor"])
+
+        cur = rid
+        visited = set()
+        for _ in range(4):
+            if not cur or cur in visited:
+                break
+            visited.add(cur)
+            try:
+                rrow = self.results._row(cur)
+            except ResultError:
+                break
+            try:
+                prov = json.loads(rrow["provenance"] or "{}")
+            except ValueError:
+                prov = {}
+            add(prov.get("registered_by"))
+            add(_job_actor(self.jobs, rrow["job_id"]))
+            cur = _source_compact_parent(self.results, cur)
+        return seen
+
+    def on_dataset_registered(self, rid, *, producer_actor=None):
+        """Record initial `pending_redteam` state when a dataset result is registered."""
+        rid = identifier(rid)
+        try:
+            manifest_doc = self.results.manifest(rid)
+        except ResultError:
+            return None
+        if not manifest_doc.get("dataset"):
+            return None
+        producer = (producer_actor or "").strip() or None
+        if producer is None:
+            producers = self.producer_actors(rid)
+            producer = producers[0] if producers else None
+        now = time.time()
+        with self._lock, self._db(True) as db:
+            existing = db.execute(
+                "SELECT result_id, producer_actor FROM dataset_redteam_signoffs WHERE result_id=?",
+                (rid,),
+            ).fetchone()
+            if existing is None:
+                db.execute(
+                    """INSERT INTO dataset_redteam_signoffs
+                       (result_id, audit_status, verdict, signer_actor, producer_actor,
+                        manifest_sha256, audit_git_commit, gate_verdicts_json, note, updated_at)
+                       VALUES (?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?)""",
+                    (rid, DEFAULT_AUDIT_STATUS, producer, now),
+                )
+            elif not existing["producer_actor"] and producer:
+                db.execute(
+                    "UPDATE dataset_redteam_signoffs SET producer_actor=? WHERE result_id=?",
+                    (producer, rid),
+                )
+        return self.get(rid)
+
+    def signoff(self, rid, payload, *, signer_actor):
+        """Record an independent red-team signoff verdict for a registered dataset."""
+        rid = identifier(rid)
+        if not isinstance(signer_actor, str) or not signer_actor.strip() or signer_actor.strip() == "auto":
+            raise ResultError(403, "invalid_signer", "红队签字人身份无效")
+        signer = signer_actor.strip()
+        if not isinstance(payload, dict):
+            raise ValueError("redteam signoff request must be a JSON object")
+        allowed = {"verdict", "manifest_sha256", "audit_git_commit", "gate_verdicts", "note"}
+        unknown = set(payload) - allowed
+        if unknown:
+            raise ValueError("unsupported redteam signoff field(s): " + ", ".join(sorted(unknown)))
+
+        verdict = payload.get("verdict")
+        if not isinstance(verdict, str) or verdict not in VALID_VERDICTS:
+            raise ValueError(f"verdict must be one of {', '.join(VALID_VERDICTS)}")
+
+        req_sha = payload.get("manifest_sha256")
+        if not isinstance(req_sha, str) or not SHA256_RE.fullmatch(req_sha.strip().lower()):
+            raise ValueError("manifest_sha256 must be a 64-character lowercase hex SHA-256 digest")
+        req_sha = req_sha.strip().lower()
+
+        git_commit = payload.get("audit_git_commit")
+        if not isinstance(git_commit, str) or not COMMIT_RE.fullmatch(git_commit.strip().lower()):
+            raise ValueError("audit_git_commit must be a 7-40 character lowercase hex git commit SHA")
+        git_commit = git_commit.strip().lower()
+
+        gate_verdicts = payload.get("gate_verdicts")
+        if not isinstance(gate_verdicts, dict) or not gate_verdicts or len(gate_verdicts) > 64:
+            raise ValueError("gate_verdicts must be a non-empty object of at most 64 gate verdicts")
+        clean_gates = {}
+        for k, v in gate_verdicts.items():
+            if not isinstance(k, str) or not GATE_KEY_RE.fullmatch(k.strip()):
+                raise ValueError(f"invalid gate name: {k!r}")
+            if not isinstance(v, str) or not GATE_VAL_RE.fullmatch(v.strip()):
+                raise ValueError(f"invalid gate verdict for {k}: {v!r}")
+            clean_gates[k.strip()] = v.strip()
+        if verdict == "PASS":
+            failed_gates = [k for k, v in clean_gates.items() if v.upper() in BLOCKING_GATE_VALUES]
+            if failed_gates:
+                raise ResultError(
+                    400,
+                    "inconsistent_gate_verdicts",
+                    "verdict=PASS 不能包含失败/否决门禁：" + ", ".join(sorted(failed_gates)),
+                )
+
+        note = payload.get("note")
+        if note is not None:
+            if not isinstance(note, str) or len(note) > 2000 or "\x00" in note:
+                raise ValueError("note must be a string of at most 2000 characters")
+            note = note.strip() or None
+
+        src_manifest = self.results.manifest(rid)
+        if not src_manifest.get("dataset"):
+            raise ResultError(409, "not_a_dataset", "该结果不是数据集，不能进行红队签字")
+
+        producers = self.producer_actors(rid)
+        if signer in producers:
+            raise ResultError(
+                403,
+                "self_signoff_forbidden",
+                f"产审分离硬锁：数据生产者 {signer} 禁止签发自己的红队放行结论",
+            )
+        primary_producer = producers[0] if producers else None
+
+        actual_sha = compute_manifest_sha256(self.results, rid)
+        if req_sha != actual_sha:
+            raise ResultError(
+                409,
+                "manifest_sha256_mismatch",
+                f"提交的 manifest_sha256 ({req_sha[:12]}) 与中心当前清单摘要 ({actual_sha[:12]}) 不一致",
+                extra={"expected_manifest_sha256": actual_sha, "provided_manifest_sha256": req_sha},
+            )
+
+        audit_status = VERDICT_TO_STATUS[verdict]
+        now = time.time()
+        gates_json = json.dumps(clean_gates, ensure_ascii=False, sort_keys=True)
+        with self._ref_commit_lock_ctx(), self._lock, self._db(True) as db:
+            db.execute(
+                """INSERT INTO dataset_redteam_signoffs
+                   (result_id, audit_status, verdict, signer_actor, producer_actor,
+                    manifest_sha256, audit_git_commit, gate_verdicts_json, note, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(result_id) DO UPDATE SET
+                     audit_status=excluded.audit_status,
+                     verdict=excluded.verdict,
+                     signer_actor=excluded.signer_actor,
+                     producer_actor=COALESCE(dataset_redteam_signoffs.producer_actor, excluded.producer_actor),
+                     manifest_sha256=excluded.manifest_sha256,
+                     audit_git_commit=excluded.audit_git_commit,
+                     gate_verdicts_json=excluded.gate_verdicts_json,
+                     note=excluded.note,
+                     updated_at=excluded.updated_at""",
+                (rid, audit_status, verdict, signer, primary_producer, actual_sha, git_commit, gates_json, note, now),
+            )
+            db.execute(
+                """INSERT INTO dataset_redteam_audit_log
+                   (result_id, verdict, audit_status, signer_actor, producer_actor,
+                    manifest_sha256, audit_git_commit, gate_verdicts_json, note, at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (rid, verdict, audit_status, signer, primary_producer, actual_sha, git_commit, gates_json, note, now),
+            )
+        return self.get(rid)
+
+    def get(self, rid, *, include_history=True):
+        """Read current red-team signoff record and live manifest match status for `rid`."""
+        rid = identifier(rid)
+        src_manifest = self.results.manifest(rid)
+        is_dataset = bool(src_manifest.get("dataset"))
+        current_sha = None
+        if is_dataset:
+            try:
+                current_sha = compute_manifest_sha256(self.results, rid)
+            except (ResultError, OSError, ValueError):
+                current_sha = None
+        producers = self.producer_actors(rid) if is_dataset else []
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM dataset_redteam_signoffs WHERE result_id=?", (rid,)
+            ).fetchone()
+            hist_rows = (
+                db.execute(
+                    "SELECT * FROM dataset_redteam_audit_log WHERE result_id=? ORDER BY id DESC LIMIT 50",
+                    (rid,),
+                ).fetchall()
+                if include_history
+                else []
+            )
+        if row is None:
+            out = {
+                "schema_version": SCHEMA_VERSION,
+                "result_id": rid,
+                "is_dataset": is_dataset,
+                "audit_status": DEFAULT_AUDIT_STATUS if is_dataset else None,
+                "verdict": None,
+                "signer_actor": None,
+                "producer_actor": producers[0] if producers else None,
+                "producer_actors": producers,
+                "manifest_sha256": None,
+                "current_manifest_sha256": current_sha,
+                "manifest_matches": False,
+                "audit_git_commit": None,
+                "gate_verdicts": {},
+                "note": None,
+                "updated_at": None,
+            }
+        else:
+            stored_sha = row["manifest_sha256"]
+            matches = bool(stored_sha and current_sha and stored_sha == current_sha)
+            out = {
+                "schema_version": SCHEMA_VERSION,
+                "result_id": rid,
+                "is_dataset": is_dataset,
+                "audit_status": row["audit_status"],
+                "verdict": row["verdict"],
+                "signer_actor": row["signer_actor"],
+                "producer_actor": row["producer_actor"] or (producers[0] if producers else None),
+                "producer_actors": producers,
+                "manifest_sha256": stored_sha,
+                "current_manifest_sha256": current_sha,
+                "manifest_matches": matches,
+                "audit_git_commit": row["audit_git_commit"],
+                "gate_verdicts": json.loads(row["gate_verdicts_json"] or "{}"),
+                "note": row["note"],
+                "updated_at": row["updated_at"],
+            }
+        if include_history:
+            out["history"] = [
+                {
+                    "id": h["id"],
+                    "verdict": h["verdict"],
+                    "audit_status": h["audit_status"],
+                    "signer_actor": h["signer_actor"],
+                    "producer_actor": h["producer_actor"],
+                    "manifest_sha256": h["manifest_sha256"],
+                    "audit_git_commit": h["audit_git_commit"],
+                    "gate_verdicts": json.loads(h["gate_verdicts_json"] or "{}"),
+                    "note": h["note"],
+                    "at": h["at"],
+                }
+                for h in hist_rows
+            ]
+        return out
+
+    def status_summary_map(self, rids=None):
+        """Lightweight DB-only map of `{result_id: {audit_status, verdict, signer_actor, manifest_sha256, updated_at}}`."""
+        with self._db() as db:
+            if rids is not None:
+                clean = [r for r in rids if isinstance(r, str) and r]
+                if not clean:
+                    return {}
+                placeholders = ",".join("?" for _ in clean)
+                rows = db.execute(
+                    f"SELECT result_id, audit_status, verdict, signer_actor, manifest_sha256, updated_at "
+                    f"FROM dataset_redteam_signoffs WHERE result_id IN ({placeholders})",
+                    clean,
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT result_id, audit_status, verdict, signer_actor, manifest_sha256, updated_at "
+                    "FROM dataset_redteam_signoffs"
+                ).fetchall()
+        return {
+            r["result_id"]: {
+                "audit_status": r["audit_status"],
+                "verdict": r["verdict"],
+                "signer_actor": r["signer_actor"],
+                "manifest_sha256": r["manifest_sha256"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        }
+
+    def check_replica_allowed(self, rid):
+        """Fail-closed gate for replica delivery targets (e.g. office-win).
+
+        Returns (allowed: bool, code: str | None, reason: str | None, record: dict).
+        """
+        rec = self.get(rid, include_history=False)
+        if not rec["is_dataset"]:
+            return False, "not_a_dataset", "该结果不是数据集", rec
+        status = rec["audit_status"]
+        if status == "vetoed":
+            return False, "dataset_vetoed", "该数据集已被红队 VETO 否决，禁止同步至交付副本", rec
+        if status != "approved" or rec["verdict"] != "PASS":
+            return (
+                False,
+                "redteam_signoff_required",
+                f"红队硬闸拦截：数据集 {rid} 当前状态为 {status}，必须经独立红队签字 PASS 后才允许同步至交付副本",
+                rec,
+            )
+        if not rec["manifest_matches"]:
+            return (
+                False,
+                "manifest_sha256_mismatch",
+                f"红队硬闸拦截：数据集 {rid} 清单 SHA-256 与红队签字摘要不匹配（或清单不可读），禁止同步至交付副本",
+                rec,
+            )
+        signer = rec.get("signer_actor")
+        if not signer or signer in (rec.get("producer_actors") or []):
+            return (
+                False,
+                "self_signoff_forbidden",
+                f"产审分离硬锁拦截：签字人 {signer!r} 与数据生产者冲突，禁止同步至交付副本",
+                rec,
+            )
+        return True, None, None, rec

@@ -313,6 +313,23 @@ def evidence_warnings(status, evidence, auto=None):
             out.append("superseded_evidence")
         if any(not ev["resolved"].get("is_dataset") for ev in stale):
             out.append("superseded_result")
+    vetoed = [
+        ev for ev in found
+        if ev["kind"] in ("dataset", "result")
+        and ev["resolved"].get("is_dataset")
+        and ev["resolved"].get("audit_status") in ("vetoed", "quarantined")
+    ]
+    if vetoed:
+        out.append("vetoed_evidence")
+    stale_signoff = [
+        ev for ev in found
+        if ev["kind"] in ("dataset", "result")
+        and ev["resolved"].get("is_dataset")
+        and ev["resolved"].get("audit_status") == "approved"
+        and ev["resolved"].get("manifest_matches") is False
+    ]
+    if stale_signoff:
+        out.append("stale_signoff_evidence")
     return out
 
 
@@ -467,6 +484,15 @@ class MeetingRequirements:
                         qc = spec.get("qc") or {}
                         if qc.get("available"):
                             resolved["qc_verdict"] = qc.get("verdict")
+                signoff_svc = getattr(self.jobs, "redteam_signoff", None)
+                if signoff_svc is not None and resolved.get("is_dataset"):
+                    try:
+                        so = signoff_svc.get(ref_id, include_history=False)
+                        resolved["audit_status"] = so.get("audit_status")
+                        resolved["redteam_verdict"] = so.get("verdict")
+                        resolved["manifest_matches"] = so.get("manifest_matches")
+                    except (ResultError, KeyError, OSError, ValueError):
+                        pass
             except (ResultError, KeyError, OSError, ValueError):
                 pass
             return {**entry, "label": label or resolved.get("dataset_name") or resolved.get("title") or ref_id,
@@ -485,6 +511,15 @@ class MeetingRequirements:
                     "superseded_by": _successor(rec.get("superseded_by")),
                     "is_dataset": bool((rec.get("manifest") or {}).get("dataset")),
                 }
+                signoff_svc = getattr(self.jobs, "redteam_signoff", None)
+                if signoff_svc is not None and resolved.get("is_dataset"):
+                    try:
+                        so = signoff_svc.get(ref_id, include_history=False)
+                        resolved["audit_status"] = so.get("audit_status")
+                        resolved["redteam_verdict"] = so.get("verdict")
+                        resolved["manifest_matches"] = so.get("manifest_matches")
+                    except (ResultError, KeyError, OSError, ValueError):
+                        pass
             except (ResultError, KeyError, OSError, ValueError):
                 pass
             return {**entry, "label": label or resolved.get("title") or ref_id, "href": href, "resolved": resolved}

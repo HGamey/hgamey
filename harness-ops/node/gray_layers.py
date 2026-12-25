@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import zlib
 from urllib.parse import urlencode
 
 from artifact_io import SafeRoot
@@ -555,7 +556,45 @@ def _install_blob_atomic(data_root, sha256, data):
     return target
 
 
-def _fetch_blob_from_center(jobs, jid, sha256, expected_size):
+def _write_prepare_progress(jobs, jid, payload):
+    """Best-effort atomic progress update visible on /jobs/<id> during slow remote prepare fetches."""
+    try:
+        store = getattr(jobs, "_read_root", None)
+        if store is not None:
+            store.write_json(f"{jid}/prepare-progress.json", payload)
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        p = jobs.path(jid, "prepare-progress.json")
+        tmp = p + f".tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, p)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _decode_gray_chunk(response, expected_max):
+    headers = {k.lower(): v for k, v in (response.get("headers") or {}).items()}
+    comp = (headers.get("x-hg-compressed") or "").strip().lower()
+    body = response["body"]
+    if not comp:
+        return body
+    if comp != "zlib":
+        raise ValueError(f"unsupported gray-layer chunk compression: {comp}")
+    try:
+        dec = zlib.decompressobj()
+        raw = dec.decompress(body, expected_max + 1)
+        if not dec.eof or dec.unconsumed_tail:
+            raise ValueError("compressed gray-layer chunk truncated or exceeded expected length")
+        return raw
+    except zlib.error as error:
+        raise ValueError(f"compressed gray-layer chunk decode failed: {error}") from None
+
+
+def _fetch_blob_from_center(jobs, jid, sha256, expected_size, *, layer_id=None):
+    import http.client
     config = jobs.connection
     bdir = _blob_dir(jobs.data_root)
     os.makedirs(bdir, mode=0o755, exist_ok=True)
@@ -565,23 +604,37 @@ def _fetch_blob_from_center(jobs, jid, sha256, expected_size):
     fd, tmp = tempfile.mkstemp(prefix=f".fetch-{sha256[:12]}-", dir=bdir)
     digest = hashlib.sha256()
     written = 0
+    chunk_index = 0
+    _write_prepare_progress(jobs, jid, {
+        "stage": "gray_layer_download",
+        "layer_id": layer_id,
+        "sha256": sha256,
+        "received_bytes": 0,
+        "total_bytes": expected_size,
+        "chunks": 0,
+        "updated_at": time.time(),
+    })
     try:
         with os.fdopen(fd, "wb") as fh:
             offset = 0
             while offset < expected_size:
                 length = min(WORKER_CHUNK_BYTES, expected_size - offset)
-                response = _exchange_with_retry(
-                    config["url"],
-                    f"/node-connect/gray-layers/{jid}/{sha256}?" + urlencode({"offset": offset, "length": length}),
-                    headers={
-                        "Authorization": "Bearer " + config["token"],
-                        "X-Expected-Node-ID": config["center_id"],
-                    },
-                    max_bytes=length,
-                )
+                try:
+                    response = _exchange_with_retry(
+                        config["url"],
+                        f"/node-connect/gray-layers/{jid}/{sha256}?" + urlencode({"offset": offset, "length": length}),
+                        headers={
+                            "Authorization": "Bearer " + config["token"],
+                            "X-Expected-Node-ID": config["center_id"],
+                            "X-HG-Compress": "zlib",
+                        },
+                        max_bytes=length,
+                    )
+                except (OSError, http.client.HTTPException) as error:
+                    raise ValueError(f"center gray-layer download failed at offset {offset}: {error}") from None
                 if response["status"] != 200:
                     raise ValueError(f"center gray-layer download returned HTTP {response['status']}")
-                chunk = response["body"]
+                chunk = _decode_gray_chunk(response, length)
                 if not chunk:
                     raise ValueError("center gray-layer download ended prematurely")
                 if offset == 0 and not chunk.startswith(ELF_MAGIC):
@@ -590,6 +643,16 @@ def _fetch_blob_from_center(jobs, jid, sha256, expected_size):
                 digest.update(chunk)
                 written += len(chunk)
                 offset += len(chunk)
+                chunk_index += 1
+                _write_prepare_progress(jobs, jid, {
+                    "stage": "gray_layer_download",
+                    "layer_id": layer_id,
+                    "sha256": sha256,
+                    "received_bytes": written,
+                    "total_bytes": expected_size,
+                    "chunks": chunk_index,
+                    "updated_at": time.time(),
+                })
             fh.flush()
             os.fsync(fh.fileno())
         if written != expected_size or digest.hexdigest() != sha256:
@@ -614,7 +677,7 @@ def prepare_for_job(jobs, jid, layer_meta):
     cached = _blob_path(jobs.data_root, sha256)
     if not _verify_file(cached, sha256, size_bytes):
         if jobs.connection:
-            cached = _fetch_blob_from_center(jobs, jid, sha256, size_bytes)
+            cached = _fetch_blob_from_center(jobs, jid, sha256, size_bytes, layer_id=layer["layer_id"])
         else:
             raise ValueError(f"gray layer blob {layer['layer_id']} ({sha256[:12]}) is missing or corrupted on center")
     dest_dir = jobs.path(jid, "in", ".gray-layer")

@@ -265,7 +265,27 @@ class DatasetStorageTests(unittest.TestCase):
         self.view_cookie = f"{dash.COOKIE}={board._cookie_val(core.VIEW)}"
         self.steer_cookie = f"{dash.STEER_COOKIE}={board._cookie_val(core.STEER, b'hgamey-steer-v1')}"
 
-    def _register_compact_dataset(self, rid="ds-compact", frame_subset=None, index_jid=INDEX, *, version="20261213", supersedes=None):
+    def _approve_dataset(self, rid, manifest_bytes=None):
+        import redteam_signoff
+        sha = (
+            hashlib.sha256(manifest_bytes).hexdigest()
+            if manifest_bytes is not None
+            else redteam_signoff.compute_manifest_sha256(self.jobs.results, rid)
+        )
+        self.jobs.redteam_signoff.signoff(
+            rid,
+            {
+                "verdict": "PASS",
+                "manifest_sha256": sha,
+                "audit_git_commit": "abcdef1",
+                "gate_verdicts": {"G-RT1": "PASS"},
+            },
+            signer_actor="redteam-fixture",
+        )
+        if getattr(self.jobs, "dataset_storage", None) is not None:
+            self.jobs.dataset_storage.maybe_auto_sync(rid)
+
+    def _register_compact_dataset(self, rid="ds-compact", frame_subset=None, index_jid=INDEX, *, version="20261213", supersedes=None, approve=True):
         frames_to_use = FRAMES if frame_subset is None else frame_subset
         manifest_frames = []
         total_bytes = 0
@@ -323,6 +343,8 @@ class DatasetStorageTests(unittest.TestCase):
             payload["supersedes"] = supersedes
         code, body = self.cli("POST", "/results", payload)
         self.assertEqual(code, 201, body)
+        if approve:
+            self._approve_dataset(rid, manifest_bytes)
         return total_bytes
 
     def test_sync_replica_and_move_cold_with_shared_frame_protection(self):
@@ -1279,6 +1301,7 @@ class DatasetAutoSyncTests(unittest.TestCase):
     _browser_page = core.CoreFlowTests._browser_page
     request = DatasetStorageTests.request
     _register_compact_dataset = DatasetStorageTests._register_compact_dataset
+    _approve_dataset = DatasetStorageTests._approve_dataset
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -1536,6 +1559,7 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
     _browser_page = core.CoreFlowTests._browser_page
     request = DatasetStorageTests.request
     _register_compact_dataset = DatasetStorageTests._register_compact_dataset
+    _approve_dataset = DatasetStorageTests._approve_dataset
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -2055,6 +2079,7 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
             "sources": [{"kind": "job_output", "name": "dataset-manifest", "job_id": j_big, "path": "dataset-manifest.json"}],
         })
         self.assertEqual(code, 201, reg)
+        self._approve_dataset("ds-margin-8m", big_manifest)
 
         ds = dataset_storage.dataset_download.Dataset(self.jobs.results, "ds-margin-8m")
         rep_target = self.jobs.dataset_storage._by_id["auto-replica"]
@@ -2235,6 +2260,7 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
     request = DatasetStorageTests.request
     _raw_get = DatasetStorageTests._raw_get
     _raw_post = DatasetStorageTests._raw_post
+    _approve_dataset = DatasetStorageTests._approve_dataset
     setUp = DatasetStorageTests.setUp
 
     def _register_shared_frame_dataset(self, rid, frames, *, index_jid, version="20261213", supersedes=None):
@@ -2301,6 +2327,7 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
             payload["supersedes"] = supersedes
         code, body = self.cli("POST", "/results", payload)
         self.assertEqual(code, 201, body)
+        self._approve_dataset(rid, manifest_bytes)
         return total_bytes
 
     def _run_storage(self, rid, mode, target_id, *, confirm=False):
@@ -3499,6 +3526,7 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
                     res["supersedes"] = sup
                 code, reg = self.cli("POST", f"/results?expected_node_id={self.node_id}", res)
                 self.assertEqual(code, 201, reg)
+                self._approve_dataset(rid)
             return name
 
         # --- Guardrail A & B: both rk-old & rk-v2 start on center ---
