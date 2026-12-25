@@ -24,7 +24,8 @@ VERDICT_TO_STATUS = {
     "PENDING_VLM": "pending_vlm",
 }
 DEFAULT_AUDIT_STATUS = "pending_redteam"
-BLOCKING_GATE_VALUES = frozenset({"FAIL", "VETO", "ERROR", "REJECT"})
+PASS_ALLOWED_GATE_VALUES = frozenset({"PASS", "OK", "SKIP", "N/A", "NOT_APPLICABLE"})
+BLOCKING_GATE_VALUES = frozenset({"FAIL", "VETO", "ERROR", "REJECT", "INCOMPLETE", "PENDING_VLM"})
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 GATE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
@@ -53,27 +54,43 @@ def compute_manifest_sha256(results, rid):
     return digest.hexdigest()
 
 
-def _job_actor(jobs, jid):
-    if not jid or jobs is None:
+def _job_actor(jobs, jid, *, jobs_dir=None):
+    if not jid:
         return None
-    try:
-        row = jobs.dispatch.queue.get(jid)
-        if row and isinstance(row.get("spec"), dict) and row["spec"].get("actor_id"):
-            return str(row["spec"]["actor_id"]).strip() or None
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        center = getattr(jobs, "center", None)
-        target = center.targets.get(jid) if center is not None else None
-        spec = ((target or {}).get("request") or {}).get("spec") or {}
-        if spec.get("actor_id"):
-            return str(spec["actor_id"]).strip() or None
-    except Exception:  # noqa: BLE001
-        pass
+    if jobs is not None:
+        try:
+            dispatch = getattr(jobs, "dispatch", None)
+            queue = getattr(dispatch, "queue", None)
+            row = queue.get(jid) if queue is not None else None
+            if row and isinstance(row.get("spec"), dict) and row["spec"].get("actor_id"):
+                return str(row["spec"]["actor_id"]).strip() or None
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            center = getattr(jobs, "center", None)
+            target = center.targets.get(jid) if center is not None else None
+            spec = ((target or {}).get("request") or {}).get("spec") or {}
+            if spec.get("actor_id"):
+                return str(spec["actor_id"]).strip() or None
+        except Exception:  # noqa: BLE001
+            pass
+        if jobs_dir is None:
+            jobs_dir = getattr(jobs, "dir", None)
+    if jobs_dir:
+        meta_path = os.path.join(jobs_dir, str(jid), "meta.json")
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+            if isinstance(meta, dict):
+                act = meta.get("actor_id") or ((meta.get("spec") or {}).get("actor_id") if isinstance(meta.get("spec"), dict) else None)
+                if isinstance(act, str) and act.strip():
+                    return act.strip()
+        except (OSError, ValueError):
+            pass
     return None
 
 
-def _source_compact_parent(results, rid):
+def _read_dataset_manifest_doc(results, rid):
     try:
         stream, info = results.source(rid, "dataset-manifest")
     except ResultError:
@@ -85,9 +102,141 @@ def _source_compact_parent(results, rid):
             doc = json.loads(stream.read().decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             return None
-    compact = doc.get("compact") if isinstance(doc, dict) else None
+    return doc if isinstance(doc, dict) else None
+
+
+def _source_compact_parent(results, rid, *, doc=None):
+    if doc is None:
+        doc = _read_dataset_manifest_doc(results, rid)
+    if not isinstance(doc, dict):
+        return None
+    compact = doc.get("compact")
     src_rid = compact.get("source_result_id") if isinstance(compact, dict) else None
     return src_rid if isinstance(src_rid, str) and src_rid.strip() else None
+
+
+def _manifest_job_ids(doc):
+    """Extract all capture/source job IDs declared inside a dataset-manifest.json."""
+    if not isinstance(doc, dict):
+        return []
+    out = []
+    seen = set()
+
+    def add(val):
+        if isinstance(val, str):
+            clean = val.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                out.append(clean)
+
+    for jid in doc.get("jobs") or []:
+        add(jid)
+    for frame in doc.get("frames") or []:
+        if isinstance(frame, dict):
+            add(frame.get("job"))
+    return out
+
+
+def collect_producer_actors(results, rid, *, jobs=None, jobs_dir=None, extra_actors=()):
+    """Collect all producer actors across result provenance, capture jobs, and full compact parent chain."""
+    rid = identifier(rid)
+    seen = []
+
+    def add(actor):
+        if isinstance(actor, str):
+            clean = actor.strip()
+            if clean and clean not in ("auto",) and clean not in seen:
+                seen.append(clean)
+
+    for act in extra_actors:
+        add(act)
+
+    cur = rid
+    visited = set()
+    for _ in range(64):
+        if not cur or cur in visited:
+            break
+        visited.add(cur)
+        try:
+            rrow = results._row(cur)
+        except ResultError:
+            break
+        try:
+            prov = json.loads(rrow["provenance"] or "{}")
+        except ValueError:
+            prov = {}
+        add(prov.get("registered_by"))
+        add(_job_actor(jobs, rrow["job_id"], jobs_dir=jobs_dir))
+        doc = _read_dataset_manifest_doc(results, cur)
+        for cap_jid in _manifest_job_ids(doc):
+            add(_job_actor(jobs, cap_jid, jobs_dir=jobs_dir))
+        cur = _source_compact_parent(results, cur, doc=doc)
+    return seen
+
+
+def verify_delivery_db(db_path, results, rid, *, jobs_dir=None):
+    """Fail-closed worker-side check directly against `dataset_ops.sqlite3` before writing a delivery target.
+
+    Prevents TOCTOU races where a dataset is VETOed or mutated between sync enqueue and worker write.
+    """
+    rid = identifier(rid)
+    src_manifest = results.manifest(rid)
+    if not src_manifest.get("dataset"):
+        return False, "not_a_dataset", "该结果不是数据集", {}
+    if not os.path.isfile(db_path):
+        return False, "redteam_signoff_required", "中心红队签字库不存在，拒绝写入交付目标", {}
+    db = sqlite3.connect(db_path, timeout=10)
+    db.row_factory = sqlite3.Row
+    try:
+        has_tbl = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dataset_redteam_signoffs'"
+        ).fetchone()
+        if not has_tbl:
+            return False, "redteam_signoff_required", "中心红队签字表未初始化，拒绝写入交付目标", {}
+        row = db.execute(
+            "SELECT * FROM dataset_redteam_signoffs WHERE result_id=?", (rid,)
+        ).fetchone()
+    finally:
+        db.close()
+    if row is None:
+        return (
+            False,
+            "redteam_signoff_required",
+            f"红队硬闸拦截（Worker复核）：数据集 {rid} 缺少独立红队签字 PASS，禁止写入交付目标",
+            {},
+        )
+    status = row["audit_status"]
+    verdict = row["verdict"]
+    rec = dict(row)
+    if status == "vetoed" or verdict == "VETO":
+        return False, "dataset_vetoed", f"红队硬闸拦截（Worker复核）：数据集 {rid} 已被红队 VETO，中止写入交付目标", rec
+    if status != "approved" or verdict != "PASS":
+        return (
+            False,
+            "redteam_signoff_required",
+            f"红队硬闸拦截（Worker复核）：数据集 {rid} 当前状态为 {status}，禁止写入交付目标",
+            rec,
+        )
+    live_sha = compute_manifest_sha256(results, rid)
+    if not row["manifest_sha256"] or row["manifest_sha256"] != live_sha:
+        return (
+            False,
+            "manifest_sha256_mismatch",
+            f"红队硬闸拦截（Worker复核）：数据集 {rid} 清单 SHA-256 与签字摘要不匹配，中止写入交付目标",
+            rec,
+        )
+    signer = (row["signer_actor"] or "").strip()
+    producers = collect_producer_actors(
+        results, rid, jobs_dir=jobs_dir, extra_actors=([row["producer_actor"]] if row["producer_actor"] else ())
+    )
+    if not signer or signer == "auto" or signer in producers:
+        return (
+            False,
+            "self_signoff_forbidden",
+            f"产审分离硬锁拦截（Worker复核）：签字人 {signer!r} 与生产者冲突，中止写入交付目标",
+            rec,
+        )
+    return True, None, None, rec
 
 
 class RedTeamSignoff:
@@ -160,41 +309,16 @@ class RedTeamSignoff:
             db.close()
 
     def producer_actors(self, rid):
-        """Return ordered list of all known producer actors for `rid` (including compact parent chain)."""
+        """Return ordered list of all known producer actors for `rid` (capture jobs + full compact chain)."""
         rid = identifier(rid)
-        seen = []
-
-        def add(actor):
-            if isinstance(actor, str):
-                clean = actor.strip()
-                if clean and clean not in ("auto",) and clean not in seen:
-                    seen.append(clean)
-
+        extra = []
         with self._db() as db:
             row = db.execute(
                 "SELECT producer_actor FROM dataset_redteam_signoffs WHERE result_id=?", (rid,)
             ).fetchone()
             if row and row["producer_actor"]:
-                add(row["producer_actor"])
-
-        cur = rid
-        visited = set()
-        for _ in range(4):
-            if not cur or cur in visited:
-                break
-            visited.add(cur)
-            try:
-                rrow = self.results._row(cur)
-            except ResultError:
-                break
-            try:
-                prov = json.loads(rrow["provenance"] or "{}")
-            except ValueError:
-                prov = {}
-            add(prov.get("registered_by"))
-            add(_job_actor(self.jobs, rrow["job_id"]))
-            cur = _source_compact_parent(self.results, cur)
-        return seen
+                extra.append(row["producer_actor"])
+        return collect_producer_actors(self.results, rid, jobs=self.jobs, extra_actors=extra)
 
     def on_dataset_registered(self, rid, *, producer_actor=None):
         """Record initial `pending_redteam` state when a dataset result is registered."""
@@ -268,12 +392,14 @@ class RedTeamSignoff:
                 raise ValueError(f"invalid gate verdict for {k}: {v!r}")
             clean_gates[k.strip()] = v.strip()
         if verdict == "PASS":
-            failed_gates = [k for k, v in clean_gates.items() if v.upper() in BLOCKING_GATE_VALUES]
-            if failed_gates:
+            non_pass_gates = [
+                f"{k}={v}" for k, v in clean_gates.items() if v.upper() not in PASS_ALLOWED_GATE_VALUES
+            ]
+            if non_pass_gates:
                 raise ResultError(
                     400,
                     "inconsistent_gate_verdicts",
-                    "verdict=PASS 不能包含失败/否决门禁：" + ", ".join(sorted(failed_gates)),
+                    "verdict=PASS 仅允许全门禁为 PASS/OK/SKIP/N/A，已拦截：" + ", ".join(sorted(non_pass_gates)),
                 )
 
         note = payload.get("note")

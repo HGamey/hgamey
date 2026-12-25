@@ -890,7 +890,7 @@ class MeetingRequirements:
                 raise RequirementError(503, "compact_unavailable", "dataset compact service is unavailable")
             opts = {**(rerun.get("options") or {}), **(body.get("options") or {})}
             started = compact_svc.start(rerun["result_id"], opts, actor=actor, request_id=request_id)
-            jid = started["job_id"]
+            jid = (started.get("job") or {}).get("id") or started.get("job_id")
             source_ref = rerun["result_id"]
             job_obj = started
         elif kind == "storage":
@@ -904,7 +904,7 @@ class MeetingRequirements:
                 actor=actor,
                 request_id=request_id,
             )
-            jid = started["job_id"]
+            jid = (started.get("job") or {}).get("id") or started.get("job_id")
             source_ref = f"{rerun['result_id']}@{rerun['target_id']}"
             job_obj = started
         elif kind == "job_clone":

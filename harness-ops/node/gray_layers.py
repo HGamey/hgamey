@@ -586,7 +586,7 @@ def _decode_gray_chunk(response, expected_max):
     try:
         dec = zlib.decompressobj()
         raw = dec.decompress(body, expected_max + 1)
-        if not dec.eof or dec.unconsumed_tail:
+        if not dec.eof or dec.unconsumed_tail or len(raw) > expected_max:
             raise ValueError("compressed gray-layer chunk truncated or exceeded expected length")
         return raw
     except zlib.error as error:

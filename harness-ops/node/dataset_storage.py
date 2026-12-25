@@ -27,7 +27,10 @@ from pathlib import Path
 
 from artifact_io import RefCommitLock, SafeRoot, open_child, relative_path
 import dataset_download
+import redteam_signoff
 from node_results import NodeResults, ResultError, identifier
+
+DELIVERY_GATED_ROLES = frozenset({"replica", "other"})
 
 SCHEMA = "hgamey/dataset-storage@1"
 MAX_CONFIG_BYTES = 64 << 10
@@ -3793,6 +3796,23 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
         estimated_bytes = _estimate_write_bytes(ds, target, archive_root)
         required_bytes = apply_space_margin(estimated_bytes)
         check_target_space(target, estimated_bytes)
+        if mode == "sync" and target["role"] in DELIVERY_GATED_ROLES:
+            allowed, _code, reason, _rec = redteam_signoff.verify_delivery_db(
+                db_path, results, rid, jobs_dir=jobs_dir
+            )
+            if not allowed:
+                err = reason or "红队硬闸拦截（Worker复核）：该数据集未通过独立红队签字或已被 VETO，中止写入交付目标"
+                now = time.time()
+                _record_storage_result(db_path, {
+                    "result_id": rid, "target_id": target_id, "target_name": target["name"],
+                    "target_role": target["role"], "status": "failed", "mode": mode, "verified": False,
+                    "verified_at": None, "actual_files": None, "expected_files": None,
+                    "actual_bytes": None, "expected_bytes": None, "job_id": job_id,
+                    "removed_source_files": 0, "removed_source_bytes": 0, "protected_files": 0,
+                    "error": err, "updated_at": now, "actor": actor,
+                })
+                result_committed = True
+                raise StorageError(err)
         print(
             f"存储任务 {job_id}: {mode} {rid} -> {target['name']} ({target_id}, {target['kind']}/{target['layout']}) "
             f"| {len(ds.frames)} 帧 | 预计写入 {_human_bytes(estimated_bytes)}（含余量 {_human_bytes(required_bytes)}）",
@@ -5146,7 +5166,7 @@ class DatasetStorage:
                 return None
 
             signoff_svc = getattr(self.jobs, "redteam_signoff", None)
-            if signoff_svc is not None and target["role"] == "replica":
+            if signoff_svc is not None and target["role"] in DELIVERY_GATED_ROLES:
                 allowed, code, reason, _ = signoff_svc.check_replica_allowed(rid)
                 if not allowed:
                     if is_retry and code == "dataset_vetoed":
@@ -5445,7 +5465,7 @@ class DatasetStorage:
         src_manifest = self.results.manifest(rid)
         if not src_manifest.get("dataset"):
             raise ResultError(409, "not_a_dataset", "该结果不是数据集")
-        if mode == "sync" and target["role"] == "replica":
+        if mode == "sync" and target["role"] in DELIVERY_GATED_ROLES:
             signoff_svc = getattr(self.jobs, "redteam_signoff", None)
             if signoff_svc is not None:
                 allowed, code, reason, rec = signoff_svc.check_replica_allowed(rid)

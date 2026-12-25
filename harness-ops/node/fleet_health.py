@@ -4,15 +4,77 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import threading
 import time
 import urllib.request
 
 SCHEMA_VERSION = 1
 DEFAULT_LOW_BATTERY_PCT = 25
 DEFAULT_HIGH_TEMP_C = 43.0
+DEFAULT_HIGH_SOC_TEMP_C = 75.0
 DEFAULT_NODE_STALE_S = 90.0
 DEFAULT_DEVICE_MISSING_WINDOW_S = 7 * 86400  # recently seen within 7 days
+
+
+class RemoteSeenStore:
+    """Thread-safe persistent `(node_id, serial) -> timestamp` store so remote nodes that report
+    only `remote.devices` (without `fleet.last_seen`) still detect disappeared devices across restarts."""
+
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._data = self._load()
+
+    def _load(self):
+        if not self.path:
+            return {}
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                return {
+                    str(nid): {str(s): float(ts) for s, ts in m.items() if isinstance(ts, (int, float))}
+                    for nid, m in raw.items() if isinstance(m, dict)
+                }
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _save_locked(self):
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + f".tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self._data, fh)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def observe(self, node_id, serials, now):
+        if not node_id or not serials:
+            return
+        changed = False
+        with self._lock:
+            bucket = self._data.setdefault(str(node_id), {})
+            for s in serials:
+                if not s:
+                    continue
+                prev = bucket.get(s)
+                if prev is None or now - prev >= 15.0:
+                    bucket[s] = float(now)
+                    changed = True
+            if changed:
+                self._save_locked()
+
+    def for_node(self, node_id):
+        if not node_id:
+            return {}
+        with self._lock:
+            return dict(self._data.get(str(node_id)) or {})
 
 
 def _extract_device_record(dev, *, node_id, node_name, source):
@@ -40,8 +102,7 @@ def _extract_device_record(dev, *, node_id, node_name, source):
     temp_c = battery.get("temp_c")
     if temp_c is None:
         temp_c = thermal.get("battery_c")
-    if temp_c is None:
-        temp_c = thermal.get("soc_max_c")
+    soc_temp_c = thermal.get("soc_max_c")
     return {
         "node_id": node_id,
         "node_name": node_name,
@@ -52,6 +113,7 @@ def _extract_device_record(dev, *, node_id, node_name, source):
         "battery_pct": level,
         "charging": charging,
         "temp_c": temp_c,
+        "soc_temp_c": soc_temp_c,
         "source": source,
     }
 
@@ -82,9 +144,11 @@ def evaluate(
     local_remote=None,
     remote_nodes=None,
     registered_devices=None,
+    remote_seen_store=None,
     now=None,
     low_battery_pct=DEFAULT_LOW_BATTERY_PCT,
     high_temp_c=DEFAULT_HIGH_TEMP_C,
+    high_soc_temp_c=DEFAULT_HIGH_SOC_TEMP_C,
     node_stale_s=DEFAULT_NODE_STALE_S,
 ):
     """Build unified health summary + actionable alerts across local and remote nodes."""
@@ -155,8 +219,17 @@ def evaluate(
                 "age_s": round(age_s, 1) if age_s is not None else None,
                 "detail": f"远端节点 {name} ({nid[:8]}) 状态异常：{status}" + (f"（失联 {int(age_s)}s）" if age_s is not None else ""),
             })
-        last_seen = (fleet_snap or {}).get("last_seen") if isinstance(fleet_snap, dict) else {}
-        for serial, seen_at in (last_seen or {}).items():
+        if remote_seen_store is not None and nid:
+            remote_seen_store.observe(nid, [s for s, rec in devs.items() if rec["online"]], now)
+        last_seen = {}
+        if remote_seen_store is not None and nid:
+            last_seen.update(remote_seen_store.for_node(nid))
+        fleet_last_seen = (fleet_snap or {}).get("last_seen") if isinstance(fleet_snap, dict) else {}
+        if isinstance(fleet_last_seen, dict):
+            for s, ts in fleet_last_seen.items():
+                if isinstance(ts, (int, float)):
+                    last_seen[s] = max(float(last_seen.get(s, 0.0)), float(ts))
+        for serial, seen_at in last_seen.items():
             if serial not in devs and isinstance(seen_at, (int, float)) and (now - seen_at) <= DEFAULT_DEVICE_MISSING_WINDOW_S:
                 alerts.append({
                     "kind": "device_offline",
@@ -182,23 +255,40 @@ def evaluate(
     for reg in (registered_devices or []):
         if not isinstance(reg, dict):
             continue
-        serial = reg.get("serial") or reg.get("device_id")
-        if not serial:
+        if reg.get("enabled") is False:
             continue
-        nid = reg.get("node_id") or local_node_id
-        if (nid, serial) not in all_live and (nid, serial) not in seen_missing:
-            # Also check if present on any node by serial alone (legacy local registry)
-            if not any(s == serial for (_, s) in all_live):
-                node_name = remote_by_node[nid][0] if nid in remote_by_node else local_node_name
-                alerts.append({
-                    "kind": "device_offline",
-                    "severity": "critical",
-                    "node_id": nid,
-                    "node_name": node_name,
-                    "serial": serial,
-                    "detail": f"已登记设备 {serial} 未在节点 {node_name} 实时在线列表中",
-                })
-                seen_missing.add((nid, serial))
+        raw_aliases = reg.get("aliases") if isinstance(reg.get("aliases"), list) else []
+        candidates = []
+        for cand in (reg.get("serial"), reg.get("device_id"), *raw_aliases):
+            if isinstance(cand, str) and cand.strip() and cand.strip() not in candidates:
+                candidates.append(cand.strip())
+        if not candidates:
+            continue
+        reg_nid = reg.get("node_id")
+        if reg_nid:
+            is_live = any((reg_nid, cand) in all_live for cand in candidates)
+            already_alerted = any((reg_nid, cand) in seen_missing for cand in candidates)
+            nid = reg_nid
+        else:
+            is_live = any(s in candidates for (_, s) in all_live)
+            already_alerted = any(s in candidates for (_, s) in seen_missing)
+            nid = local_node_id
+        if not is_live and not already_alerted:
+            display_serial = (raw_aliases[0] if raw_aliases else None) or reg.get("serial") or reg.get("device_id")
+            node_name = remote_by_node[nid][0] if nid in remote_by_node else local_node_name
+            label = reg.get("label") or reg.get("device_id") or display_serial
+            alerts.append({
+                "kind": "device_offline",
+                "severity": "critical",
+                "node_id": nid,
+                "node_name": node_name,
+                "serial": display_serial,
+                "device_id": reg.get("device_id"),
+                "label": label,
+                "detail": f"已登记设备 {label} ({display_serial}) 未在节点 {node_name} 实时在线列表中",
+            })
+            for cand in candidates:
+                seen_missing.add((nid, cand))
 
     # 4. Per-device offline / low battery / high temp checks
     for rec in devices_out:
@@ -231,11 +321,24 @@ def evaluate(
             alerts.append({
                 "kind": "high_temperature",
                 "severity": "warning",
+                "sensor": "battery",
                 "node_id": nid,
                 "node_name": name,
                 "serial": serial,
                 "temp_c": temp,
-                "detail": f"设备 {serial}（节点 {name}）温度过高：{temp:.1f}°C >= {high_temp_c:.1f}°C",
+                "detail": f"设备 {serial}（节点 {name}）电池温度过高：{temp:.1f}°C >= {high_temp_c:.1f}°C",
+            })
+        soc_temp = rec.get("soc_temp_c")
+        if isinstance(soc_temp, (int, float)) and soc_temp >= high_soc_temp_c:
+            alerts.append({
+                "kind": "high_temperature",
+                "severity": "warning",
+                "sensor": "soc",
+                "node_id": nid,
+                "node_name": name,
+                "serial": serial,
+                "soc_temp_c": soc_temp,
+                "detail": f"设备 {serial}（节点 {name}）SoC 温度过高：{soc_temp:.1f}°C >= {high_soc_temp_c:.1f}°C",
             })
 
     return {
@@ -245,6 +348,7 @@ def evaluate(
         "thresholds": {
             "low_battery_pct": low_battery_pct,
             "high_temp_c": high_temp_c,
+            "high_soc_temp_c": high_soc_temp_c,
             "node_stale_s": node_stale_s,
         },
         "alerts": alerts,

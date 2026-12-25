@@ -49,6 +49,8 @@ class RedTeamSignoffAndRBACTests(unittest.TestCase):
         self.archive.mkdir(parents=True)
         self.replica_dir = self.tmp / "office-win"
         self.replica_dir.mkdir(parents=True)
+        self.other_delivery_dir = self.tmp / "server-10t-delivery"
+        self.other_delivery_dir.mkdir(parents=True)
         self.cold_dir = self.tmp / "server-10t"
         self.cold_dir.mkdir(parents=True)
         self.config_path = self.tmp / "storage.json"
@@ -59,6 +61,11 @@ class RedTeamSignoffAndRBACTests(unittest.TestCase):
                     "id": "office-win", "name": "交付副本", "role": "replica", "kind": "directory",
                     "modes": ["sync"], "layout": "dataset_tar", "path": str(self.replica_dir),
                     "min_free_bytes": 0, "auto_sync": True,
+                },
+                {
+                    "id": "server-10t-delivery", "name": "10T交付目录", "role": "other", "kind": "directory",
+                    "modes": ["sync"], "layout": "dataset_tar", "path": str(self.other_delivery_dir),
+                    "min_free_bytes": 0,
                 },
                 {
                     "id": "server-10t", "name": "冷存储", "role": "cold", "kind": "directory",
@@ -231,14 +238,49 @@ class RedTeamSignoffAndRBACTests(unittest.TestCase):
         self.assertEqual(code, 403, err)
         self.assertEqual(err["code"], "role_forbidden")
 
-        # 2. Even if an actor has redteam role, self-signoff on a dataset they produced is forbidden!
-        self.jobs.agents.create({"name": "red-self", "role": "redteam"})
-        red_self_tok = self.jobs.agents.issue_token("red-self")["token"]
-        _, self_sha = self._register_dataset("ds-self-produced", token=red_self_tok, index_jid="444444444444")
-        code, err = self.req("POST", "/results/ds-self-produced/redteam-signoff", {
-            "verdict": "PASS", "manifest_sha256": self_sha,
+        # 2. Capture-job actor in manifest.jobs[] cannot self-signoff even when ANOTHER actor registered the dataset!
+        cap_jid = "555555555555"
+        Path(self.jobs.path(cap_jid)).mkdir(parents=True, exist_ok=True)
+        self.jobs._write_meta(cap_jid, {"id": cap_jid, "bin": "phonefarm", "argv": ["cap"], "actor_id": "redteam-1", "started": 1, "exit": 0})
+        frame = "frame_000020"
+        name = f"{cap_jid[:8]}-{frame}"
+        png = _make_png((50, 60, 70))
+        arch_rel = f"frames/{name}/4x4/tonemapped.png"
+        full = self.archive / arch_rel
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_bytes(png)
+        sha_png = hashlib.sha256(png).hexdigest()
+        (self.archive / "frames" / name / "frame.json").write_text(
+            json.dumps({"name": name, "frame": frame, "job": cap_jid, "scene": "city",
+                        "tiers": {"4x4": {"tonemapped": {"file": "4x4/tonemapped.png", "size": [4, 4],
+                                                         "format": "PNG 8 位 RGB", "bytes": len(png), "sha256": sha_png}}}}),
+            encoding="utf-8",
+        )
+        m_bytes = json.dumps({
+            "schema": "hgamey/dataset-manifest@1", "dataset": "capture-owner", "version": "20261225",
+            "game_id": "com.example.game", "pairing": "real", "scenes": ["city"], "jobs": [cap_jid],
+            "frames": [{"frame": frame, "job": cap_jid, "scene": "city", "tiers": {
+                "4x4": {"tonemapped": {"path": f"archive:{arch_rel}", "size": [4, 4],
+                                       "format": "PNG 8 位 RGB", "bytes": len(png), "sha256": sha_png}}
+            }}], "size_bytes": len(png),
+        }).encode("utf-8")
+        idx_cap = "444444444444"
+        mp = Path(self.jobs.path(idx_cap, "out", "ds-cap-owner-manifest.json"))
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_bytes(m_bytes)
+        self.jobs._write_meta(idx_cap, {"id": idx_cap, "bin": "custom", "argv": ["pub"], "actor_id": "blue-producer", "started": 1, "exit": 0})
+        code, _ = self.req("POST", "/results", {
+            "schema": "phonefarm/result@1", "result_id": "ds-cap-owner", "title": "capture-owner",
+            "job_id": idx_cap, "labels": {"game_id": "com.example.game", "device": "PhoneX"},
+            "origin": {"evidence_origin": "synthetic"}, "limitations": ["synthetic"],
+            "sources": [{"name": "dataset-manifest", "kind": "job_output", "job_id": idx_cap, "path": "ds-cap-owner-manifest.json"}],
+            "dataset": {"name": "capture-owner", "version": "20261225", "pairing": "real", "frames": 1, "scenes": 1, "size_bytes": len(png)},
+        }, token=self.tokens["blue-producer"])
+        self.assertEqual(code, 201)
+        code, err = self.req("POST", "/results/ds-cap-owner/redteam-signoff", {
+            "verdict": "PASS", "manifest_sha256": hashlib.sha256(m_bytes).hexdigest(),
             "audit_git_commit": "abcdef1", "gate_verdicts": {"G-RT1": "PASS"},
-        }, token=red_self_tok)
+        }, token=self.tokens["redteam-1"])
         self.assertEqual(code, 403, err)
         self.assertEqual(err["code"], "self_signoff_forbidden")
 
@@ -258,12 +300,14 @@ class RedTeamSignoffAndRBACTests(unittest.TestCase):
         self.assertEqual(code, 409, err)
         self.assertEqual(err["code"], "manifest_sha256_mismatch")
 
-        # 5. PASS with any FAIL gate verdict is rejected with 400.
-        code, err = self.req("POST", "/results/ds-sod-1/redteam-signoff", {
-            "verdict": "PASS", "manifest_sha256": manifest_sha,
-            "audit_git_commit": "abcdef1", "gate_verdicts": {"G-RT1": "PASS", "G-RT4": "FAIL"},
-        }, token=self.tokens["redteam-1"])
-        self.assertEqual(code, 400, err)
+        # 5. PASS with FAIL, INCOMPLETE, PENDING_VLM, or unknown gate verdicts MUST be rejected with 400 (strict allowlist)!
+        for bad_val in ("FAIL", "INCOMPLETE", "PENDING_VLM", "WARN", "UNKNOWN_STATE"):
+            code, err = self.req("POST", "/results/ds-sod-1/redteam-signoff", {
+                "verdict": "PASS", "manifest_sha256": manifest_sha,
+                "audit_git_commit": "abcdef1", "gate_verdicts": {"G-RT1": "PASS", "G-RT4": bad_val},
+            }, token=self.tokens["redteam-1"])
+            self.assertEqual(code, 400, (bad_val, err))
+            self.assertEqual(err["code"], "inconsistent_gate_verdicts")
 
         # 6. Independent redteam-1 PASS succeeds and triggers auto-sync / unlocks office-win!
         code, signed = self.req("POST", "/results/ds-sod-1/redteam-signoff", {
@@ -307,11 +351,24 @@ class RedTeamSignoffAndRBACTests(unittest.TestCase):
         self.assertEqual(code, 200, vetoed)
         self.assertEqual(vetoed["audit_status"], "vetoed")
 
-        # Sync to office-win is blocked with 409 dataset_vetoed
-        code, err = self.req("POST", "/results/ds-veto-1/storage/sync",
-                             {"target_id": "office-win"}, token=self.tokens["delivery-op"])
-        self.assertEqual(code, 409, err)
-        self.assertEqual(err["code"], "dataset_vetoed")
+        # Sync to BOTH office-win (role=replica) AND server-10t-delivery (role=other) blocked with 409 dataset_vetoed!
+        for tid in ("office-win", "server-10t-delivery"):
+            code, err = self.req("POST", "/results/ds-veto-1/storage/sync",
+                                 {"target_id": tid}, token=self.tokens["delivery-op"])
+            self.assertEqual(code, 409, (tid, err))
+            self.assertEqual(err["code"], "dataset_vetoed")
+
+        # Worker-side VETO TOCTOU guard: even if a sync job was already enqueued before VETO,
+        # run_storage_job() MUST abort fail-closed BEFORE writing a single file to delivery target!
+        import dataset_storage
+        with self.assertRaises(dataset_storage.StorageError):
+            dataset_storage.run_storage_job(
+                "ds-veto-1", "server-10t-delivery", "sync",
+                str(self.tmp / "toctou-out"), self.jobs.data_root, self.jobs.dir,
+                str(self.archive), str(self.config_path), self.node_id,
+                "999900000001", "delivery-op",
+            )
+        self.assertFalse((self.other_delivery_dir / "ds-veto-1").exists())
 
         # GET /requirements emits vetoed_evidence warning!
         code, req_item = self.req("GET", "/requirements/req-veto-test")
@@ -386,6 +443,48 @@ class RedTeamSignoffAndRBACTests(unittest.TestCase):
         }, token=self.tokens["viewer-ro"])
         self.assertEqual(code, 403, err)
         self.assertEqual(err["code"], "role_forbidden")
+
+        # delivery_admin CANNOT call storage/move or storage/delete (strictly admin/dashboard only)!
+        code, err = self.req("POST", "/results/ds-rbac-1/storage/move",
+                             {"target_id": "server-10t", "confirm_result_id": "ds-rbac-1"},
+                             token=self.tokens["delivery-op"])
+        self.assertEqual(code, 403, err)
+        self.assertEqual(err["code"], "admin_required")
+        code, err = self.req("POST", "/results/ds-rbac-1/storage/delete",
+                             {"target_id": "office-win", "confirm_result_id": "ds-rbac-1"},
+                             token=self.tokens["delivery-op"])
+        self.assertEqual(code, 403, err)
+        self.assertEqual(err["code"], "admin_required")
+
+        # redteam CANNOT register results, supersede, compact, or purge-raw!
+        code, err = self.req("POST", "/results", {
+            "schema": "phonefarm/result@1", "result_id": "ds-red-blocked", "title": "x",
+            "job_id": INDEX, "origin": {"evidence_origin": "synthetic"}, "limitations": [],
+        }, token=self.tokens["redteam-1"])
+        self.assertEqual(code, 403, err)
+        self.assertEqual(err["code"], "role_forbidden")
+        for path, body in (
+            ("/results/ds-rbac-1/supersedes", {"supersedes": ["ds-other"]}),
+            ("/results/ds-rbac-1/compact", {}),
+            ("/results/ds-rbac-1/purge-raw", {"confirm_result_id": "ds-rbac-1"}),
+        ):
+            code, err = self.req("POST", path, body, token=self.tokens["redteam-1"])
+            self.assertEqual(code, 403, (path, err))
+            self.assertEqual(err["code"], "role_forbidden")
+
+        # POST /requirements/<id>/rerun with kind=storage -> delivery target enforces RBAC (blocks producer & redteam, allows delivery_admin)!
+        code, _ = self.req("POST", "/requirements", {
+            "id": "req-rerun-storage", "group": "g", "title": "t", "status": "met", "fact": "f",
+            "rerun": {"kind": "storage", "result_id": "ds-rbac-1", "target_id": "server-10t-delivery"},
+        }, token=self.tokens["delivery-op"])
+        self.assertEqual(code, 200)
+        for bad_role in ("blue-producer", "redteam-1", "viewer-ro"):
+            code, err = self.req("POST", "/requirements/req-rerun-storage/rerun", {}, token=self.tokens[bad_role])
+            self.assertEqual(code, 403, (bad_role, err))
+            self.assertEqual(err["code"], "role_forbidden")
+        code, rerun_ok = self.req("POST", "/requirements/req-rerun-storage/rerun", {}, token=self.tokens["delivery-op"])
+        self.assertEqual(code, 202, rerun_ok)
+        self.assertTrue(rerun_ok.get("job_id"))
 
         # Self-escalation via POST /agents/<self> trying to set role='delivery_admin' MUST return 403!
         code, me = self.req("GET", "/agents/blue-producer", token=self.tokens["blue-producer"])

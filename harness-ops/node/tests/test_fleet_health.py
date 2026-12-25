@@ -53,11 +53,15 @@ class MultiPhoneFleetAndHealthTests(unittest.TestCase):
         local_fleet = {
             "devices": [
                 {"serial": "REDMAGIC", "online": True, "battery": {"level_pct": 18, "temp_c": 44.5, "charging": False}},
-                {"serial": "ONEPLUS", "online": True, "battery": {"level_pct": 80, "temp_c": 35.0, "charging": True}},
+                # Normal 58C SoC temp with no battery temp_c MUST NOT trigger battery 43C false alarm!
+                {"serial": "ONEPLUS", "online": True, "battery": {"level_pct": 80, "charging": True}, "thermal": {"soc_max_c": 58.0}},
+                # Genuine SoC overheating >= 75C triggers sensor="soc" alert
+                {"serial": "HOT_SOC", "online": True, "battery": {"level_pct": 90, "temp_c": 36.0}, "thermal": {"soc_max_c": 78.5}},
             ],
             "last_seen": {
                 "REDMAGIC": now - 10,
                 "ONEPLUS": now - 10,
+                "HOT_SOC": now - 10,
             },
         }
         remote_nodes = [
@@ -96,8 +100,105 @@ class MultiPhoneFleetAndHealthTests(unittest.TestCase):
         codes = {(a["kind"], a.get("node_name"), a.get("serial")) for a in report["alerts"]}
         self.assertIn(("low_battery", "center", "REDMAGIC"), codes)
         self.assertIn(("high_temperature", "center", "REDMAGIC"), codes)
+        self.assertIn(("high_temperature", "center", "HOT_SOC"), codes)
+        self.assertNotIn(("high_temperature", "center", "ONEPLUS"), codes)
         self.assertIn(("device_offline", "cheng-hp-880g9", "HM43-USB"), codes)
         self.assertIn(("node_disconnected", "offline-lab", None), codes)
+
+    def test_fleet_health_real_device_registry_aliases_disabled_and_remote_seen_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = fleet_health.RemoteSeenStore(os.path.join(tmp, "remote_seen.json"))
+            now = 1_800_000_000.0
+            # Poll 1: remote node reports ONLY remote.devices (no fleet.last_seen) with HM43-USB online
+            remote_poll1 = [{
+                "name": "cheng-hp-880g9",
+                "node_id": "9203807c15c247d7a726dea55c61c8a3",
+                "connection": {"status": "ready"},
+                "snapshot": {
+                    "at": now - 2,
+                    "remote": {"devices": [
+                        {"serial": "hdc:HM71", "online": True},
+                        {"serial": "HM43-USB", "online": True},
+                    ]},
+                },
+            }]
+            registered = [
+                {"device_id": "REDMAGIC_10", "label": "红魔", "aliases": ["91253241019A"], "enabled": True},
+                {"device_id": "RETIRED_PHONE", "label": "已停用", "aliases": ["OLD999"], "enabled": False},
+                {"device_id": "MISSING_PHONE", "label": "失踪机", "aliases": ["MISS123"], "enabled": True},
+            ]
+            r1 = fleet_health.evaluate(
+                local_node_id="localnode00000000000000000000000",
+                local_node_name="center",
+                local_fleet={"devices": [{"serial": "91253241019A", "online": True, "battery": {"level_pct": 85}}]},
+                remote_nodes=remote_poll1,
+                registered_devices=registered,
+                remote_seen_store=store,
+                now=now,
+            )
+            offline_serials = {a.get("serial") for a in r1["alerts"] if a["kind"] == "device_offline"}
+            # Online via alias -> NOT offline; disabled -> NOT offline; missing enabled -> offline!
+            self.assertNotIn("91253241019A", offline_serials)
+            self.assertNotIn("REDMAGIC_10", offline_serials)
+            self.assertNotIn("OLD999", offline_serials)
+            self.assertNotIn("RETIRED_PHONE", offline_serials)
+            self.assertIn("MISS123", offline_serials)
+
+            # Poll 2 (after center restart, reloading RemoteSeenStore from disk): HM43-USB disappears!
+            reloaded_store = fleet_health.RemoteSeenStore(os.path.join(tmp, "remote_seen.json"))
+            remote_poll2 = [{
+                "name": "cheng-hp-880g9",
+                "node_id": "9203807c15c247d7a726dea55c61c8a3",
+                "connection": {"status": "ready"},
+                "snapshot": {
+                    "at": now + 60,
+                    "remote": {"devices": [{"serial": "hdc:HM71", "online": True}]},
+                },
+            }]
+            r2 = fleet_health.evaluate(
+                local_node_id="localnode00000000000000000000000",
+                local_node_name="center",
+                local_fleet={"devices": [{"serial": "91253241019A", "online": True, "battery": {"level_pct": 85}}]},
+                remote_nodes=remote_poll2,
+                registered_devices=registered[:2],
+                remote_seen_store=reloaded_store,
+                now=now + 60,
+            )
+            offline_poll2 = {(a.get("node_name"), a.get("serial")) for a in r2["alerts"] if a["kind"] == "device_offline"}
+            self.assertIn(("cheng-hp-880g9", "HM43-USB"), offline_poll2)
+
+    def test_fleet_health_http_endpoint_with_real_device_registry(self):
+        import device_registry
+        with tempfile.TemporaryDirectory() as tmp:
+            root = str(Path(tmp) / "node")
+            jobs = Jobs(root, {"fixture": (sys.executable, root)}, data_dir=root)
+            self.addCleanup(jobs.dispatch.close)
+            self.addCleanup(jobs._read_root.close)
+            jobs.leases.snapshot = lambda **kw: {"status": "clear", "error": None}
+            fake_reg = {
+                "schema": "phonefarm/device-registry@1",
+                "revision": 1,
+                "devices": [
+                    {"device_id": "MISSING_REG", "label": "失联登记机", "aliases": ["SER_MISSING_1"], "enabled": True},
+                    {"device_id": "DISABLED_REG", "label": "已停用", "aliases": ["SER_DIS_1"], "enabled": False},
+                ],
+            }
+            with patch.object(device_registry.DeviceRegistry, "read", return_value=fake_reg):
+                server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(core.NoDevices(), jobs, core.ADMIN))
+                thread = start_http_server(server)
+                self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(5)))
+                conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+                try:
+                    conn.request("GET", "/fleet/health", headers={"Authorization": f"Bearer {core.ADMIN}"})
+                    resp = conn.getresponse()
+                    body = json.loads(resp.read())
+                finally:
+                    conn.close()
+            self.assertEqual(resp.status, 200, body)
+            self.assertFalse(body["ok"], body)
+            offline_ids = {a.get("device_id") for a in body["alerts"] if a["kind"] == "device_offline"}
+            self.assertIn("MISSING_REG", offline_ids)
+            self.assertNotIn("DISABLED_REG", offline_ids)
 
     def test_fleet_health_http_endpoint(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -175,6 +276,15 @@ class RemoteSyncAndGrayLayerResilienceTests(unittest.TestCase):
             len(raw),
         )
         self.assertEqual(out, raw)
+
+        # Boundary test: exact expected_max + 1 decompressed bytes MUST raise ValueError!
+        over = b"B" * 101
+        over_comp = zlib.compress(over, level=1)
+        with self.assertRaises(ValueError):
+            gray_layers._decode_gray_chunk(
+                {"body": over_comp, "headers": {"X-HG-Compressed": "zlib"}},
+                100,
+            )
 
         # HTTPException during download is cleanly converted to ValueError and progress file is written.
         with tempfile.TemporaryDirectory() as tmp:

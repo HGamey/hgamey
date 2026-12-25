@@ -1459,6 +1459,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
     fleet = fleet or getattr(board, "monitor", None) or FleetState(
         jobs.root, None, os.path.join(jobs.data_root, "_dash", "screens"), lease_state=jobs.leases)
     jobs.fleet = fleet
+    if not hasattr(jobs, "remote_seen"):
+        jobs.remote_seen = fleet_health.RemoteSeenStore(os.path.join(jobs.data_root, "_fleet", "remote_seen.json"))
     from node_remote_center import RemoteCenter
     jobs.remote_center = RemoteCenter(jobs, remote)
     class H(BaseHTTPRequestHandler):
@@ -2047,7 +2049,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if len(parts) == 2 and parts[0] == "requests":
                     return self._send(200, jobs.center.by_request(JobDispatch.request_key(unquote(parts[1]))))
                 if parts == ["fleet", "health"]:
-                    if not dashboard and q.get("refresh") == ["1"]:
+                    if not dashboard and q.get("refresh") == ["1"] and fleet is not None:
                         fleet.request(5)
                     local_name = "local"
                     remote_nodes = []
@@ -2059,7 +2061,13 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         remote_nodes = directory.list()
                     reg_devices = []
                     try:
-                        reg_devices = device_registry.read().get("items") or []
+                        raw_reg = device_registry.read()
+                        if isinstance(raw_reg, dict):
+                            reg_devices = (
+                                raw_reg.get("devices")
+                                if isinstance(raw_reg.get("devices"), list)
+                                else (raw_reg.get("items") or [])
+                            )
                     except Exception:  # noqa: BLE001
                         reg_devices = []
                     local_remote = None
@@ -2068,13 +2076,15 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                             local_remote = remote.devices()
                         except Exception:  # noqa: BLE001
                             local_remote = None
+                    local_fleet_snap = fleet.snapshot() if fleet is not None else None
                     return self._send(200, fleet_health.evaluate(
                         local_node_id=node.node_id,
                         local_node_name=local_name,
-                        local_fleet=fleet.snapshot(),
+                        local_fleet=local_fleet_snap,
                         local_remote=local_remote,
                         remote_nodes=remote_nodes,
                         registered_devices=reg_devices,
+                        remote_seen_store=getattr(jobs, "remote_seen", None),
                     ))
                 if parts == ["fleet"]:
                     cached = q.get("cached", ["0"])[0]
@@ -2937,16 +2947,17 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                            and parts[3] in ("sync", "move", "delete"))
                 if parts not in (["results"], ["result-imports"]) and not (adding or compacting or purging or signing or storing):
                     raise ResultError(404, "result_operation_not_found", "no such result operation")
-                if storing and parts[3] in ("move", "delete"):
-                    self._require_role(
-                        dashboard, {"delivery_admin"},
-                        "该操作需要 delivery_admin 或管理员权限",
-                        code="admin_required",
-                    )
+                if storing and parts[3] in ("move", "delete") and not dashboard and self.agent:
+                    raise ResultError(403, "admin_required", "该操作需要管理员权限")
                 if signing:
                     self._require_role(
                         dashboard, {"redteam"},
                         "仅 redteam 角色或管理员可提交独立红队签字（严禁 producer 自审）",
+                    )
+                elif not storing:
+                    self._require_role(
+                        dashboard, {"producer", "delivery_admin"},
+                        "当前角色（如 redteam）无权执行数据登记、精简、替代或清理写操作",
                     )
                 if not (compacting or purging or storing or signing) and not (self.headers.get("X-Expected-Node-ID") or
                         parse_qs(urlparse(self.path).query).get("expected_node_id")):
@@ -3025,13 +3036,17 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(200, results.supersede(unquote(parts[1]), payload))
                 actor = self.agent or ("dashboard" if dashboard else "admin")
                 value = results.import_report(payload) if parts == ["result-imports"] else results.register(payload, actor=actor)
-                is_dataset = bool(isinstance(payload, dict) and payload.get("dataset"))
-                if parts == ["results"] and is_dataset and redteam_signoff_svc is not None:
+                is_dataset = bool(
+                    (isinstance(payload, dict) and payload.get("dataset"))
+                    or (isinstance(value, dict) and (value.get("dataset") or (value.get("manifest") or {}).get("dataset")))
+                )
+                if parts in (["results"], ["result-imports"]) and is_dataset and redteam_signoff_svc is not None:
                     try:
                         signoff_rec = redteam_signoff_svc.on_dataset_registered(
                             value["result_id"], producer_actor=actor
                         )
-                        value = {**value, "audit_status": signoff_rec["audit_status"]}
+                        if signoff_rec is not None:
+                            value = {**value, "audit_status": signoff_rec["audit_status"]}
                     except Exception as exc:  # noqa: BLE001
                         log(f"redteam signoff init failed for {value['result_id']}: {exc!r}")
                 if parts == ["results"] and dataset_storage_svc is not None:
@@ -3192,6 +3207,30 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         dashboard, {"delivery_admin"},
                         "修改需求看板条目仅允许 delivery_admin 或管理员执行",
                     )
+                elif not dashboard and self.agent:
+                    req_item = requirements_svc.get(unquote(parts[1]))
+                    rerun_cfg = req_item.get("rerun") or {}
+                    rkind = rerun_cfg.get("kind")
+                    if rkind == "storage":
+                        t_cfg = (
+                            dataset_storage_svc._by_id.get(rerun_cfg.get("target_id"))
+                            if dataset_storage_svc is not None else None
+                        )
+                        if t_cfg is None or t_cfg.get("role") in dataset_storage.DELIVERY_GATED_ROLES:
+                            self._require_role(
+                                dashboard, {"delivery_admin"},
+                                "经需求看板重跑同步至交付目标仅允许 delivery_admin 或管理员执行",
+                            )
+                        else:
+                            self._require_role(
+                                dashboard, {"producer", "delivery_admin"},
+                                "当前角色无权经需求看板触发冷备存储同步",
+                            )
+                    else:
+                        self._require_role(
+                            dashboard, {"producer", "delivery_admin"},
+                            "当前角色无权触发需求看板重跑作业",
+                        )
                 length = self._upload_length(meeting_requirements.MAX_BODY_BYTES, 0 if rerunning else 1)
                 if length and self.headers.get_content_type() != "application/json":
                     raise ValueError("requirement writes require application/json")
