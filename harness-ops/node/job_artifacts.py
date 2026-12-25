@@ -441,18 +441,11 @@ class JobArtifacts:
         sem = self._node_semaphore(node_id)
 
         def run():
-            acquired = False
+            sem.acquire()
             try:
-                while not self._closed:
-                    if sem.acquire(timeout=0.25):
-                        acquired = True
-                        break
-                if self._closed:
-                    return
                 self.collect(jid)
             finally:
-                if acquired:
-                    sem.release()
+                sem.release()
                 with self._guard:
                     self._threads.pop(jid, None)
 
