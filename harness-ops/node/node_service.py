@@ -1586,11 +1586,12 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 self.ro = True
                 return True
             if jobs.agents is not None and got.startswith("Bearer hgag_"):
-                # An agent's own token is scoped by its RBAC role (`producer` / `redteam` /
-                # `delivery_admin` / `readonly`), cannot manage other agents, and attributes writes.
-                self.agent = jobs.agents.verify(got[7:].strip())
-                if self.agent:
-                    self.agent_role = jobs.agents.role_of(self.agent)
+                # An agent's own token is scoped by the RBAC role on its exact matched credential entry
+                # (`producer` / `redteam` / `delivery_admin` / `readonly`), cannot manage other agents,
+                # and attributes writes.
+                ident = jobs.agents.verify_identity(got[7:].strip())
+                if ident is not None:
+                    self.agent, self.agent_role = ident
                     if self.agent_role == "readonly":
                         if allow_ro:
                             self.ro = True
@@ -2568,9 +2569,9 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 request = json.loads(body)
                 if not isinstance(request, dict) or "revision" not in request:
                     raise ValueError("agent update requires a revision")
-                if self.agent and ("role" in request or "enabled" in request):
+                if self.agent and ("name" in request or "role" in request or "enabled" in request):
                     return self._send(403, {"code": "role_forbidden",
-                                            "error": "agent token cannot modify role or enabled state"})
+                                            "error": "agent token cannot modify name, role, or enabled state"})
                 return self._send(200, jobs.agents.update(name, request))
             except (AgentError, AssetUploadError) as error:
                 return self._send(error.status, {"code": "agent_error", "error": str(error)})

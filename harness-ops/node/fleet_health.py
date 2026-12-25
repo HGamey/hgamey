@@ -160,15 +160,33 @@ def evaluate(
     # 1. Local node
     local_devs = _merge_node_devices(local_fleet, local_remote, node_id=local_node_id, node_name=local_node_name)
     local_last_seen = (local_fleet or {}).get("last_seen") if isinstance(local_fleet, dict) else {}
+    local_stale = bool((local_fleet or {}).get("stale")) if isinstance(local_fleet, dict) else False
+    local_err = (local_fleet or {}).get("error") if isinstance(local_fleet, dict) else None
+    local_age = (local_fleet or {}).get("age_s") if isinstance(local_fleet, dict) else None
+    local_status = "error" if local_err else ("stale" if local_stale else "ready")
     nodes_out.append({
         "node_id": local_node_id,
         "name": local_node_name,
         "local": True,
-        "status": "ready",
-        "age_s": 0.0,
+        "status": local_status,
+        "age_s": round(float(local_age), 1) if isinstance(local_age, (int, float)) else 0.0,
+        "error": local_err,
         "device_count": len(local_devs),
         "online_count": sum(1 for d in local_devs.values() if d["online"]),
     })
+    if local_stale or local_err:
+        alerts.append({
+            "kind": "node_disconnected",
+            "severity": "critical",
+            "node_id": local_node_id,
+            "node_name": local_node_name,
+            "serial": None,
+            "status": local_status,
+            "age_s": round(float(local_age), 1) if isinstance(local_age, (int, float)) else None,
+            "detail": f"本地节点 {local_node_name} 采样异常：{local_status}"
+            + (f"（{local_err}）" if local_err else "")
+            + (f"（滞后 {int(local_age)}s）" if isinstance(local_age, (int, float)) else ""),
+        })
     for serial, seen_at in (local_last_seen or {}).items():
         if serial not in local_devs and isinstance(seen_at, (int, float)) and (now - seen_at) <= DEFAULT_DEVICE_MISSING_WINDOW_S:
             alerts.append({

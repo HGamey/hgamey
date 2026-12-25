@@ -64,7 +64,7 @@ class RedTeamSignoffAndRBACTests(unittest.TestCase):
                 },
                 {
                     "id": "server-10t-delivery", "name": "10T交付目录", "role": "other", "kind": "directory",
-                    "modes": ["sync"], "layout": "dataset_tar", "path": str(self.other_delivery_dir),
+                    "modes": ["sync", "move"], "layout": "dataset_tar", "path": str(self.other_delivery_dir),
                     "min_free_bytes": 0,
                 },
                 {
@@ -358,17 +358,55 @@ class RedTeamSignoffAndRBACTests(unittest.TestCase):
             self.assertEqual(code, 409, (tid, err))
             self.assertEqual(err["code"], "dataset_vetoed")
 
-        # Worker-side VETO TOCTOU guard: even if a sync job was already enqueued before VETO,
-        # run_storage_job() MUST abort fail-closed BEFORE writing a single file to delivery target!
+        # Worker-side VETO TOCTOU guard: BOTH sync AND move to delivery targets MUST abort fail-closed!
         import dataset_storage
-        with self.assertRaises(dataset_storage.StorageError):
-            dataset_storage.run_storage_job(
-                "ds-veto-1", "server-10t-delivery", "sync",
-                str(self.tmp / "toctou-out"), self.jobs.data_root, self.jobs.dir,
-                str(self.archive), str(self.config_path), self.node_id,
-                "999900000001", "delivery-op",
-            )
+        for bad_mode in ("sync", "move"):
+            # API-level storage/move to role=other MUST also be blocked (even for admin)!
+            if bad_mode == "move":
+                code, err = self.req("POST", "/results/ds-veto-1/storage/move",
+                                     {"target_id": "server-10t-delivery", "confirm_result_id": "ds-veto-1"},
+                                     token=core.ADMIN)
+                self.assertEqual(code, 409, err)
+                self.assertEqual(err["code"], "dataset_vetoed")
+            with self.assertRaises(dataset_storage.StorageError):
+                dataset_storage.run_storage_job(
+                    "ds-veto-1", "server-10t-delivery", bad_mode,
+                    str(self.tmp / f"toctou-out-{bad_mode}"), self.jobs.data_root, self.jobs.dir,
+                    str(self.archive), str(self.config_path), self.node_id,
+                    f"99990000000{1 if bad_mode == 'sync' else 2}", "admin",
+                )
         self.assertFalse((self.other_delivery_dir / "ds-veto-1").exists())
+
+        # VETO cannot be silently overwritten with plain PASS (requires explicit override_veto=True + note)!
+        code, err = self.req("POST", "/results/ds-veto-1/redteam-signoff", {
+            "verdict": "PASS", "manifest_sha256": manifest_sha,
+            "audit_git_commit": "7358677", "gate_verdicts": {"G-RT1": "PASS"},
+        }, token=self.tokens["redteam-1"])
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "veto_override_required")
+        # Explicit override_veto=True without note still blocked (409)
+        code, err = self.req("POST", "/results/ds-veto-1/redteam-signoff", {
+            "verdict": "PASS", "manifest_sha256": manifest_sha,
+            "audit_git_commit": "7358677", "gate_verdicts": {"G-RT1": "PASS"},
+            "override_veto": True,
+        }, token=self.tokens["redteam-1"])
+        self.assertEqual(code, 409, err)
+        # Explicit override_veto=True + explanatory note succeeds and preserves prior VETO in audit history!
+        code, ov = self.req("POST", "/results/ds-veto-1/redteam-signoff", {
+            "verdict": "PASS", "manifest_sha256": manifest_sha,
+            "audit_git_commit": "7358677", "gate_verdicts": {"G-RT1": "PASS"},
+            "override_veto": True, "note": "re-verified after audit bugfix",
+        }, token=self.tokens["redteam-1"])
+        self.assertEqual(code, 200, ov)
+        self.assertEqual(ov["audit_status"], "approved")
+        self.assertEqual([h["verdict"] for h in ov["history"]], ["PASS", "VETO"])
+        # Re-VETO so subsequent catalog/requirement assertions stay vetoed
+        code, _ = self.req("POST", "/results/ds-veto-1/redteam-signoff", {
+            "verdict": "VETO", "manifest_sha256": manifest_sha,
+            "audit_git_commit": "7358677", "gate_verdicts": {"G-RT5": "FAIL"},
+            "note": "re-vetoed for catalog check",
+        }, token=self.tokens["redteam-1"])
+        self.assertEqual(code, 200)
 
         # GET /requirements emits vetoed_evidence warning!
         code, req_item = self.req("GET", "/requirements/req-veto-test")
@@ -486,7 +524,27 @@ class RedTeamSignoffAndRBACTests(unittest.TestCase):
         self.assertEqual(code, 202, rerun_ok)
         self.assertTrue(rerun_ok.get("job_id"))
 
-        # Self-escalation via POST /agents/<self> trying to set role='delivery_admin' MUST return 403!
+        # Self-escalation via POST /agents/<self> trying to set role='delivery_admin' OR rename to 'redteam-1' MUST return 403!
+        self.jobs.agents.create({"name": "late-producer", "role": "producer"})
+        late_tok = self.jobs.agents.issue_token("late-producer")["token"]
+        code, late_me = self.req("GET", "/agents/late-producer", token=late_tok)
+        self.assertEqual(code, 200)
+        # Exact Squad E PoC: producer tries to rename itself to 'redteam-1' to hijack redteam role & self-signoff!
+        code, err = self.req("POST", "/agents/late-producer", {
+            "revision": late_me["revision"], "name": "redteam-1",
+        }, token=late_tok)
+        self.assertEqual(code, 403, err)
+        self.assertEqual(err["code"], "role_forbidden")
+        code, who_late = self.req("GET", "/whoami", token=late_tok)
+        self.assertEqual((code, who_late["agent"], who_late["role"]), (200, "late-producer", "producer"))
+
+        # Even admin renaming an agent to an already-existing name MUST be rejected with 409 (unique name invariant)!
+        code, err = self.req("POST", "/agents/late-producer", {
+            "revision": late_me["revision"], "name": "redteam-1",
+        }, token=core.ADMIN)
+        self.assertEqual(code, 409, err)
+        self.assertEqual(err["code"], "agent_error")
+
         code, me = self.req("GET", "/agents/blue-producer", token=self.tokens["blue-producer"])
         self.assertEqual(code, 200)
         code, err = self.req("POST", "/agents/blue-producer", {
@@ -494,12 +552,20 @@ class RedTeamSignoffAndRBACTests(unittest.TestCase):
         }, token=self.tokens["blue-producer"])
         self.assertEqual(code, 403, err)
         self.assertEqual(err["code"], "role_forbidden")
-        # Updating own note without role/enabled still works
+        # Updating own note without name/role/enabled still works
         code, updated = self.req("POST", "/agents/blue-producer", {
             "revision": me["revision"], "note": "updated note",
         }, token=self.tokens["blue-producer"])
         self.assertEqual(code, 200, updated)
         self.assertEqual(updated["role"], "producer")
+
+        # storage/move on pending_redteam dataset to delivery target (role=other) MUST be blocked even for admin!
+        self._register_dataset("ds-pending-move", token=late_tok, index_jid="666666666666")
+        code, err = self.req("POST", "/results/ds-pending-move/storage/move", {
+            "target_id": "server-10t-delivery", "confirm_result_id": "ds-pending-move",
+        }, token=core.ADMIN)
+        self.assertEqual(code, 403, err)
+        self.assertEqual(err["code"], "redteam_signoff_required")
 
 
 if __name__ == "__main__":

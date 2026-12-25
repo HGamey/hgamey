@@ -167,6 +167,21 @@ class MultiPhoneFleetAndHealthTests(unittest.TestCase):
             offline_poll2 = {(a.get("node_name"), a.get("serial")) for a in r2["alerts"] if a["kind"] == "device_offline"}
             self.assertIn(("cheng-hp-880g9", "HM43-USB"), offline_poll2)
 
+    def test_fleet_health_local_sampler_stale_or_error_emits_alert(self):
+        report = fleet_health.evaluate(
+            local_node_id="localnode00000000000000000000000",
+            local_node_name="center",
+            local_fleet={"devices": None, "stale": True, "age_s": 180.0, "error": "adb timeout"},
+            remote_nodes=[],
+            now=1_800_000_000.0,
+        )
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["nodes"][0]["status"], "error")
+        self.assertTrue(any(
+            a["kind"] == "node_disconnected" and a["node_name"] == "center"
+            for a in report["alerts"]
+        ), report["alerts"])
+
     def test_fleet_health_http_endpoint_with_real_device_registry(self):
         import device_registry
         with tempfile.TemporaryDirectory() as tmp:
@@ -175,15 +190,20 @@ class MultiPhoneFleetAndHealthTests(unittest.TestCase):
             self.addCleanup(jobs.dispatch.close)
             self.addCleanup(jobs._read_root.close)
             jobs.leases.snapshot = lambda **kw: {"status": "clear", "error": None}
-            fake_reg = {
+            # Exercise real DeviceRegistry.read() + _invoke() + _record() full protocol schema!
+            full_pf_reg = {
                 "schema": "phonefarm/device-registry@1",
-                "revision": 1,
+                "revision": 3,
+                "identity_basis": "operator_declared",
+                "physical_identity_verified": False,
+                "execution_scope": "global",
+                "updated_at": "2026-12-25T10:00:00Z",
                 "devices": [
                     {"device_id": "MISSING_REG", "label": "失联登记机", "aliases": ["SER_MISSING_1"], "enabled": True},
                     {"device_id": "DISABLED_REG", "label": "已停用", "aliases": ["SER_DIS_1"], "enabled": False},
                 ],
             }
-            with patch.object(device_registry.DeviceRegistry, "read", return_value=fake_reg):
+            with patch.object(device_registry.DeviceRegistry, "_run", return_value=(0, full_pf_reg)):
                 server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(core.NoDevices(), jobs, core.ADMIN))
                 thread = start_http_server(server)
                 self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(5)))

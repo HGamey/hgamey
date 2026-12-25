@@ -362,10 +362,13 @@ class RedTeamSignoff:
         signer = signer_actor.strip()
         if not isinstance(payload, dict):
             raise ValueError("redteam signoff request must be a JSON object")
-        allowed = {"verdict", "manifest_sha256", "audit_git_commit", "gate_verdicts", "note"}
+        allowed = {"verdict", "manifest_sha256", "audit_git_commit", "gate_verdicts", "note", "override_veto"}
         unknown = set(payload) - allowed
         if unknown:
             raise ValueError("unsupported redteam signoff field(s): " + ", ".join(sorted(unknown)))
+        override_veto = payload.get("override_veto", False)
+        if not isinstance(override_veto, bool):
+            raise ValueError("override_veto must be a boolean")
 
         verdict = payload.get("verdict")
         if not isinstance(verdict, str) or verdict not in VALID_VERDICTS:
@@ -434,6 +437,19 @@ class RedTeamSignoff:
         now = time.time()
         gates_json = json.dumps(clean_gates, ensure_ascii=False, sort_keys=True)
         with self._ref_commit_lock_ctx(), self._lock, self._db(True) as db:
+            prev = db.execute(
+                "SELECT audit_status, verdict, signer_actor FROM dataset_redteam_signoffs WHERE result_id=?",
+                (rid,),
+            ).fetchone()
+            if prev is not None and prev["audit_status"] == "vetoed" and verdict != "VETO":
+                if not override_veto or not note:
+                    raise ResultError(
+                        409,
+                        "veto_override_required",
+                        f"数据集 {rid} 已被 {prev['signer_actor'] or 'redteam'} VETO，不可静默覆写为 {verdict}；"
+                        "如需推翻须显式传 override_veto=true 并填写非空 note 说明新证据",
+                    )
+                note = f"[override_veto prev_signer={prev['signer_actor'] or 'unknown'}] {note}"
             db.execute(
                 """INSERT INTO dataset_redteam_signoffs
                    (result_id, audit_status, verdict, signer_actor, producer_actor,

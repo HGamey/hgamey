@@ -238,8 +238,11 @@ class NodeAgents:
             role = entry.get("role", DEFAULT_ROLE)
             return role if role in VALID_ROLES else DEFAULT_ROLE
 
-    def verify(self, token):
-        """Name of the enabled agent this token belongs to, or None."""
+    def verify_identity(self, token):
+        """Return `(name, role)` for the exact matched enabled agent token entry, or None.
+
+        Binds the role directly to the authenticated token entry (never a secondary lookup by mutable name).
+        """
         match = TOKEN.fullmatch(token or "")
         if not match:
             return None
@@ -249,8 +252,14 @@ class NodeAgents:
                 credential = entry.get("credential") or {}
                 if (credential.get("id") == match.group(1) and entry.get("enabled", True)
                         and hmac.compare_digest(credential["sha256"], digest)):
-                    return entry["name"]
+                    role = entry.get("role", DEFAULT_ROLE)
+                    return entry["name"], (role if role in VALID_ROLES else DEFAULT_ROLE)
         return None
+
+    def verify(self, token):
+        """Name of the enabled agent this token belongs to, or None."""
+        ident = self.verify_identity(token)
+        return ident[0] if ident is not None else None
 
     def record_checkin(self, name, seen_event_seq, loop_hashes):
         """Remember when the agent last checked in and which research events and loop steps it saw."""
@@ -307,6 +316,10 @@ class NodeAgents:
                 raise AgentError(404, "registered agent was not found")
             if revision != entry["revision"]:
                 raise AgentError(409, "agent revision changed; read it again")
+            new_name = fields.get("name")
+            if new_name is not None and new_name != name:
+                if any(other is not entry and other["name"] == new_name for other in state["agents"]):
+                    raise AgentError(409, "an agent with this name is already registered")
             entry.update(fields)
             entry["revision"] += 1
             entry["updated_at"] = time.time()

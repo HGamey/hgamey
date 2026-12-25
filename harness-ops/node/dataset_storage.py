@@ -3796,7 +3796,7 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
         estimated_bytes = _estimate_write_bytes(ds, target, archive_root)
         required_bytes = apply_space_margin(estimated_bytes)
         check_target_space(target, estimated_bytes)
-        if mode == "sync" and target["role"] in DELIVERY_GATED_ROLES:
+        if mode in ("sync", "move") and target["role"] in DELIVERY_GATED_ROLES:
             allowed, _code, reason, _rec = redteam_signoff.verify_delivery_db(
                 db_path, results, rid, jobs_dir=jobs_dir
             )
@@ -3859,6 +3859,25 @@ def run_storage_job(rid, target_id, mode, out_dir, data_root, jobs_dir, archive_
         if res.get("extra_files_count"):
             sample = ", ".join(f"{e['path']}({e['bytes']}B)" for e in res["extra_files"][:10])
             print(f"目标目录存在 {res['extra_files_count']} 个额外文件（已记入报告，不计为失败）：{sample}", flush=True)
+
+        # Post-transfer VETO re-check before committing verified=True or unlinking center sources on move.
+        if mode in ("sync", "move") and target["role"] in DELIVERY_GATED_ROLES:
+            post_ok, _post_code, post_reason, _post_rec = redteam_signoff.verify_delivery_db(
+                db_path, results, rid, jobs_dir=jobs_dir
+            )
+            if not post_ok:
+                err = post_reason or "红队硬闸拦截（写入后终检）：传输期间数据集签字失效或被 VETO，拒绝确认落盘"
+                record = {
+                    "result_id": rid, "target_id": target_id, "target_name": target["name"],
+                    "target_role": target["role"], "status": "failed", "mode": mode, "verified": False,
+                    "verified_at": None, "actual_files": res["actual_files"], "expected_files": res["expected_files"],
+                    "actual_bytes": res["actual_bytes"], "expected_bytes": res["expected_bytes"],
+                    "job_id": job_id, "removed_source_files": 0, "removed_source_bytes": 0,
+                    "protected_files": 0, "error": err, "updated_at": time.time(), "actor": actor,
+                }
+                _record_storage_result(db_path, record)
+                result_committed = True
+                raise StorageError(err)
 
         if mode == "move":
             removed_files, removed_bytes, protected_files = _remove_moved_sources(
@@ -5465,7 +5484,7 @@ class DatasetStorage:
         src_manifest = self.results.manifest(rid)
         if not src_manifest.get("dataset"):
             raise ResultError(409, "not_a_dataset", "该结果不是数据集")
-        if mode == "sync" and target["role"] in DELIVERY_GATED_ROLES:
+        if mode in ("sync", "move") and target["role"] in DELIVERY_GATED_ROLES:
             signoff_svc = getattr(self.jobs, "redteam_signoff", None)
             if signoff_svc is not None:
                 allowed, code, reason, rec = signoff_svc.check_replica_allowed(rid)
