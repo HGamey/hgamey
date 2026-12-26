@@ -2538,7 +2538,6 @@ class JobDiscard:
         return True, set(fresh_leftover["protected_set"])
 
     def discard(self, jid, confirm_job_id, *, note=None, actor="admin", scope=None, target_id=None):
-        self.invalidate_unreferenced_cache()
         jid = _validate_job_id(jid)
         cleaned_note = _validate_note(note)
         eff_scope = self._resolve_discard_scope(scope)
@@ -3285,6 +3284,7 @@ class JobDiscard:
 
                     threading.Thread(target=_catch_up, daemon=True, name="cold-discard-autosync").start()
 
+        self.invalidate_unreferenced_cache(trigger_async=True, wait_s=0.3)
         return {
             "schema_version": 1,
             **{k: v for k, v in record.items() if k != "schema"},
@@ -3651,7 +3651,7 @@ class JobDiscard:
                 job = self.jobs.start(spec, b"", request_id=request_id)
                 if job.get("state") != "finished":
                     storage.record_space_reservation(job["id"], target["id"], required_bytes)
-        self.invalidate_unreferenced_cache()
+        self.invalidate_unreferenced_cache(trigger_async=True, wait_s=0.3)
         return {
             "schema_version": 1,
             "job_id": jid,
@@ -3713,6 +3713,7 @@ class JobDiscard:
                 **({"actor_id": actor} if actor else {}),
             }
             job = self.jobs.start(spec, b"", request_id=request_id)
+        self.invalidate_unreferenced_cache(trigger_async=True, wait_s=0.3)
         return {
             "schema_version": 1,
             "job_id": jid,
@@ -3723,7 +3724,6 @@ class JobDiscard:
         }
 
     def discard_archive_tree(self, tree_name, confirm_tree_name, *, note=None, actor="admin"):
-        self.invalidate_unreferenced_cache()
         tree_name = _validate_archive_tree_name(tree_name)
         cleaned_note = _validate_note(note)
         if confirm_tree_name != tree_name:
@@ -3793,6 +3793,7 @@ class JobDiscard:
             )
         with self._guard:
             self._legacy_archive_cache = None
+        self.invalidate_unreferenced_cache(trigger_async=True, wait_s=0.3)
         return {"schema_version": 1, **record}
 
     def batch_cleanup(
@@ -3915,6 +3916,7 @@ class JobDiscard:
                     job = self.jobs.start(spec, b"", request_id=request_id)
                     if job.get("state") != "finished":
                         storage.record_space_reservation(job["id"], target["id"], total_required)
+            self.invalidate_unreferenced_cache(trigger_async=True, wait_s=0.3)
             return {
                 "schema_version": 1,
                 "action": "offload",
@@ -4066,11 +4068,11 @@ class JobDiscard:
             "archive_records": tree_records,
         }
 
-    def invalidate_unreferenced_cache(self):
+    def invalidate_unreferenced_cache(self, *, trigger_async=False, wait_s=0.0):
         with self._guard:
             caches = list(self._unreferenced_caches.values())
         for c in caches:
-            c.clear()
+            c.invalidate(trigger_async=trigger_async, wait_s=wait_s)
 
     def list_unreferenced(self, *, min_bytes=0, limit=100, include_empty=False, category="all",
                           ended_before=None, cached=False, refresh=False):

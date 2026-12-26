@@ -691,10 +691,13 @@ class MeetingRequirements:
                     ids |= auto_evidence(json.loads(row["auto_evidence_json"]), cards)[1]
         return ids
 
-    def invalidate_cache(self):
-        self._list_cache.clear()
+    def invalidate_cache(self, *, async_refresh=False):
         with self._catalog_lock:
             self._catalog_cache = (0.0, None)
+        if async_refresh:
+            self._list_cache.invalidate(trigger_async=False)
+        else:
+            self._list_cache.clear()
 
     def list(self, *, group=None, status=None, cached=False, refresh=False):
         if cached and group is None and status is None:

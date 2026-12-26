@@ -320,15 +320,20 @@ class JobDispatch:
 
         def run():
             svc = getattr(self.jobs, "dataset_storage", None)
-            if svc is None:
-                return
-            try:
-                svc.release_space_reservation(jid)
-                svc.invalidate_space_cache()
-                if not is_failed_auto_sync:
-                    svc.retry_deferred_auto_sync()
-            except Exception:  # noqa: BLE001
-                pass
+            if svc is not None:
+                try:
+                    svc.release_space_reservation(jid)
+                    svc.invalidate_space_cache(wait_s=0.3)
+                    if not is_failed_auto_sync:
+                        svc.retry_deferred_auto_sync()
+                except Exception:  # noqa: BLE001
+                    pass
+            discard_svc = getattr(self.jobs, "job_discard", None)
+            if discard_svc is not None and bin_name == "job_offload":
+                try:
+                    discard_svc.invalidate_unreferenced_cache(trigger_async=True, wait_s=0.3)
+                except Exception:  # noqa: BLE001
+                    pass
 
         # Spawn off intake.lock so JobDispatch.submit() inside retry_deferred_auto_sync never deadlocks.
         threading.Thread(target=run, daemon=True, name="dataset-storage-post").start()

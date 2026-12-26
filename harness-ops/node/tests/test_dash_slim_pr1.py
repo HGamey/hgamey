@@ -55,6 +55,43 @@ class SnapshotCacheTests(unittest.TestCase):
         self.assertIsNone(cache.peek())
         self.assertEqual(cache.get(), {"seq": 3})
 
+    def test_invalidate_trigger_async_keeps_swr_and_failed_refresh_never_poisons_cache(self):
+        state = {"n": 0, "fail": False}
+        gate = threading.Event()
+
+        def builder():
+            state["n"] += 1
+            if state["fail"]:
+                raise RuntimeError("transient backend failure")
+            if state["n"] == 2:
+                gate.wait(timeout=2.0)
+            return {"ver": state["n"]}
+
+        cache = dash_cache.SnapshotCache("swr", builder, ttl_s=60.0)
+        self.assertEqual(cache.get(), {"ver": 1})
+
+        # Write-side invalidate(trigger_async=True) keeps serving warm v1 immediately without blocking.
+        cache.invalidate(trigger_async=True)
+        t0 = time.monotonic()
+        self.assertEqual(cache.get(sync_refresh=False), {"ver": 1})
+        self.assertLess(time.monotonic() - t0, 0.2)
+        gate.set()
+        for _ in range(50):
+            if cache.peek() == {"ver": 2}:
+                break
+            time.sleep(0.02)
+        self.assertEqual(cache.peek(), {"ver": 2})
+
+        # A failing async refresh records last_error but NEVER clears or overwrites the warm snapshot.
+        state["fail"] = True
+        cache.invalidate(trigger_async=True)
+        for _ in range(50):
+            if cache.meta()["last_error"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual(cache.peek(), {"ver": 2})
+        self.assertIn("RuntimeError", cache.meta()["last_error"])
+
 
 class FleetHealthNormalizationAndRetiredTests(unittest.TestCase):
     def test_hdc_prefix_dedup_and_retired_hiding(self):
@@ -126,6 +163,62 @@ class FleetHealthNormalizationAndRetiredTests(unittest.TestCase):
         self.assertIn("retired-mini3", [n["node_id"] for n in full["nodes"]])
         self.assertTrue(any(a["kind"] == "node_disconnected" and a["node_id"] == "retired-mini3" for a in full["alerts"]))
 
+    def test_retired_devices_and_nodes_not_re_alerted_via_device_registry_or_offline_fleet(self):
+        now = 1_770_000_000.0
+        local = {
+            "at": now - 5.0,
+            "error": None,
+            "devices": [
+                {"serial": "LOCAL1", "model": "NX809J", "online": True, "battery": {"level_pct": 85, "temp_c": 34.0}},
+                # 22.5-day-old dead device still listed with online=False in fleet snapshot (e.g. OP-PHP110)
+                {"serial": "OP-PHP110", "model": "PHP110", "online": False, "last_seen": now - 22.5 * 86400},
+            ],
+            "last_seen": {"LOCAL1": now - 5.0, "OP-PHP110": now - 22.5 * 86400},
+        }
+        remotes = [
+            {
+                "node_id": "shanghai-1",
+                "name": "cheng-hp-880g9",
+                "connection": {"status": "ready", "last_seen_at": now - 10.0},
+                "snapshot": {
+                    "at": now - 10.0,
+                    "fleet": {
+                        "devices": [
+                            # <3d real offline device (e.g. HM 4.3 offline 20.8h) MUST still alert critical
+                            {"serial": "4VF0125116000116", "model": "HM43", "online": False, "last_seen": now - 20.8 * 3600},
+                            # >3d retired offline device on remote node MUST be hidden into retired_devices
+                            {"serial": "REMOTE-DEAD", "model": "OLD", "online": False, "last_seen": now - 10 * 86400},
+                        ],
+                    },
+                },
+            },
+            {
+                "node_id": "mini3-id",
+                "name": "mini3",
+                "connection": {"status": "disconnected", "last_seen_at": now - 9 * 86400},
+                "snapshot": {"at": now - 9 * 86400},
+            },
+        ]
+        reg_devices = [
+            {"device_id": "mini3-phone", "node_id": "mini3-id", "serial": "MINI3SER", "aliases": ["MINI3SER"], "enabled": True},
+            {"device_id": "op-old", "serial": "OP-PHP110", "aliases": ["OP-PHP110"], "enabled": True},
+            {"device_id": "remote-dead", "node_id": "shanghai-1", "serial": "REMOTE-DEAD", "aliases": ["REMOTE-DEAD"], "enabled": True},
+        ]
+        rep = fleet_health.evaluate(
+            local_node_id="local",
+            local_fleet=local,
+            remote_nodes=remotes,
+            registered_devices=reg_devices,
+            now=now,
+            include_retired=False,
+        )
+        # Only the 20.8h HM 4.3 offline device alerts; mini3, OP-PHP110, REMOTE-DEAD do NOT alert and never mislabel as local.
+        alert_serials = [a.get("serial") for a in rep["alerts"]]
+        self.assertEqual(alert_serials, ["4VF0125116000116"], rep["alerts"])
+        retired_serials = {d["normalized_serial"] for d in rep["retired_devices"]}
+        self.assertEqual(retired_serials, {"OP-PHP110", "REMOTE-DEAD"})
+        self.assertEqual([n["node_id"] for n in rep["retired_nodes"]], ["mini3-id"])
+
 
 class DashSlimPR1IntegrationTests(unittest.TestCase):
     setUp = core.CoreFlowTests.setUp
@@ -166,6 +259,14 @@ class DashSlimPR1IntegrationTests(unittest.TestCase):
             code, _, _ = self._raw("GET", f"/dash/static/{dead_static}", login=True)
             self.assertEqual(code, 404, dead_static)
 
+        # Open Redirect & CRLF injection rejections on _login_next and login?next=
+        for evil in ("//evil.com/dash", "/\\evil.com", "https://evil.com/dash", "/dash\r\nX-Inject: 1", "/dash/../etc"):
+            self.assertFalse(dash._login_next(evil), evil)
+        code, hdrs, _ = self._raw("GET", "/dash/command?ok=1%0d%0aSet-Cookie:%20evil=1", login=True)
+        self.assertEqual(code, 302)
+        self.assertNotIn("\r", hdrs.get("Location", ""))
+        self.assertNotIn("\n", hdrs.get("Location", ""))
+
     def test_head_requests_return_200_or_302_without_body_never_501(self):
         # Static asset HEAD
         code, hdrs, body = self._raw("HEAD", "/dash/static/app.css", login=True)
@@ -194,6 +295,22 @@ class DashSlimPR1IntegrationTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body, b"")
         self.assertGreater(int(hdrs.get("Content-Length", "0")), 0)
+
+        # HEAD /dash/api/live/stream returns 200 headers immediately with 0 body bytes (never enters MJPEG loop).
+        class FakeSession:
+            def __init__(self):
+                self.left = False
+            def wait_frame(self, *args, **kwargs):
+                raise AssertionError("HEAD /live/stream must never wait for MJPEG frames")
+            def leave(self):
+                self.left = True
+
+        fake_sess = FakeSession()
+        self.board.live = mock.Mock(known=lambda s: s == "S1", open=lambda s, v=None: fake_sess)
+        code, hdrs, body = self._raw("HEAD", "/dash/api/live/stream?serial=S1", login=True)
+        self.assertEqual(code, 200)
+        self.assertEqual(body, b"")
+        self.assertTrue(fake_sess.left)
 
     def test_list_jobs_paginates_via_sqlite_without_full_status_scan(self):
         q = self.jobs.dispatch.queue
@@ -232,6 +349,51 @@ class DashSlimPR1IntegrationTests(unittest.TestCase):
             self.assertEqual(len(page2), 10)
             self.assertLessEqual(len(calls), 100)
             self.assertEqual(set(j["id"] for j in page1) & set(j["id"] for j in page2), set())
+
+    def test_list_jobs_search_pushdown_and_long_queued_job_not_dropped(self):
+        q = self.jobs.dispatch.queue
+        now = time.time()
+        # Populate 280 finished jobs (>250 fallback cap) + 1 unique needle + 1 long-queued (>600s) recent job.
+        for i in range(280):
+            jid = f"{i + 100:012x}"
+            label = "unique-needle-xyz" if i == 5 else f"bulk-{i}"
+            q.reserve(f"req-s-{i}", f"fp-s-{i}", {"bin": "fixture", "argv": [], "label": label, "device_access": "none"}, [], job_id=jid)
+            q.set_state(jid, "done")
+            out_dir = Path(self.jobs.path(jid, "out"))
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ts = now - (300 - i) * 30
+            self.jobs._write_meta(jid, {"id": jid, "bin": "fixture", "argv": [], "label": label, "started": ts, "ended": ts + 5, "exit": 0})
+            with q._transaction(write=True) as db:
+                db.execute("UPDATE jobs SET submitted_at = ?, status_committed_at = ? WHERE job_id = ?", (ts, ts + 5, jid))
+
+        # Long-queued job: submitted 3000s ago (> SLACK_S=600s), but started/committed just now.
+        lq_jid = "ffffffff0001"
+        q.reserve("req-lq", "fp-lq", {"bin": "fixture", "argv": [], "label": "long-queue-hero", "device_access": "none"}, [], job_id=lq_jid)
+        q.set_state(lq_jid, "done")
+        Path(self.jobs.path(lq_jid, "out")).mkdir(parents=True, exist_ok=True)
+        self.jobs._write_meta(lq_jid, {"id": lq_jid, "bin": "fixture", "argv": [], "label": "long-queue-hero", "started": now + 50, "ended": now + 55, "exit": 0})
+        with q._transaction(write=True) as db:
+            db.execute("UPDATE jobs SET submitted_at = ?, status_committed_at = ? WHERE job_id = ?", (now - 3000, now + 55, lq_jid))
+
+        import node_read
+        reader = node_read.NodeRead(self.jobs, self.jobs.data_root, str(Path(dash.__file__).resolve().parent))
+        orig_status = self.jobs._status
+        calls = []
+
+        def counted_status(jid, *args, **kwargs):
+            calls.append(jid)
+            return orig_status(jid, *args, **kwargs)
+
+        with mock.patch.object(self.jobs, "_status", side_effect=counted_status):
+            # 1) ?query= uses SQLite pushdown on >250 rows (does NOT scan all 280+ jobs)
+            found = reader.list_jobs({"query": ["unique-needle-xyz"], "limit": ["10"]})
+            self.assertEqual([j["id"] for j in found["items"]], [f"{105:012x}"])
+            self.assertLessEqual(len(calls), 10, f"expected SQL search pushdown (<=10 calls), got {len(calls)}")
+
+            # 2) Long-queued job (waited 3000s > SLACK_S=600s) MUST appear first on Page 1
+            calls.clear()
+            page1 = reader.list_jobs({"limit": ["10"]})
+            self.assertEqual(page1["items"][0]["id"], lq_jid)
 
     def test_dataset_catalog_exposes_redteam_fields_and_include_vetoed(self):
         jid = "abababababab"
@@ -317,31 +479,36 @@ class DashSlimPR1IntegrationTests(unittest.TestCase):
         self.assertEqual(vetoed_cards[0]["note"], "wall clipping")
 
     def test_summary_endpoint_no_passive_usb_wake_and_zombie_hiding(self):
-        # Create an agent, have it ask a question, then disable it and backdate the note 40 days.
-        created = self.jobs.agents.create({"name": "zombie-agent"})
-        tok = self.jobs.agents.issue_token("zombie-agent")["token"]
-        agent_hdrs = {
-            "Authorization": f"Bearer {tok}",
-            "Content-Type": "application/json",
-            "X-Expected-Node-ID": self.node_id,
-        }
+        # Create one disabled agent (zombie) and one active enabled agent, both with >30d open questions.
+        self.jobs.agents.create({"name": "zombie-agent"})
+        tok_z = self.jobs.agents.issue_token("zombie-agent")["token"]
+        self.jobs.agents.create({"name": "active-agent"})
+        tok_a = self.jobs.agents.issue_token("active-agent")["token"]
         self.assertEqual(self.web("POST", "/research-state/research/sr-z", core.CoreFlowTests.write(
             "create-sr-z", {"title": "僵尸任务", "objective": "旧"}))[0], 201)
-        note_payload = core.CoreFlowTests.write(
-            "create-n-z",
-            {"research_id": "sr-z", "text": "40天前提问", "reply_to": None, "decision": None, "ask": True, "evidence_refs": []},
-        )
-        code_n, body_n = self.request("POST", "/research-state/note/n-z", note_payload, agent_hdrs)
-        self.assertEqual(code_n, 201, body_n)
+        for nid, tok, text in (("n-z", tok_z, "40天前禁用Agent提问"), ("n-a", tok_a, "35天前活跃Agent提问")):
+            hdrs = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "X-Expected-Node-ID": self.node_id}
+            note_payload = core.CoreFlowTests.write(
+                f"create-{nid}",
+                {"research_id": "sr-z", "text": text, "reply_to": None, "decision": None, "ask": True, "evidence_refs": []},
+            )
+            code_n, body_n = self.request("POST", f"/research-state/note/{nid}", note_payload, hdrs)
+            self.assertEqual(code_n, 201, body_n)
         self.jobs.agents.disable("zombie-agent", self.jobs.agents.get("zombie-agent")["revision"])
-        old_ts = time.time() - 40 * 86400
+        old_ts_z = time.time() - 40 * 86400
+        old_ts_a = time.time() - 35 * 86400
         with self.jobs.research._db() as db:
-            db.execute("UPDATE objects SET created_at = ?, updated_at = ? WHERE kind = 'note' AND id = ?", (old_ts, old_ts, "n-z"))
-            db.execute("UPDATE revisions SET at = ? WHERE kind = 'note' AND id = ?", (old_ts, "n-z"))
+            db.execute("UPDATE objects SET created_at = ?, updated_at = ? WHERE kind = 'note' AND id = ?", (old_ts_z, old_ts_z, "n-z"))
+            db.execute("UPDATE revisions SET at = ? WHERE kind = 'note' AND id = ?", (old_ts_z, "n-z"))
+            db.execute("UPDATE objects SET created_at = ?, updated_at = ? WHERE kind = 'note' AND id = ?", (old_ts_a, old_ts_a, "n-a"))
+            db.execute("UPDATE revisions SET at = ? WHERE kind = 'note' AND id = ?", (old_ts_a, "n-a"))
 
         # Spy on monitor.request to ensure passive /summary, /home, /state NEVER wake USB observe=True
         self.board.goals = mock.Mock(list=lambda: [], harness_support=lambda: {"ok": False, "error": None})
-        self.board.meeting_dir = str(self.tmp / "meeting")
+        meeting_dir = self.tmp / "meeting"
+        meeting_dir.mkdir(parents=True, exist_ok=True)
+        (meeting_dir / "MEETING.html").write_text("<html>ok</html>", encoding="utf-8")
+        self.board.meeting_dir = str(meeting_dir)
         self.board.shot_dir = str(self.tmp / "screens")
         self.board.jobs_dir = str(self.jobs.dir)
         self.board.monitor.history = lambda: []
@@ -352,17 +519,19 @@ class DashSlimPR1IntegrationTests(unittest.TestCase):
             self.assertIn("redteam", summary)
             self.assertIn("storage", summary)
             self.assertIn("recent_jobs", summary)
-            self.assertIn("meeting", summary)
+            self.assertEqual(summary["meeting"]["status"], "untracked")
+            # Disabled agent's 40d note is archived; active agent's 35d note MUST remain visible!
             self.assertEqual(summary["archived_questions_count"], 1)
+            self.assertEqual([q["id"] for q in summary["questions"]], ["n-a"])
 
             code_h, home = self.web("GET", "/home")
             self.assertEqual(code_h, 200)
-            self.assertEqual(home["questions"], [])
+            self.assertEqual([q["id"] for q in home["questions"]], ["n-a"])
             self.assertEqual(home["archived_questions_count"], 1)
 
             code_ha, home_all = self.web("GET", "/home?include_archived=1")
             self.assertEqual(code_ha, 200)
-            self.assertEqual(len(home_all["questions"]), 1)
+            self.assertEqual({q["id"] for q in home_all["questions"]}, {"n-a", "n-z"})
 
             code_s, _ = self.web("GET", "/state")
             self.assertEqual(code_s, 200)

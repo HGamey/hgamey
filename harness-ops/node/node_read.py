@@ -323,6 +323,23 @@ class NodeRead:
         for jid in self._disk_only_job_ids(queue, targets_store):
             _evaluate(jid, None, None)
 
+        # 1b. Always evaluate in-memory active rows and recently-committed rows first so a job that waited
+        # longer than SLACK_S in the queue before starting/finishing is never silently dropped from Page 1/2.
+        priority_rows = [
+            row for row in active_rows
+            if (sql_states is None or row["state"] in sql_states)
+            and (not research or row["spec"].get("research_id") == research)
+        ]
+        if hasattr(queue, "recently_committed"):
+            priority_rows.extend(queue.recently_committed(
+                max(limit + 10, 30), states=sql_states, research=research or None, search=search or None,
+            ))
+        if priority_rows:
+            p_targets = targets_store.get_many([r["job_id"] for r in priority_rows]) if hasattr(targets_store, "get_many") else {}
+            for row in priority_rows:
+                jid = row["job_id"]
+                _evaluate(jid, row, p_targets.get(jid))
+
         # 2. Stream local SQLite rows & remote targets newest-first in bounded batches until we have enough for this page.
         batch_size = max(limit * 2 + 20, 80)
         q_offset = 0
@@ -334,14 +351,14 @@ class NodeRead:
         SLACK_S = 600.0
         while not (q_done and t_done):
             q_batch = [] if q_done else queue.list_recent(
-                batch_size, q_offset, states=sql_states, research=research or None,
+                batch_size, q_offset, states=sql_states, research=research or None, search=search or None,
             )
             q_offset += len(q_batch)
             if len(q_batch) < batch_size:
                 q_done = True
 
             t_batch = [] if t_done else targets_store.list_recent(
-                batch_size, t_offset, research=research or None,
+                batch_size, t_offset, research=research or None, search=search or None,
             )
             t_offset += len(t_batch)
             if len(t_batch) < batch_size:
@@ -349,17 +366,21 @@ class NodeRead:
 
             t_by_id = {rec["id"]: rec for rec in t_batch}
             q_by_id = {row["job_id"]: row for row in q_batch}
+            missing_t = [row["job_id"] for row in q_batch if row["job_id"] not in seen_ids and row["job_id"] not in t_by_id]
+            if missing_t and hasattr(targets_store, "get_many"):
+                t_by_id.update(targets_store.get_many(missing_t))
+            missing_q = [rec["id"] for rec in t_batch if rec["id"] not in seen_ids and rec["id"] not in q_by_id]
+            if missing_q and hasattr(queue, "get_many"):
+                q_by_id.update(queue.get_many(missing_q))
 
             for row in q_batch:
                 jid = row["job_id"]
-                target = t_by_id.get(jid) or targets_store.get(jid)
-                _evaluate(jid, row, target)
+                _evaluate(jid, row, t_by_id.get(jid))
             for rec in t_batch:
                 jid = rec["id"]
                 if jid in seen_ids:
                     continue
-                row = q_by_id.get(jid) or queue.get(jid)
-                _evaluate(jid, row, rec)
+                _evaluate(jid, q_by_id.get(jid), rec)
 
             if len(entries) > limit:
                 entries.sort(key=lambda pair: pair[0], reverse=True)
@@ -370,6 +391,22 @@ class NodeRead:
                 t_clear = t_done or (t_oldest + SLACK_S < cutoff_started)
                 if q_clear and t_clear:
                     break
+
+        # 2b. Small-DB fallback for `search` in case a meta.json field (e.g. label) was mutated after enqueue.
+        # Guarded strictly by <=250 total rows so production (20k+ jobs) NEVER degrades to a full scan.
+        if search and len(entries) <= limit and hasattr(queue, "count") and queue.count() <= 250:
+            fb_q = queue.list_recent(250, 0, states=sql_states, research=research or None)
+            fb_t = targets_store.list_recent(250, 0, research=research or None)
+            fb_t_map = {rec["id"]: rec for rec in fb_t}
+            fb_q_map = {row["job_id"]: row for row in fb_q}
+            for row in fb_q:
+                jid = row["job_id"]
+                if jid not in seen_ids:
+                    _evaluate(jid, row, fb_t_map.get(jid))
+            for rec in fb_t:
+                jid = rec["id"]
+                if jid not in seen_ids:
+                    _evaluate(jid, fb_q_map.get(jid), rec)
 
         entries.sort(key=lambda pair: pair[0], reverse=True)
         page = entries[:limit]

@@ -4066,13 +4066,13 @@ class DatasetStorage:
         except sqlite3.Error:
             return False
 
-    def invalidate_space_cache(self, target_id=None):
+    def invalidate_space_cache(self, target_id=None, *, wait_s=0.3):
         with self._space_cache_lock:
             if target_id is None:
                 self._space_cache.clear()
             else:
                 self._space_cache.pop(target_id, None)
-        self._all_datasets_cache.clear()
+        self._all_datasets_cache.invalidate(trigger_async=True, wait_s=wait_s)
 
     def probe_space_nonblocking(self, target, *, timeout=SPACE_PROBE_TIMEOUT_S):
         """Return cached space immediately for GET views; trigger async SSH probe without blocking request."""
@@ -5686,7 +5686,7 @@ class DatasetStorage:
                 job = self.jobs.start(spec, b"", request_id=request_id, internal=True)
                 if job.get("state") != "finished":
                     self.record_space_reservation(job["id"], target_id, required_bytes)
-        self._all_datasets_cache.clear()
+        self._all_datasets_cache.invalidate(trigger_async=True, wait_s=0.25)
         return {
             "schema_version": 1,
             "result_id": rid,

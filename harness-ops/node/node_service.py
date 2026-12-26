@@ -2991,11 +2991,11 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     actor = self.agent or ("dashboard" if dashboard else "admin")
                     value = redteam_signoff_svc.signoff(unquote(parts[1]), payload, signer_actor=actor)
                     if requirements_svc is not None:
-                        requirements_svc.invalidate_cache()
+                        requirements_svc.invalidate_cache(async_refresh=True)
                     if dataset_storage_svc is not None:
-                        dataset_storage_svc._all_datasets_cache.clear()
+                        dataset_storage_svc._all_datasets_cache.invalidate(trigger_async=False)
                     if board is not None and hasattr(board, "_summary_cache"):
-                        board._summary_cache.clear()
+                        board._summary_cache.invalidate(trigger_async=False)
                     if value.get("audit_status") == "approved" and dataset_storage_svc is not None:
                         try:
                             dataset_storage_svc.maybe_auto_sync(unquote(parts[1]))
@@ -3052,20 +3052,20 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         allow_protected=not is_agent,
                     )
                     if dataset_storage_svc is not None:
-                        dataset_storage_svc._all_datasets_cache.clear()
+                        dataset_storage_svc._all_datasets_cache.invalidate(trigger_async=False)
                     if job_discard_svc is not None:
-                        job_discard_svc.invalidate_unreferenced_cache()
+                        job_discard_svc.invalidate_unreferenced_cache(trigger_async=False)
                     if board is not None and hasattr(board, "_summary_cache"):
-                        board._summary_cache.clear()
+                        board._summary_cache.invalidate(trigger_async=False)
                     return self._send(200, value)
                 if adding:
                     res = results.supersede(unquote(parts[1]), payload)
                     if requirements_svc is not None:
-                        requirements_svc.invalidate_cache()
+                        requirements_svc.invalidate_cache(async_refresh=True)
                     if dataset_storage_svc is not None:
-                        dataset_storage_svc._all_datasets_cache.clear()
+                        dataset_storage_svc._all_datasets_cache.invalidate(trigger_async=False)
                     if board is not None and hasattr(board, "_summary_cache"):
-                        board._summary_cache.clear()
+                        board._summary_cache.invalidate(trigger_async=False)
                     return self._send(200, res)
                 actor = self.agent or ("dashboard" if dashboard else "admin")
                 value = results.import_report(payload) if parts == ["result-imports"] else results.register(payload, actor=actor)
@@ -3088,13 +3088,13 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     except Exception as exc:  # noqa: BLE001
                         log(f"auto-sync check failed for {value['result_id']}: {exc!r}")
                 if requirements_svc is not None:
-                    requirements_svc.invalidate_cache()
+                    requirements_svc.invalidate_cache(async_refresh=True)
                 if dataset_storage_svc is not None:
-                    dataset_storage_svc._all_datasets_cache.clear()
+                    dataset_storage_svc._all_datasets_cache.invalidate(trigger_async=False)
                 if job_discard_svc is not None:
-                    job_discard_svc.invalidate_unreferenced_cache()
+                    job_discard_svc.invalidate_unreferenced_cache(trigger_async=False)
                 if board is not None and hasattr(board, "_summary_cache"):
-                    board._summary_cache.clear()
+                    board._summary_cache.invalidate(trigger_async=False)
                 return self._send(201, value)
             except ResultError as e:
                 body = {"code": e.code, "error": str(e)}

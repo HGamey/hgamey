@@ -19,6 +19,19 @@ class JobTargets:
         with self.queue._transaction() as db:
             return self._value(db.execute('SELECT value FROM job_targets WHERE job_id=?', (jid,)).fetchone())
 
+    def get_many(self, jids):
+        ids = [j for j in dict.fromkeys(jids) if isinstance(j, str) and j]
+        if not ids:
+            return {}
+        out = {}
+        with self.queue._transaction() as db:
+            for idx in range(0, len(ids), 500):
+                chunk = ids[idx:idx + 500]
+                slots = ','.join('?' for _ in chunk)
+                for row in db.execute(f'SELECT job_id, value FROM job_targets WHERE job_id IN ({slots})', tuple(chunk)):
+                    out[row['job_id']] = json.loads(row['value'])
+        return out
+
     def by_request(self, key):
         with self.queue._transaction() as db:
             return self._value(db.execute('SELECT value FROM job_targets WHERE request_id=?', (key,)).fetchone())

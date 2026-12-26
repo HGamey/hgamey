@@ -404,6 +404,8 @@ def _stream(dash, h, s):
                  "Transfer-Encoding": "chunked"}.items():
         h.send_header(k, v)
     h.end_headers()
+    if getattr(h, "_head_only", False):
+        return
     try:
         h.connection.settimeout(20)
     except OSError:

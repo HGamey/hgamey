@@ -170,9 +170,14 @@ def pending_all(jobs, limit=50):
     queue = getattr(getattr(jobs, "dispatch", None), "queue", None)
     if queue is not None:
         candidate_ids = [r["job_id"] for r in queue.rows(("preparing", "queued", "claimed", "blocked"))]
-        # Also include recent jobs in case a job finished moments before an approval read, or small synthetic test dirs.
+        # Also include small synthetic test dirs without allocating an 18k list via os.listdir().
+        disk_names = []
         try:
-            disk_names = os.listdir(jobs.dir)
+            with os.scandir(jobs.dir) as it:
+                for entry in it:
+                    disk_names.append(entry.name)
+                    if len(disk_names) > 100:
+                        break
         except FileNotFoundError:
             disk_names = []
         if len(disk_names) <= 100:

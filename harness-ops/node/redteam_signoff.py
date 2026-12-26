@@ -563,43 +563,50 @@ class RedTeamSignoff:
                 clean = [r for r in rids if isinstance(r, str) and r]
                 if not clean:
                     return {}
-                placeholders = ",".join("?" for _ in clean)
-                rows = db.execute(
-                    f"SELECT result_id, audit_status, verdict, signer_actor, manifest_sha256, "
-                    f"audit_git_commit, gate_verdicts_json, note, updated_at "
-                    f"FROM dataset_redteam_signoffs WHERE result_id IN ({placeholders})",
-                    clean,
-                ).fetchall()
+                rows = []
+                for idx in range(0, len(clean), 500):
+                    chunk = clean[idx:idx + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows.extend(
+                        db.execute(
+                            f"SELECT result_id, audit_status, verdict, signer_actor, manifest_sha256, "
+                            f"audit_git_commit, gate_verdicts_json, note, updated_at "
+                            f"FROM dataset_redteam_signoffs WHERE result_id IN ({placeholders})",
+                            chunk,
+                        ).fetchall()
+                    )
             else:
                 rows = db.execute(
                     "SELECT result_id, audit_status, verdict, signer_actor, manifest_sha256, "
                     "audit_git_commit, gate_verdicts_json, note, updated_at "
                     "FROM dataset_redteam_signoffs"
                 ).fetchall()
-        # Look up current registered dataset-manifest sha256 in one SQLite read so manifest_matches is accurate without file I/O.
+        # Look up current registered dataset-manifest sha256 in batched SQLite reads (<=500 vars/query).
         reg_shas = {}
         if rows and self.results is not None:
             want = [r["result_id"] for r in rows]
             try:
                 with self.results._db() as rdb:
-                    placeholders = ",".join("?" for _ in want)
-                    for rr in rdb.execute(
-                        f"SELECT result_id, manifest, observations FROM results WHERE result_id IN ({placeholders})",
-                        want,
-                    ).fetchall():
-                        man = json.loads(rr["manifest"] or "{}")
-                        obs = json.loads(rr["observations"] or "[]")
-                        sources = man.get("sources") if isinstance(man, dict) else None
-                        if isinstance(sources, list) and isinstance(obs, list):
-                            for src, ob in zip(sources, obs):
-                                if isinstance(src, dict) and src.get("name") == "dataset-manifest":
-                                    if isinstance(ob, dict) and ob.get("sha256"):
-                                        reg_shas[rr["result_id"]] = ob["sha256"]
-                                    break
-                        elif isinstance(obs, dict):
-                            m_obs = obs.get("dataset-manifest")
-                            if isinstance(m_obs, dict) and m_obs.get("sha256"):
-                                reg_shas[rr["result_id"]] = m_obs["sha256"]
+                    for idx in range(0, len(want), 500):
+                        chunk = want[idx:idx + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        for rr in rdb.execute(
+                            f"SELECT result_id, manifest, observations FROM results WHERE result_id IN ({placeholders})",
+                            chunk,
+                        ).fetchall():
+                            man = json.loads(rr["manifest"] or "{}")
+                            obs = json.loads(rr["observations"] or "[]")
+                            sources = man.get("sources") if isinstance(man, dict) else None
+                            if isinstance(sources, list) and isinstance(obs, list):
+                                for src, ob in zip(sources, obs):
+                                    if isinstance(src, dict) and src.get("name") == "dataset-manifest":
+                                        if isinstance(ob, dict) and ob.get("sha256"):
+                                            reg_shas[rr["result_id"]] = ob["sha256"]
+                                        break
+                            elif isinstance(obs, dict):
+                                m_obs = obs.get("dataset-manifest")
+                                if isinstance(m_obs, dict) and m_obs.get("sha256"):
+                                    reg_shas[rr["result_id"]] = m_obs["sha256"]
             except (OSError, ValueError, sqlite3.Error):
                 pass
         out = {}

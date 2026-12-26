@@ -102,8 +102,13 @@ def running(jobs, limit=20):
     queue = getattr(getattr(jobs, "dispatch", None), "queue", None)
     if queue is not None:
         candidate_ids = [r["job_id"] for r in queue.rows(("preparing", "queued", "claimed", "blocked"))]
+        disk_names = []
         try:
-            disk_names = os.listdir(jobs.dir)
+            with os.scandir(jobs.dir) as it:
+                for entry in it:
+                    disk_names.append(entry.name)
+                    if len(disk_names) > 100:
+                        break
         except FileNotFoundError:
             disk_names = []
         if len(disk_names) <= 100:

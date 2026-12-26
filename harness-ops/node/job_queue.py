@@ -269,6 +269,20 @@ class JobQueue:
         with self._transaction() as db:
             return self._row(db.execute("SELECT * FROM jobs WHERE job_id=?", (jid,)).fetchone())
 
+    def get_many(self, jids):
+        ids = [j for j in dict.fromkeys(jids) if isinstance(j, str) and j]
+        if not ids:
+            return {}
+        out = {}
+        with self._transaction() as db:
+            for idx in range(0, len(ids), 500):
+                chunk = ids[idx:idx + 500]
+                slots = ",".join("?" for _ in chunk)
+                for row in db.execute(f"SELECT * FROM jobs WHERE job_id IN ({slots})", tuple(chunk)):
+                    parsed = self._row(row)
+                    out[parsed["job_id"]] = parsed
+        return out
+
     def by_request(self, request_id):
         with self._transaction() as db:
             return self._row(db.execute("SELECT * FROM jobs WHERE request_id=?", (request_id,)).fetchone())
@@ -329,6 +343,34 @@ class JobQueue:
     def job_id_set(self):
         with self._transaction() as db:
             return {row[0] for row in db.execute("SELECT job_id FROM jobs")}
+
+    def count(self):
+        with self._transaction() as db:
+            row = db.execute("SELECT COUNT(*) FROM jobs").fetchone()
+            return int(row[0]) if row else 0
+
+    def recently_committed(self, limit=100, *, states=None, research=None, search=None):
+        """Return recently committed jobs ordered by status_committed_at DESC so long-queued jobs
+        that started/finished recently are never missed by sequence-ordered pagination."""
+        clauses, params = ["status_committed_at IS NOT NULL"], []
+        if states is not None:
+            states = tuple(states)
+            if not states:
+                return []
+            slots = ",".join("?" for _ in states)
+            clauses.append(f"state IN ({slots})")
+            params.extend(states)
+        if research:
+            clauses.append("json_extract(spec, '$.research_id') = ?")
+            params.append(research)
+        if search:
+            like = f"%{search}%"
+            clauses.append("(lower(job_id) LIKE ? OR lower(spec) LIKE ?)")
+            params.extend((like, like))
+        sql = f"SELECT * FROM jobs WHERE {' AND '.join(clauses)} ORDER BY status_committed_at DESC LIMIT ?"
+        params.append(int(limit))
+        with self._transaction() as db:
+            return [self._row(row) for row in db.execute(sql, tuple(params))]
 
     def duty_rows(self, *, since=None, include_unbounded=True):
         """Return only local rows that can affect agent check-in / dashboard duties:

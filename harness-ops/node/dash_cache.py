@@ -20,6 +20,9 @@ class SnapshotCache:
         self._value = None
         self._built_at = 0.0
         self._refreshing = False
+        self._dirty_while_refreshing = False
+        self._refresh_done = threading.Event()
+        self._refresh_done.set()
         self._last_error = None
         self._stop = threading.Event()
         self._bg_thread = None
@@ -62,12 +65,24 @@ class SnapshotCache:
                 "last_error": self._last_error,
             }
 
-    def invalidate(self, *, trigger_async: bool = False):
-        """Mark the cached snapshot stale so the next reader or background tick refreshes it."""
+    def invalidate(self, *, trigger_async: bool = False, wait_s: float = 0.0):
+        """Mark the cached snapshot stale so the next reader or async refresher updates it (preserves SWR).
+
+        When `trigger_async=True`, only warms already-populated caches (never spawns unsolicited threads on
+        cold caches). If `wait_s > 0`, waits at most `wait_s` seconds for the async rebuild to land so fast
+        databases reflect direct UI mutations immediately while slow production databases remain bounded.
+        """
+        ev = None
         with self._lock:
             self._built_at = 0.0
-            if trigger_async and not self._stop.is_set():
-                self._trigger_async_locked()
+            if trigger_async and self._value is not None and not self._stop.is_set():
+                if self._refreshing:
+                    self._dirty_while_refreshing = True
+                else:
+                    self._trigger_async_locked()
+                ev = self._refresh_done
+        if ev is not None and wait_s > 0:
+            ev.wait(timeout=float(wait_s))
 
     def clear(self):
         """Drop the cached value completely (used after mutations that must reflect immediately)."""
@@ -84,17 +99,24 @@ class SnapshotCache:
         if self._refreshing or self._stop.is_set():
             return
         self._refreshing = True
+        self._dirty_while_refreshing = False
+        self._refresh_done = threading.Event()
         t = threading.Thread(target=self._run_async, daemon=True, name=f"snap-{self.name}")
         t.start()
 
     def _run_async(self):
-        try:
-            self._build_sync()
-        except Exception:  # noqa: BLE001 - error recorded in self._last_error
-            pass
-        finally:
+        while True:
+            try:
+                self._build_sync()
+            except Exception:  # noqa: BLE001 - error recorded in self._last_error
+                pass
             with self._lock:
+                if self._dirty_while_refreshing and not self._stop.is_set():
+                    self._dirty_while_refreshing = False
+                    continue
                 self._refreshing = False
+                self._refresh_done.set()
+                return
 
     def _build_sync(self):
         with self._build_lock:

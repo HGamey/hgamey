@@ -413,15 +413,17 @@ class Dash:
         if sub and sub[0] == "meeting":
             raw_path = urlparse(h.path).path
             if sub == ["meeting"] and not raw_path.endswith("/"):
-                loc = "/dash/meeting/" + ("?" + query if query else "")
+                safe_q = "".join(c for c in query if 32 <= ord(c) < 127)
+                loc = "/dash/meeting/" + ("?" + safe_q if safe_q else "")
                 return h._send(302, b"", "text/plain", {**HEADERS, "Location": loc})
             return self._meeting(h, raw_path)
         norm_page = "/" + "/".join(parts)
         if norm_page in RETIRED_REDIRECTS:
             dest = RETIRED_REDIRECTS[norm_page]
-            if query:
+            safe_q = "".join(c for c in query if 32 <= ord(c) < 127)
+            if safe_q:
                 base_dest, sep, frag = dest.partition("#")
-                dest = f"{base_dest}?{query}" + (f"#{frag}" if sep else "")
+                dest = f"{base_dest}?{safe_q}" + (f"#{frag}" if sep else "")
             return h._send(302, b"", "text/plain", {**HEADERS, "Location": dest})
         if sub in (["jobs"], ["fleet"], ["games"], ["results"], ["datasets"], ["requirements"], ["research"], ["doctor"]):
             return self._static(h, sub[0] + ".html")
@@ -1105,7 +1107,7 @@ class Dash:
         if not isinstance(updated, (int, float)) or (now - updated) <= ZOMBIE_ITEM_MAX_AGE_S:
             return False
         actor = item.get("actor_label") or item.get("actor") or ""
-        return (not actor) or (actor in disabled_agents) or ((now - updated) > ZOMBIE_ITEM_MAX_AGE_S)
+        return (not actor) or (actor in disabled_agents)
 
     def _questions(self, research_id=None, *, include_archived=False, archived_counter=None):
         research = getattr(self.job_service, "research", None) if self.job_service else None
@@ -1310,18 +1312,34 @@ class Dash:
         storage_svc = getattr(js, "dataset_storage", None) if js else None
         if storage_svc is not None:
             try:
-                snap = storage_svc.all_datasets(cached=True)
-                for t in (snap.get("targets") or []):
-                    sp = t.get("space") or {}
-                    tot = sp.get("total_bytes")
-                    free = sp.get("free_bytes")
-                    used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
-                    disks.append({
-                        "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
-                        "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
-                        "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
-                        "below_floor": bool(sp.get("below_floor")),
-                    })
+                snap_cache = getattr(storage_svc, "_all_datasets_cache", None)
+                snap = snap_cache.peek() if snap_cache is not None else None
+                if snap is None:
+                    if snap_cache is not None:
+                        snap_cache.trigger_async()
+                    # Non-blocking fallback while cold cache warms asynchronously
+                    for t in getattr(storage_svc, "_targets", None) or []:
+                        sp = storage_svc.probe_space_nonblocking(t)
+                        tot, free = sp.get("total_bytes"), sp.get("free_bytes")
+                        used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
+                        disks.append({
+                            "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
+                            "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
+                            "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
+                            "below_floor": bool(sp.get("below_floor")),
+                        })
+                else:
+                    for t in (snap.get("targets") or []):
+                        sp = t.get("space") or {}
+                        tot = sp.get("total_bytes")
+                        free = sp.get("free_bytes")
+                        used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
+                        disks.append({
+                            "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
+                            "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
+                            "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
+                            "below_floor": bool(sp.get("below_floor")),
+                        })
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1352,7 +1370,7 @@ class Dash:
                 meeting["generated_at"] = st_meta.get("generated_at")
                 meeting["status"] = "synced" if st_meta["approved_count"] == redteam["approved"] else "stale"
             else:
-                meeting["status"] = "synced" if (now - meeting["mtime"]) < 7 * 86400 else "stale"
+                meeting["status"] = "untracked"
 
         q_arch, r_arch = [], []
         questions = self._questions(include_archived=include_archived, archived_counter=q_arch)
