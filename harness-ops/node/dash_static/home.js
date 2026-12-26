@@ -138,17 +138,23 @@
       : (center ? `中心已用 ${center.used_pct ?? "—"}%` : "无存储目标");
   }
 
-  let polling = null;
+  let polling = null, summaryPolling = null;
+  function pollSummary() {
+    if (summaryPolling) return summaryPolling;
+    summaryPolling = api("/dash/api/summary")
+      .then(summary => { if (summary) { S.summary = summary; renderSummary(summary); } })
+      .catch(() => null)
+      .finally(() => { summaryPolling = null; });
+    return summaryPolling;
+  }
   async function pollHome() {
+    // Fire /dash/api/summary independently so top 4 KPI cards paint in <150ms without waiting on /dash/api/home.
+    pollSummary();
     if (polling) return polling;
     polling = (async () => {
       try {
-        const [h, summary] = await Promise.all([
-          api("/dash/api/home"),
-          api("/dash/api/summary").catch(() => null),
-        ]);
+        const h = await api("/dash/api/home");
         S.home = h;
-        if (summary) { S.summary = summary; renderSummary(summary); }
         $("live").className = "live ok"; $("live-text").textContent = `实时 · ${hm(h.now)}`;
         $("live").title = `最近更新 ${full(h.now)}`;
         renderQuestions(h); renderReviews(h); renderTasks(h); renderReports(h); renderPhones(h); renderAgents(h); renderSteerBtn(h);
@@ -456,10 +462,27 @@
   });
   document.addEventListener("hgamey-target-change", () => { const button = $("research-submit"); if (button && !S.busy) button.disabled = !HGTarget.canWrite(); });
   function every(ms, fn) {
-    let timer = null;
-    const tick = async () => { clearTimeout(timer); if (!document.hidden) await fn(); timer = setTimeout(tick, ms); };
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
-    window.addEventListener("pagehide", () => clearTimeout(timer));
+    let timer = null, running = false;
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(tick, ms);
+    };
+    const tick = async () => {
+      clearTimeout(timer);
+      timer = null;
+      if (document.hidden) { schedule(); return; }
+      if (running) return;
+      running = true;
+      try { await fn(); }
+      finally { running = false; schedule(); }
+    };
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        pollSummary();
+        if (!running) tick();
+      }
+    });
+    window.addEventListener("pagehide", () => { clearTimeout(timer); timer = null; });
     return tick;
   }
   every(15000, pollHome)();

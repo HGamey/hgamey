@@ -285,10 +285,11 @@ def _redact(s):
 # ═════════════ 主体 ═════════════
 
 class Dash:
-    def __init__(self, phonefarm_root, gol_root, jobs_dir, jobs=None, fleet=None, lan_plain=False):
+    def __init__(self, phonefarm_root, gol_root, jobs_dir, jobs=None, fleet=None, lan_plain=False, remote=None):
         self._lan_plain = lan_plain
         self.pf_root, self.gol_root, self.jobs_dir = phonefarm_root, gol_root, jobs_dir
         self.job_service = jobs
+        self.remote = remote
         node_dir = os.path.dirname(os.path.dirname(jobs_dir.rstrip("/")))  # ~/node
         self.goals = dash_goals.Goals(os.environ.get("HG_GOALS_DIR", os.path.join(node_dir, "goals")),
                                       os.path.join(os.path.dirname(jobs_dir.rstrip("/")), "_dash", "demo-goals"),
@@ -316,6 +317,82 @@ class Dash:
         self.live = dash_live.LiveHub(lambda: self.monitor.snapshot()["lock"], live_backend,
                                      device_scopes=jobs.device_scopes if jobs else None)
         self._summary_cache = dash_cache.SnapshotCache("dash_summary", self._build_summary, ttl_s=30.0)
+        self._remote_dev_lock = threading.Lock()
+        self._remote_dev_cache = None
+        self._remote_dev_inflight = False
+        self._remote_dev_threads = set()
+        self._remote_dev_closed = False
+
+    def set_remote(self, remote):
+        """Attach node_remote.Remote lazily (never probes devices at startup; refreshed async on /summary)."""
+        self.remote = remote
+
+    def _remote_dev_state(self):
+        lock = getattr(self, "_remote_dev_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._remote_dev_lock = lock
+        if not hasattr(self, "_remote_dev_cache"):
+            self._remote_dev_cache = None
+        if not hasattr(self, "_remote_dev_inflight"):
+            self._remote_dev_inflight = False
+        threads = getattr(self, "_remote_dev_threads", None)
+        if threads is None:
+            threads = set()
+            self._remote_dev_threads = threads
+        if not hasattr(self, "_remote_dev_closed"):
+            self._remote_dev_closed = False
+        return lock, threads
+
+    def _local_remote_nonblocking(self, ttl_s=15.0):
+        """Return cached `remote.devices()` snapshot immediately without blocking; refresh async single-flight."""
+        remote_svc = getattr(self, "remote", None)
+        if remote_svc is None:
+            return None
+        lock, threads = self._remote_dev_state()
+        now_m = time.monotonic()
+        with lock:
+            cached = self._remote_dev_cache
+            is_fresh = cached is not None and (now_m - cached[0]) < ttl_s
+            if (not is_fresh) and (not self._remote_dev_inflight) and (not self._remote_dev_closed):
+                self._remote_dev_inflight = True
+
+                def _worker():
+                    try:
+                        val = remote_svc.devices()
+                        if isinstance(val, dict):
+                            with lock:
+                                if not self._remote_dev_closed:
+                                    self._remote_dev_cache = (time.monotonic(), val)
+                                    sc = getattr(self, "_summary_cache", None)
+                                    if sc is not None:
+                                        sc.clear()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    finally:
+                        with lock:
+                            self._remote_dev_inflight = False
+                            threads.discard(threading.current_thread())
+
+                t = threading.Thread(target=_worker, name="dash-remote-devices", daemon=True)
+                t.start()
+                threads.add(t)
+        return cached[1] if cached is not None else None
+
+    def close(self, timeout=5.0):
+        """Stop background refresh threads cleanly (summary cache + non-blocking remote device probe)."""
+        lock, threads = self._remote_dev_state()
+        with lock:
+            self._remote_dev_closed = True
+            active = list(threads)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for t in active:
+            if t.ident is not None:
+                rem = max(0.0, deadline - time.monotonic())
+                t.join(timeout=rem)
+        sc = getattr(self, "_summary_cache", None)
+        if sc is not None and hasattr(sc, "close"):
+            sc.close(timeout=max(0.0, deadline - time.monotonic()))
 
     # ── 认证 ──
     def _pass(self):
@@ -1375,11 +1452,13 @@ class Dash:
                     reg_devices = raw_reg.get("devices") if isinstance(raw_reg.get("devices"), list) else (raw_reg.get("items") or [])
             except Exception:  # noqa: BLE001
                 reg_devices = []
+        local_remote = self._local_remote_nonblocking()
         local_fleet_snap = self.monitor.snapshot()
         fh = fleet_health.evaluate(
             local_node_id=local_node_id,
             local_node_name=local_name,
             local_fleet=local_fleet_snap,
+            local_remote=local_remote,
             remote_nodes=remote_nodes,
             registered_devices=reg_devices,
             remote_seen_store=getattr(js, "remote_seen", None) if js else None,

@@ -52,9 +52,12 @@ class DashSlimPR2Tests(unittest.TestCase):
         ds = getattr(self.jobs, "dataset_storage", None)
         if ds is not None:
             ds.close(timeout=5.0)
-        sc = getattr(self.board, "_summary_cache", None)
-        if sc is not None and hasattr(sc, "close"):
-            sc.close(timeout=5.0)
+        if hasattr(self.board, "close"):
+            self.board.close(timeout=5.0)
+        else:
+            sc = getattr(self.board, "_summary_cache", None)
+            if sc is not None and hasattr(sc, "close"):
+                sc.close(timeout=5.0)
 
     def test_four_tabs_overview_kpis_and_datasets_redteam_badges_and_filters(self):
         jid = "cdcdcdcdcdcd"
@@ -777,6 +780,159 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertEqual(second["targets"][0]["deferred_auto_sync_count"], 3)
         finally:
             ds.close()
+
+    def test_home_summary_paints_independently_before_slow_home_api(self):
+        self.board.goals = mock.Mock(list=lambda: [], harness_support=lambda: {"ok": False, "error": None})
+        self.board.shot_dir = str(self.tmp / "screens")
+        self.board.jobs_dir = str(self.jobs.dir)
+        self.board.monitor.history = lambda: []
+        if getattr(self.board, "_summary_cache", None) is not None:
+            self.board._summary_cache.clear()
+
+        home_held = []
+        summary_hits = {"n": 0}
+        base = "http://%s:%d" % self.address
+        try:
+            with self._browser_page() as page:
+                # Instrument setTimeout(15000) to verify zero duplicate 15s timers across visibility toggles
+                page.add_init_script("""(() => {
+                    window.__timers15k = 0;
+                    const origSet = window.setTimeout;
+                    const origClear = window.clearTimeout;
+                    const active = new Set();
+                    window.setTimeout = function(fn, ms, ...args) {
+                        const id = origSet.call(window, function() { active.delete(id); return fn(); }, ms, ...args);
+                        if (ms === 15000) { active.add(id); window.__timers15k = active.size; }
+                        return id;
+                    };
+                    window.clearTimeout = function(id) {
+                        active.delete(id);
+                        window.__timers15k = active.size;
+                        return origClear.call(window, id);
+                    };
+                    window.__active15k = () => active.size;
+                })();""")
+
+                def count_summary(route):
+                    summary_hits["n"] += 1
+                    route.continue_()
+
+                # Hold /dash/api/home in-flight so it CANNOT resolve before we assert KPI paint!
+                def hold_home(route):
+                    home_held.append(route)
+
+                page.route("**/dash/api/summary*", count_summary)
+                page.route("**/dash/api/home", hold_home)
+                page.goto(base + "/dash")
+                # Top 4 KPI cards must paint immediately from /dash/api/summary even while /dash/api/home is pending
+                page.wait_for_selector("#kpi-redteam-val .ov-ok", timeout=5000)
+                self.assertTrue(home_held, "expected /dash/api/home to still be in-flight when summary KPIs painted")
+                self.assertIn("已三签", page.text_content("#kpi-redteam-val"))
+                self.assertIn("在线", page.text_content("#kpi-fleet-val"))
+                self.assertEqual(summary_hits["n"], 1)
+
+                # Simulate 2 foreground returns while /dash/api/home is STILL stalled:
+                # clear KPI sentinel before dispatch, await response + renderSummary DOM paint + microtask flush
+                # so summaryPolling is guaranteed cleared before the next trigger (0% CI flake).
+                for expected_hits in (2, 3):
+                    page.evaluate("() => { document.getElementById('kpi-redteam-val').textContent = ''; }")
+                    with page.expect_response(lambda r: "/dash/api/summary" in r.url and r.status == 200, timeout=5000):
+                        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+                    page.wait_for_selector("#kpi-redteam-val .ov-ok", timeout=5000)
+                    page.evaluate("() => new Promise(r => setTimeout(r, 0))")
+                    self.assertEqual(summary_hits["n"], expected_hits, "visibilitychange must refresh /summary while /home is pending")
+
+                # Now fulfill /dash/api/home and confirm progressive completion + exactly 1 active 15s timer
+                for route in home_held:
+                    route.fulfill(json={
+                        "now": time.time(), "steer": False, "questions": [], "reviews": [],
+                        "tasks": [], "slots": [], "fleet_age_s": 0, "elsewhere": [], "agents": [],
+                    })
+                page.wait_for_selector("#live.ok", timeout=5000)
+                page.wait_for_load_state("networkidle")
+                self.assertEqual(page.evaluate("() => window.__active15k()"), 1, "expected exactly 1 active 15s timer (no timer leak)")
+        finally:
+            self._drain_caches()
+
+    def test_summary_includes_local_remote_devices_and_live_truth_meeting_status(self):
+        mdir = self.tmp / "meeting-live-flag"
+        mdir.mkdir(parents=True)
+        (mdir / "MEETING.html").write_text("<!doctype html><html><body>live</body></html>", encoding="utf-8")
+        (mdir / "meeting-status.json").write_text(json.dumps({"live_truth": True}), encoding="utf-8")
+        self.board.meeting_dir = str(mdir)
+        self.board.goals = mock.Mock(list=lambda: [], harness_support=lambda: {"ok": False, "error": None})
+        self.board.shot_dir = str(self.tmp / "screens")
+        self.board.jobs_dir = str(self.jobs.dir)
+        self.board.monitor.history = lambda: []
+        # Simulate cold restart: local FleetState has NOT sampled USB devices yet (devices=[]),
+        # while node_remote.Remote.devices() takes 350ms to probe 2 live local USB devices.
+        self.board.monitor.snapshot = lambda: {
+            "devices": [], "lock": {"status": "free"}, "age_s": None, "error": None,
+        }
+        probe_done = threading.Event()
+
+        def slow_devices():
+            time.sleep(0.35)
+            probe_done.set()
+            return {
+                "devices": [
+                    {"serial": "USBDEV001", "transport": "adb", "state": "device"},
+                    {"serial": "USBDEV002", "transport": "hdc", "state": "device"},
+                ]
+            }
+
+        # Attach a REAL SnapshotCache (production path, not Dash.__new__ uncached fallback)
+        import dash_cache
+        self.board._summary_cache = dash_cache.SnapshotCache("dash_summary", self.board._build_summary, ttl_s=30.0)
+        self.board.remote = mock.Mock(devices=slow_devices)
+        try:
+            # 1) Cold /summary must NOT block on 350ms slow remote.devices() (<200ms)
+            t0 = time.perf_counter()
+            code, summary_cold = self.web("GET", "/summary")
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(code, 200)
+            self.assertLess(dt_ms, 200.0, f"cold /summary blocked on slow remote.devices(): {dt_ms:.1f}ms")
+            self.assertEqual(summary_cold["meeting"]["status"], "live", summary_cold["meeting"])
+
+            # 2) Once single-flight background probe completes, sc.clear() evicts the cold snapshot so the
+            #    VERY NEXT /summary immediately returns 2/2 (NOT stale 0->0->2 SWR!)
+            self.assertTrue(probe_done.wait(timeout=3.0), "background remote.devices() probe did not finish")
+            for _ in range(50):
+                if getattr(self.board, "_remote_dev_cache", None) is not None and not getattr(self.board, "_remote_dev_inflight", True):
+                    break
+                time.sleep(0.01)
+            t1 = time.perf_counter()
+            code2, summary_warm = self.web("GET", "/summary")
+            dt2_ms = (time.perf_counter() - t1) * 1000.0
+            self.assertEqual(code2, 200)
+            self.assertLess(dt2_ms, 200.0)
+            fh = summary_warm["fleet_health"]
+            self.assertEqual(fh["online_devices"], 2, fh)
+            self.assertEqual(fh["total_devices"], 2, fh)
+
+            # 3) Late worker finishing after close() must NOT mutate SnapshotCache generation
+            gate = threading.Event()
+            started = threading.Event()
+
+            def late_devices():
+                started.set()
+                gate.wait(timeout=2.0)
+                return {"devices": [{"serial": "USBDEV999", "transport": "adb", "state": "device"}]}
+
+            self.board.remote = mock.Mock(devices=late_devices)
+            self.board._remote_dev_cache = None
+            self.board._local_remote_nonblocking(ttl_s=0.0)
+            self.assertTrue(started.wait(timeout=2.0))
+            gen_before = self.board._summary_cache._generation
+            # Close with short timeout so close() marks _remote_dev_closed=True while late_devices is still blocked
+            self.board.close(timeout=0.05)
+            gen_after_close = self.board._summary_cache._generation
+            gate.set()
+            time.sleep(0.05)
+            self.assertEqual(self.board._summary_cache._generation, gen_after_close, "late worker after close() must NOT call sc.clear()")
+            self.assertEqual(gen_after_close, gen_before)
+        finally:
+            self._drain_caches()
 
 
 if __name__ == "__main__":
