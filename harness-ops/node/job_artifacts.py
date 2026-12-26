@@ -127,14 +127,15 @@ class JobArtifacts:
             raise DirectoryError(503, str(last_error)) from last_error
         raise DirectoryError(last_response['status'], 'execution source could not be read: ' + path)
 
-    def source(self, jid, *, record=None):
+    def source(self, jid, *, record=None, persist=True):
         record = self.center.remote(jid) if record is None else record
         saved = record.get('artifact_source')
         if (saved and saved['job']['state'] == 'finished' and saved['completion_problem'] is None
                 and 'log_size' in saved):
             return saved
         value = json.loads(self.request(jid, '/node/executions/' + jid + '/source', record=record)['body'])
-        self.center.targets.update(jid, artifact_source=value)
+        if persist:
+            self.center.targets.update(jid, artifact_source=value)
         return value
 
     def metadata(self, jid):
@@ -142,14 +143,14 @@ class JobArtifacts:
             return self.source(jid)['job']
         return self.executor._read_meta(jid)
 
-    def completion_problem(self, jid, *, record=None):
+    def completion_problem(self, jid, *, record=None, persist=True):
         remote_rec = self.center.remote(jid) if record is None else (
             record if record.get('execution_node_id') != self.center.local.node_id else None
         )
         if remote_rec:
             if self.center.status(jid, record=remote_rec)['state'] != 'finished':
                 return 'source job has not finished'
-            return self.source(jid, record=remote_rec)['completion_problem']
+            return self.source(jid, record=remote_rec, persist=persist)['completion_problem']
         return self.executor.source_completion_problem(jid, self.executor.status(jid))
 
     def _directories(self, jid, path):
@@ -172,7 +173,14 @@ class JobArtifacts:
         with self._guard:
             return self._files.setdefault((jid, path), threading.Lock())
 
-    def ensure_file(self, jid, path, *, record=None):
+    def _target_present(self, target):
+        try:
+            with self.store.open_file(target):
+                return True
+        except OSError:
+            return False
+
+    def ensure_file(self, jid, path, *, record=None, persist=True):
         relative_path(path)
         with self._lock(jid, path):
             self._directories(jid, path)
@@ -181,13 +189,16 @@ class JobArtifacts:
             partial = jid + '/.collected/' + key + '.partial'
             target = jid + '/out/' + path
             previous = self._receipt(receipt_path)
-            if previous.get('complete') and previous.get('final'):
+            if previous.get('complete') and previous.get('final') and self._target_present(target):
                 return
-            final = self.completion_problem(jid, record=record) is None
+            final = self.completion_problem(jid, record=record, persist=persist) is None
             url = '/jobs/' + jid + '/out?' + urlencode({'path': path})
             info = json.loads(self.request(jid, url + '&meta=1', record=record)['body'])
-            if previous.get('complete') and (previous['size'], previous['sha256']) == (info['size'], info['sha256']):
-                self.store.write_json(receipt_path, {**previous, 'final': final})
+            if (previous.get('complete')
+                    and (previous['size'], previous['sha256']) == (info['size'], info['sha256'])
+                    and self._target_present(target)):
+                if persist:
+                    self.store.write_json(receipt_path, {**previous, 'final': final})
                 return
             same = previous.get('size') == info['size'] and previous.get('sha256') == info['sha256']
             if not same:

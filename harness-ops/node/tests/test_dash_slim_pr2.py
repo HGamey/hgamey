@@ -454,16 +454,21 @@ class DashSlimPR2Tests(unittest.TestCase):
                 self.jobs.dataset_storage.close()
 
     def test_status_summary_map_remote_final_false_zero_targets_get_n_plus_1(self):
-        # Synthetic remote jobs with collected receipt `final=False` (both shared-source and 16 distinct-source,
-        # plus transitioning to `finished` on first read): status_summary_map must execute O(1) SQLite queries
-        # with ZERO `targets.get` calls and ZERO redundant `ensure_file` calls when local center files exist.
+        # Synthetic remote jobs with collected receipt `final=False`:
+        # 1) 1 / 8 / 16 newly-finished sources on first read: O(1) constant SQLite SELECTs & connections,
+        #    0 targets.get, 0 targets.update (persist=False), and per-call (job_id, rel) deduplication;
+        # 2) Remote-only manifest replacement on final=False immediately flips list manifest_matches to False;
+        # 3) Deleting ONLY the local center file while keeping its receipt triggers ensure_file to re-fetch it;
+        # 4) Local center tampering immediately flips list manifest_matches to False.
         import hashlib as _hashlib
+        import sqlite3 as _sqlite3
 
         remote_node = "c" * 32
         targets = self.jobs.center.targets
         artifacts = self.jobs.center.artifacts
         rids = []
         distinct_jids = []
+        remote_contents = {}
         for i in range(16):
             rjid = f"cc{i:010x}"
             distinct_jids.append(rjid)
@@ -486,9 +491,9 @@ class DashSlimPR2Tests(unittest.TestCase):
             out = Path(self.jobs.path(rjid, "out"))
             out.mkdir(parents=True, exist_ok=True)
             manifest_bytes = json.dumps({"frames": [i]}).encode("utf-8")
+            remote_contents[rjid] = manifest_bytes
             (out / "dataset-manifest.json").write_bytes(manifest_bytes)
             (out / "preview.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-            # Mark receipt as complete=True, final=False (the exact state that used to re-enter ensure_file)
             key = _hashlib.sha256(b"dataset-manifest.json").hexdigest()
             col_dir = Path(self.jobs.path(rjid, ".collected"))
             col_dir.mkdir(parents=True, exist_ok=True)
@@ -501,11 +506,9 @@ class DashSlimPR2Tests(unittest.TestCase):
                 "final": False,
                 "error": None,
             }), encoding="utf-8")
-            # Register 1 dataset per distinct remote job (+ 2nd shared-source dataset on rjid 0)
             for suffix in (("a", "b") if i == 0 else ("a",)):
                 rid = f"gi-rem-{i:02d}-{suffix}-compact"
                 rids.append(rid)
-                # Register directly via fake ensure_file (already landed on center disk)
                 with mock.patch.object(artifacts, "ensure_file", return_value=None):
                     self._reg_ds(rjid, rid, frames=20)
                     self.jobs.redteam_signoff.signoff(
@@ -520,85 +523,100 @@ class DashSlimPR2Tests(unittest.TestCase):
                         signer_actor="redteam-1",
                     )
 
-        # 1) Remote final=False: 17 datasets (16 distinct jobs + 1 shared) -> 0 targets.get, 0 ensure_file, 1 get_many!
-        orig_get_many = targets.get_many
-        gm_calls = {"n": 0}
+        def fake_rpc(record, method, path, *args, **kwargs):
+            rjid = record["id"]
+            if path.endswith("/source"):
+                return {"status": 200, "body": json.dumps({
+                    "job": {"state": "finished"}, "completion_problem": None, "log_size": 0,
+                }).encode()}
+            raw = remote_contents[rjid]
+            sha = _hashlib.sha256(raw).hexdigest()
+            if "&meta=1" in path:
+                return {"status": 200, "body": json.dumps({
+                    "size": len(raw), "sha256": sha, "etag": f'"{sha[:8]}"',
+                }).encode()}
+            return {"status": 206, "body": raw, "headers": {}}
 
-        def spy_gm(jids):
-            gm_calls["n"] += 1
-            return orig_get_many(jids)
+        def count_sqlite_ops(subset_rids):
+            conns = {"n": 0}
+            selects = {"n": 0}
+            orig_connect = _sqlite3.connect
 
-        with mock.patch.object(
-            targets, "get", side_effect=AssertionError("targets.get N+1 on remote final=False!"),
-        ), mock.patch.object(
-            artifacts, "ensure_file", side_effect=AssertionError("ensure_file called for already-landed center file!"),
-        ), mock.patch.object(
-            targets, "get_many", side_effect=spy_gm,
-        ):
-            summary = self.jobs.redteam_signoff.status_summary_map(rids)
-        self.assertEqual(gm_calls["n"], 1)
-        self.assertEqual(len(summary), len(rids))
-        for rid in rids:
-            self.assertTrue(summary[rid]["manifest_matches"], rid)
+            def wrapped_connect(*args, **kwargs):
+                conns["n"] += 1
+                c = orig_connect(*args, **kwargs)
 
-        # 2) Transition all 16 remote jobs to finished (first read after completion) -> STILL 0 targets.get, 0 ensure_file!
+                def trace(sql):
+                    if sql.lstrip().upper().startswith("SELECT"):
+                        selects["n"] += 1
+
+                c.set_trace_callback(trace)
+                return c
+
+            with mock.patch.object(_sqlite3, "connect", side_effect=wrapped_connect), \
+                 mock.patch.object(targets, "get", side_effect=AssertionError("targets.get N+1!")), \
+                 mock.patch.object(targets, "update", side_effect=AssertionError("targets.update on read-only list!")), \
+                 mock.patch.object(self.jobs.center, "rpc", side_effect=fake_rpc):
+                res = self.jobs.redteam_signoff.status_summary_map(subset_rids)
+            return conns["n"], selects["n"], res
+
+        # 1) Transition all 16 remote jobs to finished -> first read for 1, 8, 16+1 sources has O(1) SQLite ops!
         for i, rjid in enumerate(distinct_jids):
             targets.update(rjid, observation={
                 "id": rjid, "bin": "custom", "argv": ["capture"], "label": f"rem-{i}",
                 "started": 100.0 + i, "ended": 200.0 + i, "state": "finished", "phase": "finished", "exit": 0,
                 "queue": {"state": "done", "resources": []},
             })
-        gm_calls["n"] = 0
-        with mock.patch.object(
-            targets, "get", side_effect=AssertionError("targets.get N+1 after remote finished transition!"),
-        ), mock.patch.object(
-            artifacts, "ensure_file", side_effect=AssertionError("ensure_file called on first read after finished!"),
-        ), mock.patch.object(
-            targets, "get_many", side_effect=spy_gm,
-        ):
-            summary2 = self.jobs.redteam_signoff.status_summary_map(rids)
-        self.assertEqual(gm_calls["n"], 1)
+        c1, s1, res1 = count_sqlite_ops(rids[:1])
+        c8, s8, res8 = count_sqlite_ops(rids[:9])
+        c16, s16, res16 = count_sqlite_ops(rids)
+        self.assertEqual((c1, s1), (c8, s8), f"expected O(1) SQLite ops for 1 vs 8 sources, got {(c1, s1)} vs {(c8, s8)}")
+        self.assertEqual((c1, s1), (c16, s16), f"expected O(1) SQLite ops for 1 vs 16 sources, got {(c1, s1)} vs {(c16, s16)}")
         for rid in rids:
-            self.assertTrue(summary2[rid]["manifest_matches"], rid)
+            self.assertTrue(res16[rid]["manifest_matches"], rid)
 
-        # 3) If a landed file is tampered on center disk, drift is STILL immediately detected!
+        # Verify shared-source deduplication: gi-rem-00-a & gi-rem-00-b invoke ensure_file only ONCE
+        orig_ensure = artifacts.ensure_file
+        ensure_calls = []
+
+        def spy_ensure(jid, path, *args, **kwargs):
+            ensure_calls.append((jid, path))
+            return orig_ensure(jid, path, *args, **kwargs)
+
+        with mock.patch.object(artifacts, "ensure_file", side_effect=spy_ensure), \
+             mock.patch.object(self.jobs.center, "rpc", side_effect=fake_rpc):
+            self.jobs.redteam_signoff.status_summary_map(["gi-rem-00-a-compact", "gi-rem-00-b-compact"])
+        self.assertEqual(len(ensure_calls), 1, f"expected shared (jid, rel) ensure_file deduplicated to 1, got {ensure_calls}")
+
+        # 2) Remote-ONLY manifest replacement while final=False -> list IMMEDIATELY returns manifest_matches=False!
+        remote_contents[distinct_jids[2]] = json.dumps({"frames": [2, 99999]}).encode("utf-8")
+        with mock.patch.object(targets, "get", side_effect=AssertionError("targets.get called on remote drift!")), \
+             mock.patch.object(targets, "update", side_effect=AssertionError("targets.update called on remote drift!")), \
+             mock.patch.object(self.jobs.center, "rpc", side_effect=fake_rpc):
+            res_drift = self.jobs.redteam_signoff.status_summary_map(["gi-rem-02-a-compact", "gi-rem-03-a-compact"])
+        self.assertFalse(res_drift["gi-rem-02-a-compact"]["manifest_matches"], "remote-only manifest change must flip list to False")
+        self.assertTrue(res_drift["gi-rem-03-a-compact"]["manifest_matches"])
+
+        # 3) Deleting ONLY the local center file while keeping its receipt (complete=True, same sha) -> ensure_file MUST re-fetch!
+        missing_file = Path(self.jobs.path(distinct_jids[1], "out")) / "dataset-manifest.json"
+        missing_file.unlink()
+        with mock.patch.object(targets, "get", side_effect=AssertionError("targets.get called on missing-file re-fetch!")), \
+             mock.patch.object(targets, "update", side_effect=AssertionError("targets.update called on missing-file re-fetch!")), \
+             mock.patch.object(self.jobs.center, "rpc", side_effect=fake_rpc):
+            self.jobs.redteam_signoff.status_summary_map(["gi-rem-01-a-compact"])
+        self.assertTrue(missing_file.is_file(), "ensure_file must re-fetch missing center file even when receipt has matching sha")
+        self.assertEqual(missing_file.read_bytes(), remote_contents[distinct_jids[1]])
+
+        # 4) Center-only tampering on final=False -> list STILL immediately returns manifest_matches=False!
         tampered = Path(self.jobs.path(distinct_jids[0], "out")) / "dataset-manifest.json"
         tampered.write_bytes(b'{"frames":[999]}')
         st_t = tampered.stat()
         os.utime(tampered, ns=(st_t.st_atime_ns, st_t.st_mtime_ns + 2_000_000_000))
-        with mock.patch.object(targets, "get", side_effect=AssertionError("targets.get called on drift check!")):
-            summary3 = self.jobs.redteam_signoff.status_summary_map(rids)
-        self.assertFalse(summary3["gi-rem-00-a-compact"]["manifest_matches"])
-        self.assertFalse(summary3["gi-rem-00-b-compact"]["manifest_matches"])
-        self.assertTrue(summary3["gi-rem-01-a-compact"]["manifest_matches"])
-
-        # 4) If local file & receipt are missing on center disk and real ensure_file pulls from remote (with center.rpc mocked),
-        # record=rec propagates through ensure_file -> completion_problem / source / request / fetch_range with ZERO targets.get!
-        missing_file = Path(self.jobs.path(distinct_jids[1], "out")) / "dataset-manifest.json"
-        missing_file.unlink()
-        rec_key = _hashlib.sha256(b"dataset-manifest.json").hexdigest()
-        (Path(self.jobs.path(distinct_jids[1], ".collected")) / f"{rec_key}.json").unlink()
-        rem_bytes = json.dumps({"frames": [1]}).encode("utf-8")
-        rem_sha = _hashlib.sha256(rem_bytes).hexdigest()
-
-        def fake_rpc(record, method, path, *args, **kwargs):
-            if path.endswith("/source"):
-                return {"status": 200, "body": json.dumps({
-                    "job": {"state": "finished"}, "completion_problem": None, "log_size": 0,
-                }).encode()}
-            if "&meta=1" in path:
-                return {"status": 200, "body": json.dumps({
-                    "size": len(rem_bytes), "sha256": rem_sha, "etag": '"e1"',
-                }).encode()}
-            return {"status": 206, "body": rem_bytes, "headers": {}}
-
-        with mock.patch.object(
-            targets, "get", side_effect=AssertionError("targets.get called during real ensure_file fallback!"),
-        ), mock.patch.object(self.jobs.center, "rpc", side_effect=fake_rpc):
-            summary4 = self.jobs.redteam_signoff.status_summary_map(["gi-rem-01-a-compact"])
-        self.assertTrue(missing_file.is_file(), "ensure_file should have re-fetched missing remote file")
-        # Note: newly re-fetched file has a new inode/mtime so stamp differs -> fail-closed False unless same stamp
-        self.assertIn("manifest_matches", summary4["gi-rem-01-a-compact"])
+        with mock.patch.object(targets, "get", side_effect=AssertionError("targets.get called on center drift!")), \
+             mock.patch.object(self.jobs.center, "rpc", side_effect=fake_rpc):
+            res_center = self.jobs.redteam_signoff.status_summary_map(["gi-rem-00-a-compact", "gi-rem-00-b-compact"])
+        self.assertFalse(res_center["gi-rem-00-a-compact"]["manifest_matches"])
+        self.assertFalse(res_center["gi-rem-00-b-compact"]["manifest_matches"])
 
     def test_list_jobs_tied_timestamp_targets_bounded_and_complete_pagination(self):
         # 350 remote targets sharing the EXACT same submitted_at + 1 running remote target.

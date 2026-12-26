@@ -32,15 +32,15 @@ GATE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 GATE_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/ -]{0,63}$")
 
 
-def _live_manifest_sha_from_row(results, man, obs_list, *, prefetched_targets=None, source_cache=None):
+def _live_manifest_sha_from_row(
+    results, man, obs_list, *, prefetched_targets=None, source_cache=None, ensured_remote=None,
+):
     """Compute live dataset-manifest SHA-256 directly from an already-fetched `(manifest, observations)` row.
 
     Matches `compute_manifest_sha256` + `results.source(rid, "dataset-manifest")` semantics (including
-    live `os.fstat` stamp drift detection and `jobs._sha_cache` reuse) with ZERO per-row SQLite queries
-    when `prefetched_targets` is supplied (batch-loaded via `job_targets.get_many`).
-    For remote `job_output` rows, opens the already-landed center file directly first (avoiding redundant
-    `ensure_file` / `targets.get` lookups on `final=False` or newly-finished remote jobs) and only falls
-    back to `ensure_file(..., record=rec)` when the local file is absent.
+    live `os.fstat` stamp drift detection, remote `final=False` freshness verification, and `jobs._sha_cache`
+    reuse) with O(1) SQLite queries when `prefetched_targets` is supplied (batch-loaded via `job_targets.get_many`
+    and `ensure_file(..., record=rec, persist=False)`).
     Returns `None` when the underlying file is missing, changed after registration, or unreadable.
     """
     if not isinstance(man, dict):
@@ -75,15 +75,14 @@ def _live_manifest_sha_from_row(results, man, obs_list, *, prefetched_targets=No
             jid = source["job_id"]
             path = source["path"]
             rel_out = jid + "/out/" + path
-            try:
-                stream = center.artifacts.store.open_file(rel_out)
-            except FileNotFoundError:
-                rec = prefetched_targets.get(jid)
-                if rec and rec.get("execution_node_id") != center.local.node_id:
-                    center.artifacts.ensure_file(jid, path, record=rec)
-                    stream = center.artifacts.store.open_file(rel_out)
-                else:
-                    raise
+            rec = prefetched_targets.get(jid)
+            if rec and rec.get("execution_node_id") != center.local.node_id:
+                rem_key = (jid, path)
+                if ensured_remote is None or rem_key not in ensured_remote:
+                    center.artifacts.ensure_file(jid, path, record=rec, persist=False)
+                    if ensured_remote is not None:
+                        ensured_remote.add(rem_key)
+            stream = center.artifacts.store.open_file(rel_out)
         else:
             stream = results._open_source(source)
         with stream:
@@ -687,6 +686,7 @@ class RedTeamSignoff:
                     prefetched_targets = None
         out = {}
         source_cache = {}
+        ensured_remote = set()
         for r in rows:
             rid = r["result_id"]
             signed_sha = r["manifest_sha256"]
@@ -700,6 +700,7 @@ class RedTeamSignoff:
                         obs_list,
                         prefetched_targets=prefetched_targets,
                         source_cache=source_cache,
+                        ensured_remote=ensured_remote,
                     )
                 except (OSError, ValueError):
                     cur_sha = None
