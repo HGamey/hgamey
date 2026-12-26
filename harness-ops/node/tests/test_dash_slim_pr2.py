@@ -832,11 +832,13 @@ class DashSlimPR2Tests(unittest.TestCase):
                 self.assertEqual(summary_hits["n"], 1)
 
                 # Simulate 2 foreground returns while /dash/api/home is STILL stalled:
-                # wait for each /summary response + microtask flush so summaryPolling clears before next trigger,
-                # verifying /summary refreshes cleanly AND zero duplicate 15s timers accumulate after /home finishes!
+                # clear KPI sentinel before dispatch, await response + renderSummary DOM paint + microtask flush
+                # so summaryPolling is guaranteed cleared before the next trigger (0% CI flake).
                 for expected_hits in (2, 3):
+                    page.evaluate("() => { document.getElementById('kpi-redteam-val').textContent = ''; }")
                     with page.expect_response(lambda r: "/dash/api/summary" in r.url and r.status == 200, timeout=5000):
                         page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+                    page.wait_for_selector("#kpi-redteam-val .ov-ok", timeout=5000)
                     page.evaluate("() => new Promise(r => setTimeout(r, 0))")
                     self.assertEqual(summary_hits["n"], expected_hits, "visibilitychange must refresh /summary while /home is pending")
 
