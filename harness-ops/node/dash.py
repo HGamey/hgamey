@@ -324,10 +324,8 @@ class Dash:
         self._remote_dev_closed = False
 
     def set_remote(self, remote):
-        """Attach node_remote.Remote and pre-warm its non-blocking device snapshot in the background."""
+        """Attach node_remote.Remote lazily (never probes devices at startup; refreshed async on /summary)."""
         self.remote = remote
-        if remote is not None:
-            self._local_remote_nonblocking()
 
     def _remote_dev_state(self):
         lock = getattr(self, "_remote_dev_lock", None)
