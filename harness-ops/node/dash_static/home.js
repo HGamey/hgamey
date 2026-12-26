@@ -148,9 +148,9 @@
     return summaryPolling;
   }
   async function pollHome() {
-    if (polling) return polling;
     // Fire /dash/api/summary independently so top 4 KPI cards paint in <150ms without waiting on /dash/api/home.
     pollSummary();
+    if (polling) return polling;
     polling = (async () => {
       try {
         const h = await api("/dash/api/home");
@@ -462,10 +462,27 @@
   });
   document.addEventListener("hgamey-target-change", () => { const button = $("research-submit"); if (button && !S.busy) button.disabled = !HGTarget.canWrite(); });
   function every(ms, fn) {
-    let timer = null;
-    const tick = async () => { clearTimeout(timer); if (!document.hidden) await fn(); timer = setTimeout(tick, ms); };
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
-    window.addEventListener("pagehide", () => clearTimeout(timer));
+    let timer = null, running = false;
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(tick, ms);
+    };
+    const tick = async () => {
+      clearTimeout(timer);
+      timer = null;
+      if (document.hidden) { schedule(); return; }
+      if (running) return;
+      running = true;
+      try { await fn(); }
+      finally { running = false; schedule(); }
+    };
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        pollSummary();
+        if (!running) tick();
+      }
+    });
+    window.addEventListener("pagehide", () => { clearTimeout(timer); timer = null; });
     return tick;
   }
   every(15000, pollHome)();

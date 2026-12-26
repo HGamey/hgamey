@@ -317,6 +317,84 @@ class Dash:
         self.live = dash_live.LiveHub(lambda: self.monitor.snapshot()["lock"], live_backend,
                                      device_scopes=jobs.device_scopes if jobs else None)
         self._summary_cache = dash_cache.SnapshotCache("dash_summary", self._build_summary, ttl_s=30.0)
+        self._remote_dev_lock = threading.Lock()
+        self._remote_dev_cache = None
+        self._remote_dev_inflight = False
+        self._remote_dev_threads = set()
+        self._remote_dev_closed = False
+
+    def set_remote(self, remote):
+        """Attach node_remote.Remote and pre-warm its non-blocking device snapshot in the background."""
+        self.remote = remote
+        if remote is not None:
+            self._local_remote_nonblocking()
+
+    def _remote_dev_state(self):
+        lock = getattr(self, "_remote_dev_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._remote_dev_lock = lock
+        if not hasattr(self, "_remote_dev_cache"):
+            self._remote_dev_cache = None
+        if not hasattr(self, "_remote_dev_inflight"):
+            self._remote_dev_inflight = False
+        threads = getattr(self, "_remote_dev_threads", None)
+        if threads is None:
+            threads = set()
+            self._remote_dev_threads = threads
+        if not hasattr(self, "_remote_dev_closed"):
+            self._remote_dev_closed = False
+        return lock, threads
+
+    def _local_remote_nonblocking(self, ttl_s=15.0):
+        """Return cached `remote.devices()` snapshot immediately without blocking; refresh async single-flight."""
+        remote_svc = getattr(self, "remote", None)
+        if remote_svc is None:
+            return None
+        lock, threads = self._remote_dev_state()
+        now_m = time.monotonic()
+        with lock:
+            cached = self._remote_dev_cache
+            is_fresh = cached is not None and (now_m - cached[0]) < ttl_s
+            should_spawn = (not is_fresh) and (not self._remote_dev_inflight) and (not self._remote_dev_closed)
+            if should_spawn:
+                self._remote_dev_inflight = True
+        if should_spawn:
+            def _worker():
+                try:
+                    val = remote_svc.devices()
+                    if isinstance(val, dict):
+                        with lock:
+                            if not self._remote_dev_closed:
+                                self._remote_dev_cache = (time.monotonic(), val)
+                        sc = getattr(self, "_summary_cache", None)
+                        if sc is not None:
+                            sc.invalidate(trigger_async=False)
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    with lock:
+                        self._remote_dev_inflight = False
+                        threads.discard(threading.current_thread())
+            t = threading.Thread(target=_worker, name="dash-remote-devices", daemon=True)
+            with lock:
+                threads.add(t)
+            t.start()
+        return cached[1] if cached is not None else None
+
+    def close(self, timeout=5.0):
+        """Stop background refresh threads cleanly (summary cache + non-blocking remote device probe)."""
+        lock, threads = self._remote_dev_state()
+        with lock:
+            self._remote_dev_closed = True
+            active = list(threads)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for t in active:
+            rem = max(0.0, deadline - time.monotonic())
+            t.join(timeout=rem)
+        sc = getattr(self, "_summary_cache", None)
+        if sc is not None and hasattr(sc, "close"):
+            sc.close(timeout=max(0.0, deadline - time.monotonic()))
 
     # ── 认证 ──
     def _pass(self):
@@ -1376,13 +1454,7 @@ class Dash:
                     reg_devices = raw_reg.get("devices") if isinstance(raw_reg.get("devices"), list) else (raw_reg.get("items") or [])
             except Exception:  # noqa: BLE001
                 reg_devices = []
-        local_remote = None
-        remote_svc = getattr(self, "remote", None)
-        if remote_svc is not None:
-            try:
-                local_remote = remote_svc.devices()
-            except Exception:  # noqa: BLE001
-                local_remote = None
+        local_remote = self._local_remote_nonblocking()
         local_fleet_snap = self.monitor.snapshot()
         fh = fleet_health.evaluate(
             local_node_id=local_node_id,

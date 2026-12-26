@@ -1464,7 +1464,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
     from node_remote_center import RemoteCenter
     jobs.remote_center = RemoteCenter(jobs, remote)
     if board is not None and remote is not None and getattr(board, "remote", None) is None:
-        board.remote = remote
+        if hasattr(board, "set_remote"):
+            board.set_remote(remote)
+        else:
+            board.remote = remote
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -4155,7 +4158,10 @@ def main():
         except Exception as e:  # noqa: BLE001
             log(f"node_remote 起不来，/remote 不可用: {e!r}")
     if board is not None and remote is not None:
-        board.remote = remote
+        if hasattr(board, "set_remote"):
+            board.set_remote(remote)
+        else:
+            board.remote = remote
     srv = GracefulThreadingHTTPServer((a.host, a.port), make_handler(McpChild(root), jobs, token, board, fleet=fleet,
                                                                      remote=remote, canonical_host=a.canonical_host))
     if a.auto_offload_below_gib and getattr(jobs, "dataset_storage", None) is not None:
@@ -4229,6 +4235,8 @@ def main():
                 log(f"警告：停机等待调度线程结束超时（{dispatch_timeout:.1f}s），继续退出")
         if connector:
             connector.close()
+        if board is not None:
+            board.close()
         if remote:
             remote.close()
         if jobs.directory:
