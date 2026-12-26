@@ -356,30 +356,29 @@ class Dash:
         with lock:
             cached = self._remote_dev_cache
             is_fresh = cached is not None and (now_m - cached[0]) < ttl_s
-            should_spawn = (not is_fresh) and (not self._remote_dev_inflight) and (not self._remote_dev_closed)
-            if should_spawn:
+            if (not is_fresh) and (not self._remote_dev_inflight) and (not self._remote_dev_closed):
                 self._remote_dev_inflight = True
-        if should_spawn:
-            def _worker():
-                try:
-                    val = remote_svc.devices()
-                    if isinstance(val, dict):
+
+                def _worker():
+                    try:
+                        val = remote_svc.devices()
+                        if isinstance(val, dict):
+                            with lock:
+                                if not self._remote_dev_closed:
+                                    self._remote_dev_cache = (time.monotonic(), val)
+                                    sc = getattr(self, "_summary_cache", None)
+                                    if sc is not None:
+                                        sc.clear()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    finally:
                         with lock:
-                            if not self._remote_dev_closed:
-                                self._remote_dev_cache = (time.monotonic(), val)
-                        sc = getattr(self, "_summary_cache", None)
-                        if sc is not None:
-                            sc.invalidate(trigger_async=False)
-                except Exception:  # noqa: BLE001
-                    pass
-                finally:
-                    with lock:
-                        self._remote_dev_inflight = False
-                        threads.discard(threading.current_thread())
-            t = threading.Thread(target=_worker, name="dash-remote-devices", daemon=True)
-            with lock:
+                            self._remote_dev_inflight = False
+                            threads.discard(threading.current_thread())
+
+                t = threading.Thread(target=_worker, name="dash-remote-devices", daemon=True)
+                t.start()
                 threads.add(t)
-            t.start()
         return cached[1] if cached is not None else None
 
     def close(self, timeout=5.0):
@@ -390,8 +389,9 @@ class Dash:
             active = list(threads)
         deadline = time.monotonic() + max(0.0, float(timeout))
         for t in active:
-            rem = max(0.0, deadline - time.monotonic())
-            t.join(timeout=rem)
+            if t.ident is not None:
+                rem = max(0.0, deadline - time.monotonic())
+                t.join(timeout=rem)
         sc = getattr(self, "_summary_cache", None)
         if sc is not None and hasattr(sc, "close"):
             sc.close(timeout=max(0.0, deadline - time.monotonic()))

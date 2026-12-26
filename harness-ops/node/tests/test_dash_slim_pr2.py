@@ -832,12 +832,12 @@ class DashSlimPR2Tests(unittest.TestCase):
                 self.assertEqual(summary_hits["n"], 1)
 
                 # Simulate 2 foreground returns while /dash/api/home is STILL stalled:
-                # /summary must refresh cleanly AND zero duplicate 15s timers may accumulate after /home finishes!
+                # wait for each /summary response + microtask flush so summaryPolling clears before next trigger,
+                # verifying /summary refreshes cleanly AND zero duplicate 15s timers accumulate after /home finishes!
                 for expected_hits in (2, 3):
-                    page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
-                    deadline = time.time() + 5.0
-                    while summary_hits["n"] < expected_hits and time.time() < deadline:
-                        page.wait_for_timeout(50)
+                    with page.expect_response(lambda r: "/dash/api/summary" in r.url and r.status == 200, timeout=5000):
+                        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+                    page.evaluate("() => new Promise(r => setTimeout(r, 0))")
                     self.assertEqual(summary_hits["n"], expected_hits, "visibilitychange must refresh /summary while /home is pending")
 
                 # Now fulfill /dash/api/home and confirm progressive completion + exactly 1 active 15s timer
@@ -879,33 +879,56 @@ class DashSlimPR2Tests(unittest.TestCase):
                 ]
             }
 
+        # Attach a REAL SnapshotCache (production path, not Dash.__new__ uncached fallback)
+        import dash_cache
+        self.board._summary_cache = dash_cache.SnapshotCache("dash_summary", self.board._build_summary, ttl_s=30.0)
         self.board.remote = mock.Mock(devices=slow_devices)
-        if getattr(self.board, "_summary_cache", None) is not None:
-            self.board._summary_cache.clear()
         try:
-            # 1) Cold /summary must NOT block on 350ms slow remote.devices() (<150ms)
+            # 1) Cold /summary must NOT block on 350ms slow remote.devices() (<200ms)
             t0 = time.perf_counter()
-            code, summary_cold = self.web("GET", "/summary?refresh=1")
+            code, summary_cold = self.web("GET", "/summary")
             dt_ms = (time.perf_counter() - t0) * 1000.0
             self.assertEqual(code, 200)
             self.assertLess(dt_ms, 200.0, f"cold /summary blocked on slow remote.devices(): {dt_ms:.1f}ms")
             self.assertEqual(summary_cold["meeting"]["status"], "live", summary_cold["meeting"])
 
-            # 2) Once single-flight background probe completes, next /summary returns 2/2 immediately
+            # 2) Once single-flight background probe completes, sc.clear() evicts the cold snapshot so the
+            #    VERY NEXT /summary immediately returns 2/2 (NOT stale 0->0->2 SWR!)
             self.assertTrue(probe_done.wait(timeout=3.0), "background remote.devices() probe did not finish")
-            # Wait briefly for cache write after probe_done
             for _ in range(50):
-                if getattr(self.board, "_remote_dev_cache", None) is not None:
+                if getattr(self.board, "_remote_dev_cache", None) is not None and not getattr(self.board, "_remote_dev_inflight", True):
                     break
                 time.sleep(0.01)
             t1 = time.perf_counter()
-            code2, summary_warm = self.web("GET", "/summary?refresh=1")
+            code2, summary_warm = self.web("GET", "/summary")
             dt2_ms = (time.perf_counter() - t1) * 1000.0
             self.assertEqual(code2, 200)
             self.assertLess(dt2_ms, 200.0)
             fh = summary_warm["fleet_health"]
             self.assertEqual(fh["online_devices"], 2, fh)
             self.assertEqual(fh["total_devices"], 2, fh)
+
+            # 3) Late worker finishing after close() must NOT mutate SnapshotCache generation
+            gate = threading.Event()
+            started = threading.Event()
+
+            def late_devices():
+                started.set()
+                gate.wait(timeout=2.0)
+                return {"devices": [{"serial": "USBDEV999", "transport": "adb", "state": "device"}]}
+
+            self.board.remote = mock.Mock(devices=late_devices)
+            self.board._remote_dev_cache = None
+            self.board._local_remote_nonblocking(ttl_s=0.0)
+            self.assertTrue(started.wait(timeout=2.0))
+            gen_before = self.board._summary_cache._generation
+            # Close with short timeout so close() marks _remote_dev_closed=True while late_devices is still blocked
+            self.board.close(timeout=0.05)
+            gen_after_close = self.board._summary_cache._generation
+            gate.set()
+            time.sleep(0.05)
+            self.assertEqual(self.board._summary_cache._generation, gen_after_close, "late worker after close() must NOT call sc.clear()")
+            self.assertEqual(gen_after_close, gen_before)
         finally:
             self._drain_caches()
 
