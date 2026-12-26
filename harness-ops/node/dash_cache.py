@@ -26,6 +26,7 @@ class SnapshotCache:
         self._last_error = None
         self._stop = threading.Event()
         self._bg_thread = None
+        self._async_thread = None
 
     def get(self, *, refresh: bool = False, sync_refresh: bool = False):
         """Return cached snapshot.
@@ -102,6 +103,7 @@ class SnapshotCache:
         self._dirty_while_refreshing = False
         self._refresh_done = threading.Event()
         t = threading.Thread(target=self._run_async, daemon=True, name=f"snap-{self.name}")
+        self._async_thread = t
         t.start()
 
     def _run_async(self):
@@ -156,6 +158,6 @@ class SnapshotCache:
 
     def close(self):
         self._stop.set()
-        t = self._bg_thread
-        if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=1.0)
+        for t in (self._bg_thread, self._async_thread):
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                t.join(timeout=2.0)

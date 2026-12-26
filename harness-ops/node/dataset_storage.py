@@ -4044,6 +4044,7 @@ class DatasetStorage:
 
     def close(self):
         self._stop_event.set()
+        self._all_datasets_cache.close()
         t = self._retry_thread
         if t is not None and t.is_alive():
             t.join(timeout=2.0)
@@ -5483,6 +5484,8 @@ class DatasetStorage:
 
     def retry_deferred_auto_sync(self, target_id=None, *, exclude_result_id=None):
         """Retry auto-sync datasets previously deferred due to insufficient target free space."""
+        if self._stop_event.is_set():
+            return []
         self._reconcile_orphaned_auto_sync()
         with self._db() as db:
             if target_id is not None:

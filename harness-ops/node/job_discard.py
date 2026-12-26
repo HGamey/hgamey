@@ -1201,6 +1201,10 @@ class JobDiscard:
         return inst
 
     def close(self):
+        with self._guard:
+            caches = list(self._unreferenced_caches.values())
+        for c in caches:
+            c.close()
         sr = getattr(self, "_worker_safe_root", None)
         if sr is not None:
             sr.close()
