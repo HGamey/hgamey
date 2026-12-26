@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HGamey 渲染数据集：质量固化与出厂防回归门禁手册</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/dash/static/meeting-tuesday.css">
+</head>
+<body data-live-truth="1">
+<nav class="m-topbar" aria-label="汇报导航">
+  <div class="m-wrap m-topbar-inner">
+    <a class="m-back" href="/dash">← 返回主看板 (/dash)</a>
+    <div class="m-nav-links">
+      <a href="#sec-defenses">四道防线</a>
+      <a href="#sec-trace">10 项问题固化表</a>
+      <a href="#sec-boundary">平台与编排边界</a>
+      <a href="#sec-extend">G-RT11 自助接入</a>
+      <a href="/dash/datasets">数据集交付页</a>
+      <a href="/dash/requirements">要求对照</a>
+    </div>
+  </div>
+</nav>
+
+<header class="m-header">
+  <div class="m-wrap">
+    <h1>HGamey 渲染数据集：质量固化与出厂防回归门禁手册</h1>
+    <p class="m-subtitle">面向需求方研发与数据 QA 团队的工程对照基线 —— 所有已定位缺陷均沉淀为<strong>代码级默认约束 + CI 回归单测 + 平台 HTTP 硬锁</strong>，杜绝「修新复旧」。<span id="m-live-stamp" class="m-badge blue">读取实时库真值中…</span></p>
+    <div class="m-kpi-grid" aria-label="实时交付真值">
+      <div class="m-kpi">
+        <div class="m-kpi-k">已三签可交付数据集（实时库）</div>
+        <div class="m-kpi-v ok" id="m-kpi-approved">—</div>
+        <div class="m-kpi-s" id="m-kpi-approved-sub">读取中…</div>
+      </div>
+      <div class="m-kpi">
+        <div class="m-kpi-k">平台硬锁拦截 VETO（实时库）</div>
+        <div class="m-kpi-v bad" id="m-kpi-vetoed">—</div>
+        <div class="m-kpi-s" id="m-kpi-vetoed-sub">读取中…</div>
+      </div>
+      <div class="m-kpi">
+        <div class="m-kpi-k">现役测试机群状态</div>
+        <div class="m-kpi-v blue" id="m-kpi-fleet">—</div>
+        <div class="m-kpi-s" id="m-kpi-fleet-sub">读取中…</div>
+      </div>
+      <div class="m-kpi">
+        <div class="m-kpi-k">确定性防回归门禁体系</div>
+        <div class="m-kpi-v">4 道防线 · 10 硬闸</div>
+        <div class="m-kpi-s">G-RT1..G-RT10 · 全栈 CI 双版本绿灯</div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="m-wrap m-main">
+  <section class="m-card" id="sec-defenses">
+    <h2>一、防回归四道确定性防线总览</h2>
+    <p class="m-card-lead">数据从真机渲染采集到进入交付机 <code>C:\HGamey-datasets\</code>，必须依次通过 4 道串行确定性防线；任意一道不通过即 <strong>fail-closed 阻断</strong>。</p>
+    <pre class="m-flow">[真机渲染采集] ──► [无损紧凑打包] ──► [自动化出厂门禁] ──► [平台签审与 RBAC 发布锁] ──► 交付机
+  Layer 1             Layer 2              Layer 3                 Layer 4
+  Vulkan/GLES 灰层     export/repack        G-RT1..G-RT10           SQLite 状态机 + RBAC
+  (HGamey/internal)    (HGamey/experiments) (HGamey/experiments)    (HGamey/hgamey)
+  异常即中止采集        缺省统一格式+摘要     10 道硬闸+全库查重       未签/VETO/同源 → 403/409</pre>
+    <div class="m-table-wrap">
+      <table class="m-table">
+        <thead><tr><th>防线</th><th>责任代码仓与基线 SHA</th><th>确定性硬约束</th><th>自动化验证（CI）</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>1. 采集灰层</strong></td>
+            <td><code>HGamey/internal</code><br><code>#41@22c7005</code>, <code>#42@1e4c1c7</code></td>
+            <td>非法旋钮拒绝启用（<code>knob_errors</code>）；GLES FBO/OOM 异常置 <code>fence_ok=false</code> 且累计 <code>gl_errors</code>；Vulkan 强制截断 TAA/MV/Compute 时序后处理、提交时原子落盘 <code>g_history</code>、立体矩阵为 0 拒绝 <code>applied=true</code></td>
+            <td>Host C++ 单测 <strong>21/21</strong>（15 项 Vulkan/通用 + 6 项 GLES，含独立故障注入测试）+ Android NDK 交叉编译 CI（及本地 OHOS 交叉编译自检）</td>
+          </tr>
+          <tr>
+            <td><strong>2. 打包导出</strong></td>
+            <td><code>HGamey/experiments</code><br><code>#134@fa5dba9</code>, <code>#138@82224e7</code>, <code>#139@2546cca</code></td>
+            <td>交付 PNG 默认纯 <code>RGB</code> + 无损灰度 <code>*_alpha.png</code> sidecar；默认开启 <code>--unify-depth-reverse-z</code>；<code>repack_compact.py</code> 校验真实 PNG IHDR、精确 64 位 SHA-256 与临时目录原子落盘（失败原目录零损）</td>
+            <td><code>test_export_compact.py</code> + <code>test_repack_compact.py</code> + <code>ci_cli_help.py</code>（<strong>40/40</strong> CLI）</td>
+          </tr>
+          <tr>
+            <td><strong>3. 出厂门禁</strong></td>
+            <td><code>HGamey/experiments</code><br><code>#135@7358677</code>, <code>#139@2546cca</code>, <code>#140@2fa5cb4</code></td>
+            <td><code>dataset/adversarial_audit.py</code> 固化 <strong>10 道硬闸（<code>G-RT1..G-RT10</code>）</strong>，统一覆盖目录与 <code>.tar/.tar.gz</code> 归档（禁重复成员遮蔽），缺证据返回 <code>INCOMPLETE</code>（非 <code>PASS</code>），接通 <code>delivery_audit.py --adversarial</code></td>
+            <td><code>dataset/test_*.py</code> <strong>420 collected</strong>（<code>py3.10</code>/<code>py3.12</code> 双绿：417 passed, 3 xfailed；其中 <code>test_adversarial_audit.py</code> 29 项）</td>
+          </tr>
+          <tr>
+            <td><strong>4. 平台强锁</strong></td>
+            <td><code>HGamey/hgamey</code><br><code>#258@b38593a</code>, <code>#259@632043c</code></td>
+            <td>新入库数据默认 <code>pending_redteam</code>；Token 最小权限 RBAC（<code>producer</code>/<code>redteam</code>/<code>delivery_admin</code>/<code>readonly</code>）；强校 <code>signer_actor != producer_actor</code> 与实时 <code>manifest_sha256</code>；未签/VETO 同步交付机直接返回 HTTP <strong>403/409</strong></td>
+            <td><code>harness-ops node tests</code> <strong>916+</strong> 项（<code>py3.10</code>/<code>py3.12</code> 双绿，含 <code>test_redteam_signoff_and_rbac.py</code> / <code>test_fleet_health.py</code> / <code>test_dash_slim_pr1.py</code>）+ <strong>7/7</strong> CI 绿灯</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="m-card" id="sec-trace">
+    <h2>二、历史缺陷 → 代码固化 → CI 单测 → 实盘拦截 追溯总表</h2>
+    <div class="m-filter-row">
+      <input id="m-defect-search" class="m-search" type="search" placeholder="按缺陷、门禁编号（如 G-RT9 / 深度 / 立体）筛选…" aria-label="筛选历史缺陷表">
+    </div>
+    <div class="m-table-wrap">
+      <table class="m-table" id="m-defect-table">
+        <thead><tr><th>#</th><th>历史暴露缺陷</th><th>根因修复 PR / Commit</th><th>固化门禁与单测覆盖</th><th>实盘拦截 / 现状</th></tr></thead>
+        <tbody>
+          <tr><td>1</td><td><strong>TAA / 运动模糊重影与 <code>native_history</code> 残留</strong></td><td><code>internal#37@56ba711</code>, <code>#38@628d55c</code>, <code>#42@1e4c1c7</code></td><td>Vulkan MV/Compute 时序截断 + 提交态 <code>g_history</code> + <code>G-RT3</code>（扫全量 <code>frame.json</code>/<code>*replay.json</code>/<code>reads[*].tonemap</code>）；<code>framedump_vk_hardening_test.cpp</code> + <code>test_grt3_*</code></td><td>历史 3 套引擎泄漏旧集清入隔离区；新采集 <code>native_history=0</code></td></tr>
+          <tr><td>2</td><td><strong>GLES FBO 静默回退（<code>gl_errors=0</code> 假绿）与阴影糊化</strong></td><td><code>internal#41@22c7005</code>, <code>experiments#137@8fbe26a</code></td><td>OOM/残缺 FBO 强制置错中止、多上下文 <code>(ctx, gen, tex)</code> CSM 隔离、4 象限预热 + <code>G-RT4</code> 1440p 局部阴影/边缘锐度增益；<code>gles_replay_fault_test.cpp</code></td><td>早期 15 套鸿蒙低分阴影旧集隔离；新 9 套 HM 7.1 CSM 4× 全部绿灯通过</td></tr>
+          <tr><td>3</td><td><strong><code>RGBA A=0</code> 黑块、<code>ui.png</code> 局部透明与退化 sidecar</strong></td><td><code>experiments#134@fa5dba9</code>, <code>#136@26f4a9f</code>, <code>#139@2546cca</code></td><td>打包层剥离 Alpha 为无损灰度 sidecar + <code>G-RT1</code>（除 <code>ui_layer.png</code> 外全通道禁 <code>RGBA</code>/<code>A&lt;255</code>、禁非天空纯黑洞、禁全 0/255 退化 sidecar）；<code>test_grt1_*</code></td><td>修复早期暴露的 55/80 黑块与 <code>ui.png</code> 透明问题；现交付盘 0 黑块</td></tr>
+          <tr><td>4</td><td><strong>HUD/UI 漏出与 <code>ui_layer.png</code> 3D 场景渗透</strong></td><td><code>internal#31/#32</code>, <code>experiments#139@2546cca</code></td><td>取消 <code>ui_layer.png</code> 无条件豁免，<code>G-RT1</code> 增补不透明占比上限（<code>&gt;65%</code> FAIL）与最小有效透明/非零 Alpha 校验；<code>test_grt1_black_hole_degenerate_sidecar_and_ui_layer_3d_bleed</code></td><td>杜绝整屏 3D 画面渗入 UI 层与 UID 裸露</td></tr>
+          <tr><td>5</td><td><strong>跨平台 Standard-Z / Reverse-Z 静默反向与 <code>float32</code> 边界漂移</strong></td><td><code>experiments#134@fa5dba9</code>, <code>#138@82224e7</code>, <code>#139@2546cca</code>, <code>#140@2fa5cb4</code></td><td>导出默认统一 Reverse-Z；<code>G-RT2</code> 取消 32 帧抽样上限全帧扫 NaN/Inf/立体右眼深度，无天空室内禁 <code>ambiguous</code> 静默放行；统一 <code>SKY_REV_TOL</code> 消除 <code>1e-4</code> 往返偏移</td><td>跨游戏（Unity/UE4/UE5）深度规范 100% 显式对齐，无静默反向</td></tr>
+          <tr><td>6</td><td><strong>相机重投影失配与立体假视差（左右眼雷同/均匀偏置/反号）</strong></td><td><code>experiments#126@58ab192</code>, <code>#133@d8bd8b3</code>, <code>#139@2546cca</code>, <code>internal#42@1e4c1c7</code></td><td><code>delivery_audit.py</code> 2×NN 一致性与重投影核验；<code>G-RT8</code> 逐帧逐档强验左右色图+深度+有限位姿+基线及视差符号（拒 <code>+2</code> 灰阶伪立体与残缺 EXR）；<code>test_grt8_*</code></td><td>截获 <code>yh-hm43</code> 立体 UBO 命中旧相机事故并从灰层与门禁双端根治</td></tr>
+          <tr><td>7</td><td><strong>帧内循环/冻结灌水与跨集高重合、Unity 浮动原点误杀</strong></td><td><code>experiments#139@2546cca</code></td><td><code>G-RT5</code> 补齐全帧跨时间聚类与冻结尾帧检测、<code>samples/</code> 禁 100% 静止废片；<code>G-RT6</code> 默认强校目录索引、双向对称比对、<code>game_id</code> 隔离与浮动原点安全匹配、增 <code>--audit-catalog-nxn</code></td><td>截杀 <code>seq=363</code>（跨集重合）与 <code>seq=385</code>（<code>near_dup=23.46%</code>）；全库 N×N 查重零盲区</td></tr>
+          <tr><td>8</td><td><strong>贴岩/面壁/尾帧崩坏、天空稀释 <code>dP50</code> 与高纹理岩壁盲区</strong></td><td><code>experiments#139@2546cca</code>, <code>#140@2fa5cb4</code></td><td><code>G-RT9</code> 用未舍入非天空 <code>dP50_nonsky</code>（天空豁免收紧至 <code>&gt;=0.85</code>）+ 规范 <code>180p</code> 精确面积池化与子单元标准差 <code>sub_std</code>（任意 <code>k×NN</code> 缩放 <code>0.00e+00</code> 不变性）拦截 <code>near_plane_wall_dead_end</code>；<code>G-RT10</code> 禁训练孤段与跨缺失帧时间倒退</td><td>37 套洁净室内/室外/样本集 <strong>0/37 假阳性</strong>；自动拦截 <code>seq=386</code>（40/115 灰岩壁）与 <code>seq=387</code>（<code>dP50_nonsky=0.1349</code> 贴巨石）</td></tr>
+          <tr><td>9</td><td><strong>未审计直推交付机、产审同源绕过与 <code>.tar</code> 重复成员遮蔽</strong></td><td><code>hgamey#258@b38593a</code>, <code>experiments#139@2546cca</code></td><td>平台 SQLite 强锁 <code>pending_redteam</code>/<code>vetoed</code> 拒推交付副本（HTTP <code>409</code>），强校 <code>signer != producer</code> 与 Token RBAC（HTTP <code>403</code>）；<code>G-RT3</code> 禁 <code>.tar/.tar.gz</code> 重复规范化成员名</td><td>实盘已硬锁全部 <code>vetoed</code> 集及未签 raw，实测交付拦截稳定返回 <code>409</code></td></tr>
+          <tr><td>10</td><td><strong>交付看板 O(18k) 扫描超时与状态源漂移</strong></td><td><code>hgamey#259@632043c7</code>（已合入上线，7/7 CI 绿）+ <code>#260</code>（4-Tab 极简 UI 与周二复盘页）</td><td><code>#259</code>：SQLite 倒序分页索引 + <code>SnapshotCache</code> 单调代数缓存、直读 <code>dataset_redteam_signoffs</code> 真值、清理 52 个废弃文件（合计 2.62 MB，含 2.18 MB 3D 静态包，净删 88,260 行）；<code>#260</code>：4-Tab 极简主导航与 <code>#258</code> 徽章筛选</td><td><code>/dash/api/summary</code> 2ms、<code>/dash/api/requirements</code> 6ms、状态与签审库零漂移</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="m-card-lead" style="margin-top:12px;margin-bottom:0;font-size:13.5px;"><strong>隔离留痕口径注记</strong>：顶部卡片为中控 SQLite 实时签审真值；Windows 交付盘隔离目录 <code>C:\HGamey-datasets-quarantine\</code> 7 个分类子目录下另留痕 <strong>60 套</strong>历史瑕疵旧集（早期清库 56 套 + <code>pruned-g-rt9-legacy</code> 物理隔离 4 套），与现行交付盘完全隔离。</p>
+  </section>
+
+  <section class="m-card" id="sec-boundary">
+    <h2>三、能力边界（原子确定性平台 vs 编排层）与单向固化闭环</h2>
+    <div class="m-table-wrap">
+      <table class="m-table">
+        <thead><tr><th>层级</th><th>职责定位</th><th>必须具备的工程属性</th><th>严禁越界行为</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>底层：原子确定性平台</strong></td>
+            <td>单一原子能力：真机渲染截帧、无损打包与校验、<code>G-RT1..G-RT10</code> 单闸计算、目录索引构建、SQLite 签审状态机与 RBAC 鉴权</td>
+            <td><strong>输入确定 → 输出确定</strong>；无隐式全局状态；可独立 CLI/API 调用；带完整单元测试与 exit code 契约（<code>0=PASS / 1=FAIL / 2=PENDING</code>）</td>
+            <td>不在原子工具内写死业务排期、采样策略或临时豁免特例</td>
+          </tr>
+          <tr>
+            <td><strong>上层：任务编排层</strong></td>
+            <td>按需求目标组合原子工具：多场景采集调度、按桶（<code>training</code>/<code>sample</code>）编排门禁流水线、触发跨集 <code>N×N</code> 复核、异常回流重采与归档</td>
+            <td>面向目标动态组合参数（如 <code>--dataset-role</code>、<code>--catalog-index</code>、<code>--require-catalog-index</code>），所有最终放行必须调用底层原子签审与门禁接口</td>
+            <td><strong>严禁绕过底层门禁或直写交付机目录</strong>；任何编排决策不得覆盖平台 HTTP <code>403</code>/<code>409</code> 硬锁</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <pre class="m-flow">[1. 暴露 1 例真实漏网] ──► [2. 提炼最小可复现毒样本] ──► [3. 当日合入 1 条单测 + 1 条确定性硬闸] ──► [4. 全库实盘 0 误杀回打 + CI 永久锁死]
+  例：seq=386/387 穿岩/岩壁     天空稀释 dP50 + 纹理岩壁        HGamey/experiments#140 (2fa5cb4)           37 洁净集 0/37 FP + 2/2 拦截 + 417 CI 绿</pre>
+  </section>
+
+  <section class="m-card" id="sec-extend">
+    <h2>四、需求方研发团队自助接入与扩展指南（<code>G-RT11</code>）</h2>
+    <p class="m-card-lead">如需新增业务质量红线（如特定材质通道异常、特定相机姿态约束或新构图指标），可直接按以下标准路径接入 <code>HGamey/experiments</code>：</p>
+    <ul>
+      <li><strong>硬闸实现</strong>：<code>HGamey/experiments/dataset/adversarial_audit.py</code>（<code>evaluate_grt1_png_alpha</code> .. <code>evaluate_grt10_segment_time_integrity</code> 及 <code>run_adversarial_audit</code>）</li>
+      <li><strong>交付总入口</strong>：<code>HGamey/experiments/dataset/delivery_audit.py</code>（传 <code>--adversarial</code> 自动串联 <code>G-RT1..G-RT10</code>）</li>
+      <li><strong>永久回归单测</strong>：<code>HGamey/experiments/dataset/test_adversarial_audit.py</code>（<code>TestAdversarialRegressionHarness</code>）</li>
+      <li><strong>CLI 冒烟闸</strong>：<code>HGamey/experiments/dataset/ci_cli_help.py</code>（覆盖全部 40 个脚本入口）</li>
+    </ul>
+    <details class="m-details" open>
+      <summary>新增一条确定性硬闸（如 <code>G-RT11</code>）的最小接入模板</summary>
+      <ol>
+        <li>在 <code>dataset/adversarial_audit.py</code> 新增纯函数 <code>evaluate_grt11_&lt;name&gt;(frames, *, dataset_role="training", ...)</code>，统一经 <code>da._read_member_bytes(f["source"], rel)</code> 兼容目录与 <code>.tar/.tar.gz</code>；阈值判定一律使用未舍入原始浮点，缺证据返回 <code>INCOMPLETE</code>（严禁静默 <code>PASS</code>）。</li>
+        <li>在 <code>dataset/test_adversarial_audit.py</code> 复用 <code>_build_clean_redteam_dataset(..., mutate_fn=...)</code> 补充成对单测：至少 1 条毒样本（<code>status == "FAIL"</code>）+ 1 条零假阳性边界正例（<code>status == "PASS"</code>）。</li>
+        <li>提 PR 后 GitHub Actions 自动跑通 <code>py3.10</code> / <code>py3.12</code> 全量回归，双绿评审通过即生效。</li>
+      </ol>
+    </details>
+    <details class="m-details" open>
+      <summary>日常本地校验与全库 N×N 回归标准命令</summary>
+      <pre class="m-codeblock" id="m-cli-cmds"># 1) 对单套交付目录或 .tar/.tar.gz 运行完整交付校验 + G-RT1..G-RT10 硬闸（强制跨集查重）
+python3 dataset/delivery_audit.py /path/to/dataset-compact \
+  --adversarial --catalog-index /path/to/catalog_index.json --require-catalog-index \
+  --json /tmp/audit_report.json
+
+# 2) 为现有全量交付盘生成跨数据集特征索引，并执行全库 N×N 查重矩阵
+python3 dataset/adversarial_audit.py /path/to/HGamey-datasets/*-compact \
+  --build-catalog-index /tmp/catalog_index.json
+python3 dataset/adversarial_audit.py --audit-catalog-nxn /tmp/catalog_index.json \
+  --json /tmp/nxn_report.json
+
+# 3) 独立运行 G-RT1..G-RT10（训练桶 / 样本桶可显式指定 --dataset-role）
+python3 dataset/adversarial_audit.py /path/to/dataset-compact \
+  --dataset-role training --catalog-index /tmp/catalog_index.json --require-catalog-index
+
+# 4) 新增规则或改动后，本地执行完整回归单测与 40 个 CLI 入口自检
+python3 -m pytest -q dataset/test_adversarial_audit.py dataset/test_delivery_audit.py \
+  dataset/test_repack_compact.py dataset/test_export_compact.py
+python3 dataset/ci_cli_help.py</pre>
+      <button class="m-copy-btn" type="button" data-copy-target="m-cli-cmds">复制命令</button>
+    </details>
+  </section>
+
+  <section class="m-card" id="m-gallery-card" hidden>
+    <h2>五、关键缺陷根治前后实拍对照（轻量缩略图，点击查看 1:1 原图）</h2>
+    <p class="m-card-lead">网格默认按 <code>?thumb=1</code> 加载轻量化 JPEG 缩略图避免拉多 MB 原图卡顿；点击任意图片可在灯箱内查看无损 1:1 原图。</p>
+    <div id="m-gallery" class="m-gallery"></div>
+  </section>
+</main>
+
+<div id="m-lb" class="m-lb" role="dialog" aria-modal="true" aria-label="原图预览">
+  <div class="m-lb-bar">
+    <span id="m-lb-cap"></span>
+    <button id="m-lb-close" class="m-lb-btn" type="button">关闭 (Esc)</button>
+  </div>
+  <div id="m-lb-stage" class="m-lb-stage"><img id="m-lb-img" alt=""></div>
+</div>
+
+<script src="/dash/static/meeting-tuesday.js"></script>
+</body>
+</html>

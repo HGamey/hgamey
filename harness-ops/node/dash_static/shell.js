@@ -15,34 +15,26 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
 (function () {
   const TABS = [
     ["/dash", "main", "总览"],
-    ["/dash/command", "command", "指挥中心"],
-    ["/dash/research", "task", "任务"],
-    ["/dash/research#agents-directory", "agent", "Agent"],
-    ["/dash/fleet", "device", "设备"],
-    ["/dash/structure", "structure", "结构"],
+    ["/dash/fleet", "device", "手机"],
+    ["/dash/datasets", "datasets", "数据"],
+    ["/dash/jobs", "jobs", "任务"],
   ];
-  // 「更多」按谁用分两组：看结果的在前，工程师的工具在后。
+  // 「更多」仅保留二级交付与运维工具（已退役古神页统一 302 重定向，不再占导航）。
   const MORE = [
-    ["/dash/results", "研究结果", "看结果"],
-    ["/dash/datasets", "数据集", "看结果"],
-    ["/dash/requirements", "要求对照", "看结果"],
-    ["/dash/live", "实时画面", "看结果"],
-    ["/dash/games", "游戏与资源", "看结果"],
-    ["/dash/approvals", "待审批", "看结果"],
-    ["/dash/jobs", "作业", "工程师用"],
-    ["/dash/gol", "GOL 目标", "工程师用"],
-    ["/dash/control", "远程调试", "工程师用"],
-    ["/dash/doctor", "环境诊断", "工程师用"],
-    ["/dash/maint", "曲线与日志", "工程师用"],
-    ["/dash/export", "数据导出", "工程师用"],
-    ["/dash/import", "数据导入", "工程师用"],
+    ["/dash/meeting/", "复盘汇报", "交付与研究"],
+    ["/dash/requirements", "要求对照", "交付与研究"],
+    ["/dash/research", "研究与报告", "交付与研究"],
+    ["/dash/results", "原始结果", "交付与研究"],
+    ["/dash/live", "实时画面", "工具"],
+    ["/dash/control", "远程调试", "工具"],
+    ["/dash/games", "游戏与资源", "工具"],
+    ["/dash/doctor", "环境诊断", "工具"],
   ];
   const path = location.pathname.replace(/\/+$/, "") || "/dash";
   function current(p) {
-    if (p === "/dash") return path === "/dash" || path === "/dash/";
-    if (p === "/dash/research#agents-directory") return path === "/dash/research" && location.hash === "#agents-directory";
-    if (p === "/dash/research") return (path === p || path.startsWith(p + "/")) && location.hash !== "#agents-directory";
-    return path === p || path.startsWith(p + "/");
+    const clean = p.replace(/\/+$/, "") || "/dash";
+    if (clean === "/dash") return path === "/dash" || path === "/dash/";
+    return path === clean || path.startsWith(clean + "/");
   }
   // 技术细节（各种 ID、hash、命令、原始记录）默认收起：页面上标了 .tech 的地方只在「更多 → 显示技术细节」打开时出现。
   // 记在这个浏览器上；先于页面内容设好，不闪。

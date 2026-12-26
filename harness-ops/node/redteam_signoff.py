@@ -13,7 +13,7 @@ import sqlite3
 import threading
 import time
 
-from artifact_io import SafeRoot
+from artifact_io import SafeRoot, describe_file, matches_persisted_stamp, stamp
 from node_results import ResultError, encoded, identifier
 
 SCHEMA_VERSION = 1
@@ -30,6 +30,72 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 GATE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 GATE_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/ -]{0,63}$")
+
+
+def _live_manifest_sha_from_row(
+    results, man, obs_list, *, prefetched_targets=None, source_cache=None, ensured_remote=None,
+):
+    """Compute live dataset-manifest SHA-256 directly from an already-fetched `(manifest, observations)` row.
+
+    Matches `compute_manifest_sha256` + `results.source(rid, "dataset-manifest")` semantics (including
+    live `os.fstat` stamp drift detection, remote `final=False` freshness verification, and `jobs._sha_cache`
+    reuse) with O(1) SQLite queries when `prefetched_targets` is supplied (batch-loaded via `job_targets.get_many`
+    and `ensure_file(..., record=rec, persist=False)`).
+    Returns `None` when the underlying file is missing, changed after registration, or unreadable.
+    """
+    if not isinstance(man, dict):
+        return None
+    sources = man.get("sources")
+    pair = None
+    if isinstance(sources, list) and isinstance(obs_list, list):
+        pair = next(
+            ((s, o) for s, o in zip(sources, obs_list) if isinstance(s, dict) and s.get("name") == "dataset-manifest"),
+            None,
+        )
+    if pair is None:
+        return hashlib.sha256(encoded(man).encode("utf-8")).hexdigest()
+    source, obs = pair
+    if not isinstance(obs, dict):
+        return None
+    kind = source.get("kind")
+    if kind == "imported_json":
+        return obs.get("sha256")
+    if kind not in {"job_output", "attachment"} or not obs.get("stamp"):
+        return None
+    cache_key = None
+    if source_cache is not None:
+        locator = (source.get("job_id"), source.get("path")) if kind == "job_output" else (source.get("attachment_id"),)
+        cache_key = (kind, locator, tuple(obs["stamp"]), obs.get("sha256"))
+        if cache_key in source_cache:
+            return source_cache[cache_key]
+    res_sha = None
+    try:
+        if kind == "job_output" and prefetched_targets is not None:
+            center = results.jobs.center
+            jid = source["job_id"]
+            path = source["path"]
+            rel_out = jid + "/out/" + path
+            rec = prefetched_targets.get(jid)
+            if rec and rec.get("execution_node_id") != center.local.node_id:
+                rem_key = (jid, path)
+                if ensured_remote is None or rem_key not in ensured_remote:
+                    center.artifacts.ensure_file(jid, path, record=rec, persist=False)
+                    if ensured_remote is not None:
+                        ensured_remote.add(rem_key)
+            stream = center.artifacts.store.open_file(rel_out)
+        else:
+            stream = results._open_source(source)
+        with stream:
+            before = stamp(os.fstat(stream.fileno()))
+            if matches_persisted_stamp(before, obs["stamp"]):
+                info = describe_file(stream, results.jobs._sha_cache, results.jobs._out_guard)
+                if stream.artifact_stamp == before and (not obs.get("sha256") or info["sha256"] == obs["sha256"]):
+                    res_sha = info["sha256"]
+    except (OSError, ValueError, ResultError):
+        res_sha = None
+    if source_cache is not None and cache_key is not None:
+        source_cache[cache_key] = res_sha
+    return res_sha
 
 
 def compute_manifest_sha256(results, rid):
@@ -581,10 +647,13 @@ class RedTeamSignoff:
                     "audit_git_commit, gate_verdicts_json, note, updated_at "
                     "FROM dataset_redteam_signoffs"
                 ).fetchall()
-        # Look up current registered dataset-manifest sha256 in batched SQLite reads (<=500 vars/query).
-        reg_shas = {}
+        # Batch-load `(manifest, observations)` and deduplicated source `job_targets` in <=500-var chunks
+        # (O(1) SQLite queries total, ZERO per-row `results._row()` or `targets.get()` N+1) and verify
+        # live dataset-manifest file stamps against disk via `_live_manifest_sha_from_row`.
+        parsed_rows = {}
+        source_job_ids = []
         if rows and self.results is not None:
-            want = [r["result_id"] for r in rows]
+            want = [r["result_id"] for r in rows if r["manifest_sha256"]]
             try:
                 with self.results._db() as rdb:
                     for idx in range(0, len(want), 500):
@@ -595,31 +664,47 @@ class RedTeamSignoff:
                             chunk,
                         ).fetchall():
                             man = json.loads(rr["manifest"] or "{}")
-                            obs = json.loads(rr["observations"] or "[]")
+                            obs_list = json.loads(rr["observations"] or "[]")
+                            parsed_rows[rr["result_id"]] = (man, obs_list)
                             sources = man.get("sources") if isinstance(man, dict) else None
-                            if isinstance(sources, list) and isinstance(obs, list):
-                                for src, ob in zip(sources, obs):
-                                    if isinstance(src, dict) and src.get("name") == "dataset-manifest":
-                                        if isinstance(ob, dict) and ob.get("sha256"):
-                                            reg_shas[rr["result_id"]] = ob["sha256"]
+                            if isinstance(sources, list):
+                                for src in sources:
+                                    if (isinstance(src, dict) and src.get("name") == "dataset-manifest"
+                                            and src.get("kind") == "job_output" and src.get("job_id")):
+                                        source_job_ids.append(src["job_id"])
                                         break
-                            elif isinstance(obs, dict):
-                                m_obs = obs.get("dataset-manifest")
-                                if isinstance(m_obs, dict) and m_obs.get("sha256"):
-                                    reg_shas[rr["result_id"]] = m_obs["sha256"]
             except (OSError, ValueError, sqlite3.Error):
                 pass
+        prefetched_targets = None
+        if source_job_ids and self.results is not None:
+            center = getattr(getattr(self.results, "jobs", None), "center", None)
+            targets_store = getattr(center, "targets", None)
+            if targets_store is not None and hasattr(targets_store, "get_many"):
+                try:
+                    prefetched_targets = targets_store.get_many(source_job_ids)
+                except (OSError, ValueError, sqlite3.Error):
+                    prefetched_targets = None
         out = {}
+        source_cache = {}
+        ensured_remote = set()
         for r in rows:
             rid = r["result_id"]
             signed_sha = r["manifest_sha256"]
-            cur_sha = reg_shas.get(rid)
-            if cur_sha is None and signed_sha and self.results is not None:
+            cur_sha = None
+            if signed_sha and self.results is not None and rid in parsed_rows:
                 try:
-                    cur_sha = compute_manifest_sha256(self.results, rid)
-                except (OSError, ValueError, ResultError):
+                    man, obs_list = parsed_rows[rid]
+                    cur_sha = _live_manifest_sha_from_row(
+                        self.results,
+                        man,
+                        obs_list,
+                        prefetched_targets=prefetched_targets,
+                        source_cache=source_cache,
+                        ensured_remote=ensured_remote,
+                    )
+                except (OSError, ValueError):
                     cur_sha = None
-            matches = bool(signed_sha and cur_sha and signed_sha == cur_sha) if cur_sha is not None else None
+            matches = bool(signed_sha and cur_sha and signed_sha == cur_sha)
             try:
                 gates = json.loads(r["gate_verdicts_json"] or "{}")
             except ValueError:
@@ -634,6 +719,7 @@ class RedTeamSignoff:
                 "gate_verdicts": gates if isinstance(gates, dict) else {},
                 "note": r["note"],
                 "updated_at": r["updated_at"],
+                "signed_at": r["updated_at"] if r["verdict"] else None,
             }
         return out
 

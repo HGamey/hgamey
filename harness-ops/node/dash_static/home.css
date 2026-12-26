@@ -1,3 +1,26 @@
+/* 3 秒看清核心运行指标卡片（4-Tab 极简总览） */
+.ov-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 980px) { .ov-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .ov-kpi-grid { grid-template-columns: 1fr; } }
+.ov-kpi { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.ov-kpi-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 13.5px; color: var(--ink2); font-weight: 600; }
+.ov-kpi-head a { color: var(--blue-ink); text-decoration: none; font-weight: 600; white-space: nowrap; }
+.ov-kpi-head a:hover { text-decoration: underline; }
+.ov-kpi-val { font-size: 24px; font-weight: 800; line-height: 1.25; font-variant-numeric: tabular-nums; color: var(--ink); }
+.ov-kpi-sub { font-size: 13px; color: var(--ink2); line-height: 1.5; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ov-ok { color: var(--good-ink); }
+.ov-warn-txt { color: var(--amber-ink); }
+.ov-bad-txt { color: var(--bad-ink); }
+.ov-acc { color: var(--blue-ink); }
+.ov-muted, .ov-muted-big { color: var(--ink2); }
+.ov-pill { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--wash); color: var(--ink); }
+.ov-pill.ov-good { background: var(--teal-soft); color: var(--good-ink); }
+.ov-pill.ov-bad { background: var(--bad-soft); color: var(--bad-ink); }
+.ov-pill.ov-warn { background: var(--amber-soft); color: var(--amber-ink); }
+.ov-retired-strip { background: var(--wash); border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px; font-size: 13.5px; color: var(--ink2); }
+.ov-retired-strip summary { cursor: pointer; font-weight: 600; color: var(--ink2); }
+.ov-retired-strip p { margin: 6px 0 0; }
+
 /* 实时看板首页：第一次打开的人 5 秒内看懂「现在在干什么、进展到哪、下一步是什么」。
    正文 16px / 行高 1.6，小字不小于 14px；文字色都过 tools/contrast_check.py（≥4.5:1，正文 ≥7:1）。 */
 .home { max-width: 1280px; margin: 0 auto; padding: 16px 16px 8px; display: flex; flex-direction: column; gap: 16px; }

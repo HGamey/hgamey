@@ -1,6 +1,16 @@
 /* 数据集: one table, each name a group of version rows, so the numbers line up across all of them. */
 .datasets-page { padding-bottom: var(--sp-7); }
-.datasets-page .page-heading { margin-bottom: var(--sp-4); }
+.datasets-page .page-heading { margin-bottom: var(--sp-3); }
+.ds-filter-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; margin-bottom: var(--sp-3); padding: 10px 14px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); }
+.ds-filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.ds-filter-pill { padding: 4px 11px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--ink); font: inherit; font-size: var(--fs-xs); font-weight: 600; cursor: pointer; }
+.ds-filter-pill:hover { border-color: var(--ink2); }
+.ds-filter-pill.active { background: var(--ink); color: var(--card); border-color: var(--ink); }
+.ds-filter-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: var(--fs-xs); color: var(--ink2); }
+.ds-filter-select { font: inherit; font-size: var(--fs-xs); padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); }
+.ds-filter-check { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; white-space: nowrap; }
+.ds-ver-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ds-rt-badge { font-size: 11.5px; line-height: 1.3; padding: 1px 7px; }
 .datasets-page > #message { font-size: var(--fs-base); color: var(--muted); }
 /* Where the table is wider than the screen, a shade at the edge that has more columns. */
 .ds-scroll { container-type: inline-size; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius);

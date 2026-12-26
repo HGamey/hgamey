@@ -323,8 +323,8 @@ class NodeRead:
         for jid in self._disk_only_job_ids(queue, targets_store):
             _evaluate(jid, None, None)
 
-        # 1b. Always evaluate all non-terminal local and remote rows first so active jobs (even if
-        # submitted earliest and started last) are never missed on any page.
+        # 1b. Always evaluate non-terminal local rows first; remote targets are already streamed in exact
+        # `(observation.started or submitted_at, job_id) DESC` index order by `targets_store.list_recent()`.
         priority_local = [
             row for row in active_rows
             if (sql_states is None or row["state"] in sql_states)
@@ -335,18 +335,6 @@ class NodeRead:
             for row in priority_local:
                 jid = row["job_id"]
                 _evaluate(jid, row, p_targets.get(jid))
-
-        if state != "finished" and hasattr(targets_store, "active_rows"):
-            priority_remote = [
-                rec for rec in targets_store.active_rows(("preparing", "queued", "claimed", "blocked", "unknown"))
-                if not research or ((rec.get("request") or {}).get("spec") or {}).get("research_id") == research
-            ]
-            if priority_remote:
-                p_local = queue.get_many([r["id"] for r in priority_remote]) if hasattr(queue, "get_many") else {}
-                for rec in priority_remote:
-                    jid = rec["id"]
-                    if jid not in seen_ids:
-                        _evaluate(jid, p_local.get(jid), rec)
 
         def _row_upper_started(row):
             sa = row.get("started_at")
@@ -375,7 +363,7 @@ class NodeRead:
         q_done = False
         t_done = False
         q_oldest_upper = float("inf")
-        t_oldest_started = float("inf")
+        t_oldest_key = (float("inf"), "")
         while not (q_done and t_done):
             q_batch = [] if q_done else queue.list_recent(
                 batch_size, q_offset, states=sql_states, research=research or None,
@@ -393,7 +381,7 @@ class NodeRead:
             )
             t_offset += len(t_batch)
             if t_batch:
-                t_oldest_started = _target_sort_started(t_batch[-1])
+                t_oldest_key = (_target_sort_started(t_batch[-1]), str(t_batch[-1]["id"]))
             if len(t_batch) < batch_size:
                 t_done = True
 
@@ -417,10 +405,11 @@ class NodeRead:
 
             if len(entries) > limit:
                 entries.sort(key=lambda pair: pair[0], reverse=True)
-                cutoff_started = entries[limit][0][0]
+                cutoff_key = entries[limit][0]
+                cutoff_started = cutoff_key[0]
                 if not q_done and q_oldest_upper < cutoff_started:
                     q_done = True
-                if not t_done and t_oldest_started < cutoff_started:
+                if not t_done and t_oldest_key <= cutoff_key:
                     t_done = True
                 if q_done and t_done:
                     break

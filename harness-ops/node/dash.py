@@ -298,6 +298,10 @@ class Dash:
         self.showcase_dir = os.path.join(os.path.dirname(jobs_dir.rstrip("/")), "_dash", "showcase")
         # Node-local, read-only static bundle for /dash/meeting/ (MEETING.html, meeting.js, images). Not in the repo.
         self.meeting_dir = os.path.join(os.path.dirname(jobs_dir.rstrip("/")), "_dash", "meeting")
+        self._meeting_thumb_lock = threading.Lock()
+        self._meeting_thumb_cache = collections.OrderedDict()
+        self._meeting_thumb_bytes = 0
+        self._meeting_thumb_inflight = {}
         self.last_view = 0.0
         self.monitor = fleet or FleetState(self.pf_root, None, self.shot_dir,
                                           lease_state=jobs.leases if jobs else None)
@@ -416,7 +420,7 @@ class Dash:
                 safe_q = "".join(c for c in query if 33 <= ord(c) < 127)
                 loc = "/dash/meeting/" + ("?" + safe_q if safe_q else "")
                 return h._send(302, b"", "text/plain", {**HEADERS, "Location": loc})
-            return self._meeting(h, raw_path)
+            return self._meeting(h, raw_path, query)
         norm_page = "/" + "/".join(parts)
         if norm_page in RETIRED_REDIRECTS:
             dest = RETIRED_REDIRECTS[norm_page]
@@ -448,7 +452,7 @@ class Dash:
             return self._send(h, 200, self._phone_work())
         if sub == ["api", "tasks", "now"]:
             return self._task_now(h, parse_qs(query))
-        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("doctor.js", "doctor.css", "target.js", "job-state.js", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "app.css"):
+        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("doctor.js", "doctor.css", "target.js", "job-state.js", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "meeting-tuesday.js", "meeting-tuesday.css", "app.css"):
             return self._static(h, sub[1], query)
         self.last_view = _now()
         self.wake.set()
@@ -763,12 +767,97 @@ class Dash:
             return out
         return roots, {r: walk(r, []) for r in set(roots.values())}
 
-    def _meeting(self, h, raw_path):
-        """Serve node-local read-only meeting bundle files under self.meeting_dir."""
+    def _meeting_thumb_state(self):
+        lock = getattr(self, "_meeting_thumb_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._meeting_thumb_lock = lock
+        cache = getattr(self, "_meeting_thumb_cache", None)
+        if cache is None:
+            cache = collections.OrderedDict()
+            self._meeting_thumb_cache = cache
+        if not hasattr(self, "_meeting_thumb_bytes"):
+            self._meeting_thumb_bytes = sum(len(v) for v in cache.values())
+        inflight = getattr(self, "_meeting_thumb_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._meeting_thumb_inflight = inflight
+        return lock, cache, inflight
+
+    def _meeting_thumb_cached(self, real_target, st, read_raw, max_dim=960):
+        """Return lightweight JPEG thumbnail bytes with thread-safe LRU, byte budget, and per-key single-flight.
+
+        Checks the in-memory cache BEFORE invoking `read_raw()`, so hot GET/HEAD hits never read multi-MB
+        source PNGs from disk. Concurrent cold requests for the same image share a single decode.
+        """
+        max_items = 128
+        max_total_bytes = 16 << 20
+        max_single_bytes = 4 << 20
+        lock, cache, inflight = self._meeting_thumb_state()
+        key = (real_target, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, max_dim)
+        slot = None
+        is_leader = False
+        with lock:
+            hit = cache.get(key)
+            if hit is not None:
+                cache.move_to_end(key)
+                return hit
+            slot = inflight.get(key)
+            if slot is None:
+                slot = {"event": threading.Event(), "result": None}
+                inflight[key] = slot
+                is_leader = True
+        if not is_leader:
+            slot["event"].wait(timeout=30.0)
+            return slot["result"]
+
+        out = None
+        try:
+            raw_data = read_raw()
+            if len(raw_data) <= MEETING_MAX_BYTES:
+                import io
+                from PIL import Image
+                with Image.open(io.BytesIO(raw_data)) as im:
+                    if im.width * im.height <= 40_000_000:
+                        if im.width > max_dim or im.height > max_dim:
+                            im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                        if im.mode in ("RGBA", "LA", "P"):
+                            rgba = im.convert("RGBA")
+                            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                            bg.paste(rgba, mask=rgba.split()[-1])
+                            im = bg
+                        elif im.mode != "RGB":
+                            im = im.convert("RGB")
+                        buf = io.BytesIO()
+                        im.save(buf, format="JPEG", quality=82, optimize=True)
+                        out = buf.getvalue()
+        except Exception:  # noqa: BLE001 - Pillow absent or synthetic/invalid test image
+            out = None
+        finally:
+            with lock:
+                if out is not None and len(out) <= max_single_bytes:
+                    old = cache.pop(key, None)
+                    if old is not None:
+                        self._meeting_thumb_bytes = max(0, self._meeting_thumb_bytes - len(old))
+                    cache[key] = out
+                    self._meeting_thumb_bytes += len(out)
+                    while len(cache) > max_items or self._meeting_thumb_bytes > max_total_bytes:
+                        _, evicted = cache.popitem(last=False)
+                        self._meeting_thumb_bytes = max(0, self._meeting_thumb_bytes - len(evicted))
+                slot["result"] = out
+                inflight.pop(key, None)
+                slot["event"].set()
+        return out
+
+    def _meeting(self, h, raw_path, query=""):
+        """Serve node-local read-only meeting bundle files under self.meeting_dir, falling back to the
+        built-in Tuesday quality solidification handbook page when no custom index exists."""
         prefix = "/dash/meeting/"
         if not raw_path.startswith(prefix):
             return self._send(h, 404, {"error": "not found"})
         suffix = raw_path[len(prefix):]
+        if suffix == "tuesday":
+            return self._static(h, "meeting-tuesday.html")
         if not suffix:
             rel_segs = ["MEETING.html"]
         else:
@@ -786,6 +875,8 @@ class Dash:
             return self._send(h, 404, {"error": "not found"})
         root = getattr(self, "meeting_dir", None)
         if not root or not os.path.isdir(root):
+            if not suffix:
+                return self._static(h, "meeting-tuesday.html")
             return self._send(h, 404, {"error": "not found"})
         real_root = os.path.realpath(root)
         real_target = os.path.realpath(os.path.join(real_root, *rel_segs))
@@ -798,14 +889,45 @@ class Dash:
         try:
             fd = os.open(real_target, flags)
         except OSError:
+            if not suffix:
+                return self._static(h, "meeting-tuesday.html")
             return self._send(h, 404, {"error": "not found"})
+        raw_holder = []
+
+        def _read_raw():
+            nonlocal fd
+            if raw_holder:
+                return raw_holder[0]
+            with os.fdopen(fd, "rb") as f:
+                fd = None
+                buf = f.read(MEETING_MAX_BYTES + 1)
+            raw_holder.append(buf)
+            return buf
+
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size > MEETING_MAX_BYTES:
                 return self._send(h, 404, {"error": "not found"})
-            with os.fdopen(fd, "rb") as f:
-                fd = None
-                data = f.read(MEETING_MAX_BYTES + 1)
+            q = parse_qs(query) if query else {}
+            if q.get("thumb") == ["1"] and ext in (".png", ".jpg", ".jpeg", ".webp"):
+                etag = f'"thumb-{st.st_dev:x}-{st.st_ino:x}-{st.st_mtime_ns:x}-{st.st_ctime_ns:x}-{st.st_size:x}"'
+                inm = (h.headers.get("If-None-Match") or "") if getattr(h, "headers", None) is not None else ""
+                if inm and any(tok.strip() in (etag, f"W/{etag}", "*") for tok in inm.split(",")):
+                    return self._send(
+                        h, 304, b"", "image/jpeg",
+                        extra={"Cache-Control": "private, no-cache", "ETag": etag},
+                    )
+                thumb = self._meeting_thumb_cached(real_target, st, _read_raw)
+                if thumb is not None:
+                    return self._send(
+                        h, 200, thumb, "image/jpeg",
+                        extra={"Cache-Control": "private, no-cache", "ETag": etag},
+                    )
+                data = _read_raw()
+                if len(data) > MEETING_MAX_BYTES:
+                    return self._send(h, 404, {"error": "not found"})
+                return self._send(h, 200, data, MEETING_TYPES[ext], extra={"Cache-Control": "private, no-cache"})
+            data = _read_raw()
         except OSError:
             return self._send(h, 404, {"error": "not found"})
         finally:
@@ -1267,7 +1389,10 @@ class Dash:
         pw = self._phone_work()
         busy_count = len(pw.get("local") or {}) + len(pw.get("remote") or {})
 
-        redteam = {"approved": 0, "vetoed": 0, "pending_redteam": 0, "pending_vlm": 0, "total_current": 0}
+        redteam = {
+            "approved": 0, "vetoed": 0, "pending_redteam": 0, "pending_vlm": 0,
+            "total_current": 0, "approved_frames": 0, "pending_compact": 0, "pending_raw": 0,
+        }
         results_svc = getattr(js, "results", None) if js else None
         signoff_svc = getattr(js, "redteam_signoff", None) if js else None
         if results_svc is not None:
@@ -1285,6 +1410,7 @@ class Dash:
                         break
                 for it in items:
                     rid = it["result_id"]
+                    ds = it.get("dataset") or {}
                     st = (smap.get(rid) or {}).get("audit_status") or "pending_redteam"
                     if st in ("vetoed", "quarantined"):
                         redteam["vetoed"] += 1
@@ -1294,6 +1420,13 @@ class Dash:
                     redteam["total_current"] += 1
                     if st in redteam:
                         redteam[st] += 1
+                    if st == "approved" and isinstance(ds.get("frames"), (int, float)):
+                        redteam["approved_frames"] += int(ds["frames"])
+                    if st == "pending_redteam":
+                        if "-compact" in rid:
+                            redteam["pending_compact"] += 1
+                        else:
+                            redteam["pending_raw"] += 1
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1312,34 +1445,17 @@ class Dash:
         storage_svc = getattr(js, "dataset_storage", None) if js else None
         if storage_svc is not None:
             try:
-                snap_cache = getattr(storage_svc, "_all_datasets_cache", None)
-                snap = snap_cache.peek() if snap_cache is not None else None
-                if snap is None:
-                    if snap_cache is not None:
-                        snap_cache.trigger_async()
-                    # Non-blocking fallback while cold cache warms asynchronously
-                    for t in getattr(storage_svc, "_targets", None) or []:
-                        sp = storage_svc.probe_space_nonblocking(t)
-                        tot, free = sp.get("total_bytes"), sp.get("free_bytes")
-                        used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
-                        disks.append({
-                            "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
-                            "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
-                            "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
-                            "below_floor": bool(sp.get("below_floor")),
-                        })
-                else:
-                    for t in (snap.get("targets") or []):
-                        sp = t.get("space") or {}
-                        tot = sp.get("total_bytes")
-                        free = sp.get("free_bytes")
-                        used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
-                        disks.append({
-                            "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
-                            "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
-                            "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
-                            "below_floor": bool(sp.get("below_floor")),
-                        })
+                # Always read live non-blocking space snapshot directly (<0.1ms) without waiting on heavy dedup scan
+                for t in getattr(storage_svc, "_targets", None) or []:
+                    sp = storage_svc.probe_space_nonblocking(t)
+                    tot, free = sp.get("total_bytes"), sp.get("free_bytes")
+                    used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
+                    disks.append({
+                        "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
+                        "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
+                        "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
+                        "below_floor": bool(sp.get("below_floor")),
+                    })
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1361,16 +1477,22 @@ class Dash:
 
         meeting = {"present": False, "status": "missing", "url": "/dash/meeting/", "approved_db": redteam["approved"]}
         mdir = getattr(self, "meeting_dir", None)
-        if mdir and os.path.isfile(os.path.join(mdir, "MEETING.html")):
+        mfile = os.path.join(mdir, "MEETING.html") if mdir else None
+        if mfile and os.path.isfile(mfile):
             meeting["present"] = True
-            meeting["mtime"] = _mtime(os.path.join(mdir, "MEETING.html"))
+            meeting["mtime"] = _mtime(mfile)
             st_meta = _load(os.path.join(mdir, "meeting-status.json"))
-            if isinstance(st_meta, dict) and isinstance(st_meta.get("approved_count"), int):
+            if isinstance(st_meta, dict) and st_meta.get("live_truth") is True:
+                meeting["status"] = "live"
+            elif isinstance(st_meta, dict) and isinstance(st_meta.get("approved_count"), int):
                 meeting["bundle_approved"] = st_meta["approved_count"]
                 meeting["generated_at"] = st_meta.get("generated_at")
                 meeting["status"] = "synced" if st_meta["approved_count"] == redteam["approved"] else "stale"
             else:
                 meeting["status"] = "untracked"
+        elif os.path.isfile(os.path.join(STATIC_DIR, "meeting-tuesday.html")):
+            meeting["present"] = True
+            meeting["status"] = "live"
 
         q_arch, r_arch = [], []
         questions = self._questions(include_archived=include_archived, archived_counter=q_arch)
@@ -1383,6 +1505,9 @@ class Dash:
                 "ok": fh["ok"],
                 "alerts": fh["alerts"],
                 "nodes": fh["nodes"],
+                "devices": fh["devices"],
+                "retired_nodes": fh.get("retired_nodes") or [],
+                "retired_devices": fh.get("retired_devices") or [],
                 "online_devices": sum(1 for d in fh["devices"] if d.get("online")),
                 "total_devices": len(fh["devices"]),
                 "busy_devices": busy_count,
