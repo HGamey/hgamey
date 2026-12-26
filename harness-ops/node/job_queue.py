@@ -1,6 +1,7 @@
 """Durable admission and declared-resource scheduling; not a device lease."""
 from contextlib import contextmanager
 import json
+import math
 from pathlib import Path
 import secrets
 import sqlite3
@@ -11,6 +12,20 @@ import job_events
 
 
 STATES = ("preparing", "queued", "claimed", "blocked", "done")
+_SORT_UPPER_EXPR = "COALESCE(started_at, MAX(submitted_at, COALESCE(status_committed_at, submitted_at)))"
+
+
+def build_job_search_text(job_id, spec):
+    """Decoded, casefolded search haystack matching NodeRead.list_jobs() semantics (supports CJK & Unicode)."""
+    if not isinstance(spec, dict):
+        spec = {}
+    payload = {
+        "id": job_id,
+        "bin": spec.get("bin"),
+        "label": spec.get("label"),
+        "argv": spec.get("argv"),
+    }
+    return json.dumps(payload, ensure_ascii=False).casefold()
 
 
 class RequestConflict(ValueError):
@@ -59,9 +74,22 @@ class JobQueue:
                 db.execute("ALTER TABLE jobs ADD COLUMN host_capacity_release TEXT")
             for column, declaration in (("status_revision", "INTEGER NOT NULL DEFAULT 0"),
                                         ("status_projection", "TEXT"), ("status_committed_at", "REAL"),
-                                        ("paused", "INTEGER NOT NULL DEFAULT 0")):
+                                        ("paused", "INTEGER NOT NULL DEFAULT 0"),
+                                        ("started_at", "REAL"),
+                                        ("search_text", "TEXT")):
                 if column not in columns:
                     db.execute(f"ALTER TABLE jobs ADD COLUMN {column} {declaration}")
+                    if column == "search_text":
+                        missing_search = db.execute("SELECT job_id, spec FROM jobs WHERE search_text IS NULL").fetchall()
+                        if missing_search:
+                            updates = []
+                            for mrow in missing_search:
+                                try:
+                                    spec_obj = json.loads(mrow["spec"])
+                                except ValueError:
+                                    spec_obj = {}
+                                updates.append((build_job_search_text(mrow["job_id"], spec_obj), mrow["job_id"]))
+                            db.executemany("UPDATE jobs SET search_text=? WHERE job_id=?", updates)
             db.execute("CREATE TABLE IF NOT EXISTS job_event_stream (id INTEGER PRIMARY KEY CHECK(id=1), stream_id TEXT NOT NULL)")
             db.execute("INSERT OR IGNORE INTO job_event_stream(id,stream_id) VALUES (1,?)", (secrets.token_hex(16),))
             db.execute("""CREATE TABLE IF NOT EXISTS job_events (
@@ -70,6 +98,7 @@ class JobQueue:
                 at REAL NOT NULL, committed_status TEXT NOT NULL, UNIQUE(job_id,revision))""")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state)")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_committed_at ON jobs(status_committed_at)")
+            db.execute(f"CREATE INDEX IF NOT EXISTS jobs_sort_upper ON jobs({_SORT_UPPER_EXPR} DESC, job_id DESC)")
             db.execute("CREATE INDEX IF NOT EXISTS job_events_by_job ON job_events(job_id,sequence)")
             db.execute("CREATE TABLE IF NOT EXISTS host_capacity (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)")
             self._configure_capacity(db, host_capacity, default_cpu)
@@ -124,6 +153,7 @@ class JobQueue:
             return None
         value = dict(row)
         value.pop("sequence")
+        value.pop("search_text", None)
         value["spec"] = json.loads(value["spec"])
         value["resources"] = canonical_resources(json.loads(value["resources"]), value["spec"].get("device_binding"))
         value["state_reason"] = json.loads(value["state_reason"]) if value["state_reason"] else None
@@ -137,15 +167,30 @@ class JobQueue:
         row = self._row(db.execute("SELECT * FROM jobs WHERE job_id=?", (jid,)).fetchone())
         if row is None:
             return None
+        obs_started = None
+        if isinstance(observation, dict):
+            raw_started = observation.get("started")
+            if isinstance(raw_started, (int, float)) and math.isfinite(raw_started):
+                obs_started = float(raw_started)
         projection = job_events.projection(row, observation, waiting)
         if projection == row["status_projection"]:
+            if obs_started is not None and row.get("started_at") != obs_started:
+                db.execute("UPDATE jobs SET started_at=? WHERE job_id=?", (obs_started, jid))
+                row["started_at"] = obs_started
             return row
         revision, at = row["status_revision"] + 1, time.time()
         if row["status_revision"] == 0 and kind != "admitted":
             kind = "baseline"
         encoded = json.dumps(projection)
-        db.execute("UPDATE jobs SET status_revision=?,status_projection=?,status_committed_at=? WHERE job_id=?",
-                   (revision, encoded, at, jid))
+        if obs_started is not None:
+            db.execute(
+                "UPDATE jobs SET status_revision=?,status_projection=?,status_committed_at=?,started_at=? WHERE job_id=?",
+                (revision, encoded, at, obs_started, jid),
+            )
+            row["started_at"] = obs_started
+        else:
+            db.execute("UPDATE jobs SET status_revision=?,status_projection=?,status_committed_at=? WHERE job_id=?",
+                       (revision, encoded, at, jid))
         db.execute("INSERT INTO job_events(event_id,job_id,revision,kind,at,committed_status) VALUES (?,?,?,?,?,?)",
                    (secrets.token_hex(16), jid, revision, kind, at, encoded))
         row.update(status_revision=revision, status_projection=projection, status_committed_at=at)
@@ -183,10 +228,10 @@ class JobQueue:
             job_capacity.check_fit(spec, self._capacity(db))
             job_id = job_id or secrets.token_hex(6)
             db.execute("""INSERT INTO jobs
-                (job_id, request_id, fingerprint, spec, resources, submitted_at, state)
-                VALUES (?, ?, ?, ?, ?, ?, 'preparing')""",
+                (job_id, request_id, fingerprint, spec, resources, submitted_at, state, search_text)
+                VALUES (?, ?, ?, ?, ?, ?, 'preparing', ?)""",
                 (job_id, request_id, fingerprint, json.dumps(spec),
-                 json.dumps(resources), time.time()))
+                 json.dumps(resources), time.time(), build_job_search_text(job_id, spec)))
             return self._publish(db, job_id, "admitted"), True
 
     def ready(self, jid):
@@ -316,8 +361,18 @@ class JobQueue:
             )
             return [self._row(row) for row in rows]
 
-    def list_recent(self, limit=200, offset=0, *, states=None, research=None, search=None):
-        """SQL-paginated recent jobs (`ORDER BY sequence DESC LIMIT ? OFFSET ?`) with pushdown filters."""
+    @staticmethod
+    def _search_clause(search):
+        needle = search.casefold()
+        esc_needle = json.dumps(needle, ensure_ascii=True)[1:-1].lower()
+        clause = (
+            "(CASE WHEN search_text IS NOT NULL THEN instr(search_text, ?) > 0 "
+            "ELSE (instr(lower(job_id), ?) > 0 OR instr(lower(spec), ?) > 0 OR instr(lower(spec), ?) > 0) END)"
+        )
+        return clause, (needle, needle, needle, esc_needle)
+
+    def list_recent(self, limit=200, offset=0, *, states=None, research=None, search=None, after=None):
+        """SQL-paginated jobs ordered by upper-bound timestamp DESC so delayed-start jobs never drop out."""
         clauses, params = [], []
         if states is not None:
             states = tuple(states)
@@ -329,13 +384,16 @@ class JobQueue:
         if research:
             clauses.append("json_extract(spec, '$.research_id') = ?")
             params.append(research)
+        if after is not None:
+            after_started, after_jid = float(after[0]), str(after[1])
+            clauses.append("(started_at IS NULL OR started_at < ? OR (started_at = ? AND job_id < ?))")
+            params.extend((after_started, after_started, after_jid))
         if search:
-            # Coarse case-insensitive pushdown on job_id or raw spec text; caller still verifies exact haystack.
-            like = f"%{search}%"
-            clauses.append("(lower(job_id) LIKE ? OR lower(spec) LIKE ?)")
-            params.extend((like, like))
+            clause, sparams = self._search_clause(search)
+            clauses.append(clause)
+            params.extend(sparams)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM jobs{where} ORDER BY sequence DESC LIMIT ? OFFSET ?"
+        sql = f"SELECT * FROM jobs{where} ORDER BY {_SORT_UPPER_EXPR} DESC, job_id DESC LIMIT ? OFFSET ?"
         params.extend((int(limit), int(offset)))
         with self._transaction() as db:
             return [self._row(row) for row in db.execute(sql, tuple(params))]
@@ -350,8 +408,7 @@ class JobQueue:
             return int(row[0]) if row else 0
 
     def recently_committed(self, limit=100, *, states=None, research=None, search=None):
-        """Return recently committed jobs ordered by status_committed_at DESC so long-queued jobs
-        that started/finished recently are never missed by sequence-ordered pagination."""
+        """Return recently committed jobs ordered by status_committed_at DESC."""
         clauses, params = ["status_committed_at IS NOT NULL"], []
         if states is not None:
             states = tuple(states)
@@ -364,9 +421,9 @@ class JobQueue:
             clauses.append("json_extract(spec, '$.research_id') = ?")
             params.append(research)
         if search:
-            like = f"%{search}%"
-            clauses.append("(lower(job_id) LIKE ? OR lower(spec) LIKE ?)")
-            params.extend((like, like))
+            clause, sparams = self._search_clause(search)
+            clauses.append(clause)
+            params.extend(sparams)
         sql = f"SELECT * FROM jobs WHERE {' AND '.join(clauses)} ORDER BY status_committed_at DESC LIMIT ?"
         params.append(int(limit))
         with self._transaction() as db:

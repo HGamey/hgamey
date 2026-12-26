@@ -2282,7 +2282,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             caller = self.agent or ("dashboard" if dashboard else "admin")
             if name is not None and ("tier" in q or "channel" in q):
                 item, filename = dataset.raw(name, (q.get("tier") or [""])[0], (q.get("channel") or [""])[0])
-                if download_log_svc is not None:
+                if download_log_svc is not None and not getattr(self, "_head_only", False):
                     download_log_svc.record(rid, "file", caller, self.headers, frame=name, tier=(q.get("tier") or [""])[0],
                                             channel=(q.get("channel") or [""])[0], size=item.get("bytes"))
                 with dataset.open(item) as blob:
@@ -2298,7 +2298,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(416, b"", extra={"Content-Range": f"bytes */{size}"})
                 status = 206
             archive.check()
-            if download_log_svc is not None:
+            if download_log_svc is not None and not getattr(self, "_head_only", False):
                 download_log_svc.record(rid, "frame" if name is not None else "version", caller, self.headers,
                                         frame=name, range_start=start, size=size)
             self.send_response(status)

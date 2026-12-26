@@ -18,6 +18,8 @@ class SnapshotCache:
         self._lock = threading.Lock()
         self._build_lock = threading.Lock()
         self._value = None
+        self._value_gen = -1
+        self._generation = 0
         self._built_at = 0.0
         self._refreshing = False
         self._dirty_while_refreshing = False
@@ -26,7 +28,7 @@ class SnapshotCache:
         self._last_error = None
         self._stop = threading.Event()
         self._bg_thread = None
-        self._async_thread = None
+        self._async_threads = set()
 
     def get(self, *, refresh: bool = False, sync_refresh: bool = False):
         """Return cached snapshot.
@@ -38,6 +40,7 @@ class SnapshotCache:
         """
         now = time.monotonic()
         with self._lock:
+            req_gen = self._generation
             has_val = self._value is not None
             fresh = has_val and (now - self._built_at) < self.ttl_s
             val = self._value
@@ -46,7 +49,7 @@ class SnapshotCache:
             if has_val and not sync_refresh:
                 self._trigger_async_locked()
                 return val
-        return self._build_sync()
+        return self._build_sync(force=sync_refresh, min_gen=req_gen)
 
     def peek(self):
         """Return current cached value without blocking (or None if never built)."""
@@ -69,12 +72,13 @@ class SnapshotCache:
     def invalidate(self, *, trigger_async: bool = False, wait_s: float = 0.0):
         """Mark the cached snapshot stale so the next reader or async refresher updates it (preserves SWR).
 
-        When `trigger_async=True`, only warms already-populated caches (never spawns unsolicited threads on
-        cold caches). If `wait_s > 0`, waits at most `wait_s` seconds for the async rebuild to land so fast
-        databases reflect direct UI mutations immediately while slow production databases remain bounded.
+        Increments the monotonic generation so any in-flight build started before this invalidation
+        cannot commit a stale snapshot over newer state. When `trigger_async=True`, only warms
+        already-populated caches (never spawns unsolicited threads on cold caches).
         """
         ev = None
         with self._lock:
+            self._generation += 1
             self._built_at = 0.0
             if trigger_async and self._value is not None and not self._stop.is_set():
                 if self._refreshing:
@@ -86,9 +90,11 @@ class SnapshotCache:
             ev.wait(timeout=float(wait_s))
 
     def clear(self):
-        """Drop the cached value completely (used after mutations that must reflect immediately)."""
+        """Drop the cached value completely and bump generation so in-flight refreshes cannot overwrite it."""
         with self._lock:
+            self._generation += 1
             self._value = None
+            self._value_gen = -1
             self._built_at = 0.0
 
     def trigger_async(self):
@@ -103,37 +109,55 @@ class SnapshotCache:
         self._dirty_while_refreshing = False
         self._refresh_done = threading.Event()
         t = threading.Thread(target=self._run_async, daemon=True, name=f"snap-{self.name}")
-        self._async_thread = t
+        self._async_threads.add(t)
         t.start()
 
     def _run_async(self):
-        while True:
-            try:
-                self._build_sync()
-            except Exception:  # noqa: BLE001 - error recorded in self._last_error
-                pass
+        me = threading.current_thread()
+        try:
+            while True:
+                try:
+                    self._build_sync(force=True)
+                except Exception:  # noqa: BLE001 - error recorded in self._last_error
+                    pass
+                with self._lock:
+                    if self._dirty_while_refreshing and not self._stop.is_set():
+                        self._dirty_while_refreshing = False
+                        continue
+                    self._refreshing = False
+                    self._refresh_done.set()
+                    return
+        finally:
             with self._lock:
-                if self._dirty_while_refreshing and not self._stop.is_set():
-                    self._dirty_while_refreshing = False
-                    continue
-                self._refreshing = False
-                self._refresh_done.set()
-                return
+                self._async_threads.discard(me)
 
-    def _build_sync(self):
+    def _build_sync(self, *, force: bool = False, min_gen: int | None = None):
         with self._build_lock:
+            if not force:
+                now = time.monotonic()
+                with self._lock:
+                    if (
+                        self._value is not None
+                        and (now - self._built_at) < self.ttl_s
+                        and (min_gen is None or self._value_gen >= min_gen)
+                    ):
+                        return self._value
+            with self._lock:
+                start_gen = self._generation
             try:
                 value = self._builder()
             except Exception as exc:
                 with self._lock:
                     self._last_error = f"{type(exc).__name__}: {exc}"
-                    if self._value is not None:
+                    if self._value is not None and not self._stop.is_set():
                         return self._value
                 raise
             with self._lock:
-                self._value = value
-                self._built_at = time.monotonic()
-                self._last_error = None
+                if not self._stop.is_set() and self._generation == start_gen:
+                    self._value = value
+                    self._value_gen = start_gen
+                    self._built_at = time.monotonic()
+                    self._last_error = None
             return value
 
     def start_background(self, interval_s: float | None = None):
@@ -149,15 +173,28 @@ class SnapshotCache:
                     if self._stop.is_set():
                         break
                     try:
-                        self._build_sync()
+                        self._build_sync(force=True)
                     except Exception:  # noqa: BLE001
                         pass
 
             self._bg_thread = threading.Thread(target=loop, daemon=True, name=f"snap-bg-{self.name}")
             self._bg_thread.start()
 
+    def stop(self):
+        """Signal all refresher threads to stop and prevent any further cache commits."""
+        self._stop.set()
+
+    def has_active_threads(self) -> bool:
+        with self._lock:
+            bg = self._bg_thread
+            threads = [t for t in self._async_threads if t.is_alive()]
+        return bool((bg is not None and bg.is_alive()) or threads)
+
     def close(self):
         self._stop.set()
-        for t in (self._bg_thread, self._async_thread):
-            if t is not None and t.is_alive() and t is not threading.current_thread():
+        with self._lock:
+            threads = [t for t in (self._bg_thread, *self._async_threads) if t is not None]
+        cur = threading.current_thread()
+        for t in threads:
+            if t.is_alive() and t is not cur:
                 t.join(timeout=2.0)

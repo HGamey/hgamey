@@ -244,22 +244,21 @@ def evaluate(
             + (f"（{local_err}）" if local_err else "")
             + (f"（滞后 {int(local_age)}s）" if isinstance(local_age, (int, float)) else ""),
         })
-    for serial, seen_at in (local_last_seen or {}).items():
-        norm_s = normalize_serial(serial)
+    for norm_s, (disp_serial, seen_at) in local_last_seen_norm.items():
         if norm_s in local_devs or (local_node_id, norm_s) in retired_device_keys:
             continue
-        if isinstance(seen_at, (int, float)) and (now - seen_at) <= DEFAULT_DEVICE_MISSING_WINDOW_S:
+        if (now - seen_at) <= DEFAULT_DEVICE_MISSING_WINDOW_S:
             if not include_retired and (now - seen_at) > retired_device_age_s:
-                _record_retired_device(local_node_id, local_node_name, serial, norm_s, seen_at)
+                _record_retired_device(local_node_id, local_node_name, disp_serial, norm_s, seen_at)
                 continue
             alerts.append({
                 "kind": "device_offline",
                 "severity": "critical",
                 "node_id": local_node_id,
                 "node_name": local_node_name,
-                "serial": serial,
+                "serial": disp_serial,
                 "last_seen_at": seen_at,
-                "detail": f"设备 {serial} 已从节点 {local_node_name} 离线消失（上次在线 {int(now - seen_at)}s 前）",
+                "detail": f"设备 {disp_serial} 已从节点 {local_node_name} 离线消失（上次在线 {int(now - seen_at)}s 前）",
             })
 
     # 2. Remote nodes

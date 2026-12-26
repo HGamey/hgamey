@@ -323,44 +323,77 @@ class NodeRead:
         for jid in self._disk_only_job_ids(queue, targets_store):
             _evaluate(jid, None, None)
 
-        # 1b. Always evaluate in-memory active rows and recently-committed rows first so a job that waited
-        # longer than SLACK_S in the queue before starting/finishing is never silently dropped from Page 1/2.
-        priority_rows = [
+        # 1b. Always evaluate all non-terminal local and remote rows first so active jobs (even if
+        # submitted earliest and started last) are never missed on any page.
+        priority_local = [
             row for row in active_rows
             if (sql_states is None or row["state"] in sql_states)
             and (not research or row["spec"].get("research_id") == research)
         ]
-        if hasattr(queue, "recently_committed"):
-            priority_rows.extend(queue.recently_committed(
-                max(limit + 10, 30), states=sql_states, research=research or None, search=search or None,
-            ))
-        if priority_rows:
-            p_targets = targets_store.get_many([r["job_id"] for r in priority_rows]) if hasattr(targets_store, "get_many") else {}
-            for row in priority_rows:
+        if priority_local:
+            p_targets = targets_store.get_many([r["job_id"] for r in priority_local]) if hasattr(targets_store, "get_many") else {}
+            for row in priority_local:
                 jid = row["job_id"]
                 _evaluate(jid, row, p_targets.get(jid))
 
-        # 2. Stream local SQLite rows & remote targets newest-first in bounded batches until we have enough for this page.
+        if state != "finished" and hasattr(targets_store, "active_rows"):
+            priority_remote = [
+                rec for rec in targets_store.active_rows(("preparing", "queued", "claimed", "blocked", "unknown"))
+                if not research or ((rec.get("request") or {}).get("spec") or {}).get("research_id") == research
+            ]
+            if priority_remote:
+                p_local = queue.get_many([r["id"] for r in priority_remote]) if hasattr(queue, "get_many") else {}
+                for rec in priority_remote:
+                    jid = rec["id"]
+                    if jid not in seen_ids:
+                        _evaluate(jid, p_local.get(jid), rec)
+
+        def _row_upper_started(row):
+            sa = row.get("started_at")
+            if isinstance(sa, (int, float)) and math.isfinite(sa):
+                return float(sa)
+            vals = [float(row.get("submitted_at") or 0)]
+            sc = row.get("status_committed_at")
+            if isinstance(sc, (int, float)) and math.isfinite(sc):
+                vals.append(float(sc))
+            return max(vals)
+
+        def _target_sort_started(rec):
+            obs = rec.get("observation")
+            if isinstance(obs, dict):
+                v = obs.get("started")
+                return float(v) if isinstance(v, (int, float)) and math.isfinite(v) else 0.0
+            v = rec.get("submitted_at")
+            return float(v) if isinstance(v, (int, float)) and math.isfinite(v) else 0.0
+
+        # 2. Stream local SQLite rows (ordered by provable upper bound on `started`) & remote targets
+        # (ordered by exact `started`) newest-first in bounded batches until remaining rows on both
+        # sides are strictly below the page cutoff.
         batch_size = max(limit * 2 + 20, 80)
         q_offset = 0
         t_offset = 0
         q_done = False
         t_done = False
-        # Because `started` can differ slightly from `submitted_at` (queue wait), once we have >= limit + 1 entries
-        # we only stop when remaining SQLite rows are strictly older than our cutoff minus a generous slack window.
-        SLACK_S = 600.0
+        q_oldest_upper = float("inf")
+        t_oldest_started = float("inf")
         while not (q_done and t_done):
             q_batch = [] if q_done else queue.list_recent(
-                batch_size, q_offset, states=sql_states, research=research or None, search=search or None,
+                batch_size, q_offset, states=sql_states, research=research or None,
+                search=search or None, after=after,
             )
             q_offset += len(q_batch)
+            if q_batch:
+                q_oldest_upper = _row_upper_started(q_batch[-1])
             if len(q_batch) < batch_size:
                 q_done = True
 
             t_batch = [] if t_done else targets_store.list_recent(
-                batch_size, t_offset, research=research or None, search=search or None,
+                batch_size, t_offset, research=research or None,
+                search=search or None, after=after,
             )
             t_offset += len(t_batch)
+            if t_batch:
+                t_oldest_started = _target_sort_started(t_batch[-1])
             if len(t_batch) < batch_size:
                 t_done = True
 
@@ -385,11 +418,11 @@ class NodeRead:
             if len(entries) > limit:
                 entries.sort(key=lambda pair: pair[0], reverse=True)
                 cutoff_started = entries[limit][0][0]
-                q_oldest = float(q_batch[-1].get("submitted_at") or 0) if q_batch else -1.0
-                t_oldest = float(t_batch[-1].get("submitted_at") or 0) if t_batch else -1.0
-                q_clear = q_done or (q_oldest + SLACK_S < cutoff_started)
-                t_clear = t_done or (t_oldest + SLACK_S < cutoff_started)
-                if q_clear and t_clear:
+                if not q_done and q_oldest_upper < cutoff_started:
+                    q_done = True
+                if not t_done and t_oldest_started < cutoff_started:
+                    t_done = True
+                if q_done and t_done:
                     break
 
         # 2b. Small-DB fallback for `search` in case a meta.json field (e.g. label) was mutated after enqueue.

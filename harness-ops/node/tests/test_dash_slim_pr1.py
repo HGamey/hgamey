@@ -14,6 +14,7 @@ import test_core_flow_web_cli as core  # puts harness-ops/node on sys.path
 import dash  # noqa: E402
 import dash_cache  # noqa: E402
 import dataset_catalog  # noqa: E402
+import dataset_storage  # noqa: E402
 import fleet_health  # noqa: E402
 import meeting_requirements  # noqa: E402
 import redteam_signoff  # noqa: E402
@@ -325,7 +326,7 @@ class DashSlimPR1IntegrationTests(unittest.TestCase):
             ts = now - (180 - i) * 30
             self.jobs._write_meta(jid, {"id": jid, "bin": "fixture", "argv": [], "started": ts, "ended": ts + 5, "exit": 0})
             with q._transaction(write=True) as db:
-                db.execute("UPDATE jobs SET submitted_at = ? WHERE job_id = ?", (ts, jid))
+                db.execute("UPDATE jobs SET submitted_at = ?, status_committed_at = ? WHERE job_id = ?", (ts, ts + 5, jid))
 
         import node_read
         reader = node_read.NodeRead(self.jobs, self.jobs.data_root, str(Path(dash.__file__).resolve().parent))
@@ -566,6 +567,344 @@ class DashSlimPR1IntegrationTests(unittest.TestCase):
         self.assertEqual(len(all_items), 2)
         self.assertEqual(dedup_res["hidden_duplicates"], 1)
         self.assertEqual([g["version"] for g in dedup_items], ["v-new"])
+
+    def test_list_jobs_pagination_no_drops_local_delayed_and_remote_running(self):
+        import node_read
+
+        q = self.jobs.dispatch.queue
+        targets = self.jobs.center.targets
+        pre_existing = q.count()
+        base_t = time.time() + 100_000.0
+        local_ids = []
+        # 301 local done jobs submitted at T + 40*i; job #1 starts late at T + 10450 (rank 41 by started DESC).
+        for i in range(1, 302):
+            jid = f"aa{i:010x}"
+            local_ids.append(jid)
+            sub_ts = base_t + 40.0 * i
+            started_ts = (base_t + 10450.0) if i == 1 else sub_ts
+            committed_ts = started_ts + 2.0
+            q.reserve(f"req-p1-{i}", f"fp-p1-{i}", {"bin": "fixture", "argv": [], "label": f"loc-{i}", "device_access": "none"}, [], job_id=jid)
+            q.set_state(jid, "done")
+            Path(self.jobs.path(jid, "out")).mkdir(parents=True, exist_ok=True)
+            self.jobs._write_meta(jid, {
+                "id": jid, "bin": "fixture", "argv": [], "label": f"loc-{i}",
+                "started": started_ts, "ended": committed_ts, "exit": 0,
+            })
+            with q._transaction(write=True) as db:
+                db.execute(
+                    "UPDATE jobs SET submitted_at = ?, status_committed_at = ? WHERE job_id = ?",
+                    (sub_ts, committed_ts, jid),
+                )
+
+        reader = node_read.NodeRead(self.jobs, self.jobs.data_root, str(Path(dash.__file__).resolve().parent))
+
+        def drain(params):
+            collected = []
+            cur = None
+            seen_cursors = set()
+            while True:
+                qp = {**params}
+                if cur is not None:
+                    self.assertNotIn(cur, seen_cursors)
+                    seen_cursors.add(cur)
+                    qp["cursor"] = [cur]
+                page = reader.list_jobs(qp)
+                collected.extend(page["items"])
+                cur = page["next_cursor"]
+                if not cur:
+                    break
+            return collected
+
+        local_set = set(local_ids)
+        for extra_q in ({"limit": ["30"]}, {"limit": ["30"], "state": ["finished"]}, {"limit": ["50"]}):
+            got = drain(extra_q)
+            got_local = [j for j in got if j["id"] in local_set]
+            self.assertEqual(len(got_local), 301, f"dropped rows for {extra_q}: got {len(got_local)}")
+            self.assertEqual(len({j["id"] for j in got}), len(got))
+            self.assertEqual(got[40]["id"], local_ids[0], "delayed job #1 must appear at exact rank 41 (index 40)")
+            keys = [(j["started"], j["id"]) for j in got]
+            self.assertEqual(keys, sorted(keys, reverse=True))
+
+        # 301 remote targets where earliest-submitted job #1 started last and is still running.
+        remote_node = "f" * 32
+        remote_ids = []
+        for i in range(1, 302):
+            jid = f"bb{i:010x}"
+            remote_ids.append(jid)
+            sub_ts = base_t + 40.0 * i
+            is_delayed_running = (i == 1)
+            started_ts = (base_t + 20000.0) if is_delayed_running else sub_ts
+            targets.reserve({
+                "id": jid,
+                "request_id": f"rreq-p1-{i}",
+                "fingerprint": f"rfp-p1-{i}",
+                "execution_node_id": remote_node,
+                "request": {"spec": {"bin": "fixture", "argv": [], "label": f"rem-{i}"}},
+                "submitted_at": sub_ts,
+                "sent_at": sub_ts + 0.5,
+                "stop": None,
+                "device_selection": None,
+                "observed_at": started_ts + 1.0,
+                "status_observed_at": started_ts + 1.0,
+                "observation": {
+                    "id": jid,
+                    "bin": "fixture",
+                    "argv": [],
+                    "label": f"rem-{i}",
+                    "started": started_ts,
+                    "state": "running" if is_delayed_running else "finished",
+                    "phase": "running" if is_delayed_running else "finished",
+                    "outcome": None if is_delayed_running else "succeeded",
+                    "exit": None if is_delayed_running else 0,
+                    "queue": {"state": "claimed" if is_delayed_running else "done", "resources": []},
+                    "recovery": {"status": "not_needed"},
+                },
+            })
+
+        first_page = reader.list_jobs({"limit": ["30"]})
+        self.assertEqual(first_page["items"][0]["id"], remote_ids[0], "delayed remote running job must be #1 on Page 1")
+        all_items = drain({"limit": ["30"]})
+        self.assertEqual(len(all_items), 602 + pre_existing)
+        self.assertTrue((set(local_ids) | set(remote_ids)).issubset({j["id"] for j in all_items}))
+
+    def test_list_jobs_chinese_search_over_250_rows_local_and_remote(self):
+        import node_read
+
+        q = self.jobs.dispatch.queue
+        targets = self.jobs.center.targets
+        now = time.time()
+        remote_node = "e" * 32
+        local_hit = "cc0000000007"
+        local_legacy_hit = "cc0000000008"
+        remote_hit = "dd0000000009"
+
+        for i in range(260):
+            jid = f"cc{i:010x}"
+            label = "海星样本-本地" if jid == local_hit else ("海星样本-旧行" if jid == local_legacy_hit else f"filler-local-{i}")
+            q.reserve(f"req-cn-{i}", f"fp-cn-{i}", {"bin": "fixture", "argv": [], "label": label, "device_access": "none"}, [], job_id=jid)
+            q.set_state(jid, "done")
+            Path(self.jobs.path(jid, "out")).mkdir(parents=True, exist_ok=True)
+            ts = now - (300 - i)
+            self.jobs._write_meta(jid, {"id": jid, "bin": "fixture", "argv": [], "label": label, "started": ts, "ended": ts + 1, "exit": 0})
+            with q._transaction(write=True) as db:
+                db.execute("UPDATE jobs SET submitted_at = ?, status_committed_at = ? WHERE job_id = ?", (ts, ts + 1, jid))
+                if jid == local_legacy_hit:
+                    # Simulate a pre-migration / raw-SQL row with NULL search_text and ensure_ascii=True JSON
+                    db.execute("UPDATE jobs SET search_text = NULL WHERE job_id = ?", (jid,))
+
+        for i in range(260):
+            jid = f"dd{i:010x}"
+            label = "海星样本-远端" if jid == remote_hit else f"filler-remote-{i}"
+            ts = now - (300 - i)
+            targets.reserve({
+                "id": jid,
+                "request_id": f"rreq-cn-{i}",
+                "fingerprint": f"rfp-cn-{i}",
+                "execution_node_id": remote_node,
+                "request": {"spec": {"bin": "fixture", "argv": [], "label": label}},
+                "submitted_at": ts,
+                "sent_at": ts + 0.1,
+                "stop": None,
+                "device_selection": None,
+                "observed_at": ts + 1.0,
+                "status_observed_at": ts + 1.0,
+                "observation": {
+                    "id": jid, "bin": "fixture", "argv": [], "label": label, "started": ts,
+                    "state": "finished", "phase": "finished", "outcome": "succeeded", "exit": 0,
+                    "queue": {"state": "done", "resources": []}, "recovery": {"status": "not_needed"},
+                },
+            })
+
+        reader = node_read.NodeRead(self.jobs, self.jobs.data_root, str(Path(dash.__file__).resolve().parent))
+        found = reader.list_jobs({"query": ["海星样本"], "limit": ["20"]})
+        self.assertEqual({j["id"] for j in found["items"]}, {local_hit, local_legacy_hit, remote_hit})
+
+    def test_snapshot_cache_generation_prevents_stale_overwrite_and_space_probe_race(self):
+        # (a) MeetingRequirements async refresh paused after reading 'old'; upsert writes 'new' and clears cache.
+        req_svc = self.jobs.requirements
+        req_svc.upsert({"id": "req-race", "group": "G", "title": "old", "status": "in_progress"})
+        first = req_svc.list(cached=True)
+        self.assertEqual(first["items"][0]["title"], "old")
+
+        orig_compute = req_svc._compute_list_all
+        entered = threading.Event()
+        release = threading.Event()
+        call_num = {"n": 0}
+
+        def paused_compute(*args, **kwargs):
+            call_num["n"] += 1
+            res = orig_compute(*args, **kwargs)
+            if call_num["n"] == 1:
+                entered.set()
+                release.wait(timeout=5.0)
+            return res
+
+        with mock.patch.object(req_svc._list_cache, "_builder", side_effect=paused_compute):
+            # Trigger stale async refresh that reads "old" then pauses before committing
+            req_svc.list(cached=True, refresh=True)
+            self.assertTrue(entered.wait(timeout=3.0))
+            req_svc.upsert({"id": "req-race", "group": "G", "title": "new", "status": "met"})
+            self.assertIsNone(req_svc._list_cache.peek())
+            release.set()
+            req_svc._list_cache._refresh_done.wait(timeout=3.0)
+
+        after_cached = req_svc.list(cached=True)
+        self.assertEqual(after_cached["items"][0]["title"], "new")
+
+        # (b) DatasetStorage space probe completes BEFORE pending snapshot finishes building
+        cfg_path = self.tmp / "storage-race.json"
+        cfg_path.write_text(json.dumps({
+            "schema": dataset_storage.SCHEMA,
+            "targets": [{
+                "id": "race-ssh", "name": "Race SSH", "kind": "ssh_tar", "role": "replica",
+                "layout": "dataset_tar", "ssh": {"destination": "example@127.0.0.1"},
+                "remote_dir": "/tmp/x",
+            }],
+        }), encoding="utf-8")
+        ds = dataset_storage.DatasetStorage(self.jobs, self.jobs.results, config_path=str(cfg_path))
+        probe_done = threading.Event()
+        orig_compute_ds = ds._compute_all_datasets
+
+        def fast_probe(target, *, timeout=10):
+            return {"ok": True, "free_bytes": 130, "total_bytes": 1000, "error": None}
+
+        def delayed_compute(*args, **kwargs):
+            res = orig_compute_ds(*args, **kwargs)
+            # Wait for the async space probe to finish & invalidate BEFORE this pending snapshot commits!
+            for _ in range(100):
+                if ds._space_cache.get("race-ssh") is not None and "race-ssh" not in ds._space_refreshing:
+                    probe_done.set()
+                    break
+                time.sleep(0.01)
+            return res
+
+        try:
+            with mock.patch.object(dataset_storage, "probe_target_space", side_effect=fast_probe), \
+                 mock.patch.object(ds, "_compute_all_datasets", side_effect=delayed_compute):
+                ds.all_datasets(cached=True)
+                self.assertTrue(probe_done.is_set(), "space probe should finish before pending snapshot commits")
+            with mock.patch.object(dataset_storage, "probe_target_space", side_effect=fast_probe):
+                second = ds.all_datasets(cached=True)
+            t_info = second["targets"][0]["space"]
+            self.assertEqual(t_info["free_bytes"], 130)
+            self.assertFalse(t_info.get("pending", False))
+        finally:
+            ds.close()
+
+    def test_fleet_health_local_last_seen_alias_normalization_order_independent(self):
+        now = 1_700_000_000.0
+        orders = [
+            {"hdc:X": now - 4 * 86400, "X": now - 1 * 86400},
+            {"X": now - 1 * 86400, "hdc:X": now - 4 * 86400},
+        ]
+        for include_retired in (False, True):
+            results = []
+            for ls in orders:
+                out = fleet_health.evaluate(
+                    local_node_id="local-1",
+                    local_node_name="center",
+                    local_fleet={"devices": [], "last_seen": ls},
+                    now=now,
+                    include_retired=include_retired,
+                )
+                results.append(out)
+                self.assertEqual(len(out["retired_devices"]), 0)
+                offline_alerts = [a for a in out["alerts"] if a["kind"] == "device_offline"]
+                self.assertEqual(len(offline_alerts), 1, f"expected 1 alert for include_retired={include_retired}, ls={ls}: {offline_alerts}")
+                self.assertEqual(offline_alerts[0]["serial"], "X")
+            self.assertEqual(results[0]["alerts"], results[1]["alerts"])
+            self.assertEqual(results[0]["retired_devices"], results[1]["retired_devices"])
+
+    def test_cold_cache_single_flight_and_close_prevents_post_close_writes(self):
+        # (a) 8 concurrent cold SnapshotCache.get() callers invoke builder exactly ONCE
+        calls = {"n": 0}
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_builder():
+            calls["n"] += 1
+            entered.set()
+            release.wait(timeout=3.0)
+            return {"built": calls["n"]}
+
+        sc = dash_cache.SnapshotCache("cold-sf", slow_builder, ttl_s=60.0)
+        results = [None] * 8
+
+        def worker(idx):
+            results[idx] = sc.get()
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        self.assertTrue(entered.wait(timeout=2.0))
+        time.sleep(0.05)  # let all 7 other callers queue behind _build_lock
+        release.set()
+        for t in threads:
+            t.join(timeout=3.0)
+        sc.close()
+        self.assertEqual(calls["n"], 1, f"expected single-flight cold build (1 call), got {calls['n']}")
+        self.assertTrue(all(r == {"built": 1} for r in results))
+
+        # (b) JobDiscard evicting >16 keys still stops & joins in-flight refresh on close()
+        jd = self.jobs.job_discard
+        first_entered = threading.Event()
+        first_release = threading.Event()
+        orig_compute = jd._compute_list_unreferenced
+        block_first = {"active": False}
+
+        def gated_compute(**kwargs):
+            if block_first["active"] and kwargs.get("min_bytes") == 0:
+                first_entered.set()
+                first_release.wait(timeout=5.0)
+            return orig_compute(**kwargs)
+
+        with mock.patch.object(jd, "_compute_list_unreferenced", side_effect=gated_compute):
+            jd.list_unreferenced(min_bytes=0, cached=True)
+            block_first["active"] = True
+            jd.list_unreferenced(min_bytes=0, cached=True, refresh=True)
+            self.assertTrue(first_entered.wait(timeout=3.0))
+            # Trigger >16 distinct keys to evict key #0 while its refresh is still blocked
+            for mb in range(1, 18):
+                jd.list_unreferenced(min_bytes=mb, cached=True)
+            self.assertTrue(any(c.has_active_threads() for c in jd._retired_caches))
+            closer = threading.Thread(target=jd.close)
+            closer.start()
+            time.sleep(0.05)
+            first_release.set()
+            closer.join(timeout=4.0)
+            self.assertFalse(closer.is_alive())
+            self.assertEqual(jd._retired_caches, [])
+            self.assertEqual(jd._unreferenced_caches, {})
+
+        # (c) DatasetStorage hanging space probe finishing after close() does NOT write back to _space_cache
+        cfg_path = self.tmp / "storage-close.json"
+        cfg_path.write_text(json.dumps({
+            "schema": dataset_storage.SCHEMA,
+            "targets": [{
+                "id": "close-ssh", "name": "Close SSH", "kind": "ssh_tar", "role": "replica",
+                "layout": "dataset_tar", "ssh": {"destination": "example@127.0.0.1"},
+                "remote_dir": "/tmp/y",
+            }],
+        }), encoding="utf-8")
+        ds = dataset_storage.DatasetStorage(self.jobs, self.jobs.results, config_path=str(cfg_path))
+        probe_entered = threading.Event()
+        probe_release = threading.Event()
+
+        def hanging_probe(target, *, timeout=10):
+            probe_entered.set()
+            probe_release.wait(timeout=5.0)
+            return {"ok": True, "free_bytes": 999, "total_bytes": 1000, "error": None}
+
+        with mock.patch.object(dataset_storage, "probe_target_space", side_effect=hanging_probe):
+            ds.probe_space_nonblocking(ds._targets[0])
+            self.assertTrue(probe_entered.wait(timeout=3.0))
+            closer = threading.Thread(target=ds.close)
+            closer.start()
+            time.sleep(0.05)
+            probe_release.set()
+            closer.join(timeout=4.0)
+            self.assertFalse(closer.is_alive())
+            self.assertNotIn("close-ssh", ds._space_cache)
 
 
 if __name__ == "__main__":

@@ -413,14 +413,14 @@ class Dash:
         if sub and sub[0] == "meeting":
             raw_path = urlparse(h.path).path
             if sub == ["meeting"] and not raw_path.endswith("/"):
-                safe_q = "".join(c for c in query if 32 <= ord(c) < 127)
+                safe_q = "".join(c for c in query if 33 <= ord(c) < 127)
                 loc = "/dash/meeting/" + ("?" + safe_q if safe_q else "")
                 return h._send(302, b"", "text/plain", {**HEADERS, "Location": loc})
             return self._meeting(h, raw_path)
         norm_page = "/" + "/".join(parts)
         if norm_page in RETIRED_REDIRECTS:
             dest = RETIRED_REDIRECTS[norm_page]
-            safe_q = "".join(c for c in query if 32 <= ord(c) < 127)
+            safe_q = "".join(c for c in query if 33 <= ord(c) < 127)
             if safe_q:
                 base_dest, sep, frag = dest.partition("#")
                 dest = f"{base_dest}?{safe_q}" + (f"#{frag}" if sep else "")

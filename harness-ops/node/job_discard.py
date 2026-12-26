@@ -1133,6 +1133,8 @@ class JobDiscard:
         self._size_cache = {}  # (jid, ended, out_mtime_ns) -> (out_bytes, out_files)
         self._legacy_archive_cache = None  # (cache_key, items)
         self._unreferenced_caches = {}  # query_key -> SnapshotCache
+        self._retired_caches = []
+        self._closed = False
         root = SafeRoot(jobs.data_root)
         try:
             root.mkdir("_results")
@@ -1203,14 +1205,27 @@ class JobDiscard:
     def close(self):
         guard = getattr(self, "_guard", None)
         cache_map = getattr(self, "_unreferenced_caches", None)
-        if cache_map is not None:
-            if guard is not None:
-                with guard:
-                    caches = list(cache_map.values())
-            else:
-                caches = list(cache_map.values())
-            for c in caches:
-                c.close()
+        retired = getattr(self, "_retired_caches", None)
+        caches = []
+        if guard is not None:
+            with guard:
+                self._closed = True
+                if cache_map is not None:
+                    caches.extend(cache_map.values())
+                    cache_map.clear()
+                if retired is not None:
+                    caches.extend(retired)
+                    retired.clear()
+        else:
+            self._closed = True
+            if cache_map is not None:
+                caches.extend(cache_map.values())
+                cache_map.clear()
+            if retired is not None:
+                caches.extend(retired)
+                retired.clear()
+        for c in caches:
+            c.close()
         sr = getattr(self, "_worker_safe_root", None)
         if sr is not None:
             sr.close()
@@ -4095,21 +4110,32 @@ class JobDiscard:
         _parse_ended_before(ended_before)
         if cached:
             key = (min_bytes, limit, bool(include_empty), category, ended_before)
+            evicted = []
             with self._guard:
-                snap = self._unreferenced_caches.get(key)
-                if snap is None:
-                    if len(self._unreferenced_caches) >= 16:
-                        self._unreferenced_caches.clear()
-                    snap = dash_cache.SnapshotCache(
-                        f"unref-{category}",
-                        lambda: self._compute_list_unreferenced(
-                            min_bytes=min_bytes, limit=limit, include_empty=include_empty,
-                            category=category, ended_before=ended_before,
-                        ),
-                        ttl_s=90.0,
-                    )
-                    self._unreferenced_caches[key] = snap
-            return snap.get(refresh=refresh, sync_refresh=False)
+                if getattr(self, "_closed", False):
+                    snap = None
+                else:
+                    snap = self._unreferenced_caches.get(key)
+                    if snap is None:
+                        if len(self._unreferenced_caches) >= 16:
+                            evicted = list(self._unreferenced_caches.values())
+                            self._unreferenced_caches.clear()
+                            for old in evicted:
+                                old.stop()
+                            self._retired_caches = [
+                                c for c in self._retired_caches if c.has_active_threads()
+                            ] + evicted
+                        snap = dash_cache.SnapshotCache(
+                            f"unref-{category}",
+                            lambda: self._compute_list_unreferenced(
+                                min_bytes=min_bytes, limit=limit, include_empty=include_empty,
+                                category=category, ended_before=ended_before,
+                            ),
+                            ttl_s=90.0,
+                        )
+                        self._unreferenced_caches[key] = snap
+            if snap is not None:
+                return snap.get(refresh=refresh, sync_refresh=False)
         return self._compute_list_unreferenced(
             min_bytes=min_bytes, limit=limit, include_empty=include_empty,
             category=category, ended_before=ended_before,

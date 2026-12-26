@@ -4027,6 +4027,7 @@ class DatasetStorage:
         self._space_cache_lock = threading.Lock()
         self._space_cache = {}  # target_id -> (monotonic_ts, space_dict)
         self._space_refreshing = set()
+        self._space_threads = set()
         self._all_datasets_cache = dash_cache.SnapshotCache(
             "datasets_storage",
             lambda: self._compute_all_datasets(refresh=False, nonblocking_space=True),
@@ -4045,9 +4046,15 @@ class DatasetStorage:
     def close(self):
         self._stop_event.set()
         self._all_datasets_cache.close()
+        cur = threading.current_thread()
         t = self._retry_thread
-        if t is not None and t.is_alive():
+        if t is not None and t.is_alive() and t is not cur:
             t.join(timeout=2.0)
+        with self._space_cache_lock:
+            space_threads = list(self._space_threads)
+        for st in space_threads:
+            if st.is_alive() and st is not cur:
+                st.join(timeout=2.0)
 
     def _auto_sync_retry_loop(self):
         while not self._stop_event.wait(self._retry_interval_s):
@@ -4075,6 +4082,18 @@ class DatasetStorage:
                 self._space_cache.pop(target_id, None)
         self._all_datasets_cache.invalidate(trigger_async=True, wait_s=wait_s)
 
+    def _start_space_refresh_locked(self, target, timeout):
+        tid = target["id"]
+        if self._stop_event.is_set() or tid in self._space_refreshing:
+            return
+        self._space_refreshing.add(tid)
+        t = threading.Thread(
+            target=self._refresh_space_async, args=(target, timeout),
+            daemon=True, name=f"space-{tid[:12]}",
+        )
+        self._space_threads.add(t)
+        t.start()
+
     def probe_space_nonblocking(self, target, *, timeout=SPACE_PROBE_TIMEOUT_S):
         """Return cached space immediately for GET views; trigger async SSH probe without blocking request."""
         tid = target["id"]
@@ -4086,21 +4105,12 @@ class DatasetStorage:
                 res = dict(cached[1])
                 res["min_free_bytes"] = min_free
                 res["below_floor"] = (not res["ok"]) or (res["free_bytes"] is None) or (res["free_bytes"] < min_free)
-                if (now_mono - cached[0]) >= SPACE_CACHE_TTL_S and tid not in self._space_refreshing:
-                    self._space_refreshing.add(tid)
-                    threading.Thread(
-                        target=self._refresh_space_async, args=(target, timeout),
-                        daemon=True, name=f"space-{tid[:12]}",
-                    ).start()
+                if (now_mono - cached[0]) >= SPACE_CACHE_TTL_S:
+                    self._start_space_refresh_locked(target, timeout)
                 return res
         if target.get("kind") == "ssh_tar":
             with self._space_cache_lock:
-                if tid not in self._space_refreshing:
-                    self._space_refreshing.add(tid)
-                    threading.Thread(
-                        target=self._refresh_space_async, args=(target, timeout),
-                        daemon=True, name=f"space-{tid[:12]}",
-                    ).start()
+                self._start_space_refresh_locked(target, timeout)
             return {
                 "ok": True,
                 "pending": True,
@@ -4114,6 +4124,7 @@ class DatasetStorage:
 
     def _refresh_space_async(self, target, timeout):
         tid = target["id"]
+        me = threading.current_thread()
         try:
             self.probe_space(target, fresh=True, timeout=timeout)
         except Exception:  # noqa: BLE001
@@ -4121,7 +4132,9 @@ class DatasetStorage:
         finally:
             with self._space_cache_lock:
                 self._space_refreshing.discard(tid)
-            self._all_datasets_cache.invalidate()
+                self._space_threads.discard(me)
+            if not self._stop_event.is_set():
+                self._all_datasets_cache.invalidate(trigger_async=True)
 
     def probe_space(self, target, *, fresh=False, timeout=SPACE_PROBE_TIMEOUT_S):
         tid = target["id"]
@@ -4137,7 +4150,8 @@ class DatasetStorage:
                     return res
         probed = probe_target_space(target, timeout=timeout)
         with self._space_cache_lock:
-            self._space_cache[tid] = (time.monotonic(), dict(probed))
+            if not self._stop_event.is_set():
+                self._space_cache[tid] = (time.monotonic(), dict(probed))
         return probed
 
     def _load_or_create_disk_salt(self):
