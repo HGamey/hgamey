@@ -32,12 +32,15 @@ GATE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 GATE_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/ -]{0,63}$")
 
 
-def _live_manifest_sha_from_row(results, man, obs_list, *, prefetched_targets=None):
+def _live_manifest_sha_from_row(results, man, obs_list, *, prefetched_targets=None, source_cache=None):
     """Compute live dataset-manifest SHA-256 directly from an already-fetched `(manifest, observations)` row.
 
     Matches `compute_manifest_sha256` + `results.source(rid, "dataset-manifest")` semantics (including
     live `os.fstat` stamp drift detection and `jobs._sha_cache` reuse) with ZERO per-row SQLite queries
     when `prefetched_targets` is supplied (batch-loaded via `job_targets.get_many`).
+    For remote `job_output` rows, opens the already-landed center file directly first (avoiding redundant
+    `ensure_file` / `targets.get` lookups on `final=False` or newly-finished remote jobs) and only falls
+    back to `ensure_file(..., record=rec)` when the local file is absent.
     Returns `None` when the underlying file is missing, changed after registration, or unreadable.
     """
     if not isinstance(man, dict):
@@ -59,32 +62,41 @@ def _live_manifest_sha_from_row(results, man, obs_list, *, prefetched_targets=No
         return obs.get("sha256")
     if kind not in {"job_output", "attachment"} or not obs.get("stamp"):
         return None
+    cache_key = None
+    if source_cache is not None:
+        locator = (source.get("job_id"), source.get("path")) if kind == "job_output" else (source.get("attachment_id"),)
+        cache_key = (kind, locator, tuple(obs["stamp"]), obs.get("sha256"))
+        if cache_key in source_cache:
+            return source_cache[cache_key]
+    res_sha = None
     try:
         if kind == "job_output" and prefetched_targets is not None:
             center = results.jobs.center
             jid = source["job_id"]
             path = source["path"]
-            rec = prefetched_targets.get(jid)
-            if rec and rec.get("execution_node_id") != center.local.node_id:
-                center.artifacts.ensure_file(jid, path)
-            stream = center.artifacts.store.open_file(jid + "/out/" + path)
+            rel_out = jid + "/out/" + path
+            try:
+                stream = center.artifacts.store.open_file(rel_out)
+            except FileNotFoundError:
+                rec = prefetched_targets.get(jid)
+                if rec and rec.get("execution_node_id") != center.local.node_id:
+                    center.artifacts.ensure_file(jid, path, record=rec)
+                    stream = center.artifacts.store.open_file(rel_out)
+                else:
+                    raise
         else:
             stream = results._open_source(source)
-    except (OSError, ValueError):
-        return None
-    try:
         with stream:
             before = stamp(os.fstat(stream.fileno()))
-            if not matches_persisted_stamp(before, obs["stamp"]):
-                return None
-            info = describe_file(stream, results.jobs._sha_cache, results.jobs._out_guard)
-            if stream.artifact_stamp != before:
-                return None
-            if obs.get("sha256") and info["sha256"] != obs["sha256"]:
-                return None
-            return info["sha256"]
+            if matches_persisted_stamp(before, obs["stamp"]):
+                info = describe_file(stream, results.jobs._sha_cache, results.jobs._out_guard)
+                if stream.artifact_stamp == before and (not obs.get("sha256") or info["sha256"] == obs["sha256"]):
+                    res_sha = info["sha256"]
     except (OSError, ValueError, ResultError):
-        return None
+        res_sha = None
+    if source_cache is not None and cache_key is not None:
+        source_cache[cache_key] = res_sha
+    return res_sha
 
 
 def compute_manifest_sha256(results, rid):
@@ -674,6 +686,7 @@ class RedTeamSignoff:
                 except (OSError, ValueError, sqlite3.Error):
                     prefetched_targets = None
         out = {}
+        source_cache = {}
         for r in rows:
             rid = r["result_id"]
             signed_sha = r["manifest_sha256"]
@@ -686,6 +699,7 @@ class RedTeamSignoff:
                         man,
                         obs_list,
                         prefetched_targets=prefetched_targets,
+                        source_cache=source_cache,
                     )
                 except (OSError, ValueError):
                     cur_sha = None
