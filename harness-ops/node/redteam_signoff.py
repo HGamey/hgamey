@@ -32,11 +32,12 @@ GATE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 GATE_VAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/ -]{0,63}$")
 
 
-def _live_manifest_sha_from_row(results, man, obs_list):
+def _live_manifest_sha_from_row(results, man, obs_list, *, prefetched_targets=None):
     """Compute live dataset-manifest SHA-256 directly from an already-fetched `(manifest, observations)` row.
 
     Matches `compute_manifest_sha256` + `results.source(rid, "dataset-manifest")` semantics (including
-    live `os.fstat` stamp drift detection and `jobs._sha_cache` reuse) with ZERO per-row SQLite queries.
+    live `os.fstat` stamp drift detection and `jobs._sha_cache` reuse) with ZERO per-row SQLite queries
+    when `prefetched_targets` is supplied (batch-loaded via `job_targets.get_many`).
     Returns `None` when the underlying file is missing, changed after registration, or unreadable.
     """
     if not isinstance(man, dict):
@@ -59,7 +60,16 @@ def _live_manifest_sha_from_row(results, man, obs_list):
     if kind not in {"job_output", "attachment"} or not obs.get("stamp"):
         return None
     try:
-        stream = results._open_source(source)
+        if kind == "job_output" and prefetched_targets is not None:
+            center = results.jobs.center
+            jid = source["job_id"]
+            path = source["path"]
+            rec = prefetched_targets.get(jid)
+            if rec and rec.get("execution_node_id") != center.local.node_id:
+                center.artifacts.ensure_file(jid, path)
+            stream = center.artifacts.store.open_file(jid + "/out/" + path)
+        else:
+            stream = results._open_source(source)
     except (OSError, ValueError):
         return None
     try:
@@ -626,10 +636,11 @@ class RedTeamSignoff:
                     "audit_git_commit, gate_verdicts_json, note, updated_at "
                     "FROM dataset_redteam_signoffs"
                 ).fetchall()
-        # Batch-load `(manifest, observations)` in <=500-var chunks (ZERO per-row SQLite SELECTs) and verify
-        # live dataset-manifest file stamps against disk via `_live_manifest_sha_from_row` so list & detail
-        # report identical `manifest_matches` immediately if the underlying file changes or disappears.
-        result_rows = {}
+        # Batch-load `(manifest, observations)` and deduplicated source `job_targets` in <=500-var chunks
+        # (O(1) SQLite queries total, ZERO per-row `results._row()` or `targets.get()` N+1) and verify
+        # live dataset-manifest file stamps against disk via `_live_manifest_sha_from_row`.
+        parsed_rows = {}
+        source_job_ids = []
         if rows and self.results is not None:
             want = [r["result_id"] for r in rows if r["manifest_sha256"]]
             try:
@@ -641,21 +652,40 @@ class RedTeamSignoff:
                             f"SELECT result_id, manifest, observations FROM results WHERE result_id IN ({placeholders})",
                             chunk,
                         ).fetchall():
-                            result_rows[rr["result_id"]] = (rr["manifest"], rr["observations"])
+                            man = json.loads(rr["manifest"] or "{}")
+                            obs_list = json.loads(rr["observations"] or "[]")
+                            parsed_rows[rr["result_id"]] = (man, obs_list)
+                            sources = man.get("sources") if isinstance(man, dict) else None
+                            if isinstance(sources, list):
+                                for src in sources:
+                                    if (isinstance(src, dict) and src.get("name") == "dataset-manifest"
+                                            and src.get("kind") == "job_output" and src.get("job_id")):
+                                        source_job_ids.append(src["job_id"])
+                                        break
             except (OSError, ValueError, sqlite3.Error):
                 pass
+        prefetched_targets = None
+        if source_job_ids and self.results is not None:
+            center = getattr(getattr(self.results, "jobs", None), "center", None)
+            targets_store = getattr(center, "targets", None)
+            if targets_store is not None and hasattr(targets_store, "get_many"):
+                try:
+                    prefetched_targets = targets_store.get_many(source_job_ids)
+                except (OSError, ValueError, sqlite3.Error):
+                    prefetched_targets = None
         out = {}
         for r in rows:
             rid = r["result_id"]
             signed_sha = r["manifest_sha256"]
             cur_sha = None
-            if signed_sha and self.results is not None and rid in result_rows:
+            if signed_sha and self.results is not None and rid in parsed_rows:
                 try:
-                    man_raw, obs_raw = result_rows[rid]
+                    man, obs_list = parsed_rows[rid]
                     cur_sha = _live_manifest_sha_from_row(
                         self.results,
-                        json.loads(man_raw or "{}"),
-                        json.loads(obs_raw or "[]"),
+                        man,
+                        obs_list,
+                        prefetched_targets=prefetched_targets,
                     )
                 except (OSError, ValueError):
                     cur_sha = None

@@ -794,7 +794,7 @@ class Dash:
         max_total_bytes = 16 << 20
         max_single_bytes = 4 << 20
         lock, cache, inflight = self._meeting_thumb_state()
-        key = (real_target, st.st_mtime_ns, st.st_size, max_dim)
+        key = (real_target, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, max_dim)
         slot = None
         is_leader = False
         with lock:
@@ -910,7 +910,7 @@ class Dash:
                 return self._send(h, 404, {"error": "not found"})
             q = parse_qs(query) if query else {}
             if q.get("thumb") == ["1"] and ext in (".png", ".jpg", ".jpeg", ".webp"):
-                etag = f'"thumb-{st.st_mtime_ns:x}-{st.st_size:x}"'
+                etag = f'"thumb-{st.st_dev:x}-{st.st_ino:x}-{st.st_mtime_ns:x}-{st.st_ctime_ns:x}-{st.st_size:x}"'
                 inm = (h.headers.get("If-None-Match") or "") if getattr(h, "headers", None) is not None else ""
                 if inm and any(tok.strip() in (etag, f"W/{etag}", "*") for tok in inm.split(",")):
                     return self._send(

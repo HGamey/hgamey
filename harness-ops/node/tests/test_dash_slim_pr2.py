@@ -311,6 +311,35 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertGreater(b, 180)
             self.assertLess(r, 80)
 
+        # 3b) Same-length PNG replaced via os.replace with preserved mtime_ns must STILL invalidate ETag & LRU cache
+        # (st_ino / st_ctime_ns change even when mtime_ns and st_size are identical).
+        etag2 = hdr_new["ETag"]
+        st_before_rep = target.stat()
+        # Craft a same-length green PNG (pad trailing PNG comment/padding bytes after IEND or compress identically)
+        raw_green = make_png((1600, 900), (20, 210, 40))
+        if len(raw_green) < len(new_png):
+            raw_green = raw_green + b"\x00" * (len(new_png) - len(raw_green))
+        elif len(raw_green) > len(new_png):
+            # Pad new_png first and re-fetch so both files have identical size
+            padded_blue = new_png + b"\x00" * (len(raw_green) - len(new_png))
+            target.write_bytes(padded_blue)
+            st_before_rep = target.stat()
+            _, hdr_b2, _ = fetch("GET", url)
+            etag2 = hdr_b2["ETag"]
+        tmp_rep = target.with_suffix(".tmp.png")
+        tmp_rep.write_bytes(raw_green)
+        os.utime(tmp_rep, ns=(st_before_rep.st_atime_ns, st_before_rep.st_mtime_ns))
+        os.replace(tmp_rep, target)
+        self.assertEqual(target.stat().st_size, st_before_rep.st_size)
+        self.assertEqual(target.stat().st_mtime_ns, st_before_rep.st_mtime_ns)
+        st_rep, hdr_rep, body_rep = fetch("GET", url, headers={"If-None-Match": etag2})
+        self.assertEqual(st_rep, 200, "same-size + preserved-mtime os.replace must NOT return stale 304")
+        self.assertNotEqual(hdr_rep.get("ETag"), etag2)
+        with Image.open(io.BytesIO(body_rep)) as im_rep:
+            r, g, b = im_rep.getpixel((im_rep.width // 2, im_rep.height // 2))
+            self.assertGreater(g, 160)
+            self.assertLess(b, 80)
+
         # 4) Tall 960x4096 PNG must shrink BOTH width and height to <= 960
         st_tall, _, body_tall = fetch("GET", "/dash/meeting/img/tall.png?thumb=1")
         self.assertEqual(st_tall, 200)
@@ -325,22 +354,29 @@ class DashSlimPR2Tests(unittest.TestCase):
         self.jobs._write_meta(jid, {"id": jid, "bin": "custom", "argv": ["capture"], "started": 1, "exit": 0})
         (out / "preview.png").write_bytes(b"\x89PNG\r\n\x1a\n")
 
-        # Register 16 signed datasets (each with its own dataset-manifest file, NO metric SHA) + 1 unsigned dataset
+        # Register 16 signed datasets across DISTINCT source job_ids (no metric SHA) + 1 unsigned dataset
         rids = [f"gi-batch-{i:02d}-compact" for i in range(16)]
+        manifest_paths = {}
         for i, rid in enumerate(rids):
-            mpath = out / f"manifest-{i:02d}.json"
+            src_jid = f"ab{i:010x}"
+            src_out = Path(self.jobs.path(src_jid, "out"))
+            src_out.mkdir(parents=True, exist_ok=True)
+            self.jobs._write_meta(src_jid, {"id": src_jid, "bin": "custom", "argv": ["capture"], "started": 1 + i, "exit": 0})
+            (src_out / "preview.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            mpath = src_out / "dataset-manifest.json"
             mpath.write_text(json.dumps({"frames": [i]}), encoding="utf-8")
+            manifest_paths[rid] = mpath
             body = {
                 "schema": "phonefarm/result@1",
                 "result_id": rid,
                 "title": rid,
-                "job_id": jid,
+                "job_id": src_jid,
                 "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC"},
                 "origin": {"evidence_origin": "synthetic"},
                 "limitations": ["fixture"],
                 "sources": [
-                    {"name": "preview.png", "kind": "job_output", "job_id": jid, "path": "preview.png"},
-                    {"name": "dataset-manifest", "kind": "job_output", "job_id": jid, "path": f"manifest-{i:02d}.json"},
+                    {"name": "preview.png", "kind": "job_output", "job_id": src_jid, "path": "preview.png"},
+                    {"name": "dataset-manifest", "kind": "job_output", "job_id": src_jid, "path": "dataset-manifest.json"},
                 ],
                 "dataset": {"name": rid, "version": "compact", "pairing": "real", "frames": 30},
             }
@@ -357,23 +393,37 @@ class DashSlimPR2Tests(unittest.TestCase):
                 },
                 signer_actor="redteam-1",
             )
-        (out / "manifest-unsigned.json").write_text(json.dumps({"frames": [99]}), encoding="utf-8")
+        (out / "dataset-manifest.json").write_text(json.dumps({"frames": [99]}), encoding="utf-8")
         self._reg_ds(jid, "gi-unsigned-compact", frames=15)
 
-        # Verify ZERO per-row results._row() calls during status_summary_map for all 16 signed datasets
+        # Verify ZERO per-row results._row() AND ZERO per-row targets.get() calls (O(1) single get_many)
+        # across 16 distinct-job signed datasets!
+        orig_get_many = self.jobs.center.targets.get_many
+        get_many_calls = {"n": 0}
+
+        def spy_get_many(jids):
+            get_many_calls["n"] += 1
+            return orig_get_many(jids)
+
         with mock.patch.object(
             self.jobs.results, "_row",
             side_effect=AssertionError("per-row results._row N+1 query detected in status_summary_map!"),
+        ), mock.patch.object(
+            self.jobs.center.targets, "get",
+            side_effect=AssertionError("per-row job_targets.get N+1 query detected in status_summary_map!"),
+        ), mock.patch.object(
+            self.jobs.center.targets, "get_many", side_effect=spy_get_many,
         ):
             code, rlist = self.cli("GET", "/results?datasets=1")
         self.assertEqual(code, 200)
+        self.assertEqual(get_many_calls["n"], 1, f"expected single batched targets.get_many, got {get_many_calls['n']}")
         by_id = {it["result_id"]: it for it in rlist["items"]}
         self.assertIsNotNone(by_id["gi-batch-00-compact"]["signed_at"])
         self.assertTrue(by_id["gi-batch-00-compact"]["manifest_matches"])
         self.assertIsNone(by_id["gi-unsigned-compact"]["signed_at"])
 
-        # Mutate manifest-00.json on disk after signoff -> BOTH list and detail must immediately detect drift!
-        drifted_file = out / "manifest-00.json"
+        # Mutate manifest-00 on disk after signoff -> BOTH list and detail must immediately detect drift!
+        drifted_file = manifest_paths["gi-batch-00-compact"]
         drifted_file.write_text(json.dumps({"frames": [0, 9999]}), encoding="utf-8")
         st_now = drifted_file.stat()
         os.utime(drifted_file, ns=(st_now.st_atime_ns, st_now.st_mtime_ns + 2_000_000_000))
@@ -393,11 +443,15 @@ class DashSlimPR2Tests(unittest.TestCase):
         self.board.jobs_dir = str(self.jobs.dir)
         self.board.monitor.history = lambda: []
         base = "http://%s:%d" % self.address
-        with self._browser_page() as page:
-            page.goto(base + "/dash/datasets")
-            page.wait_for_selector('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge')
-            self.assertIn("摘要漂移", page.text_content('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge'))
-            self.assertIn("已三签可交付", page.text_content('tr.ds-version[data-result="gi-batch-01-compact"] .ds-rt-badge'))
+        try:
+            with self._browser_page() as page:
+                page.goto(base + "/dash/datasets")
+                page.wait_for_selector('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge')
+                self.assertIn("摘要漂移", page.text_content('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge'))
+                self.assertIn("已三签可交付", page.text_content('tr.ds-version[data-result="gi-batch-01-compact"] .ds-rt-badge'))
+        finally:
+            if getattr(self.jobs, "dataset_storage", None) is not None:
+                self.jobs.dataset_storage.close()
 
     def test_list_jobs_tied_timestamp_targets_bounded_and_complete_pagination(self):
         # 350 remote targets sharing the EXACT same submitted_at + 1 running remote target.
