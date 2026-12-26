@@ -30,7 +30,7 @@ body {
   top: 0;
   z-index: 40;
 }
-.m-wrap { max-width: 1240px; margin: 0 auto; padding: 0 20px; }
+.m-wrap { max-width: 1240px; width: 100%; margin: 0 auto; padding: 0 20px; }
 .m-topbar-inner {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
 }
@@ -48,11 +48,16 @@ body {
 }
 .m-nav-links a:hover { border-color: #64748b; color: var(--m-ink); }
 .m-header { background: var(--m-card); border-bottom: 1px solid var(--m-line); padding: 26px 0 24px; }
-.m-header h1 { margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -0.02em; }
-.m-subtitle { margin: 8px 0 0; color: var(--m-sub); font-size: 15.5px; }
+.m-header h1 { margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+.m-subtitle { margin: 8px 0 0; color: var(--m-sub); font-size: 15.5px; overflow-wrap: anywhere; }
 .m-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-top: 20px; }
 @media (max-width: 900px) { .m-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 520px) { .m-kpi-grid { grid-template-columns: 1fr; } }
+@media (max-width: 520px) {
+  .m-wrap { padding: 0 12px; }
+  .m-header h1 { font-size: 22px; }
+  .m-kpi-grid { grid-template-columns: 1fr; }
+  .m-card { padding: 14px 14px; }
+}
 .m-kpi {
   background: #f8fafc; border: 1px solid var(--m-line); border-radius: 12px; padding: 14px 18px;
 }
@@ -62,19 +67,20 @@ body {
 .m-kpi-v.bad { color: var(--m-bad-fg); }
 .m-kpi-v.blue { color: var(--m-blue-fg); }
 .m-kpi-s { font-size: 13px; color: var(--m-sub); margin-top: 5px; }
-.m-main { padding: 24px 0 64px; display: flex; flex-direction: column; gap: 22px; }
+.m-main { padding: 24px 0 64px; display: flex; flex-direction: column; gap: 22px; min-width: 0; }
 .m-card {
   background: var(--m-card); border: 1px solid var(--m-line); border-radius: 14px;
   padding: 20px 24px; box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+  min-width: 0; max-width: 100%; overflow-wrap: anywhere;
 }
 .m-card h2 { margin: 0 0 8px; font-size: 21px; font-weight: 800; }
 .m-card-lead { margin: 0 0 14px; color: var(--m-sub); font-size: 15px; }
 .m-flow {
   background: #f8fafc; border: 1px solid var(--m-line); border-radius: 10px;
-  padding: 14px 16px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  padding: 14px 16px; max-width: 100%; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 13px; line-height: 1.55; margin: 0 0 16px; color: var(--m-ink);
 }
-.m-table-wrap { overflow-x: auto; }
+.m-table-wrap { max-width: 100%; overflow-x: auto; }
 .m-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .m-table th, .m-table td { padding: 9px 11px; text-align: left; border-bottom: 1px solid var(--m-line); vertical-align: top; }
 .m-table thead th { background: #f8fafc; color: var(--m-sub); font-weight: 700; font-size: 13px; white-space: nowrap; }
@@ -92,11 +98,11 @@ body {
 .m-search {
   padding: 6px 12px; border: 1px solid var(--m-line); border-radius: 8px; font: inherit; font-size: 14px; width: min(320px, 100%);
 }
-.m-details { border: 1px solid var(--m-line); border-radius: 10px; padding: 12px 16px; margin-top: 12px; background: #f8fafc; }
+.m-details { border: 1px solid var(--m-line); border-radius: 10px; padding: 12px 16px; margin-top: 12px; background: #f8fafc; min-width: 0; max-width: 100%; }
 .m-details summary { cursor: pointer; font-weight: 700; font-size: 15px; color: var(--m-ink); }
 .m-codeblock {
   position: relative; background: var(--m-code-bg); color: var(--m-code-fg);
-  border-radius: 10px; padding: 14px 16px; overflow-x: auto;
+  border-radius: 10px; padding: 14px 16px; max-width: 100%; overflow-x: auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; line-height: 1.55; margin: 10px 0 0;
 }
 .m-copy-btn {
@@ -104,7 +110,7 @@ body {
   background: #fff; color: var(--m-ink); font-size: 13px; font-weight: 600; cursor: pointer;
 }
 .m-copy-btn:hover { background: #f1f5f9; }
-.m-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; margin-top: 12px; }
+.m-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr)); gap: 14px; margin-top: 12px; }
 .m-shot {
   margin: 0; border: 1px solid var(--m-line); border-radius: 10px; overflow: hidden;
   background: #f8fafc; cursor: zoom-in; display: flex; flex-direction: column;

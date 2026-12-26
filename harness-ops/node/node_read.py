@@ -363,7 +363,7 @@ class NodeRead:
         q_done = False
         t_done = False
         q_oldest_upper = float("inf")
-        t_oldest_started = float("inf")
+        t_oldest_key = (float("inf"), "")
         while not (q_done and t_done):
             q_batch = [] if q_done else queue.list_recent(
                 batch_size, q_offset, states=sql_states, research=research or None,
@@ -381,7 +381,7 @@ class NodeRead:
             )
             t_offset += len(t_batch)
             if t_batch:
-                t_oldest_started = _target_sort_started(t_batch[-1])
+                t_oldest_key = (_target_sort_started(t_batch[-1]), str(t_batch[-1]["id"]))
             if len(t_batch) < batch_size:
                 t_done = True
 
@@ -405,10 +405,11 @@ class NodeRead:
 
             if len(entries) > limit:
                 entries.sort(key=lambda pair: pair[0], reverse=True)
-                cutoff_started = entries[limit][0][0]
+                cutoff_key = entries[limit][0]
+                cutoff_started = cutoff_key[0]
                 if not q_done and q_oldest_upper < cutoff_started:
                     q_done = True
-                if not t_done and t_oldest_started < cutoff_started:
+                if not t_done and t_oldest_key <= cutoff_key:
                     t_done = True
                 if q_done and t_done:
                     break

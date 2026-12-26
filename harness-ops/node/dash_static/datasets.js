@@ -26,6 +26,22 @@
   if (hashResult) opened.add(hashResult);
   let computers = new Map(), models = new Map(), games = new Map(), specsById = new Map();   // node ID → name; phone serial or alias → model; package → game; result_id → computed manifest specs
   let currentItems = [], currentTable = null, stalePoll = null;
+  const deferredPolls = new Map();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || !deferredPolls.size) return;
+    const pending = [...deferredPolls.values()];
+    deferredPolls.clear();
+    for (const resume of pending) resume();
+  });
+  function scheduleVisiblePoll(key, fn, delayMs, assignTimer) {
+    if (document.hidden) {
+      deferredPolls.set(key, fn);
+      return;
+    }
+    deferredPolls.delete(key);
+    const tid = setTimeout(fn, delayMs);
+    if (assignTimer) assignTimer(tid);
+  }
 
   // The device a person reads: phone serials and commits are technical details, folded with the separator before them;
   // a serial the phones on this center know becomes its model when the label does not name it already.
@@ -113,7 +129,7 @@
 
   function auditKey(item) {
     const raw = item.audit_status || 'pending_redteam';
-    if (raw === 'approved' && item.manifest_matches === false) return 'stale';
+    if (raw === 'approved' && item.manifest_matches !== true) return 'stale';
     if (raw === 'quarantined') return 'vetoed';
     return raw;
   }
@@ -130,7 +146,7 @@
     const tips = [];
     if (item.signer_actor) tips.push(`签审人：${item.signer_actor}`);
     if (item.verdict) tips.push(`结论：${item.verdict}`);
-    if (item.manifest_matches === false) tips.push('摘要与签审快照不一致，已锁死交付');
+    if (item.audit_status === 'approved' && item.manifest_matches !== true) tips.push('摘要与签审快照不一致，已锁死交付');
     if (item.signoff_note) tips.push(`说明：${item.signoff_note}`);
     if (tips.length) badge.title = tips.join('\n');
     return badge;
@@ -482,7 +498,7 @@
     }
 
     if (!stale.length) {
-      if (anyAutoRunning && !document.hidden) stalePoll = setTimeout(() => showStorage(table, items), 6000);
+      if (anyAutoRunning) scheduleVisiblePoll('storage', () => showStorage(table, items), 6000, t => { stalePoll = t; });
       return;
     }
     const banner = el('section', null, 'ds-stale-banner');
@@ -601,7 +617,7 @@
     const dsBox = $('datasets');
     dsBox.parentNode.insertBefore(banner, dsBox);
     if (anyDeleting || anyAutoRunning) {
-      if (!document.hidden) stalePoll = setTimeout(() => showStorage(table, items), 6000);
+      scheduleVisiblePoll('storage', () => showStorage(table, items), 6000, t => { stalePoll = t; });
     }
   }
   function specRowText(s) {
@@ -837,7 +853,7 @@
         ab.append(line);
       }
       box.append(ab);
-      if (!document.hidden) cleanupPoll = setTimeout(() => loadUnreferencedJobs(), 6000);
+      scheduleVisiblePoll('cleanup', () => loadUnreferencedJobs(), 6000, t => { cleanupPoll = t; });
     }
 
     if (unknownRefs.length) {
@@ -1556,7 +1572,7 @@
           jbtn.type = 'button';
           jbtn.onclick = () => { location.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(info.active_job.job_id)}`); };
           bar.append(jbtn);
-          if (!document.hidden) poll = setTimeout(() => refresh(true), 6000);
+          scheduleVisiblePoll(`compact:${rid}`, () => { if (slot.isConnected) refresh(true); }, 6000, t => { poll = t; });
         } else if (info.can_compact) {
           const btn = el('button', info.resumable ? '继续精简（断点续跑）' : '生成精简版', 'ds-button');
           btn.type = 'button';
@@ -1976,7 +1992,7 @@
         slot.append(hbox);
       }
       if (anyRunning) {
-        if (!document.hidden) poll = setTimeout(async () => { await refresh(); refreshStaleReplicas(true); }, 6000);
+        scheduleVisiblePoll(`storage-detail:${rid}`, async () => { if (!slot.isConnected) return; await refresh(); refreshStaleReplicas(true); }, 6000, t => { poll = t; });
       }
     }
     const onExternalChange = ev => {

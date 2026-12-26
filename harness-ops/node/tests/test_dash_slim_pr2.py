@@ -1,8 +1,12 @@
 """Tests for W6-DASH-SLIM PR-2: 4-Tab minimal nav, 3s overview KPIs (#258 live truth + active/retired fleet),
 datasets #258 badges + filters + raw/superseded folding, refreshed Tuesday /dash/meeting/ handbook + ?thumb=1,
 and production perf fixes (job_targets null-observation bypass & live space overlay)."""
+import concurrent.futures
+import http.client
 import io
 import json
+import os
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -206,7 +210,263 @@ class DashSlimPR2Tests(unittest.TestCase):
             page.fill("#m-defect-search", "G-RT9")
             visible_rows = page.locator("#m-defect-table tbody tr:not([hidden])").count()
             self.assertEqual(visible_rows, 1)
+
+            # Gallery card must unhide automatically (no hidden + loading="lazy" deadlock) and lightbox opens 1:1 original
+            page.wait_for_selector("#m-gallery-card:not([hidden]) .m-shot img", timeout=10000)
+            page.click("#m-gallery .m-shot")
+            page.wait_for_selector("#m-lb.open")
+            lb_src = page.get_attribute("#m-lb-img", "src")
+            self.assertTrue(lb_src.endswith("/dash/meeting/08-RedTeam-Audit-20261224/08_hm71_shadow_csm_4way_2x.png"), lb_src)
+            self.assertNotIn("thumb=1", lb_src)
+            page.click("#m-lb-close")
+
+            # 390x844 mobile viewport must have zero horizontal overflow
+            page.set_viewport_size({"width": 390, "height": 844})
+            overflow = page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+            self.assertLessEqual(overflow, 0, f"expected 0 horizontal overflow at 390x844, got {overflow}px")
             self.assertEqual(errors, [], f"unexpected page errors on /dash/meeting/: {errors}")
+
+    def test_meeting_thumb_single_flight_no_disk_read_on_hot_hit_and_etag_invalidation(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+
+        mdir = self.tmp / "meeting-thumb-cache"
+        (mdir / "img").mkdir(parents=True)
+
+        def make_png(size, color):
+            im = Image.new("RGB", size, color)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            return buf.getvalue()
+
+        target = mdir / "img" / "sample.png"
+        target.write_bytes(make_png((1600, 900), (220, 30, 30)))
+        tall = mdir / "img" / "tall.png"
+        tall.write_bytes(make_png((960, 4096), (30, 180, 60)))
+        self.board.meeting_dir = str(mdir)
+
+        def fetch(method, path, headers=None):
+            conn = http.client.HTTPConnection(*self.address, timeout=10)
+            try:
+                hdrs = {"Cookie": self.view_cookie, **(headers or {})}
+                conn.request(method, path, headers=hdrs)
+                resp = conn.getresponse()
+                return resp.status, dict(resp.getheaders()), resp.read()
+            finally:
+                conn.close()
+
+        # 1) 8 concurrent cold GETs for the same image decode EXACTLY ONCE (single-flight)
+        orig_open = Image.open
+        decode_calls = {"n": 0}
+        decode_lock = threading.Lock()
+
+        def slow_open(*args, **kwargs):
+            with decode_lock:
+                decode_calls["n"] += 1
+            time.sleep(0.05)
+            return orig_open(*args, **kwargs)
+
+        url = "/dash/meeting/img/sample.png?thumb=1"
+        with mock.patch.object(Image, "open", side_effect=slow_open):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                futs = [pool.submit(fetch, "GET", url) for _ in range(8)]
+                results = [f.result() for f in futs]
+        self.assertEqual(decode_calls["n"], 1, f"expected single-flight decode == 1, got {decode_calls['n']}")
+        for status, hdrs, body in results:
+            self.assertEqual(status, 200)
+            self.assertTrue(body.startswith(b"\xff\xd8\xff"))
+            self.assertEqual(hdrs.get("Cache-Control"), "private, no-cache")
+            self.assertTrue(hdrs.get("ETag"))
+        etag1 = results[0][1]["ETag"]
+
+        # 2) Hot GET, hot HEAD, and If-None-Match 304 must NEVER read source bytes from disk via os.fdopen
+        with mock.patch.object(dash.os, "fdopen", side_effect=AssertionError("disk read on hot cache hit / 304!")):
+            st_get, hdr_get, body_get = fetch("GET", url)
+            self.assertEqual(st_get, 200)
+            self.assertEqual(body_get, results[0][2])
+            self.assertEqual(hdr_get.get("ETag"), etag1)
+
+            st_head, hdr_head, body_head = fetch("HEAD", url)
+            self.assertEqual(st_head, 200)
+            self.assertEqual(body_head, b"")
+            self.assertEqual(int(hdr_head["Content-Length"]), len(body_get))
+
+            st_304, hdr_304, body_304 = fetch("GET", url, headers={"If-None-Match": etag1})
+            self.assertEqual(st_304, 304)
+            self.assertEqual(body_304, b"")
+            self.assertEqual(hdr_304.get("ETag"), etag1)
+
+        # 3) Replacing source PNG immediately changes ETag and returns updated blue pixels (not stale red)
+        new_png = make_png((1600, 900), (20, 40, 230))
+        target.write_bytes(new_png)
+        st_prev = target.stat()
+        os.utime(target, ns=(st_prev.st_atime_ns, st_prev.st_mtime_ns + 1_000_000_000))
+        st_new, hdr_new, body_new = fetch("GET", url, headers={"If-None-Match": etag1})
+        self.assertEqual(st_new, 200)
+        self.assertNotEqual(hdr_new.get("ETag"), etag1)
+        with Image.open(io.BytesIO(body_new)) as im_new:
+            r, g, b = im_new.getpixel((im_new.width // 2, im_new.height // 2))
+            self.assertGreater(b, 180)
+            self.assertLess(r, 80)
+
+        # 4) Tall 960x4096 PNG must shrink BOTH width and height to <= 960
+        st_tall, _, body_tall = fetch("GET", "/dash/meeting/img/tall.png?thumb=1")
+        self.assertEqual(st_tall, 200)
+        with Image.open(io.BytesIO(body_tall)) as im_tall:
+            self.assertLessEqual(im_tall.width, 960)
+            self.assertLessEqual(im_tall.height, 960)
+
+    def test_results_datasets_signoff_summary_zero_n_plus_1_and_live_manifest_drift(self):
+        jid = "abababababab"
+        out = Path(self.jobs.path(jid, "out"))
+        out.mkdir(parents=True, exist_ok=True)
+        self.jobs._write_meta(jid, {"id": jid, "bin": "custom", "argv": ["capture"], "started": 1, "exit": 0})
+        (out / "preview.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        # Register 16 signed datasets (each with its own dataset-manifest file, NO metric SHA) + 1 unsigned dataset
+        rids = [f"gi-batch-{i:02d}-compact" for i in range(16)]
+        for i, rid in enumerate(rids):
+            mpath = out / f"manifest-{i:02d}.json"
+            mpath.write_text(json.dumps({"frames": [i]}), encoding="utf-8")
+            body = {
+                "schema": "phonefarm/result@1",
+                "result_id": rid,
+                "title": rid,
+                "job_id": jid,
+                "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC"},
+                "origin": {"evidence_origin": "synthetic"},
+                "limitations": ["fixture"],
+                "sources": [
+                    {"name": "preview.png", "kind": "job_output", "job_id": jid, "path": "preview.png"},
+                    {"name": "dataset-manifest", "kind": "job_output", "job_id": jid, "path": f"manifest-{i:02d}.json"},
+                ],
+                "dataset": {"name": rid, "version": "compact", "pairing": "real", "frames": 30},
+            }
+            code, res = self.cli("POST", "/results", body)
+            self.assertEqual(code, 201, res)
+            self.jobs.redteam_signoff.signoff(
+                rid,
+                {
+                    "verdict": "PASS",
+                    "manifest_sha256": redteam_signoff.compute_manifest_sha256(self.jobs.results, rid),
+                    "audit_git_commit": "2fa5cb4",
+                    "gate_verdicts": {"G-RT1": "PASS"},
+                    "note": "ok",
+                },
+                signer_actor="redteam-1",
+            )
+        (out / "manifest-unsigned.json").write_text(json.dumps({"frames": [99]}), encoding="utf-8")
+        self._reg_ds(jid, "gi-unsigned-compact", frames=15)
+
+        # Verify ZERO per-row results._row() calls during status_summary_map for all 16 signed datasets
+        with mock.patch.object(
+            self.jobs.results, "_row",
+            side_effect=AssertionError("per-row results._row N+1 query detected in status_summary_map!"),
+        ):
+            code, rlist = self.cli("GET", "/results?datasets=1")
+        self.assertEqual(code, 200)
+        by_id = {it["result_id"]: it for it in rlist["items"]}
+        self.assertIsNotNone(by_id["gi-batch-00-compact"]["signed_at"])
+        self.assertTrue(by_id["gi-batch-00-compact"]["manifest_matches"])
+        self.assertIsNone(by_id["gi-unsigned-compact"]["signed_at"])
+
+        # Mutate manifest-00.json on disk after signoff -> BOTH list and detail must immediately detect drift!
+        drifted_file = out / "manifest-00.json"
+        drifted_file.write_text(json.dumps({"frames": [0, 9999]}), encoding="utf-8")
+        st_now = drifted_file.stat()
+        os.utime(drifted_file, ns=(st_now.st_atime_ns, st_now.st_mtime_ns + 2_000_000_000))
+
+        code, rlist2 = self.cli("GET", "/results?datasets=1")
+        self.assertEqual(code, 200)
+        by_id2 = {it["result_id"]: it for it in rlist2["items"]}
+        code_d, detail = self.cli("GET", "/results/gi-batch-00-compact/redteam-signoff")
+        self.assertEqual(code_d, 200)
+        self.assertFalse(detail["manifest_matches"])
+        self.assertFalse(by_id2["gi-batch-00-compact"]["manifest_matches"])
+        self.assertTrue(by_id2["gi-batch-01-compact"]["manifest_matches"])
+
+        # /dash/datasets must show 🔴 摘要漂移 for the drifted dataset
+        self.board.goals = mock.Mock(list=lambda: [], harness_support=lambda: {"ok": False, "error": None})
+        self.board.shot_dir = str(self.tmp / "screens")
+        self.board.jobs_dir = str(self.jobs.dir)
+        self.board.monitor.history = lambda: []
+        base = "http://%s:%d" % self.address
+        with self._browser_page() as page:
+            page.goto(base + "/dash/datasets")
+            page.wait_for_selector('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge')
+            self.assertIn("摘要漂移", page.text_content('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge'))
+            self.assertIn("已三签可交付", page.text_content('tr.ds-version[data-result="gi-batch-01-compact"] .ds-rt-badge'))
+
+    def test_list_jobs_tied_timestamp_targets_bounded_and_complete_pagination(self):
+        # 350 remote targets sharing the EXACT same submitted_at + 1 running remote target.
+        # Page 1 must NOT scan all 350 tied rows, and full cursor pagination must return all 351 unique IDs.
+        targets = self.jobs.center.targets
+        tied_t = time.time() + 2000.0
+        remote_node = "d" * 32
+        expected_ids = set()
+        for i in range(350):
+            jid = f"dd{i:010x}"
+            expected_ids.add(jid)
+            targets.reserve({
+                "id": jid,
+                "request_id": f"tied-{i}",
+                "fingerprint": f"fp-tied-{i}",
+                "execution_node_id": remote_node,
+                "request": {"spec": {"bin": "fixture", "argv": [], "label": f"tied-{i}"}},
+                "submitted_at": tied_t,
+                "sent_at": None,
+                "stop": None,
+                "device_selection": None,
+                "observation": None,
+            })
+        run_jid = "df0000000001"
+        expected_ids.add(run_jid)
+        targets.reserve({
+            "id": run_jid,
+            "request_id": "tied-running",
+            "fingerprint": "fp-tied-running",
+            "execution_node_id": remote_node,
+            "request": {"spec": {"bin": "fixture", "argv": [], "label": "tied-running"}},
+            "submitted_at": tied_t - 5000.0,
+            "sent_at": tied_t - 5000.0,
+            "stop": None,
+            "device_selection": None,
+            "observation": {
+                "id": run_jid, "bin": "fixture", "argv": [], "label": "tied-running",
+                "started": tied_t + 10.0, "state": "running", "phase": "running", "exit": None,
+                "queue": {"state": "claimed", "resources": []},
+            },
+        })
+        reader = node_read.NodeRead(self.jobs, self.jobs.data_root, str(Path(dash.__file__).resolve().parent))
+        orig_status = self.jobs._status
+        p1_calls = []
+
+        def spy(jid, *args, **kwargs):
+            p1_calls.append(jid)
+            return orig_status(jid, *args, **kwargs)
+
+        with mock.patch.object(self.jobs, "_status", side_effect=spy):
+            p1 = reader.list_jobs({"limit": ["30"]})
+        self.assertEqual(len(p1["items"]), 30)
+        self.assertEqual(p1["items"][0]["id"], run_jid)
+        self.assertLessEqual(len(p1_calls), 120, f"tied-timestamp page 1 scanned too many rows: {len(p1_calls)}")
+
+        # Paginate all the way to the end -> zero drops, zero duplicates
+        seen = []
+        cursor = None
+        while True:
+            q = {"limit": ["50"]}
+            if cursor:
+                q["cursor"] = [cursor]
+            page = reader.list_jobs(q)
+            seen.extend(it["id"] for it in page["items"])
+            cursor = page.get("next_cursor")
+            if not cursor:
+                break
+        self.assertEqual(len(seen), len(set(seen)), "duplicate job IDs across tied-timestamp pages")
+        self.assertTrue(expected_ids.issubset(set(seen)), f"missing IDs: {expected_ids - set(seen)}")
 
     def test_list_jobs_skips_historical_null_observation_targets(self):
         # Production ThinkCentre has 3,158 historical job_targets with observation=None;
@@ -252,6 +512,13 @@ class DashSlimPR2Tests(unittest.TestCase):
             }],
         }), encoding="utf-8")
         ds = dataset_storage.DatasetStorage(self.jobs, self.jobs.results, config_path=str(cfg_path))
+        # Seed 3 deferred_space auto-sync rows to ensure cached live-space overlay preserves deferred_auto_sync_count
+        with ds._db(write=True) as db:
+            for idx in range(3):
+                db.execute(
+                    "INSERT INTO dataset_storage_auto_sync (result_id, target_id, status, error, at) VALUES (?, ?, 'deferred_space', 'low disk', ?)",
+                    (f"ds-def-{idx}", "ov-ssh", time.time()),
+                )
         build_calls = {"n": 0}
         orig_compute = ds._compute_all_datasets
 
@@ -275,6 +542,8 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertEqual(build_calls["n"], 1, "cold build must commit and NOT be discarded by async space completion")
             self.assertEqual(first["targets"][0]["space"]["free_bytes"], 777)
             self.assertEqual(second["targets"][0]["space"]["free_bytes"], 777)
+            self.assertEqual(first["targets"][0]["deferred_auto_sync_count"], 3)
+            self.assertEqual(second["targets"][0]["deferred_auto_sync_count"], 3)
         finally:
             ds.close()
 

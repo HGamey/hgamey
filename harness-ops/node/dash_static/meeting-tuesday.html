@@ -68,7 +68,7 @@
             <td><strong>1. 采集灰层</strong></td>
             <td><code>HGamey/internal</code><br><code>#41@22c7005</code>, <code>#42@1e4c1c7</code></td>
             <td>非法旋钮拒绝启用（<code>knob_errors</code>）；GLES FBO/OOM 异常置 <code>fence_ok=false</code> 且累计 <code>gl_errors</code>；Vulkan 强制截断 TAA/MV/Compute 时序后处理、提交时原子落盘 <code>g_history</code>、立体矩阵为 0 拒绝 <code>applied=true</code></td>
-            <td>Host C++ 单测 <strong>21/21</strong>（15 项 Vulkan/通用 + 6 项 GLES，含独立故障注入测试）+ Android NDK 交叉编译 CI</td>
+            <td>Host C++ 单测 <strong>21/21</strong>（15 项 Vulkan/通用 + 6 项 GLES，含独立故障注入测试）+ Android NDK 交叉编译 CI（及本地 OHOS 交叉编译自检）</td>
           </tr>
           <tr>
             <td><strong>2. 打包导出</strong></td>
@@ -111,10 +111,11 @@
           <tr><td>7</td><td><strong>帧内循环/冻结灌水与跨集高重合、Unity 浮动原点误杀</strong></td><td><code>experiments#139@2546cca</code></td><td><code>G-RT5</code> 补齐全帧跨时间聚类与冻结尾帧检测、<code>samples/</code> 禁 100% 静止废片；<code>G-RT6</code> 默认强校目录索引、双向对称比对、<code>game_id</code> 隔离与浮动原点安全匹配、增 <code>--audit-catalog-nxn</code></td><td>截杀 <code>seq=363</code>（跨集重合）与 <code>seq=385</code>（<code>near_dup=23.46%</code>）；全库 N×N 查重零盲区</td></tr>
           <tr><td>8</td><td><strong>贴岩/面壁/尾帧崩坏、天空稀释 <code>dP50</code> 与高纹理岩壁盲区</strong></td><td><code>experiments#139@2546cca</code>, <code>#140@2fa5cb4</code></td><td><code>G-RT9</code> 用未舍入非天空 <code>dP50_nonsky</code>（天空豁免收紧至 <code>&gt;=0.85</code>）+ 规范 <code>180p</code> 精确面积池化与子单元标准差 <code>sub_std</code>（任意 <code>k×NN</code> 缩放 <code>0.00e+00</code> 不变性）拦截 <code>near_plane_wall_dead_end</code>；<code>G-RT10</code> 禁训练孤段与跨缺失帧时间倒退</td><td>37 套洁净室内/室外/样本集 <strong>0/37 假阳性</strong>；自动拦截 <code>seq=386</code>（40/115 灰岩壁）与 <code>seq=387</code>（<code>dP50_nonsky=0.1349</code> 贴巨石）</td></tr>
           <tr><td>9</td><td><strong>未审计直推交付机、产审同源绕过与 <code>.tar</code> 重复成员遮蔽</strong></td><td><code>hgamey#258@b38593a</code>, <code>experiments#139@2546cca</code></td><td>平台 SQLite 强锁 <code>pending_redteam</code>/<code>vetoed</code> 拒推交付副本（HTTP <code>409</code>），强校 <code>signer != producer</code> 与 Token RBAC（HTTP <code>403</code>）；<code>G-RT3</code> 禁 <code>.tar/.tar.gz</code> 重复规范化成员名</td><td>实盘已硬锁全部 <code>vetoed</code> 集及未签 raw，实测交付拦截稳定返回 <code>409</code></td></tr>
-          <tr><td>10</td><td><strong>交付看板 O(18k) 扫描超时与状态源漂移</strong></td><td><code>hgamey#259@632043c</code>（已合入上线，7/7 CI 绿）</td><td>SQLite 倒序分页索引 + <code>SnapshotCache</code> 单调代数缓存、直读 <code>dataset_redteam_signoffs</code> 真值、清理 52 个废弃文件（含 2.18 MB 3D 静态包）与 4-Tab 极简主导航</td><td><code>/dash/api/summary</code> 2ms、<code>/dash/api/requirements</code> 6ms、状态与签审库零漂移</td></tr>
+          <tr><td>10</td><td><strong>交付看板 O(18k) 扫描超时与状态源漂移</strong></td><td><code>hgamey#259@632043c7</code>（已合入上线，7/7 CI 绿）+ <code>#260</code>（4-Tab 极简 UI 与周二复盘页）</td><td><code>#259</code>：SQLite 倒序分页索引 + <code>SnapshotCache</code> 单调代数缓存、直读 <code>dataset_redteam_signoffs</code> 真值、清理 52 个废弃文件（合计 2.62 MB，含 2.18 MB 3D 静态包，净删 88,260 行）；<code>#260</code>：4-Tab 极简主导航与 <code>#258</code> 徽章筛选</td><td><code>/dash/api/summary</code> 2ms、<code>/dash/api/requirements</code> 6ms、状态与签审库零漂移</td></tr>
         </tbody>
       </table>
     </div>
+    <p class="m-card-lead" style="margin-top:12px;margin-bottom:0;font-size:13.5px;"><strong>隔离留痕口径注记</strong>：顶部卡片为中控 SQLite 实时签审真值；Windows 交付盘隔离目录 <code>C:\HGamey-datasets-quarantine\</code> 7 个分类子目录下另留痕 <strong>60 套</strong>历史瑕疵旧集（早期清库 56 套 + <code>pruned-g-rt9-legacy</code> 物理隔离 4 套），与现行交付盘完全隔离。</p>
   </section>
 
   <section class="m-card" id="sec-boundary">

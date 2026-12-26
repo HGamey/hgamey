@@ -298,6 +298,10 @@ class Dash:
         self.showcase_dir = os.path.join(os.path.dirname(jobs_dir.rstrip("/")), "_dash", "showcase")
         # Node-local, read-only static bundle for /dash/meeting/ (MEETING.html, meeting.js, images). Not in the repo.
         self.meeting_dir = os.path.join(os.path.dirname(jobs_dir.rstrip("/")), "_dash", "meeting")
+        self._meeting_thumb_lock = threading.Lock()
+        self._meeting_thumb_cache = collections.OrderedDict()
+        self._meeting_thumb_bytes = 0
+        self._meeting_thumb_inflight = {}
         self.last_view = 0.0
         self.monitor = fleet or FleetState(self.pf_root, None, self.shot_dir,
                                           lease_state=jobs.leases if jobs else None)
@@ -763,39 +767,86 @@ class Dash:
             return out
         return roots, {r: walk(r, []) for r in set(roots.values())}
 
-    def _meeting_thumb(self, real_target, st, raw_data, max_w=960):
-        """Return lightweight JPEG thumbnail bytes for meeting preview images (cached in memory; falls back to raw)."""
+    def _meeting_thumb_state(self):
+        lock = getattr(self, "_meeting_thumb_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._meeting_thumb_lock = lock
         cache = getattr(self, "_meeting_thumb_cache", None)
         if cache is None:
             cache = collections.OrderedDict()
             self._meeting_thumb_cache = cache
-        key = (real_target, st.st_mtime_ns, st.st_size, max_w)
-        hit = cache.get(key)
-        if hit is not None:
-            cache.move_to_end(key)
-            return hit
+        if not hasattr(self, "_meeting_thumb_bytes"):
+            self._meeting_thumb_bytes = sum(len(v) for v in cache.values())
+        inflight = getattr(self, "_meeting_thumb_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._meeting_thumb_inflight = inflight
+        return lock, cache, inflight
+
+    def _meeting_thumb_cached(self, real_target, st, read_raw, max_dim=960):
+        """Return lightweight JPEG thumbnail bytes with thread-safe LRU, byte budget, and per-key single-flight.
+
+        Checks the in-memory cache BEFORE invoking `read_raw()`, so hot GET/HEAD hits never read multi-MB
+        source PNGs from disk. Concurrent cold requests for the same image share a single decode.
+        """
+        max_items = 128
+        max_total_bytes = 16 << 20
+        max_single_bytes = 4 << 20
+        lock, cache, inflight = self._meeting_thumb_state()
+        key = (real_target, st.st_mtime_ns, st.st_size, max_dim)
+        slot = None
+        is_leader = False
+        with lock:
+            hit = cache.get(key)
+            if hit is not None:
+                cache.move_to_end(key)
+                return hit
+            slot = inflight.get(key)
+            if slot is None:
+                slot = {"event": threading.Event(), "result": None}
+                inflight[key] = slot
+                is_leader = True
+        if not is_leader:
+            slot["event"].wait(timeout=30.0)
+            return slot["result"]
+
+        out = None
         try:
-            import io
-            from PIL import Image
-            with Image.open(io.BytesIO(raw_data)) as im:
-                if im.width > max_w:
-                    new_h = max(1, int(round(im.height * (max_w / im.width))))
-                    im = im.resize((max_w, new_h), Image.Resampling.LANCZOS)
-                if im.mode in ("RGBA", "LA", "P"):
-                    rgba = im.convert("RGBA")
-                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                    bg.paste(rgba, mask=rgba.split()[-1])
-                    im = bg
-                elif im.mode != "RGB":
-                    im = im.convert("RGB")
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=82, optimize=True)
-                out = buf.getvalue()
+            raw_data = read_raw()
+            if len(raw_data) <= MEETING_MAX_BYTES:
+                import io
+                from PIL import Image
+                with Image.open(io.BytesIO(raw_data)) as im:
+                    if im.width * im.height <= 40_000_000:
+                        if im.width > max_dim or im.height > max_dim:
+                            im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                        if im.mode in ("RGBA", "LA", "P"):
+                            rgba = im.convert("RGBA")
+                            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                            bg.paste(rgba, mask=rgba.split()[-1])
+                            im = bg
+                        elif im.mode != "RGB":
+                            im = im.convert("RGB")
+                        buf = io.BytesIO()
+                        im.save(buf, format="JPEG", quality=82, optimize=True)
+                        out = buf.getvalue()
         except Exception:  # noqa: BLE001 - Pillow absent or synthetic/invalid test image
-            return None
-        cache[key] = out
-        while len(cache) > 128:
-            cache.popitem(last=False)
+            out = None
+        finally:
+            with lock:
+                if out is not None and len(out) <= max_single_bytes:
+                    old = cache.pop(key, None)
+                    if old is not None:
+                        self._meeting_thumb_bytes = max(0, self._meeting_thumb_bytes - len(old))
+                    cache[key] = out
+                    self._meeting_thumb_bytes += len(out)
+                    while len(cache) > max_items or self._meeting_thumb_bytes > max_total_bytes:
+                        _, evicted = cache.popitem(last=False)
+                        self._meeting_thumb_bytes = max(0, self._meeting_thumb_bytes - len(evicted))
+                slot["result"] = out
+                inflight.pop(key, None)
+                slot["event"].set()
         return out
 
     def _meeting(self, h, raw_path, query=""):
@@ -841,13 +892,42 @@ class Dash:
             if not suffix:
                 return self._static(h, "meeting-tuesday.html")
             return self._send(h, 404, {"error": "not found"})
+        raw_holder = []
+
+        def _read_raw():
+            nonlocal fd
+            if raw_holder:
+                return raw_holder[0]
+            with os.fdopen(fd, "rb") as f:
+                fd = None
+                buf = f.read(MEETING_MAX_BYTES + 1)
+            raw_holder.append(buf)
+            return buf
+
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size > MEETING_MAX_BYTES:
                 return self._send(h, 404, {"error": "not found"})
-            with os.fdopen(fd, "rb") as f:
-                fd = None
-                data = f.read(MEETING_MAX_BYTES + 1)
+            q = parse_qs(query) if query else {}
+            if q.get("thumb") == ["1"] and ext in (".png", ".jpg", ".jpeg", ".webp"):
+                etag = f'"thumb-{st.st_mtime_ns:x}-{st.st_size:x}"'
+                inm = (h.headers.get("If-None-Match") or "") if getattr(h, "headers", None) is not None else ""
+                if inm and any(tok.strip() in (etag, f"W/{etag}", "*") for tok in inm.split(",")):
+                    return self._send(
+                        h, 304, b"", "image/jpeg",
+                        extra={"Cache-Control": "private, no-cache", "ETag": etag},
+                    )
+                thumb = self._meeting_thumb_cached(real_target, st, _read_raw)
+                if thumb is not None:
+                    return self._send(
+                        h, 200, thumb, "image/jpeg",
+                        extra={"Cache-Control": "private, no-cache", "ETag": etag},
+                    )
+                data = _read_raw()
+                if len(data) > MEETING_MAX_BYTES:
+                    return self._send(h, 404, {"error": "not found"})
+                return self._send(h, 200, data, MEETING_TYPES[ext], extra={"Cache-Control": "private, no-cache"})
+            data = _read_raw()
         except OSError:
             return self._send(h, 404, {"error": "not found"})
         finally:
@@ -855,11 +935,6 @@ class Dash:
                 os.close(fd)
         if len(data) > MEETING_MAX_BYTES:
             return self._send(h, 404, {"error": "not found"})
-        q = parse_qs(query) if query else {}
-        if q.get("thumb") == ["1"] and ext in (".png", ".jpg", ".jpeg", ".webp"):
-            thumb = self._meeting_thumb(real_target, st, data)
-            if thumb is not None:
-                return self._send(h, 200, thumb, "image/jpeg", extra={"Cache-Control": "private, max-age=86400"})
         extra = {"Cache-Control": "private, max-age=3600"} if ext in MEETING_CACHE_EXTS else None
         self._send(h, 200, data, MEETING_TYPES[ext], extra=extra)
 

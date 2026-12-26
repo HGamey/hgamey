@@ -124,7 +124,7 @@
       : `<span class="ov-muted-big">空闲（0 在跑）</span>`;
     $("kpi-jobs-sub").innerHTML = activeJobs.length
       ? esc(activeJobs.slice(0, 2).map(j => j.label || j.id).join(" · "))
-      : `近 24h 完成 ${rj.length} 笔 · <a href="/dash/jobs">查看作业队列</a>`;
+      : `近 72h 记录 ${rj.length} 笔 · <a href="/dash/jobs">查看作业队列</a>`;
 
     const disks = (s.storage && s.storage.disks) || [];
     const center = disks.find(d => d.id === "center") || disks[0];

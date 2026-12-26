@@ -73,33 +73,32 @@
     });
   }
 
-  // Optional visual evidence gallery: loads lightweight ?thumb=1 JPEG previews, opens 1:1 original in lightbox
+  // Optional visual evidence gallery: loads lightweight ?thumb=1 JPEG previews, opens 1:1 original in lightbox.
+  // Do NOT set loading="lazy" while #m-gallery-card starts hidden (HTML spec defers lazy loads inside display:none).
   const GALLERY_ITEMS = [
     ["08-RedTeam-Audit-20261224/08_hm71_shadow_csm_4way_2x.png", "HM 7.1 CSM 4× 阴影清晰度修复前后对照"],
     ["08-RedTeam-Audit-20261224/12_hm71_chinju_csm4_shadow_2x.png", "镇守之森原场景 CSM 4× 实拍对比（+140% 边缘梯度）"],
-    ["08-RedTeam-Audit-20261224/01_blackblock_before_after.png", "PNG Alpha 剥离为无损灰度 Sidecar：黑块彻底清零"],
-    ["08-RedTeam-Audit-20261224/05_combat_vfx_ghosting_fix.png", "Vulkan 时序截断根治战斗特效边缘虚影"],
-    ["08-RedTeam-Audit-20261224/06_stereo_native_history_fix.png", "立体双目提交态历史帧隔离（零泄漏）"],
-    ["08-RedTeam-Audit-20261224/11_nomsaa_1x_clean.png", "洛克 1× 无 MSAA 纯净样板（零棋盘格/零贴墙）"],
+    ["08-RedTeam-Audit-20261224/05_rgb_plus_sidecar_panel.jpg", "PNG Alpha 剥离为无损灰度 Sidecar：黑块彻底清零"],
+    ["08-RedTeam-Audit-20261224/07_combat_after_56ba711_clean.jpg", "Vulkan 时序截断根治战斗特效边缘虚影（修复后）"],
+    ["08-RedTeam-Audit-20261224/11_hm71_chinju_csm4_rgb_revz.png", "统一 Reverse-Z 深度与纯 RGB 交付通道实拍"],
+    ["08-RedTeam-Audit-20261224/14_roco_1x_nomsaa_v2_contact.jpg", "洛克 1× 无 MSAA 纯净样板（零棋盘格/零贴墙）"],
   ];
   const galleryBox = $("m-gallery");
   const galleryCard = $("m-gallery-card");
   const lb = $("m-lb"), lbImg = $("m-lb-img"), lbCap = $("m-lb-cap");
   if (galleryBox && galleryCard) {
-    let loadedCount = 0;
     for (const [rel, caption] of GALLERY_ITEMS) {
       const fig = document.createElement("figure");
       fig.className = "m-shot";
       const img = document.createElement("img");
-      img.loading = "lazy";
+      img.decoding = "async";
       img.alt = caption;
-      img.src = `/dash/meeting/${rel}?thumb=1`;
       img.dataset.full = `/dash/meeting/${rel}`;
       img.addEventListener("load", () => {
-        loadedCount++;
         galleryCard.hidden = false;
       });
       img.addEventListener("error", () => { fig.remove(); });
+      img.src = `/dash/meeting/${rel}?thumb=1`;
       const cap = document.createElement("figcaption");
       cap.textContent = caption;
       fig.append(img, cap);

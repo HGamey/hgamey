@@ -5223,7 +5223,18 @@ class DatasetStorage:
         if cached:
             snap = self._all_datasets_cache.get(refresh=refresh, sync_refresh=False)
             if isinstance(snap, dict):
-                live_targets = [public_target(t, space=self.probe_space_nonblocking(t)) for t in self._targets]
+                snap_by_id = {
+                    t["id"]: t for t in (snap.get("targets") or [])
+                    if isinstance(t, dict) and t.get("id")
+                }
+                live_targets = []
+                for t in self._targets:
+                    pub = public_target(t, space=self.probe_space_nonblocking(t))
+                    prev = snap_by_id.get(t["id"])
+                    pub["deferred_auto_sync_count"] = (
+                        prev.get("deferred_auto_sync_count", 0) if prev is not None else 0
+                    )
+                    live_targets.append(pub)
                 return {**snap, "targets": live_targets}
             return snap
         return self._compute_all_datasets(refresh=refresh, nonblocking_space=False)
