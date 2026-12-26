@@ -1070,6 +1070,82 @@ class DashSlimPR1IntegrationTests(unittest.TestCase):
             jd_release.set()
             jd2.close(timeout=2.0)
 
+    def test_close_kills_entire_probe_pgid_leader_exit_and_sigterm_ignoring_child(self):
+        import os
+        import signal
+        import sys
+
+        if os.name == "nt":
+            self.skipTest("POSIX process group semantics")
+
+        def run_pgid_case(name, script_body):
+            cfg_path = self.tmp / f"storage-pgid-{name}.json"
+            cfg_path.write_text(json.dumps({
+                "schema": dataset_storage.SCHEMA,
+                "targets": [{
+                    "id": f"pgid-{name}", "name": f"PGID {name}", "kind": "ssh_tar", "role": "replica",
+                    "layout": "dataset_tar", "ssh": {"destination": "example@127.0.0.1"},
+                    "remote_dir": f"/tmp/pgid-{name}",
+                }],
+            }), encoding="utf-8")
+            info_path = self.tmp / f"pgid-{name}.json"
+            ds = dataset_storage.DatasetStorage(self.jobs, self.jobs.results, config_path=str(cfg_path))
+            recorded = {}
+            try:
+                with mock.patch.object(
+                    dataset_storage, "_ssh_base_cmd",
+                    return_value=[sys.executable, "-c", script_body.format(info_path=repr(str(info_path)))],
+                ):
+                    ds.probe_space_nonblocking(ds._targets[0], timeout=15.0)
+                    deadline = time.monotonic() + 3.0
+                    while not info_path.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(info_path.exists(), f"{name}: probe subprocess did not start")
+                    recorded = json.loads(info_path.read_text(encoding="utf-8"))
+                    if name == "leader-exits-child-inherits":
+                        # Wait until leader actually exits while child still holds pipes open
+                        wait_dl = time.monotonic() + 2.0
+                        while time.monotonic() < wait_dl:
+                            try:
+                                os.kill(recorded["leader_pid"], 0)
+                            except ProcessLookupError:
+                                break
+                            time.sleep(0.02)
+                    closed_ok = ds.close(timeout=2.0)
+                    self.assertTrue(closed_ok, f"{name}: close returned False, alive_threads={ds.alive_threads()}, alive_pgids={ds.alive_pgids()}")
+                    self.assertEqual(ds.alive_threads(), [])
+                    self.assertEqual(ds.alive_pgids(), [])
+                    # Verify entire PGID and child PID are truly dead
+                    with self.assertRaises(ProcessLookupError, msg=f"{name}: PGID {recorded['pgid']} still alive after close"):
+                        os.killpg(recorded["pgid"], 0)
+            finally:
+                ds.close(timeout=1.0)
+                if recorded.get("pgid"):
+                    try:
+                        os.killpg(recorded["pgid"], signal.SIGKILL)
+                    except OSError:
+                        pass
+
+        # Case 1: Leader forks child inheriting stdout/stderr and exits cleanly while child sleeps
+        script_leader_exits = (
+            "import json, os, pathlib, subprocess, sys; "
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); "
+            "pathlib.Path({info_path}).write_text(json.dumps({{'pgid': os.getpgrp(), 'leader_pid': os.getpid(), 'child_pid': child.pid}})); "
+            "sys.exit(0)"
+        )
+        run_pgid_case("leader-exits-child-inherits", script_leader_exits)
+
+        # Case 2: Leader sleeps; child closes stdout/stderr AND ignores SIGTERM (must escalate to SIGKILL!)
+        script_child_ignores_term = (
+            "import json, os, pathlib, subprocess, sys, time; "
+            "child_code = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)'; "
+            "child = subprocess.Popen([sys.executable, '-c', child_code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+            "time.sleep(0.08); "
+            "pathlib.Path({info_path}).write_text(json.dumps({{'pgid': os.getpgrp(), 'leader_pid': os.getpid(), 'child_pid': child.pid}})); "
+            "time.sleep(10)"
+        )
+        run_pgid_case("child-ignores-sigterm", script_child_ignores_term)
+
 
 if __name__ == "__main__":
     unittest.main()

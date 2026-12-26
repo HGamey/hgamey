@@ -49,6 +49,85 @@ MAX_SAFE_INT = (1 << 53) - 1
 SPACE_PROBE_TIMEOUT_S = 15
 SPACE_CACHE_TTL_S = 30.0
 _PROBE_CTX = threading.local()
+
+
+def _pgid_alive(pgid: int) -> bool:
+    if os.name == "nt" or not pgid or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_process_group(pgid: int, popen=None, *, grace_s: float = 0.3, kill_wait_s: float = 0.5) -> bool:
+    """Terminate and verify death of the entire managed POSIX process group (reaping leader if present).
+
+    Returns True iff the process group (and popen leader) is confirmed exited.
+    """
+    if os.name == "nt":
+        if popen is None:
+            return True
+        if popen.poll() is None:
+            try:
+                popen.terminate()
+                popen.wait(timeout=max(0.05, grace_s))
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    popen.kill()
+                    popen.wait(timeout=max(0.05, kill_wait_s))
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        return popen.poll() is not None
+
+    if popen is not None:
+        popen.poll()
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+
+    term_deadline = time.monotonic() + max(0.0, float(grace_s))
+    while True:
+        if popen is not None:
+            popen.poll()
+        if not _pgid_alive(pgid):
+            break
+        if time.monotonic() >= term_deadline:
+            break
+        time.sleep(0.02)
+
+    if _pgid_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        kill_deadline = time.monotonic() + max(0.0, float(kill_wait_s))
+        while True:
+            if popen is not None:
+                popen.poll()
+            if not _pgid_alive(pgid):
+                break
+            if time.monotonic() >= kill_deadline:
+                break
+            time.sleep(0.02)
+
+    if popen is not None:
+        for pipe in (popen.stdout, popen.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if popen.poll() is None:
+            try:
+                popen.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                pass
+    return (not _pgid_alive(pgid)) and (popen is None or popen.poll() is not None)
 AUTO_SYNC_RETRY_INTERVAL_S = 180.0
 SPACE_MARGIN_NUM = 11
 SPACE_MARGIN_DEN = 10
@@ -380,6 +459,12 @@ def probe_target_space(target, *, timeout=SPACE_PROBE_TIMEOUT_S):
                 )
             except OSError:
                 return _fail("无法启动 SSH 探测目标剩余空间")
+            pgid = popen.pid if os.name != "nt" else None
+            pgid_tracker = getattr(_PROBE_CTX, "pgid_tracker", None)
+            if pgid is not None and pgid_tracker is not None:
+                pgid_lock, pgid_set = pgid_tracker
+                with pgid_lock:
+                    pgid_set.add(pgid)
             deadline = time.monotonic() + max(0.05, float(timeout))
             stdout = ""
             cancelled = False
@@ -399,28 +484,17 @@ def probe_target_space(target, *, timeout=SPACE_PROBE_TIMEOUT_S):
                     except subprocess.TimeoutExpired:
                         continue
             finally:
-                if popen.poll() is None:
-                    try:
-                        if os.name != "nt":
-                            os.killpg(popen.pid, signal.SIGTERM)
-                        else:
-                            popen.terminate()
-                    except OSError:
-                        pass
-                    try:
-                        popen.communicate(timeout=0.3)
-                    except subprocess.TimeoutExpired:
-                        try:
-                            if os.name != "nt":
-                                os.killpg(popen.pid, signal.SIGKILL)
-                            else:
-                                popen.kill()
-                        except OSError:
-                            pass
-                        try:
-                            popen.communicate(timeout=0.5)
-                        except subprocess.TimeoutExpired:
-                            pass
+                if pgid is not None:
+                    if cancelled or timed_out or popen.poll() is None or _pgid_alive(pgid):
+                        gone = _terminate_process_group(pgid, popen, grace_s=0.3, kill_wait_s=0.5)
+                    else:
+                        gone = True
+                    if gone and pgid_tracker is not None:
+                        pgid_lock, pgid_set = pgid_tracker
+                        with pgid_lock:
+                            pgid_set.discard(pgid)
+                elif popen.poll() is None:
+                    _terminate_process_group(0, popen, grace_s=0.3, kill_wait_s=0.5)
             if cancelled:
                 return _fail("存储空间探测已取消")
             if timed_out:
@@ -4095,6 +4169,7 @@ class DatasetStorage:
         self._space_global_gen = 0
         self._space_refreshing = {}  # target_id -> Thread
         self._space_threads = set()
+        self._space_pgids = set()
         self._all_datasets_cache = dash_cache.SnapshotCache(
             "datasets_storage",
             lambda: self._compute_all_datasets(refresh=False, nonblocking_space=True),
@@ -4119,11 +4194,18 @@ class DatasetStorage:
             out.extend(t for t in self._space_threads if t.is_alive())
         return out
 
+    def alive_pgids(self) -> list[int]:
+        with self._space_cache_lock:
+            dead = [p for p in self._space_pgids if not _pgid_alive(p)]
+            for p in dead:
+                self._space_pgids.discard(p)
+            return sorted(self._space_pgids)
+
     def close(self, *, timeout: float | None = 2.0) -> bool:
         """Stop background retry/space probes and wait up to `timeout` seconds (None = wait indefinitely).
 
-        Returns True when all tracked threads have exited, or False when timed out (still-alive
-        threads remain tracked in `alive_threads()` and cannot commit cached values after stop).
+        Returns True only when all tracked threads AND managed probe process groups have exited, or
+        False when timed out (still-alive threads/pgids remain tracked in `alive_threads()` / `alive_pgids()`).
         """
         self._stop_event.set()
         self._all_datasets_cache.stop()
@@ -4141,7 +4223,14 @@ class DatasetStorage:
             if st is not cur and st.is_alive():
                 rem = None if deadline is None else max(0.0, deadline - time.monotonic())
                 st.join(timeout=rem)
-        return not any(th is not cur for th in self.alive_threads())
+        for pgid in self.alive_pgids():
+            rem = 0.5 if deadline is None else max(0.0, deadline - time.monotonic())
+            if rem <= 0:
+                break
+            if _terminate_process_group(pgid, grace_s=min(0.2, rem * 0.4), kill_wait_s=min(0.3, rem * 0.6)):
+                with self._space_cache_lock:
+                    self._space_pgids.discard(pgid)
+        return (not any(th is not cur for th in self.alive_threads())) and (not self.alive_pgids())
 
     def _auto_sync_retry_loop(self):
         while not self._stop_event.wait(self._retry_interval_s):
@@ -4264,11 +4353,14 @@ class DatasetStorage:
             else:
                 probe_token = self._bump_space_gen_locked(tid)
         prev_stop = getattr(_PROBE_CTX, "stop_event", None)
+        prev_tracker = getattr(_PROBE_CTX, "pgid_tracker", None)
         _PROBE_CTX.stop_event = self._stop_event
+        _PROBE_CTX.pgid_tracker = (self._space_cache_lock, self._space_pgids)
         try:
             probed = probe_target_space(target, timeout=timeout)
         finally:
             _PROBE_CTX.stop_event = prev_stop
+            _PROBE_CTX.pgid_tracker = prev_tracker
         committed = False
         with self._space_cache_lock:
             if not self._stop_event.is_set() and self._space_token_locked(tid) == probe_token:
