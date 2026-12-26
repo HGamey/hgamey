@@ -416,7 +416,7 @@ class Dash:
                 safe_q = "".join(c for c in query if 33 <= ord(c) < 127)
                 loc = "/dash/meeting/" + ("?" + safe_q if safe_q else "")
                 return h._send(302, b"", "text/plain", {**HEADERS, "Location": loc})
-            return self._meeting(h, raw_path)
+            return self._meeting(h, raw_path, query)
         norm_page = "/" + "/".join(parts)
         if norm_page in RETIRED_REDIRECTS:
             dest = RETIRED_REDIRECTS[norm_page]
@@ -448,7 +448,7 @@ class Dash:
             return self._send(h, 200, self._phone_work())
         if sub == ["api", "tasks", "now"]:
             return self._task_now(h, parse_qs(query))
-        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("doctor.js", "doctor.css", "target.js", "job-state.js", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "app.css"):
+        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("doctor.js", "doctor.css", "target.js", "job-state.js", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "meeting-tuesday.js", "meeting-tuesday.css", "app.css"):
             return self._static(h, sub[1], query)
         self.last_view = _now()
         self.wake.set()
@@ -763,12 +763,50 @@ class Dash:
             return out
         return roots, {r: walk(r, []) for r in set(roots.values())}
 
-    def _meeting(self, h, raw_path):
-        """Serve node-local read-only meeting bundle files under self.meeting_dir."""
+    def _meeting_thumb(self, real_target, st, raw_data, max_w=960):
+        """Return lightweight JPEG thumbnail bytes for meeting preview images (cached in memory; falls back to raw)."""
+        cache = getattr(self, "_meeting_thumb_cache", None)
+        if cache is None:
+            cache = collections.OrderedDict()
+            self._meeting_thumb_cache = cache
+        key = (real_target, st.st_mtime_ns, st.st_size, max_w)
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+            return hit
+        try:
+            import io
+            from PIL import Image
+            with Image.open(io.BytesIO(raw_data)) as im:
+                if im.width > max_w:
+                    new_h = max(1, int(round(im.height * (max_w / im.width))))
+                    im = im.resize((max_w, new_h), Image.Resampling.LANCZOS)
+                if im.mode in ("RGBA", "LA", "P"):
+                    rgba = im.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    im = bg
+                elif im.mode != "RGB":
+                    im = im.convert("RGB")
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=82, optimize=True)
+                out = buf.getvalue()
+        except Exception:  # noqa: BLE001 - Pillow absent or synthetic/invalid test image
+            return None
+        cache[key] = out
+        while len(cache) > 128:
+            cache.popitem(last=False)
+        return out
+
+    def _meeting(self, h, raw_path, query=""):
+        """Serve node-local read-only meeting bundle files under self.meeting_dir, falling back to the
+        built-in Tuesday quality solidification handbook page when no custom index exists."""
         prefix = "/dash/meeting/"
         if not raw_path.startswith(prefix):
             return self._send(h, 404, {"error": "not found"})
         suffix = raw_path[len(prefix):]
+        if suffix == "tuesday":
+            return self._static(h, "meeting-tuesday.html")
         if not suffix:
             rel_segs = ["MEETING.html"]
         else:
@@ -786,6 +824,8 @@ class Dash:
             return self._send(h, 404, {"error": "not found"})
         root = getattr(self, "meeting_dir", None)
         if not root or not os.path.isdir(root):
+            if not suffix:
+                return self._static(h, "meeting-tuesday.html")
             return self._send(h, 404, {"error": "not found"})
         real_root = os.path.realpath(root)
         real_target = os.path.realpath(os.path.join(real_root, *rel_segs))
@@ -798,6 +838,8 @@ class Dash:
         try:
             fd = os.open(real_target, flags)
         except OSError:
+            if not suffix:
+                return self._static(h, "meeting-tuesday.html")
             return self._send(h, 404, {"error": "not found"})
         try:
             st = os.fstat(fd)
@@ -813,6 +855,11 @@ class Dash:
                 os.close(fd)
         if len(data) > MEETING_MAX_BYTES:
             return self._send(h, 404, {"error": "not found"})
+        q = parse_qs(query) if query else {}
+        if q.get("thumb") == ["1"] and ext in (".png", ".jpg", ".jpeg", ".webp"):
+            thumb = self._meeting_thumb(real_target, st, data)
+            if thumb is not None:
+                return self._send(h, 200, thumb, "image/jpeg", extra={"Cache-Control": "private, max-age=86400"})
         extra = {"Cache-Control": "private, max-age=3600"} if ext in MEETING_CACHE_EXTS else None
         self._send(h, 200, data, MEETING_TYPES[ext], extra=extra)
 
@@ -1267,7 +1314,10 @@ class Dash:
         pw = self._phone_work()
         busy_count = len(pw.get("local") or {}) + len(pw.get("remote") or {})
 
-        redteam = {"approved": 0, "vetoed": 0, "pending_redteam": 0, "pending_vlm": 0, "total_current": 0}
+        redteam = {
+            "approved": 0, "vetoed": 0, "pending_redteam": 0, "pending_vlm": 0,
+            "total_current": 0, "approved_frames": 0, "pending_compact": 0, "pending_raw": 0,
+        }
         results_svc = getattr(js, "results", None) if js else None
         signoff_svc = getattr(js, "redteam_signoff", None) if js else None
         if results_svc is not None:
@@ -1285,6 +1335,7 @@ class Dash:
                         break
                 for it in items:
                     rid = it["result_id"]
+                    ds = it.get("dataset") or {}
                     st = (smap.get(rid) or {}).get("audit_status") or "pending_redteam"
                     if st in ("vetoed", "quarantined"):
                         redteam["vetoed"] += 1
@@ -1294,6 +1345,13 @@ class Dash:
                     redteam["total_current"] += 1
                     if st in redteam:
                         redteam[st] += 1
+                    if st == "approved" and isinstance(ds.get("frames"), (int, float)):
+                        redteam["approved_frames"] += int(ds["frames"])
+                    if st == "pending_redteam":
+                        if "-compact" in rid:
+                            redteam["pending_compact"] += 1
+                        else:
+                            redteam["pending_raw"] += 1
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1312,34 +1370,17 @@ class Dash:
         storage_svc = getattr(js, "dataset_storage", None) if js else None
         if storage_svc is not None:
             try:
-                snap_cache = getattr(storage_svc, "_all_datasets_cache", None)
-                snap = snap_cache.peek() if snap_cache is not None else None
-                if snap is None:
-                    if snap_cache is not None:
-                        snap_cache.trigger_async()
-                    # Non-blocking fallback while cold cache warms asynchronously
-                    for t in getattr(storage_svc, "_targets", None) or []:
-                        sp = storage_svc.probe_space_nonblocking(t)
-                        tot, free = sp.get("total_bytes"), sp.get("free_bytes")
-                        used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
-                        disks.append({
-                            "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
-                            "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
-                            "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
-                            "below_floor": bool(sp.get("below_floor")),
-                        })
-                else:
-                    for t in (snap.get("targets") or []):
-                        sp = t.get("space") or {}
-                        tot = sp.get("total_bytes")
-                        free = sp.get("free_bytes")
-                        used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
-                        disks.append({
-                            "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
-                            "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
-                            "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
-                            "below_floor": bool(sp.get("below_floor")),
-                        })
+                # Always read live non-blocking space snapshot directly (<0.1ms) without waiting on heavy dedup scan
+                for t in getattr(storage_svc, "_targets", None) or []:
+                    sp = storage_svc.probe_space_nonblocking(t)
+                    tot, free = sp.get("total_bytes"), sp.get("free_bytes")
+                    used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
+                    disks.append({
+                        "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
+                        "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
+                        "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
+                        "below_floor": bool(sp.get("below_floor")),
+                    })
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1361,16 +1402,22 @@ class Dash:
 
         meeting = {"present": False, "status": "missing", "url": "/dash/meeting/", "approved_db": redteam["approved"]}
         mdir = getattr(self, "meeting_dir", None)
-        if mdir and os.path.isfile(os.path.join(mdir, "MEETING.html")):
+        mfile = os.path.join(mdir, "MEETING.html") if mdir else None
+        if mfile and os.path.isfile(mfile):
             meeting["present"] = True
-            meeting["mtime"] = _mtime(os.path.join(mdir, "MEETING.html"))
+            meeting["mtime"] = _mtime(mfile)
             st_meta = _load(os.path.join(mdir, "meeting-status.json"))
-            if isinstance(st_meta, dict) and isinstance(st_meta.get("approved_count"), int):
+            if isinstance(st_meta, dict) and st_meta.get("live_truth") is True:
+                meeting["status"] = "live"
+            elif isinstance(st_meta, dict) and isinstance(st_meta.get("approved_count"), int):
                 meeting["bundle_approved"] = st_meta["approved_count"]
                 meeting["generated_at"] = st_meta.get("generated_at")
                 meeting["status"] = "synced" if st_meta["approved_count"] == redteam["approved"] else "stale"
             else:
                 meeting["status"] = "untracked"
+        elif os.path.isfile(os.path.join(STATIC_DIR, "meeting-tuesday.html")):
+            meeting["present"] = True
+            meeting["status"] = "live"
 
         q_arch, r_arch = [], []
         questions = self._questions(include_archived=include_archived, archived_counter=q_arch)
@@ -1383,6 +1430,9 @@ class Dash:
                 "ok": fh["ok"],
                 "alerts": fh["alerts"],
                 "nodes": fh["nodes"],
+                "devices": fh["devices"],
+                "retired_nodes": fh.get("retired_nodes") or [],
+                "retired_devices": fh.get("retired_devices") or [],
                 "online_devices": sum(1 for d in fh["devices"] if d.get("online")),
                 "total_devices": len(fh["devices"]),
                 "busy_devices": busy_count,

@@ -17,7 +17,14 @@
   const FULL = new Intl.DateTimeFormat("zh-CN", {dateStyle: "medium", timeStyle: "short", hour12: false});
   const hm = t => { const d = toDate(t); return isNaN(d) ? "" : HM.format(d); };
   const full = t => { const d = toDate(t); return isNaN(d) ? "" : FULL.format(d); };
-  const S = {home: null, researchDraft: null, afterUnlock: null, busy: false};
+  const S = {home: null, summary: null, researchDraft: null, afterUnlock: null, busy: false};
+  function fmtBytes(b) {
+    if (b == null || !Number.isFinite(+b)) return "—";
+    const u = ["B", "KB", "MB", "GB", "TB"];
+    let v = Math.max(0, +b), i = 0;
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return `${v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${u[i]}`;
+  }
 
   // "3 分钟前"; older than a day shows the date. The exact time stays in the title.
   function ago(now, t) {
@@ -74,12 +81,74 @@
     if (!r.ok) { const error = new Error(j.error || `HTTP ${r.status}`); error.data = j; error.status = r.status; throw error; }
     return j;
   }
+  function renderSummary(s) {
+    if (!s || !$("overview-kpi")) return;
+    const rt = s.redteam || {};
+    const approved = rt.approved ?? 0, vetoed = rt.vetoed ?? 0, pending = rt.pending_redteam ?? 0;
+    const frames = rt.approved_frames ? ` · ${rt.approved_frames.toLocaleString("zh-CN")} 帧` : "";
+    $("kpi-redteam-val").innerHTML = `<span class="ov-ok">${approved} 套已三签</span>`;
+    const pendDetail = (rt.pending_compact || rt.pending_raw)
+      ? `（精简 ${rt.pending_compact || 0} / 原始 ${rt.pending_raw || 0}）` : "";
+    $("kpi-redteam-sub").innerHTML =
+      `<span class="ov-pill ov-bad">🔴 VETO ${vetoed}</span> `
+      + `<span class="ov-pill ov-warn">🟡 待审 ${pending}${esc(pendDetail)}</span>`
+      + (frames ? `<span class="ov-muted">${esc(frames)}</span>` : "");
+
+    const fh = s.fleet_health || {};
+    const online = fh.online_devices ?? 0, total = fh.total_devices ?? 0, busy = fh.busy_devices ?? 0;
+    const alerts = fh.alerts || [];
+    $("kpi-fleet-val").innerHTML = `<span class="${alerts.length ? "ov-warn-txt" : "ov-ok"}">${online} / ${total} 在线</span>`;
+    const alertLine = alerts.length
+      ? `<span class="ov-pill ov-bad">${alerts.length} 条告警</span> ${esc((alerts[0].detail || alerts[0].kind || "").slice(0, 42))}`
+      : `<span class="ov-pill ov-good">健康正常</span> 在用 ${busy} 台`;
+    $("kpi-fleet-sub").innerHTML = alertLine;
+
+    const rNodes = fh.retired_nodes || [], rDevs = fh.retired_devices || [];
+    const rSec = $("retired-sec");
+    if (rSec) {
+      if (rNodes.length || rDevs.length) {
+        rSec.hidden = false;
+        const parts = [];
+        if (rNodes.length) parts.push(`已退役节点 ${rNodes.length} 台（${rNodes.map(n => n.name || n.node_id?.slice(0, 8)).join("、")}）`);
+        if (rDevs.length) parts.push(`已退役设备 ${rDevs.length} 台（${rDevs.map(d => d.serial).join("、")}）`);
+        rSec.innerHTML = `<details><summary>已归档退役资产（不计入活跃告警）：${esc(parts.join(" · "))}</summary><p class="ov-muted">超过 3 天离线节点/设备已自动与现役机群分离，完整历史见 <a href="/dash/fleet">手机与节点页</a>。</p></details>`;
+      } else {
+        rSec.hidden = true;
+      }
+    }
+
+    const rj = s.recent_jobs || [];
+    const activeJobs = rj.filter(j => ["running", "preparing", "queued", "blocked"].includes(j.state));
+    $("kpi-jobs-val").innerHTML = activeJobs.length
+      ? `<span class="ov-acc">${activeJobs.length} 个在跑</span>`
+      : `<span class="ov-muted-big">空闲（0 在跑）</span>`;
+    $("kpi-jobs-sub").innerHTML = activeJobs.length
+      ? esc(activeJobs.slice(0, 2).map(j => j.label || j.id).join(" · "))
+      : `近 24h 完成 ${rj.length} 笔 · <a href="/dash/jobs">查看作业队列</a>`;
+
+    const disks = (s.storage && s.storage.disks) || [];
+    const center = disks.find(d => d.id === "center") || disks[0];
+    const others = disks.filter(d => d !== center);
+    const anyLow = disks.some(d => d.below_floor);
+    $("kpi-storage-val").innerHTML = center
+      ? `<span class="${anyLow ? "ov-bad-txt" : ""}">${esc(fmtBytes(center.free_bytes))} 空闲</span>`
+      : "—";
+    $("kpi-storage-sub").innerHTML = others.length
+      ? others.map(d => `<span class="ov-pill ${d.below_floor ? "ov-bad" : ""}">${esc(d.name || d.id)} ${d.pending ? "探测中" : esc(fmtBytes(d.free_bytes))}</span>`).join(" ")
+      : (center ? `中心已用 ${center.used_pct ?? "—"}%` : "无存储目标");
+  }
+
   let polling = null;
   async function pollHome() {
     if (polling) return polling;
     polling = (async () => {
       try {
-        const h = await api("/dash/api/home"); S.home = h;
+        const [h, summary] = await Promise.all([
+          api("/dash/api/home"),
+          api("/dash/api/summary").catch(() => null),
+        ]);
+        S.home = h;
+        if (summary) { S.summary = summary; renderSummary(summary); }
         $("live").className = "live ok"; $("live-text").textContent = `实时 · ${hm(h.now)}`;
         $("live").title = `最近更新 ${full(h.now)}`;
         renderQuestions(h); renderReviews(h); renderTasks(h); renderReports(h); renderPhones(h); renderAgents(h); renderSteerBtn(h);
@@ -393,5 +462,5 @@
     window.addEventListener("pagehide", () => clearTimeout(timer));
     return tick;
   }
-  every(8000, pollHome)();
+  every(15000, pollHome)();
 })();

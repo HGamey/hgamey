@@ -1905,7 +1905,22 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         return self._send(400, {"code": "target_required", "error": "result comparison requires an explicit node identity"})
                     return self._send(200, compare_query(results, node.node_id, q))
                 if parts == ["results"]:
-                    return self._send(200, results.list(q))
+                    payload = results.list(q)
+                    if redteam_signoff_svc is not None:
+                        ds_rids = [it["result_id"] for it in payload.get("items") or [] if it.get("dataset")]
+                        if ds_rids:
+                            smap = redteam_signoff_svc.status_summary_map(ds_rids)
+                            for it in payload["items"]:
+                                if not it.get("dataset"):
+                                    continue
+                                info = smap.get(it["result_id"]) or {}
+                                it["audit_status"] = info.get("audit_status") or "pending_redteam"
+                                it["verdict"] = info.get("verdict")
+                                it["signer_actor"] = info.get("signer_actor")
+                                it["manifest_matches"] = info.get("manifest_matches")
+                                it["signoff_note"] = info.get("note")
+                                it["signed_at"] = info.get("signed_at")
+                    return self._send(200, payload)
                 if len(parts) == 2 and parts[0] == "results":
                     return self._send(200, results.get(unquote(parts[1])))
                 if len(parts) == 4 and parts[0] == "results" and parts[2] == "sources":

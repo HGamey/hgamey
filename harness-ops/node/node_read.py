@@ -323,8 +323,8 @@ class NodeRead:
         for jid in self._disk_only_job_ids(queue, targets_store):
             _evaluate(jid, None, None)
 
-        # 1b. Always evaluate all non-terminal local and remote rows first so active jobs (even if
-        # submitted earliest and started last) are never missed on any page.
+        # 1b. Always evaluate non-terminal local rows first; remote targets are already streamed in exact
+        # `(observation.started or submitted_at, job_id) DESC` index order by `targets_store.list_recent()`.
         priority_local = [
             row for row in active_rows
             if (sql_states is None or row["state"] in sql_states)
@@ -335,18 +335,6 @@ class NodeRead:
             for row in priority_local:
                 jid = row["job_id"]
                 _evaluate(jid, row, p_targets.get(jid))
-
-        if state != "finished" and hasattr(targets_store, "active_rows"):
-            priority_remote = [
-                rec for rec in targets_store.active_rows(("preparing", "queued", "claimed", "blocked", "unknown"))
-                if not research or ((rec.get("request") or {}).get("spec") or {}).get("research_id") == research
-            ]
-            if priority_remote:
-                p_local = queue.get_many([r["id"] for r in priority_remote]) if hasattr(queue, "get_many") else {}
-                for rec in priority_remote:
-                    jid = rec["id"]
-                    if jid not in seen_ids:
-                        _evaluate(jid, p_local.get(jid), rec)
 
         def _row_upper_started(row):
             sa = row.get("started_at")

@@ -1,11 +1,10 @@
-"""The top bar keeps six tabs a leader reads: 总览、指挥中心、任务、Agent、设备、结构. 作业 is the first of the engineers'
-tools under 更多, and 数据集 sits after 研究结果 among the results; on a phone it is the same. Their pages keep their
-addresses, and the 更多 button names the page when it is one of them."""
+"""The top bar keeps four minimal tabs: 总览 (/dash), 手机 (/dash/fleet), 数据 (/dash/datasets), 任务 (/dash/jobs).
+Secondary delivery/research pages and engineering tools sit under 更多, with retired dead pages removed."""
 import unittest
 
 import test_core_flow_web_cli as core   # puts the node directory on sys.path
 
-TABS = ["总览", "指挥中心", "任务", "Agent", "设备", "结构"]
+TABS = ["总览", "手机", "数据", "任务"]
 
 
 class ShellNavTests(unittest.TestCase):
@@ -19,7 +18,7 @@ class ShellNavTests(unittest.TestCase):
             for (const item of items) { if (item.classList.contains('shell-menu-label')) groups[group = item.textContent] = []; else groups[group].push(item.textContent); }
             return groups; }""")
 
-    def test_six_tabs_and_the_rest_under_more(self):
+    def test_four_tabs_and_the_rest_under_more(self):
         base = "http://%s:%d" % self.address
         with self._browser_page() as page:
             for width in (1280, 390):
@@ -28,9 +27,13 @@ class ShellNavTests(unittest.TestCase):
                 page.wait_for_selector(".shell-tabs .shell-tab")
                 self.assertEqual(page.eval_on_selector_all(".shell-tabs .shell-tab", "e => e.map(a => a.textContent)"), TABS, width)
                 groups = self.menu(page)
-                self.assertEqual(groups["看结果"][:2], ["研究结果", "数据集"], width)
-                self.assertEqual(groups["工程师用"][0], "作业", width)
-            for path, name in (("/dash/jobs", "作业"), ("/dash/datasets", "数据集")):
+                self.assertEqual(groups["交付与研究"][:2], ["复盘汇报", "要求对照"], width)
+                self.assertIn("环境诊断", groups["工具"], width)
+            for path, tab_key in (("/dash/jobs", "jobs"), ("/dash/datasets", "datasets"), ("/dash/fleet", "device")):
+                self.assertEqual(page.goto(base + path).status, 200)
+                page.wait_for_selector(f'.shell-tabs [data-tab="{tab_key}"][aria-current="page"]')
+                self.assertIsNone(page.get_attribute(".shell-more-btn", "aria-current"))
+            for path, name in (("/dash/requirements", "要求对照"), ("/dash/research", "研究与报告")):
                 self.assertEqual(page.goto(base + path).status, 200)
                 page.wait_for_selector(".shell-more-btn")
                 self.assertEqual((page.text_content(".shell-more-btn"), page.get_attribute(".shell-more-btn", "aria-current")), (name, "page"))

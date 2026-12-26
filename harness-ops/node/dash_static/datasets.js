@@ -5,10 +5,20 @@
   'use strict';
   const $ = id => document.getElementById(id), API = '/dash/api', DASH = '—';
   const PAIRING = {simulated: ['模拟低清', 'warn'], real: ['真实配对', 'ok'], unpaired: ['无配对', 'off'], mixed: ['混合（含模拟）', 'warn']};
+  const REDTEAM_BADGE = {
+    approved: ['🟢 已三签可交付', 'ok'],
+    stale: ['🔴 摘要漂移', 'bad'],
+    vetoed: ['🔴 已拦截 VETO', 'bad'],
+    quarantined: ['🔴 已拦截 VETO', 'bad'],
+    pending_vlm: ['🟡 待视觉复核', 'warn'],
+    pending_redteam: ['🟡 待红队签审', 'warn'],
+  };
   const COLUMNS = [['版本'], ['配对'], ['游戏'], ['设备', 'ds-dev'], ['采集方法', 'tech ds-method'], ['帧数', 'num'], ['场景', 'num'], ['训练 / 验证 / 测试', 'num'], ['大小', 'num']];
   const PREVIEW = /\.(png|jpe?g|webp|gif|avif)$/i, MIME = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif'};
   const REPORTS = ['qa_report.json', 'manifest.json', 'split.json'], FIRST_PREVIEWS = 8, TEXT_LIMIT = 1 << 20;
   const opened = new Set(), unfolded = new Set();   // result IDs and replaced dataset names open across a refresh
+  const filterState = {status: 'all', game: 'all', showRaw: null, showSuperseded: false};
+  let allLoadedItems = [];
   let hashResult = (() => {
     const m = /^#result=([^&]+)/.exec(location.hash || '');
     return m ? decodeURIComponent(m[1]) : null;
@@ -101,13 +111,112 @@
       obsolete(a) - obsolete(b) || (a.dataset.version == null) - (b.dataset.version == null) || String(b.dataset.version).localeCompare(String(a.dataset.version), undefined, {numeric: true}) || b.registered_at - a.registered_at)]);
   }
 
+  function auditKey(item) {
+    const raw = item.audit_status || 'pending_redteam';
+    if (raw === 'approved' && item.manifest_matches === false) return 'stale';
+    if (raw === 'quarantined') return 'vetoed';
+    return raw;
+  }
+  function isCompactItem(item) {
+    const rid = String(item.result_id || '');
+    const ver = String(item.dataset?.version || '');
+    return rid.includes('-compact') || ver.includes('compact');
+  }
+  function auditBadge(item) {
+    const k = auditKey(item);
+    const [label, tone] = REDTEAM_BADGE[k] || REDTEAM_BADGE.pending_redteam;
+    const badge = el('span', label, `tag ${tone} ds-rt-badge`);
+    badge.dataset.audit = k;
+    const tips = [];
+    if (item.signer_actor) tips.push(`签审人：${item.signer_actor}`);
+    if (item.verdict) tips.push(`结论：${item.verdict}`);
+    if (item.manifest_matches === false) tips.push('摘要与签审快照不一致，已锁死交付');
+    if (item.signoff_note) tips.push(`说明：${item.signoff_note}`);
+    if (tips.length) badge.title = tips.join('\n');
+    return badge;
+  }
+  function renderFilterBar(items) {
+    const bar = $('ds-filter-bar');
+    if (!bar) return;
+    if (!items.length) { bar.hidden = true; bar.replaceChildren(); return; }
+    const compactCount = items.filter(it => !it.superseded_by && isCompactItem(it)).length;
+    const rawCount = items.filter(it => !it.superseded_by && !isCompactItem(it)).length;
+    const supersededCount = items.filter(it => !!it.superseded_by).length;
+    if (filterState.showRaw === null) {
+      filterState.showRaw = !(compactCount >= 5 && rawCount > 0);
+    }
+    const basePool = items.filter(it => {
+      if (it.superseded_by && !filterState.showSuperseded) return false;
+      if (!filterState.showRaw && !isCompactItem(it) && !opened.has(it.result_id) && hashResult !== it.result_id) return false;
+      return true;
+    });
+    const counts = {all: basePool.length, approved: 0, vetoed: 0, pending: 0};
+    for (const it of basePool) {
+      const k = auditKey(it);
+      if (k === 'approved') counts.approved++;
+      else if (k === 'vetoed' || k === 'stale') counts.vetoed++;
+      else counts.pending++;
+    }
+    const gameSet = new Map();
+    for (const it of items) {
+      const gid = it.labels?.game_id || '';
+      if (!gid) continue;
+      if (!gameSet.has(gid)) gameSet.set(gid, gameName(gid) || gid);
+    }
+    bar.replaceChildren();
+    const pills = el('div', null, 'ds-filter-pills');
+    const specs = [
+      ['all', `全部 (${counts.all})`],
+      ['approved', `🟢 已三签可交付 (${counts.approved})`],
+      ['vetoed', `🔴 已拦截 VETO (${counts.vetoed})`],
+      ['pending', `🟡 待红队签审 (${counts.pending})`],
+    ];
+    for (const [key, text] of specs) {
+      const btn = el('button', text, 'ds-filter-pill' + (filterState.status === key ? ' active' : ''));
+      btn.type = 'button';
+      btn.dataset.filterStatus = key;
+      btn.setAttribute('aria-pressed', String(filterState.status === key));
+      btn.onclick = () => { filterState.status = key; render(allLoadedItems, false); };
+      pills.append(btn);
+    }
+    const controls = el('div', null, 'ds-filter-controls');
+    if (gameSet.size > 0) {
+      const sel = el('select', null, 'ds-filter-select');
+      sel.setAttribute('aria-label', '按游戏筛选');
+      sel.append(new Option('全部游戏', 'all', filterState.game === 'all', filterState.game === 'all'));
+      for (const [gid, label] of [...gameSet.entries()].sort((a, b) => a[1].localeCompare(b[1], 'zh-CN'))) {
+        sel.append(new Option(label, gid, filterState.game === gid, filterState.game === gid));
+      }
+      sel.onchange = () => { filterState.game = sel.value; render(allLoadedItems, false); };
+      controls.append(sel);
+    }
+    if (rawCount > 0 && compactCount > 0) {
+      const lbl = el('label', null, 'ds-filter-check');
+      const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!filterState.showRaw;
+      cb.onchange = () => { filterState.showRaw = cb.checked; render(allLoadedItems, false); };
+      lbl.append(cb, ` 显示原始 raw (${rawCount})`);
+      controls.append(lbl);
+    }
+    if (supersededCount > 0) {
+      const lbl = el('label', null, 'ds-filter-check');
+      const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!filterState.showSuperseded;
+      cb.onchange = () => { filterState.showSuperseded = cb.checked; render(allLoadedItems, false); };
+      lbl.append(cb, ` 展开已替代旧版 (${supersededCount})`);
+      controls.append(lbl);
+    }
+    bar.append(pills, controls);
+    bar.hidden = false;
+  }
+
   function row(item) {
     const d = item.dataset, tr = el('tr', null, 'ds-version'), [word, tone] = PAIRING[d.pairing] || [d.pairing, 'warn'], open = el('button', (d.version ?? '未写版本') + (item.superseded_by ? '（已替代）' : ''), 'ds-open');
     const panel = el('tr', null, 'ds-detail'), cell = el('td'); cell.colSpan = COLUMNS.length; panel.append(cell); panel.hidden = true;
     open.type = 'button'; open.setAttribute('aria-expanded', 'false');
-    tr.dataset.result = item.result_id; tr.dataset.pairing = d.pairing;
+    tr.dataset.result = item.result_id; tr.dataset.pairing = d.pairing; tr.dataset.audit = auditKey(item);
     if (item.superseded_by) tr.classList.add('ds-superseded');
-    const cells = [open, el('span', word, `tag ${tone} ds-pairing`), game(item.labels), device(item.labels?.device),
+    const verBox = el('div', null, 'ds-ver-cell');
+    verBox.append(open, auditBadge(item));
+    const cells = [verBox, el('span', word, `tag ${tone} ds-pairing`), game(item.labels), device(item.labels?.device),
       d.capture_method || DASH, count(d.frames), count(d.scenes), splits(d.splits), size(d.size_bytes)];
     cells.forEach((value, i) => { const td = el('td', value instanceof Node ? null : value, COLUMNS[i][1]); if (value instanceof Node) td.append(value); tr.append(td); });
     let built = false;
@@ -121,6 +230,8 @@
     return [tr, panel];
   }
   function render(items, forceRefresh = false) {
+    allLoadedItems = items;
+    renderFilterBar(items);
     const box = $('datasets'), empty = !items.length;
     box.hidden = empty; showMessage(empty ? '还没有登记过数据集。' : '');
     if (empty) {
@@ -129,18 +240,35 @@
         .then(found => renderStorageTargets(found.targets || []), () => {});
       return;
     }
+    const visibleItems = items.filter(it => {
+      if (it.result_id === hashResult || opened.has(it.result_id)) return true;
+      if (!filterState.showRaw && !isCompactItem(it) && !it.superseded_by) return false;
+      if (filterState.game !== 'all' && (it.labels?.game_id || '') !== filterState.game) return false;
+      if (filterState.status !== 'all') {
+        const k = auditKey(it);
+        if (filterState.status === 'approved' && k !== 'approved') return false;
+        if (filterState.status === 'vetoed' && k !== 'vetoed' && k !== 'stale') return false;
+        if (filterState.status === 'pending' && (k === 'approved' || k === 'vetoed' || k === 'stale')) return false;
+      }
+      return true;
+    });
+    if (!visibleItems.length) {
+      box.hidden = true;
+      showMessage('当前筛选条件下没有匹配的数据集。');
+      return;
+    }
     const table = el('table', null, 'ds-table'), head = el('tr');
     head.append(...COLUMNS.map(([label, kind]) => el('th', label, kind)));
     const thead = el('thead'); thead.append(head); table.append(thead);
     const byId = new Map(items.map(item => [item.result_id, item]));
-    for (const [name, list] of grouped(items)) {
+    for (const [name, list] of grouped(visibleItems)) {
       const body = el('tbody', null, 'ds-group'), title = el('tr', null, 'ds-name'), th = el('th'); th.colSpan = COLUMNS.length; th.scope = 'rowgroup';
       const gone = replaced(list);
       if (gone) {   // folded and grey, named by what replaced it
         const fold = el('button', name, 'ds-fold'), by = [...new Set(list.map(item => byId.has(item.superseded_by) ? nameOf(byId.get(item.superseded_by)) : item.superseded_by))];
         const show = open => { body.classList.toggle('open', open); fold.setAttribute('aria-expanded', String(open)); if (open) unfolded.add(name); else unfolded.delete(name); };
         fold.type = 'button'; fold.addEventListener('click', () => show(!body.classList.contains('open')));
-        body.classList.add('ds-replaced'); show(unfolded.has(name) || list.some(item => opened.has(item.result_id)));
+        body.classList.add('ds-replaced'); show(filterState.showSuperseded || unfolded.has(name) || list.some(item => opened.has(item.result_id)));
         th.append(fold, el('small', `${list.length} 个版本`), el('small', `已被 ${by.join('、')} 取代`, 'ds-replaced-by'));
       } else th.append(el('span', name), el('small', `${list.length} 个版本`));
       const purpose = list.find(item => item.dataset.purpose)?.dataset.purpose || about(list[0]);   // the newest version that says it
@@ -354,7 +482,7 @@
     }
 
     if (!stale.length) {
-      if (anyAutoRunning) stalePoll = setTimeout(() => showStorage(table, items), 2500);
+      if (anyAutoRunning && !document.hidden) stalePoll = setTimeout(() => showStorage(table, items), 6000);
       return;
     }
     const banner = el('section', null, 'ds-stale-banner');
@@ -473,7 +601,7 @@
     const dsBox = $('datasets');
     dsBox.parentNode.insertBefore(banner, dsBox);
     if (anyDeleting || anyAutoRunning) {
-      stalePoll = setTimeout(() => showStorage(table, items), 2500);
+      if (!document.hidden) stalePoll = setTimeout(() => showStorage(table, items), 6000);
     }
   }
   function specRowText(s) {
@@ -709,7 +837,7 @@
         ab.append(line);
       }
       box.append(ab);
-      cleanupPoll = setTimeout(() => loadUnreferencedJobs(), 2500);
+      if (!document.hidden) cleanupPoll = setTimeout(() => loadUnreferencedJobs(), 6000);
     }
 
     if (unknownRefs.length) {
@@ -1428,7 +1556,7 @@
           jbtn.type = 'button';
           jbtn.onclick = () => { location.href = HGTarget.url(`/dash/jobs#job=${encodeURIComponent(info.active_job.job_id)}`); };
           bar.append(jbtn);
-          poll = setTimeout(() => refresh(true), 2500);
+          if (!document.hidden) poll = setTimeout(() => refresh(true), 6000);
         } else if (info.can_compact) {
           const btn = el('button', info.resumable ? '继续精简（断点续跑）' : '生成精简版', 'ds-button');
           btn.type = 'button';
@@ -1581,6 +1709,23 @@
       const list = el('div', null, 'ds-storage-list'), msg = el('p', null, 'ds-compact-msg note');
       msg.hidden = true;
       const setMsg = (text, isErr = false) => { msg.textContent = text || ''; msg.hidden = !text; msg.classList.toggle('task-error', isErr); };
+
+      if (info.redteam_signoff) {
+        const rs = info.redteam_signoff, latest = rs.latest || rs;
+        const rtRow = el('div', null, 'ds-storage-row ds-rt-detail');
+        const k = (rs.audit_status === 'approved' && rs.manifest_matches === false) ? 'stale' : (rs.audit_status || 'pending_redteam');
+        const [rtLabel, rtTone] = REDTEAM_BADGE[k] || REDTEAM_BADGE.pending_redteam;
+        rtRow.append(el('span', `红队签审 · ${rtLabel}`, `tag ${rtTone}`));
+        const rtParts = [];
+        if (latest.signer_actor) rtParts.push(`签审人 ${latest.signer_actor}`);
+        if (latest.verdict) rtParts.push(`结论 ${latest.verdict}`);
+        if (rs.manifest_matches === false) rtParts.push('⚠️ 清单摘要已漂移，交付同步已锁定');
+        else if (rs.audit_status !== 'approved') rtParts.push('🔒 #258 硬锁：未三签 PASS 禁止同步交付机');
+        if (latest.audit_git_commit) rtParts.push(`门禁版本 ${latest.audit_git_commit.slice(0, 7)}`);
+        if (latest.note) rtParts.push(latest.note);
+        if (rtParts.length) rtRow.append(el('span', rtParts.join(' · '), 'ds-compact-summary'));
+        list.append(rtRow);
+      }
 
       if (info.center) {
         const c = info.center, row = el('div', null, 'ds-storage-row');
@@ -1831,7 +1976,7 @@
         slot.append(hbox);
       }
       if (anyRunning) {
-        poll = setTimeout(async () => { await refresh(); refreshStaleReplicas(true); }, 2500);
+        if (!document.hidden) poll = setTimeout(async () => { await refresh(); refreshStaleReplicas(true); }, 6000);
       }
     }
     const onExternalChange = ev => {

@@ -17,7 +17,6 @@ import secrets
 import shlex
 import shutil
 import signal
-import signal
 import sqlite3
 import stat
 import subprocess
@@ -47,7 +46,7 @@ VALID_VERIFY_SHELLS = {"powershell", "posix"}
 DEFAULT_MIN_FREE_BYTES = 60 << 30  # 60 GiB (displayed as 60.0 GB)
 MAX_SAFE_INT = (1 << 53) - 1
 SPACE_PROBE_TIMEOUT_S = 15
-SPACE_CACHE_TTL_S = 30.0
+SPACE_CACHE_TTL_S = 60.0
 _PROBE_CTX = threading.local()
 
 
@@ -4314,9 +4313,8 @@ class DatasetStorage:
     def _refresh_space_async(self, target, timeout, probe_token):
         tid = target["id"]
         me = threading.current_thread()
-        committed = False
         try:
-            _, committed = self._probe_space_inner(
+            self._probe_space_inner(
                 target, fresh=True, timeout=timeout, expected_token=probe_token,
             )
         except Exception:  # noqa: BLE001
@@ -4326,8 +4324,6 @@ class DatasetStorage:
                 if self._space_refreshing.get(tid) is me:
                     self._space_refreshing.pop(tid, None)
                 self._space_threads.discard(me)
-            if committed and not self._stop_event.is_set():
-                self._all_datasets_cache.invalidate(trigger_async=True)
 
     def _probe_space_inner(self, target, *, fresh=False, timeout=SPACE_PROBE_TIMEOUT_S, expected_token=None):
         tid = target["id"]
@@ -5221,10 +5217,15 @@ class DatasetStorage:
         """Summary of per-version external storage states.
 
         When `cached=True` (dashboard GETs), serves from materialized SnapshotCache (<5ms) without blocking
-        on synchronous SSH probes; `refresh=True` triggers an async background refresh.
+        on synchronous SSH probes and overlays the live nonblocking space snapshot (<0.1ms) so space probe
+        completions reflect immediately without invalidating/discarding the heavy dedup scan.
         """
         if cached:
-            return self._all_datasets_cache.get(refresh=refresh, sync_refresh=False)
+            snap = self._all_datasets_cache.get(refresh=refresh, sync_refresh=False)
+            if isinstance(snap, dict):
+                live_targets = [public_target(t, space=self.probe_space_nonblocking(t)) for t in self._targets]
+                return {**snap, "targets": live_targets}
+            return snap
         return self._compute_all_datasets(refresh=refresh, nonblocking_space=False)
 
     def _compute_all_datasets(self, *, refresh=False, nonblocking_space=False):

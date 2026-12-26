@@ -27,7 +27,7 @@ class TechDetailsTests(unittest.TestCase):
             self.assertIn(media.JOB, page.get_attribute(job, "href"), "folded, not removed")
 
             page.click(".shell-more-btn")
-            self.assertEqual(page.eval_on_selector_all(".shell-menu-label", "e => e.map(x => x.textContent)")[:2], ["看结果", "工程师用"])
+            self.assertEqual(page.eval_on_selector_all(".shell-menu-label", "e => e.map(x => x.textContent)")[:2], ["交付与研究", "工具"])
             self.assertEqual(page.text_content("#shell-tech"), "显示技术细节")
             page.click("#shell-tech")
             self.assertTrue(page.is_visible(job))
