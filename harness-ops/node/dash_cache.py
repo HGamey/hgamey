@@ -180,21 +180,35 @@ class SnapshotCache:
             self._bg_thread = threading.Thread(target=loop, daemon=True, name=f"snap-bg-{self.name}")
             self._bg_thread.start()
 
+    @property
+    def stop_event(self) -> threading.Event:
+        """Event set when stop()/close() is called so cooperative builders can exit early."""
+        return self._stop
+
     def stop(self):
         """Signal all refresher threads to stop and prevent any further cache commits."""
         self._stop.set()
 
-    def has_active_threads(self) -> bool:
+    def alive_threads(self) -> list[threading.Thread]:
         with self._lock:
-            bg = self._bg_thread
-            threads = [t for t in self._async_threads if t.is_alive()]
-        return bool((bg is not None and bg.is_alive()) or threads)
+            threads = [t for t in (self._bg_thread, *self._async_threads) if t is not None and t.is_alive()]
+        return threads
 
-    def close(self):
+    def has_active_threads(self) -> bool:
+        return bool(self.alive_threads())
+
+    def close(self, *, timeout: float | None = 2.0) -> bool:
+        """Stop refreshers and wait up to `timeout` seconds (None = wait indefinitely).
+
+        Returns True when all tracked threads have exited, or False when timed out (still-alive
+        threads remain tracked in `alive_threads()` and cannot commit values after stop).
+        """
         self._stop.set()
-        with self._lock:
-            threads = [t for t in (self._bg_thread, *self._async_threads) if t is not None]
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
         cur = threading.current_thread()
-        for t in threads:
-            if t.is_alive() and t is not cur:
-                t.join(timeout=2.0)
+        for t in self.alive_threads():
+            if t is cur:
+                continue
+            rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+            t.join(timeout=rem)
+        return not any(t is not cur for t in self.alive_threads())

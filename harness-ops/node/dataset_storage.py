@@ -17,6 +17,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -47,6 +48,7 @@ DEFAULT_MIN_FREE_BYTES = 60 << 30  # 60 GiB (displayed as 60.0 GB)
 MAX_SAFE_INT = (1 << 53) - 1
 SPACE_PROBE_TIMEOUT_S = 15
 SPACE_CACHE_TTL_S = 30.0
+_PROBE_CTX = threading.local()
 AUTO_SYNC_RETRY_INTERVAL_S = 180.0
 SPACE_MARGIN_NUM = 11
 SPACE_MARGIN_DEN = 10
@@ -349,22 +351,85 @@ def probe_target_space(target, *, timeout=SPACE_PROBE_TIMEOUT_S):
                 "print(f'FREE\\t{st.f_bavail * bs}\\t{st.f_blocks * bs}')\n"
             )
             space_cmd = f"python3 -c {shlex.quote(py_space)} {shlex.quote(remote_dir)}"
+        stop_event = getattr(_PROBE_CTX, "stop_event", None)
+        if stop_event is None:
+            try:
+                proc = subprocess.run(
+                    [*ssh_cmd, space_cmd],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                return _fail("SSH 探测目标剩余空间超时")
+            except OSError:
+                return _fail("无法启动 SSH 探测目标剩余空间")
+            returncode, stdout = proc.returncode, proc.stdout
+        else:
+            if stop_event.is_set():
+                return _fail("存储空间探测已取消")
+            try:
+                popen = subprocess.Popen(
+                    [*ssh_cmd, space_cmd],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=(os.name != "nt"),
+                )
+            except OSError:
+                return _fail("无法启动 SSH 探测目标剩余空间")
+            deadline = time.monotonic() + max(0.05, float(timeout))
+            stdout = ""
+            cancelled = False
+            timed_out = False
+            try:
+                while True:
+                    if stop_event.is_set():
+                        cancelled = True
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        timed_out = True
+                        break
+                    try:
+                        stdout, _ = popen.communicate(timeout=min(0.05, rem))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if popen.poll() is None:
+                    try:
+                        if os.name != "nt":
+                            os.killpg(popen.pid, signal.SIGTERM)
+                        else:
+                            popen.terminate()
+                    except OSError:
+                        pass
+                    try:
+                        popen.communicate(timeout=0.3)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            if os.name != "nt":
+                                os.killpg(popen.pid, signal.SIGKILL)
+                            else:
+                                popen.kill()
+                        except OSError:
+                            pass
+                        try:
+                            popen.communicate(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            pass
+            if cancelled:
+                return _fail("存储空间探测已取消")
+            if timed_out:
+                return _fail("SSH 探测目标剩余空间超时")
+            returncode = popen.returncode
+        if returncode != 0:
+            return _fail(f"SSH 探测目标剩余空间失败（退出码 {returncode}）")
         try:
-            proc = subprocess.run(
-                [*ssh_cmd, space_cmd],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            return _fail("SSH 探测目标剩余空间超时")
-        except OSError:
-            return _fail("无法启动 SSH 探测目标剩余空间")
-        if proc.returncode != 0:
-            return _fail(f"SSH 探测目标剩余空间失败（退出码 {proc.returncode}）")
-        try:
-            free_bytes, total_bytes = _parse_remote_space_output(proc.stdout)
+            free_bytes, total_bytes = _parse_remote_space_output(stdout)
         except StorageError as exc:
             return _fail(str(exc))
         return {
@@ -4026,7 +4091,9 @@ class DatasetStorage:
         self._space_lock = threading.Lock()
         self._space_cache_lock = threading.Lock()
         self._space_cache = {}  # target_id -> (monotonic_ts, space_dict)
-        self._space_refreshing = set()
+        self._space_gen = {}    # target_id -> int monotonic version
+        self._space_global_gen = 0
+        self._space_refreshing = {}  # target_id -> Thread
         self._space_threads = set()
         self._all_datasets_cache = dash_cache.SnapshotCache(
             "datasets_storage",
@@ -4043,18 +4110,38 @@ class DatasetStorage:
             )
             self._retry_thread.start()
 
-    def close(self):
+    def alive_threads(self) -> list[threading.Thread]:
+        out = list(self._all_datasets_cache.alive_threads())
+        rt = self._retry_thread
+        if rt is not None and rt.is_alive():
+            out.append(rt)
+        with self._space_cache_lock:
+            out.extend(t for t in self._space_threads if t.is_alive())
+        return out
+
+    def close(self, *, timeout: float | None = 2.0) -> bool:
+        """Stop background retry/space probes and wait up to `timeout` seconds (None = wait indefinitely).
+
+        Returns True when all tracked threads have exited, or False when timed out (still-alive
+        threads remain tracked in `alive_threads()` and cannot commit cached values after stop).
+        """
         self._stop_event.set()
-        self._all_datasets_cache.close()
+        self._all_datasets_cache.stop()
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
         cur = threading.current_thread()
+        rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+        self._all_datasets_cache.close(timeout=rem)
         t = self._retry_thread
         if t is not None and t.is_alive() and t is not cur:
-            t.join(timeout=2.0)
+            rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+            t.join(timeout=rem)
         with self._space_cache_lock:
-            space_threads = list(self._space_threads)
+            space_threads = [st for st in self._space_threads if st.is_alive()]
         for st in space_threads:
-            if st.is_alive() and st is not cur:
-                st.join(timeout=2.0)
+            if st is not cur and st.is_alive():
+                rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+                st.join(timeout=rem)
+        return not any(th is not cur for th in self.alive_threads())
 
     def _auto_sync_retry_loop(self):
         while not self._stop_event.wait(self._retry_interval_s):
@@ -4074,23 +4161,36 @@ class DatasetStorage:
         except sqlite3.Error:
             return False
 
+    def _space_token_locked(self, tid):
+        return (self._space_global_gen, self._space_gen.get(tid, 0))
+
+    def _bump_space_gen_locked(self, tid):
+        nxt = self._space_gen.get(tid, 0) + 1
+        self._space_gen[tid] = nxt
+        return (self._space_global_gen, nxt)
+
     def invalidate_space_cache(self, target_id=None, *, wait_s=0.3):
         with self._space_cache_lock:
             if target_id is None:
+                self._space_global_gen += 1
                 self._space_cache.clear()
+                self._space_refreshing.clear()
             else:
+                self._space_gen[target_id] = self._space_gen.get(target_id, 0) + 1
                 self._space_cache.pop(target_id, None)
+                self._space_refreshing.pop(target_id, None)
         self._all_datasets_cache.invalidate(trigger_async=True, wait_s=wait_s)
 
     def _start_space_refresh_locked(self, target, timeout):
         tid = target["id"]
         if self._stop_event.is_set() or tid in self._space_refreshing:
             return
-        self._space_refreshing.add(tid)
+        probe_token = self._bump_space_gen_locked(tid)
         t = threading.Thread(
-            target=self._refresh_space_async, args=(target, timeout),
+            target=self._refresh_space_async, args=(target, timeout, probe_token),
             daemon=True, name=f"space-{tid[:12]}",
         )
+        self._space_refreshing[tid] = t
         self._space_threads.add(t)
         t.start()
 
@@ -4122,21 +4222,25 @@ class DatasetStorage:
             }
         return self.probe_space(target, fresh=False, timeout=timeout)
 
-    def _refresh_space_async(self, target, timeout):
+    def _refresh_space_async(self, target, timeout, probe_token):
         tid = target["id"]
         me = threading.current_thread()
+        committed = False
         try:
-            self.probe_space(target, fresh=True, timeout=timeout)
+            _, committed = self._probe_space_inner(
+                target, fresh=True, timeout=timeout, expected_token=probe_token,
+            )
         except Exception:  # noqa: BLE001
             pass
         finally:
             with self._space_cache_lock:
-                self._space_refreshing.discard(tid)
+                if self._space_refreshing.get(tid) is me:
+                    self._space_refreshing.pop(tid, None)
                 self._space_threads.discard(me)
-            if not self._stop_event.is_set():
+            if committed and not self._stop_event.is_set():
                 self._all_datasets_cache.invalidate(trigger_async=True)
 
-    def probe_space(self, target, *, fresh=False, timeout=SPACE_PROBE_TIMEOUT_S):
+    def _probe_space_inner(self, target, *, fresh=False, timeout=SPACE_PROBE_TIMEOUT_S, expected_token=None):
         tid = target["id"]
         now_mono = time.monotonic()
         if not fresh:
@@ -4147,11 +4251,33 @@ class DatasetStorage:
                     min_free = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
                     res["min_free_bytes"] = min_free
                     res["below_floor"] = (not res["ok"]) or (res["free_bytes"] is None) or (res["free_bytes"] < min_free)
-                    return res
-        probed = probe_target_space(target, timeout=timeout)
+                    return res, False
         with self._space_cache_lock:
-            if not self._stop_event.is_set():
+            if expected_token is not None:
+                if self._stop_event.is_set() or self._space_token_locked(tid) != expected_token:
+                    return {
+                        "ok": False, "free_bytes": None, "total_bytes": None,
+                        "min_free_bytes": int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES)),
+                        "below_floor": True, "error": "superseded",
+                    }, False
+                probe_token = expected_token
+            else:
+                probe_token = self._bump_space_gen_locked(tid)
+        prev_stop = getattr(_PROBE_CTX, "stop_event", None)
+        _PROBE_CTX.stop_event = self._stop_event
+        try:
+            probed = probe_target_space(target, timeout=timeout)
+        finally:
+            _PROBE_CTX.stop_event = prev_stop
+        committed = False
+        with self._space_cache_lock:
+            if not self._stop_event.is_set() and self._space_token_locked(tid) == probe_token:
                 self._space_cache[tid] = (time.monotonic(), dict(probed))
+                committed = True
+        return probed, committed
+
+    def probe_space(self, target, *, fresh=False, timeout=SPACE_PROBE_TIMEOUT_S):
+        probed, _ = self._probe_space_inner(target, fresh=fresh, timeout=timeout)
         return probed
 
     def _load_or_create_disk_salt(self):

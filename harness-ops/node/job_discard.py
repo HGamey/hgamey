@@ -1202,7 +1202,33 @@ class JobDiscard:
         inst._worker_safe_root = safe_jobs
         return inst
 
-    def close(self):
+    def alive_threads(self) -> list[threading.Thread]:
+        guard = getattr(self, "_guard", None)
+        cache_map = getattr(self, "_unreferenced_caches", None)
+        retired = getattr(self, "_retired_caches", None)
+        caches = []
+        if guard is not None:
+            with guard:
+                if cache_map is not None:
+                    caches.extend(cache_map.values())
+                if retired is not None:
+                    caches.extend(retired)
+        else:
+            if cache_map is not None:
+                caches.extend(cache_map.values())
+            if retired is not None:
+                caches.extend(retired)
+        out = []
+        for c in caches:
+            out.extend(c.alive_threads())
+        return out
+
+    def close(self, *, timeout: float | None = 2.0) -> bool:
+        """Stop all active and evicted caches and wait up to `timeout` seconds (None = wait indefinitely).
+
+        Retains tracking of any still-alive cache threads in `_retired_caches` on timeout and returns
+        False so callers can detect incomplete shutdown and re-wait later.
+        """
         guard = getattr(self, "_guard", None)
         cache_map = getattr(self, "_unreferenced_caches", None)
         retired = getattr(self, "_retired_caches", None)
@@ -1215,7 +1241,7 @@ class JobDiscard:
                     cache_map.clear()
                 if retired is not None:
                     caches.extend(retired)
-                    retired.clear()
+                    self._retired_caches = list(caches)
         else:
             self._closed = True
             if cache_map is not None:
@@ -1223,13 +1249,28 @@ class JobDiscard:
                 cache_map.clear()
             if retired is not None:
                 caches.extend(retired)
-                retired.clear()
+                self._retired_caches = list(caches)
         for c in caches:
-            c.close()
+            c.stop()
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        all_done = True
+        still_alive = []
+        for c in caches:
+            rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if not c.close(timeout=rem):
+                all_done = False
+                still_alive.append(c)
+        if retired is not None:
+            if guard is not None:
+                with guard:
+                    self._retired_caches = still_alive
+            else:
+                self._retired_caches = still_alive
         sr = getattr(self, "_worker_safe_root", None)
         if sr is not None:
             sr.close()
             self._worker_safe_root = None
+        return all_done
 
     @contextmanager
     def _ref_commit_lock_ctx(self):

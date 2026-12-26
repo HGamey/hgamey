@@ -906,6 +906,170 @@ class DashSlimPR1IntegrationTests(unittest.TestCase):
             self.assertFalse(closer.is_alive())
             self.assertNotIn("close-ssh", ds._space_cache)
 
+    def test_space_cache_stale_async_probe_cannot_overwrite_newer_probe(self):
+        # Reproduce both global invalidate_space_cache() and single-target invalidate_space_cache(tid)
+        for mode in ("global", "single"):
+            cfg_path = self.tmp / f"storage-stale-{mode}.json"
+            cfg_path.write_text(json.dumps({
+                "schema": dataset_storage.SCHEMA,
+                "targets": [{
+                    "id": "sim-ssh", "name": "Sim SSH", "kind": "ssh_tar", "role": "replica",
+                    "layout": "dataset_tar", "min_free_bytes": 500,
+                    "ssh": {"destination": "example@127.0.0.1"},
+                    "remote_dir": "/tmp/sim",
+                }],
+            }), encoding="utf-8")
+            ds = dataset_storage.DatasetStorage(self.jobs, self.jobs.results, config_path=str(cfg_path))
+            probe_a_paused = threading.Event()
+            probe_a_release = threading.Event()
+            free_val = {"bytes": 900}
+            calls = {"n": 0}
+
+            def controlled_probe(target, *, timeout=10):
+                calls["n"] += 1
+                my_call = calls["n"]
+                val = free_val["bytes"]
+                if my_call == 1:
+                    probe_a_paused.set()
+                    probe_a_release.wait(timeout=5.0)
+                return {
+                    "ok": True,
+                    "free_bytes": val,
+                    "total_bytes": 2000,
+                    "min_free_bytes": 500,
+                    "below_floor": val < 500,
+                    "error": None,
+                }
+
+            try:
+                with mock.patch.object(dataset_storage, "probe_target_space", side_effect=controlled_probe):
+                    # 1. Trigger async Probe A (captures 900 then pauses)
+                    ds.all_datasets(cached=True)
+                    self.assertTrue(probe_a_paused.wait(timeout=3.0))
+
+                    # 2. Drop free space to 130, invalidate, sync-refresh targets & outer snapshot
+                    free_val["bytes"] = 130
+                    if mode == "global":
+                        ds.invalidate_space_cache(wait_s=0.0)
+                    else:
+                        ds.invalidate_space_cache("sim-ssh", wait_s=0.0)
+                    t_list = ds.targets(refresh=True)
+                    self.assertEqual(t_list[0]["space"]["free_bytes"], 130)
+                    self.assertTrue(t_list[0]["space"]["below_floor"])
+
+                    ds.all_datasets(cached=True, refresh=True)
+                    ds._all_datasets_cache._refresh_done.wait(timeout=3.0)
+                    mid = ds.all_datasets(cached=True)
+                    self.assertEqual(mid["targets"][0]["space"]["free_bytes"], 130)
+                    self.assertTrue(mid["targets"][0]["space"]["below_floor"])
+                    gen_before = ds._all_datasets_cache._generation
+
+                    # 3. Release obsolete Probe A (900) and wait for its thread to finish
+                    with ds._space_cache_lock:
+                        in_flight = list(ds._space_threads)
+                    probe_a_release.set()
+                    for th in in_flight:
+                        th.join(timeout=3.0)
+                    ds._all_datasets_cache._refresh_done.wait(timeout=3.0)
+
+                    # Neither inner _space_cache nor outer SnapshotCache may regress to 900!
+                    direct = ds.targets(refresh=False)
+                    self.assertEqual(direct[0]["space"]["free_bytes"], 130, f"mode={mode}: inner cache regressed")
+                    self.assertTrue(direct[0]["space"]["below_floor"], f"mode={mode}: inner below_floor regressed")
+                    cached_after = ds.all_datasets(cached=True)
+                    self.assertEqual(cached_after["targets"][0]["space"]["free_bytes"], 130, f"mode={mode}: outer cache regressed")
+                    self.assertTrue(cached_after["targets"][0]["space"]["below_floor"], f"mode={mode}: outer below_floor regressed")
+                    self.assertEqual(ds._all_datasets_cache._generation, gen_before, f"mode={mode}: stale probe bumped outer generation")
+            finally:
+                ds.close()
+
+    def test_close_cancels_space_subprocess_and_reports_incomplete_timeout_with_retained_tracking(self):
+        import sys
+
+        # (a) DatasetStorage.close() cancels an active synthetic subprocess space probe immediately (<1s)
+        cfg_path = self.tmp / "storage-subproc.json"
+        cfg_path.write_text(json.dumps({
+            "schema": dataset_storage.SCHEMA,
+            "targets": [{
+                "id": "subproc-ssh", "name": "Subproc SSH", "kind": "ssh_tar", "role": "replica",
+                "layout": "dataset_tar", "ssh": {"destination": "example@127.0.0.1"},
+                "remote_dir": "/tmp/subproc",
+            }],
+        }), encoding="utf-8")
+        marker = self.tmp / "subproc-started"
+        ds = dataset_storage.DatasetStorage(self.jobs, self.jobs.results, config_path=str(cfg_path))
+        fake_cmd = [
+            sys.executable, "-c",
+            f"import pathlib, time; pathlib.Path({str(marker)!r}).write_text('1'); time.sleep(10)",
+        ]
+        try:
+            with mock.patch.object(dataset_storage, "_ssh_base_cmd", return_value=fake_cmd):
+                ds.probe_space_nonblocking(ds._targets[0], timeout=15.0)
+                deadline = time.monotonic() + 3.0
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(marker.exists(), "synthetic space subprocess did not start")
+                t0 = time.monotonic()
+                closed_ok = ds.close(timeout=1.5)
+                elapsed = time.monotonic() - t0
+                self.assertTrue(closed_ok, f"expected clean close after killing subprocess, alive={ds.alive_threads()}")
+                self.assertLess(elapsed, 1.2, f"expected fast cancellation, took {elapsed:.2f}s")
+                self.assertEqual(ds.alive_threads(), [])
+        finally:
+            ds.close(timeout=1.0)
+
+        # (b) SnapshotCache & evicted JobDiscard retain thread tracking and return False when close() times out
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked_builder():
+            entered.set()
+            release.wait(timeout=5.0)
+            return {"ok": True}
+
+        sc = dash_cache.SnapshotCache("timeout-track", blocked_builder, ttl_s=60.0)
+        sc.trigger_async()
+        self.assertTrue(entered.wait(timeout=2.0))
+        self.assertFalse(sc.close(timeout=0.1))
+        self.assertTrue(len(sc.alive_threads()) >= 1, "still-alive thread must remain tracked after close timeout")
+        release.set()
+        self.assertTrue(sc.close(timeout=2.0))
+        self.assertEqual(sc.alive_threads(), [])
+        self.assertIsNone(sc.peek(), "stopped cache must never commit after close")
+
+        jd = self.jobs.job_discard
+        # Reset jd._closed for this sub-test using a fresh JobDiscard instance
+        jd2 = type(jd)(self.jobs, self.jobs.results)
+        jd_entered = threading.Event()
+        jd_release = threading.Event()
+        orig_compute = jd2._compute_list_unreferenced
+        block_flag = {"on": False}
+
+        def gated(**kwargs):
+            if block_flag["on"] and kwargs.get("min_bytes") == 0:
+                jd_entered.set()
+                jd_release.wait(timeout=5.0)
+            return orig_compute(**kwargs)
+
+        try:
+            with mock.patch.object(jd2, "_compute_list_unreferenced", side_effect=gated):
+                jd2.list_unreferenced(min_bytes=0, cached=True)
+                block_flag["on"] = True
+                jd2.list_unreferenced(min_bytes=0, cached=True, refresh=True)
+                self.assertTrue(jd_entered.wait(timeout=3.0))
+                for mb in range(1, 18):
+                    jd2.list_unreferenced(min_bytes=mb, cached=True)
+                self.assertFalse(jd2.close(timeout=0.1))
+                self.assertTrue(len(jd2.alive_threads()) >= 1, "evicted cache thread must stay tracked on close timeout")
+                self.assertTrue(len(jd2._retired_caches) >= 1)
+                jd_release.set()
+                self.assertTrue(jd2.close(timeout=3.0))
+                self.assertEqual(jd2.alive_threads(), [])
+                self.assertEqual(jd2._retired_caches, [])
+        finally:
+            jd_release.set()
+            jd2.close(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
