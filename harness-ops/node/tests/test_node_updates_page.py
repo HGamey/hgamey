@@ -6,7 +6,7 @@ from unittest import mock
 
 import test_core_flow_web_cli as core   # puts the node directory on sys.path
 import node_directory
-from test_structure_page import BLUE, CHENGDU, snapshot
+from fleet_fixture_helpers import BLUE, CHENGDU, snapshot
 
 LAB = "d" * 32
 RECOMMENDED = "c0ffee00" + "1" * 32

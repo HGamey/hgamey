@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import test_core_flow_web_cli as core   # puts the node directory on sys.path
-import test_structure_page as structure
+import fleet_fixture_helpers as structure
 import node_agents
 
 DAY = 86400
@@ -24,7 +24,7 @@ class AgentArchiveTests(unittest.TestCase):
     _browser_page = core.CoreFlowTests._browser_page
     request, cli, web, agent = core.CoreFlowTests.request, core.CoreFlowTests.cli, core.CoreFlowTests.web, core.CoreFlowTests.agent
     write = staticmethod(core.CoreFlowTests.write)
-    fixture, open = structure.StructurePageTests.fixture, structure.StructurePageTests.open
+    fixture = structure.setup_multi_node_fixture
 
     def make(self, name, days_ago):
         """An agent registered `days_ago` that has done nothing since."""
@@ -66,13 +66,6 @@ class AgentArchiveTests(unittest.TestCase):
             page.wait_for_selector('#agents-list tr[data-agent-row="fresh"]')
             self.assertEqual(page.text_content("#agents-archived > summary"), "已归档 1 个")
             self.assertTrue(page.is_hidden('#agents-archived tr[data-agent-row="stale"]'))
-            self.open(page, 1280)
-            page.wait_for_selector('.st-card[data-id="a:fresh"]')
-            self.assertEqual(page.text_content("#archived-agents"), "显示已归档的 1 个 Agent")
-            self.assertEqual(page.locator('.st-card[data-id="a:stale"]').count(), 0)
-            page.click("#archived-agents")
-            page.wait_for_selector('.st-card[data-id="a:stale"]')
-            self.assertEqual(page.text_content("#archived-agents"), "收起已归档的 1 个 Agent")
             self.assertEqual(errors, [])
 
         # Any activity brings it back: a status, a job, a research write.

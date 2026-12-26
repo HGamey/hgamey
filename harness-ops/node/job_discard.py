@@ -23,6 +23,7 @@ import time
 from urllib.parse import quote
 
 from artifact_io import RefCommitLock, SafeRoot, relative_path
+import dash_cache
 import dataset_storage
 import job_runtime
 import node_lease
@@ -1131,6 +1132,7 @@ class JobDiscard:
         self._attachment_ref_cache = {}  # (att_id, mtime_ns, size) -> frozenset(job_ids)
         self._size_cache = {}  # (jid, ended, out_mtime_ns) -> (out_bytes, out_files)
         self._legacy_archive_cache = None  # (cache_key, items)
+        self._unreferenced_caches = {}  # query_key -> SnapshotCache
         root = SafeRoot(jobs.data_root)
         try:
             root.mkdir("_results")
@@ -2536,6 +2538,7 @@ class JobDiscard:
         return True, set(fresh_leftover["protected_set"])
 
     def discard(self, jid, confirm_job_id, *, note=None, actor="admin", scope=None, target_id=None):
+        self.invalidate_unreferenced_cache()
         jid = _validate_job_id(jid)
         cleaned_note = _validate_note(note)
         eff_scope = self._resolve_discard_scope(scope)
@@ -3648,6 +3651,7 @@ class JobDiscard:
                 job = self.jobs.start(spec, b"", request_id=request_id)
                 if job.get("state") != "finished":
                     storage.record_space_reservation(job["id"], target["id"], required_bytes)
+        self.invalidate_unreferenced_cache()
         return {
             "schema_version": 1,
             "job_id": jid,
@@ -3719,6 +3723,7 @@ class JobDiscard:
         }
 
     def discard_archive_tree(self, tree_name, confirm_tree_name, *, note=None, actor="admin"):
+        self.invalidate_unreferenced_cache()
         tree_name = _validate_archive_tree_name(tree_name)
         cleaned_note = _validate_note(note)
         if confirm_tree_name != tree_name:
@@ -4061,13 +4066,44 @@ class JobDiscard:
             "archive_records": tree_records,
         }
 
-    def list_unreferenced(self, *, min_bytes=0, limit=100, include_empty=False, category="all", ended_before=None):
+    def invalidate_unreferenced_cache(self):
+        with self._guard:
+            caches = list(self._unreferenced_caches.values())
+        for c in caches:
+            c.clear()
+
+    def list_unreferenced(self, *, min_bytes=0, limit=100, include_empty=False, category="all",
+                          ended_before=None, cached=False, refresh=False):
         if type(min_bytes) is not int or min_bytes < 0:
             raise ValueError("min_bytes must be a non-negative integer")
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
         if category not in VALID_CLEANUP_CATEGORIES:
             raise ValueError(f"category must be one of {sorted(VALID_CLEANUP_CATEGORIES)}")
+        _parse_ended_before(ended_before)
+        if cached:
+            key = (min_bytes, limit, bool(include_empty), category, ended_before)
+            with self._guard:
+                snap = self._unreferenced_caches.get(key)
+                if snap is None:
+                    if len(self._unreferenced_caches) >= 16:
+                        self._unreferenced_caches.clear()
+                    snap = dash_cache.SnapshotCache(
+                        f"unref-{category}",
+                        lambda: self._compute_list_unreferenced(
+                            min_bytes=min_bytes, limit=limit, include_empty=include_empty,
+                            category=category, ended_before=ended_before,
+                        ),
+                        ttl_s=90.0,
+                    )
+                    self._unreferenced_caches[key] = snap
+            return snap.get(refresh=refresh, sync_refresh=False)
+        return self._compute_list_unreferenced(
+            min_bytes=min_bytes, limit=limit, include_empty=include_empty,
+            category=category, ended_before=ended_before,
+        )
+
+    def _compute_list_unreferenced(self, *, min_bytes=0, limit=100, include_empty=False, category="all", ended_before=None):
         ended_before_ts = _parse_ended_before(ended_before)
 
         refs, unknown_refs, detail = self._analyze_references()

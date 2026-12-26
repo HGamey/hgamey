@@ -284,6 +284,52 @@ class JobQueue:
                 rows = db.execute(f"SELECT * FROM jobs WHERE state IN ({slots}) ORDER BY sequence", tuple(states))
             return [self._row(row) for row in rows]
 
+    def rows_for_bin(self, bin_name):
+        """Return only queue rows whose spec.bin equals `bin_name` (avoids full-table deserialization)."""
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT * FROM jobs WHERE json_extract(spec, '$.bin') = ? ORDER BY sequence",
+                (bin_name,),
+            )
+            return [self._row(row) for row in rows]
+
+    def rows_for_game_ops(self):
+        """Return only queue rows relevant to game bundle preparation or game-deploy transactions."""
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT * FROM jobs WHERE json_extract(spec, '$.bin') = 'bundle_prepare' "
+                "OR json_extract(spec, '$.argv[0]') = 'game-deploy' ORDER BY sequence"
+            )
+            return [self._row(row) for row in rows]
+
+    def list_recent(self, limit=200, offset=0, *, states=None, research=None, search=None):
+        """SQL-paginated recent jobs (`ORDER BY sequence DESC LIMIT ? OFFSET ?`) with pushdown filters."""
+        clauses, params = [], []
+        if states is not None:
+            states = tuple(states)
+            if not states:
+                return []
+            slots = ",".join("?" for _ in states)
+            clauses.append(f"state IN ({slots})")
+            params.extend(states)
+        if research:
+            clauses.append("json_extract(spec, '$.research_id') = ?")
+            params.append(research)
+        if search:
+            # Coarse case-insensitive pushdown on job_id or raw spec text; caller still verifies exact haystack.
+            like = f"%{search}%"
+            clauses.append("(lower(job_id) LIKE ? OR lower(spec) LIKE ?)")
+            params.extend((like, like))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM jobs{where} ORDER BY sequence DESC LIMIT ? OFFSET ?"
+        params.extend((int(limit), int(offset)))
+        with self._transaction() as db:
+            return [self._row(row) for row in db.execute(sql, tuple(params))]
+
+    def job_id_set(self):
+        with self._transaction() as db:
+            return {row[0] for row in db.execute("SELECT job_id FROM jobs")}
+
     def duty_rows(self, *, since=None, include_unbounded=True):
         """Return only local rows that can affect agent check-in / dashboard duties:
         non-done jobs, durability-error jobs, done jobs committed after `since`, and (when an

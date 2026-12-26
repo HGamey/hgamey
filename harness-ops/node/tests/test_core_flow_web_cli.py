@@ -1709,10 +1709,9 @@ class CoreFlowTests(unittest.TestCase):
     def test_home_has_no_gol_or_demo_panels_and_reports_are_separate(self):
         page = (NODE / "dash_static/home.html").read_text(encoding="utf-8")
         script = (NODE / "dash_static/home.js").read_text(encoding="utf-8")
-        gol_script = (NODE / "dash_static/gol.js").read_text(encoding="utf-8")
         for element in ('id="now-text"', 'id="human"', 'id="goalmd"', 'id="dlg-new"'):
             self.assertNotIn(element, page, "GOL panels belong on the GOL page, not the home page")
-        self.assertNotIn('href="/dash/gol"', page, "GOL 目标 is reached from 更多 → 工程师用")
+        self.assertNotIn('href="/dash/gol"', page, "GOL is retired")
         self.assertIn('id="reports"', page)
         for text in ("占用或待核查", "占用或状态待核查"):
             self.assertNotIn(text, script, "phone copy must follow the post-release state machine")
@@ -1733,10 +1732,7 @@ class CoreFlowTests(unittest.TestCase):
         board = dash.Dash.__new__(dash.Dash)
         board.job_service, board.goals, board.monitor = self.jobs, DemoGoals(), EmptyMonitor()
         board.shot_dir, board.steered, board._steer_pass = str(self.tmp), lambda _h: False, lambda: "steer"
-        self.assertEqual(board.home(object())["runs"], [], "no demo run may reach either page's data")
-        self.assertIn('h.runs = (h.runs || []).filter(r => !r.demo);', gol_script)
-        self.assertIn('没有目标在跑', gol_script)
-        self.assertIn('还没有目标', gol_script, "an empty GOL must say there is no goal, never show a demo")
+        self.assertEqual(board.home(object())["runs"], [], "no demo run may reach the home page's data")
 
     def test_a_web_note_can_be_addressed_to_another_agent(self):
         """点名: the composer lists the other registered agents; the saved note carries `to` and shows → agent."""
@@ -1834,9 +1830,6 @@ class CoreFlowTests(unittest.TestCase):
                 page.wait_for_function("() => [...document.querySelectorAll('.discuss-text')].some(e => e.textContent === '写到第二段')")
                 saved = [n for n in self.web("GET", "/research-state/note?research_id=sr-next&limit=5")[1]["items"] if n["text"] == "写到第二段"]
                 self.assertEqual(len(saved), 1, "a note written on ②'s page belongs to ②")
-                page.goto(f"{base}/dash/command")
-                page.wait_for_function("() => window.__ready === true")
-                self.assertEqual(page.evaluate("() => [...window.__command.world.trees.keys()].filter(id => id.startsWith('sr-'))"), ["sr-root"])
             finally:
                 browser.close()
 
@@ -2202,8 +2195,6 @@ class CoreFlowTests(unittest.TestCase):
         direction("d-x", "lin-root", "方向 X：试过放弃", {"direction_id": "d-a", "job_id": None}, state="rejected", state_reason="没有收益")
         direction("d-c", "lin-next", "方向 C：以 B 的那次运行为基础", {"direction_id": "d-b", "job_id": picked})
         direction("d-d", "lin-rep", "方向 D：复现 C", {"direction_id": "d-c", "job_id": None})
-        self.assertEqual({d["id"]: d["based_on"] for d in self.web("GET", "/command")[1]["directions"] if d["id"] in ("d-a", "d-c")},
-                         {"d-a": None, "d-c": {"direction_id": "d-b", "job_id": picked}}, "the command model carries based_on")
         base = "http://%s:%d" % self.address
         with sync_playwright() as playwright:
             try:
@@ -2247,23 +2238,6 @@ class CoreFlowTests(unittest.TestCase):
                 self.assertTrue(based("d-c").startswith("基于 「方向 B：在 A 上改」 里的 ") and based("d-c").endswith(" 那次作业"), based("d-c"))
                 self.assertTrue(page.get_attribute('[data-direction="d-c"] .direction-base a', "href").endswith(f"#job={picked}"))
                 self.assertEqual(page.evaluate("() => getComputedStyle(document.querySelector('[data-direction=\"d-c\"]')).getPropertyValue('--depth').trim()"), "0")
-                # Command view: one generation per based_on, the picked run as a pill and a gold dot, the main line, a stub.
-                page.goto(f"{base}/dash/command")
-                page.wait_for_function("() => window.__ready === true")
-                shape = page.evaluate("""() => { const tr = window.__command.world.trees.get('lin-root');
-                  return {depth: Object.fromEntries(tr.shape.nodes.map(n => [n.key, n.depth])), main: tr.main,
-                          pills: tr.shape.pills.map(p => [p.parent.key, p.job.id, p.kids.map(k => k.key)]),
-                          picked: [...document.querySelectorAll('.tree[data-tree="lin-root"] .leaf.picked')].map(x => x.dataset.key),
-                          tags: Object.fromEntries([...document.querySelectorAll('.tree[data-tree="lin-root"] .chip')].map(x => [x.dataset.key, x.querySelector('.step')?.textContent || ''])),
-                          x: Object.fromEntries([...document.querySelectorAll('.tree[data-tree="lin-root"] .chip.rejected')].map(x => [x.dataset.key, x.classList.contains('main')])),
-                          stub: document.querySelector('.tree[data-tree="lin-root"] .stub')?.textContent}; }""")
-                self.assertEqual(shape["depth"], {"d-a": 1, "d-b": 2, "d-x": 2, "d-c": 3, "d-d": 4, "stub:lin-side": 1})
-                self.assertEqual(shape["pills"], [["d-b", picked, ["d-c"]]])
-                self.assertEqual(shape["picked"], [picked])
-                self.assertEqual(shape["main"], "d-d|d-c|d-b|d-a")
-                self.assertEqual(shape["x"], {"d-x": False}, "the rejected branch is drawn, off the main line")
-                self.assertEqual((shape["tags"]["d-a"], shape["tags"]["d-c"][:1], shape["tags"]["d-d"][:1]), ("", "②", "③"), "a follow-on's directions name their task")
-                self.assertTrue(shape["stub"].startswith("④ 继承 lin-side") and shape["stub"].endswith("无方向"), shape["stub"])
                 self.assertEqual(errors, [])
             finally:
                 browser.close()
@@ -2358,9 +2332,6 @@ class CoreFlowTests(unittest.TestCase):
                 page.goto(f"{base}/dash/research?kind=research&id=ml-root")
                 page.wait_for_function("() => document.querySelectorAll('#task-directions .research-direction').length === 3")
                 self.assertEqual(page.eval_on_selector_all("#task-directions .research-direction.on-main", "e => e.map(x => x.dataset.direction)"), ["m-a", "m-c"])
-                page.goto(f"{base}/dash/command")
-                page.wait_for_function("() => window.__ready === true")
-                self.assertEqual(page.evaluate("() => window.__command.world.trees.get('ml-root').main"), "m-c|m-a")
                 self.assertEqual(errors, [])
             finally:
                 browser.close()
@@ -2414,16 +2385,6 @@ class CoreFlowTests(unittest.TestCase):
                 self.assertEqual((task()["state"], task()["state_reason"]), ("closed", "并入别的任务"))
                 self.assertIn("并入别的任务", page.text_content(".task-closed"))
                 self.assertEqual(page.text_content("#task-state-open"), "重新打开")
-                page.goto(f"{base}/dash/command")
-                page.wait_for_function("() => window.__ready === true")
-                # The model behind the view is cached for a few seconds; the live view picks the close up on a later poll.
-                page.wait_for_function("() => window.__command.world.trees.get('sr-close')?.label.querySelector('.tag').textContent === '已关闭'", timeout=20000)
-                self.assertEqual(page.text_content('#counts span[data-k="closed"] b'), "1", "a closed task is not counted as 进行中")
-                self.assertEqual(page.evaluate("""async () => {
-                    const {taskAt} = await import('/dash/static/command-util.js');
-                    const a = {state: 'delivered', created_at: 1, updated_at: 5}, b = {state: 'closed', created_at: 6, updated_at: 9};
-                    return [4, 5, 7, 10].map(t => taskAt({...a, steps: [a, b]}, t)); }"""), ["active", "delivered", "active", "delivered"],
-                    "a chain whose last step closed after an earlier one delivered reads as delivered")
                 page.goto(f"{base}/dash")
                 page.wait_for_selector('#closed li[data-closed="sr-close"]', state="attached")
                 self.assertFalse(page.is_hidden("#closed-sec"))
@@ -2436,50 +2397,6 @@ class CoreFlowTests(unittest.TestCase):
                 self.assertEqual((task()["state"], task()["state_reason"]), ("active", "网页上重新打开"))
             finally:
                 browser.close()
-
-    def test_the_command_view_collapses_its_rail_when_the_window_narrows(self):
-        """Narrowing a desktop window to phone width collapses the rail as a phone load does, so the map keeps the
-        width; widening again restores it. A rail the user opened by hand stays open."""
-        with self._browser_page() as page:
-            page.set_viewport_size({"width": 1440, "height": 900})
-            page.goto("http://%s:%d/dash/command" % self.address)
-            page.wait_for_function("() => window.__ready === true", timeout=20000)
-            collapsed = "() => document.getElementById('app').classList.contains('rail-collapsed')"
-            self.assertFalse(page.evaluate(collapsed))
-            page.set_viewport_size({"width": 390, "height": 844})
-            page.wait_for_function(collapsed, timeout=5000)
-            page.wait_for_timeout(400)
-            self.assertGreater(page.evaluate("() => document.getElementById('stage').getBoundingClientRect().width"), 300)
-            page.set_viewport_size({"width": 1440, "height": 900})
-            page.wait_for_function("() => !document.getElementById('app').classList.contains('rail-collapsed')", timeout=5000)
-            page.set_viewport_size({"width": 390, "height": 844})
-            page.wait_for_function(collapsed, timeout=5000)
-            page.click("#rail-toggle")
-            page.set_viewport_size({"width": 1440, "height": 900})
-            page.wait_for_timeout(200)
-            self.assertFalse(page.evaluate(collapsed), "the rail opened by hand stays open")
-
-    def test_the_gol_top_bar_on_a_phone_keeps_its_actions_clear_of_the_brand(self):
-        """At 390 px GOL's four top actions (status, unlock, new goal, home) do not fit beside the brand and node: they
-        take their own row instead of squeezing the 实时 badge over the HG mark."""
-        with self._browser_page() as page:
-            page.set_viewport_size({"width": 390, "height": 844})
-            page.goto("http://%s:%d/dash/gol" % self.address)
-            page.wait_for_selector(".shell-top .shell-actions #live")
-            page.wait_for_timeout(300)
-            found = page.evaluate("""() => {
-              const items = [document.querySelector('.shell-brand'), document.querySelector('.shell-node'), ...document.querySelectorAll('.shell-actions > *')]
-                .filter(e => e.getBoundingClientRect().width);
-              const boxes = items.map(e => e.getBoundingClientRect());
-              let overlaps = 0, outside = 0;
-              for (let i = 0; i < boxes.length; i++) {
-                if (boxes[i].left < 0 || boxes[i].right > innerWidth) outside++;
-                for (let j = i + 1; j < boxes.length; j++) { const a = boxes[i], b = boxes[j]; if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) overlaps++; }
-              }
-              return {overlaps, outside, live: document.getElementById('live').getBoundingClientRect().height};
-            }""")
-            self.assertEqual((found["overlaps"], found["outside"]), (0, 0), found)
-            self.assertLess(found["live"], 30, "the status badge stays on one line")
 
     def test_every_input_pattern_compiles_as_the_browser_compiles_it(self):
         """Browsers compile an input's pattern with the v flag, where a bare - in a character class is an error: the
@@ -2523,14 +2440,11 @@ class CoreFlowTests(unittest.TestCase):
             value = tokens(scheme).get(button.group(1))
             if value:
                 self.assertGreaterEqual(contrast(value, "#ffffff"), 4.5, value)
-        css = tokens((Path(dash.__file__).resolve().parent / "dash_static" / "command.css").read_text(encoding="utf-8"))
-        for background in ("bg", "bg2", "raise", "raise2"):
-            self.assertGreaterEqual(contrast(css["muted"], css[background]), 4.5, background)
 
     def test_every_page_title_uses_the_same_size(self):
         """The page titles of the pages under the shared top bar use one scale (the shell's --fs-xl), on a desktop and
         on a phone."""
-        pages = ("research", "fleet", "jobs", "results", "games", "doctor", "datasets", "structure", "research/report", "research/flow", "research/open")
+        pages = ("research", "fleet", "jobs", "results", "games", "doctor", "datasets", "research/report", "research/flow", "research/open")
         with self._browser_page() as page:
             page.route("**/dash/api/**", lambda route: route.abort())   # the titles are static; no page data is needed
             for width in (1280, 390):
@@ -2608,34 +2522,6 @@ class CoreFlowTests(unittest.TestCase):
         script = (NODE / "dash_static/jobs.js").read_text(encoding="utf-8")
         self.assertIn("const held = state.waiting ? [['等待', `${waitingText(state.waiting)}", script,
                       "the jobs page's event history names what held the job")
-
-    def test_the_command_view_model_is_this_nodes_own_state(self):
-        self.assertEqual(self.web("POST", "/research-state/research/sr-cmd", self.write(
-            "cmd-task", {"title": "指挥中心任务", "objective": "从本节点读出"}))[0], 201)
-        self.assertEqual(self.web("POST", "/research-state/direction/d-cmd", self.write(
-            "cmd-dir", {"research_id": "sr-cmd", "title": "一个方向", "hypothesis": "会更快"}))[0], 201)
-        self.assertEqual(self.web("POST", "/research-state/note/n-cmd", self.write(
-            "cmd-note", {"research_id": "sr-cmd", "text": "先看规划", "reply_to": None, "decision": None}))[0], 201)
-        submit = lambda key, argv: self.jobs.dispatch.submit({"bin": "fixture", "argv": argv, "device_access": "none",
-                                                             "resources": ["phone-a"], "actor_id": "agent-a", "research_id": "sr-cmd"}, b"", key)
-        first, second = (v["job"]["id"] if "job" in v else v["id"] for v in (submit("cmd-1", ["honor_refresh/refresh_ab.py"]),
-                                                                             submit("cmd-2", ["selfsr/soak30.sh"])))
-        self.jobs.dispatch.queue.set_state(first, "claimed")
-        self.jobs.dispatch.record_waiting()
-        status, model = self.web("GET", "/command")
-        self.assertEqual(status, 200, model)
-        self.assertTrue(model["live"])
-        self.assertEqual([t["title"] for t in model["research"] if t["id"] == "sr-cmd"], ["指挥中心任务"])
-        self.assertIsNotNone(next(t for t in model["research"] if t["id"] == "sr-cmd")["created_at"])
-        self.assertEqual([d["id"] for d in model["directions"]], ["d-cmd"])
-        self.assertEqual(next(n for n in model["notes"] if n["id"] == "n-cmd")["who"], "human")
-        jobs = {j["id"]: j for j in model["jobs"]}
-        self.assertEqual((jobs[first]["kind"], jobs[second]["kind"]), ("刷新率 A/B", "30 分钟长测"))
-        self.assertIsNotNone(jobs[second]["queued"])
-        self.assertEqual([(w["kind"], w["blocking_jobs"]) for w in jobs[second]["waits"]], [("resource", [first])])
-        self.assertIsNotNone(jobs[first]["claimed"])
-        self.assertEqual(self.request("GET", "/dash/api/command")[0], 401, "the model needs the dashboard login")
-        self.assertEqual(self.raw("/dash/command")[0], 200)
 
     def test_the_jobs_page_resets_through_one_entry_and_never_replays(self):
         # The page's only recovery action: POST /dash/api/jobs/<id>/reset {note}, steer required, repeatable.
@@ -2760,49 +2646,6 @@ class CoreFlowTests(unittest.TestCase):
         connection.close()
         return response.status, response.getheader("Content-Type") or "", body
 
-    def showcase_snapshot(self):
-        t0 = 1793200000
-        data = {"at": t0 + 3600, "source": "测试快照", "agents": ["agent-a"],
-                "phones": [{"serial": "S1", "brand": "HONOR", "model": "M1", "temp_c": 36.0, "soc_c": 37.5, "state": "device"}],
-                "research": [{"id": "r1", "title": "测试任务", "state": "delivered", "owner": "agent-a", "updated_at": t0 + 3000,
-                              "created_at": t0, "created_by": "agent-a"}],
-                "directions": [{"id": "d1", "research_id": "r1", "title": "一个方向", "state": "verified", "updated_at": t0 + 2000, "created_at": t0 + 100}],
-                "notes": [{"id": "n1", "research_id": "r1", "who": "agent-a", "decision": None, "reply_to": None, "text": "开始",
-                           "at": t0 + 200, "ask": False, "open": False}],
-                "jobs": [{"id": "j1", "kind": "刷新率 A/B", "agent": "agent-a", "research_id": "r1", "device": "HONOR", "started": t0 + 300,
-                          "ended": t0 + 900, "outcome": "succeeded", "label": "", "phone": True, "direction_id": "d1",
-                          "queued": t0 + 300, "claimed": t0 + 420}],
-                "history": {"since": "2026-08-29", "commits": {"a": 1}, "experiment_lines": ["x"], "sr_loop_generations": 1,
-                            "sr_networks": 2, "sr_networks_kept": 1}}
-        folder = Path(self.board.showcase_dir)
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "data.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        return data
-
-    def test_showcase_pages_load_every_module_they_import(self):
-        self.assertIn(self.raw("/dash/showcase", login=False)[0], (302, 303, 401))
-        seen, todo = set(), []
-        for page in ("/dash/showcase", "/dash/showcase/command"):
-            status, kind, body = self.raw(page)
-            self.assertEqual((status, kind.split(";")[0]), (200, "text/html"), page)
-            html = body.decode()
-            self.assertNotIn("<script>", html, "the dash CSP allows no inline script")
-            self.assertNotIn("importmap", html)
-            todo += re.findall(r'(?:src|href)="(/dash/static/[^"?]+)', html)
-        while todo:
-            path = todo.pop()
-            if path in seen:
-                continue
-            seen.add(path)
-            status, kind, body = self.raw(path)
-            self.assertEqual(status, 200, path)
-            if path.endswith(".js"):
-                self.assertEqual(kind.split(";")[0], "text/javascript", path)
-                for spec in re.findall(r"""(?:import|export)\b[^'";]*?\bfrom\s*['"]([^'"]+)['"]""", body.decode()):
-                    self.assertTrue(spec.startswith("./"), f"{path} imports {spec}: only flat relative imports resolve here")
-                    todo.append("/dash/static/" + spec[2:])
-        self.assertIn("/dash/static/three.core.js", seen)
-
     def test_dashboard_pages_name_their_own_empty_speculation_rules(self):
         """Every dashboard response names the node's own speculation rules, which prefetch nothing: a CDN in front then
         does not add rules that prefetch each link on pointerdown (refused with a 503 the browser logs as an error)."""
@@ -2817,203 +2660,6 @@ class CoreFlowTests(unittest.TestCase):
         self.assertEqual((status, kind), (200, "application/speculationrules+json"))
         rules = json.loads(body)
         self.assertEqual({key: value for key, value in rules.items() if value}, {}, "no prefetch or prerender rule")
-
-    def test_showcase_data_comes_from_the_node_local_snapshot(self):
-        self.assertEqual(self.raw("/dash/api/showcase")[0], 404)
-        data = self.showcase_snapshot()
-        status, kind, body = self.raw("/dash/api/showcase")
-        self.assertEqual((status, json.loads(body)), (200, data))
-        self.assertEqual(self.raw("/dash/api/showcase/screen/HONOR")[0], 404)
-        (Path(self.board.showcase_dir) / "screen-HONOR.jpg").write_bytes(b"\xff\xd8jpeg")
-        self.assertEqual(self.raw("/dash/api/showcase/screen/HONOR")[1:], ("image/jpeg", b"\xff\xd8jpeg"))
-        for bad in ("honor", "..%2Fdata", "HONOR.jpg"):
-            self.assertEqual(self.raw("/dash/api/showcase/screen/" + bad)[0], 404, bad)
-        self.assertEqual(self.raw("/dash/api/showcase", login=False)[0], 401)
-
-    def test_showcase_command_view_replays_a_snapshot(self):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            if os.environ.get("CI"):
-                raise
-            self.skipTest("playwright is not installed")
-        data = self.showcase_snapshot()
-        base = "http://%s:%d" % self.address
-        with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch()
-            except Exception as error:
-                if os.environ.get("CI"):
-                    raise
-                self.skipTest(f"no browser for playwright: {error}")
-            try:
-                context = browser.new_context(viewport={"width": 1600, "height": 900})
-                context.add_cookies([{"name": self.view_cookie.split("=", 1)[0], "value": self.view_cookie.split("=", 1)[1], "url": base}])
-                page = context.new_page()
-                errors = []
-                page.on("pageerror", lambda error: errors.append(str(error)))
-                page.goto(f"{base}/dash/showcase/command?t={data['at']}&paused=1")
-                page.wait_for_function("() => document.querySelectorAll('.leaf').length === 1")
-                self.assertEqual(page.locator(".root").count(), 1)
-                self.assertIn("刷新率 A/B", page.text_content(".leaf"))
-                self.assertIn("8m", page.text_content(".leaf"), "run time counts from the claim (8 min), not the submit (10 min)")
-                self.assertIn("测试快照", page.text_content("#source"))
-                self.assertEqual(errors, [])
-            finally:
-                browser.close()
-
-    def test_the_command_view_follows_only_from_the_play_button(self):
-        """Z1: free camera movement never follows; pressing play enters follow; dragging mid-play leaves it again."""
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            if os.environ.get("CI"):
-                raise
-            self.skipTest("playwright is not installed")
-        data = self.showcase_snapshot()
-        base = "http://%s:%d" % self.address
-        with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch(args=["--use-gl=angle", "--use-angle=vulkan"])
-            except Exception as error:
-                if os.environ.get("CI"):
-                    raise
-                self.skipTest(f"no browser for playwright: {error}")
-            try:
-                context = browser.new_context(viewport={"width": 1600, "height": 900})
-                context.add_cookies([{"name": self.view_cookie.split("=", 1)[0], "value": self.view_cookie.split("=", 1)[1], "url": base}])
-                page = context.new_page()
-                errors = []
-                page.on("pageerror", lambda error: errors.append(str(error)))
-                page.goto(f"{base}/dash/showcase/command?t={data['at']}&paused=1")
-                page.wait_for_function("() => !!window.__command && document.querySelectorAll('.leaf').length === 1")
-                S = lambda expr: page.evaluate(f"() => {{ const c = window.__command; return {expr}; }}")
-
-                def drag():
-                    box = page.locator("#stage").bounding_box()
-                    x, y = box["x"] + box["width"] * .5, box["y"] + box["height"] * .8
-                    page.mouse.move(x, y); page.mouse.down()
-                    for i in range(1, 9):
-                        page.mouse.move(x - 30 * i, y - 10 * i); page.wait_for_timeout(20)
-                    page.mouse.up(); page.wait_for_timeout(120)
-
-                # 1) A manual camera move follows nothing, playing or not.
-                drag()
-                self.assertFalse(S("c.S.follow"))
-
-                # 2) Pressing play is what enters follow.
-                page.click("#t-play")
-                self.assertTrue(S("c.S.playing"))
-                self.assertTrue(S("c.S.follow"))
-                self.assertEqual(page.text_content("#b-follow"), "跟随中")
-
-                # 3) Dragging mid-play leaves follow, and stays out while playback continues.
-                drag()
-                self.assertFalse(S("c.S.follow"))
-                page.wait_for_timeout(900)
-                self.assertTrue(S("c.S.playing"))
-                self.assertFalse(S("c.S.follow"), "free movement during playback is not pulled back into follow")
-                self.assertEqual(errors, [])
-            finally:
-                browser.close()
-
-    def test_the_story_steps_through_the_snapshot_and_names_each_step(self):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            if os.environ.get("CI"):
-                raise
-            self.skipTest("playwright is not installed")
-        self.showcase_snapshot()
-        base = "http://%s:%d" % self.address
-        with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch()
-            except Exception as error:
-                if os.environ.get("CI"):
-                    raise
-                self.skipTest(f"no browser for playwright: {error}")
-            try:
-                context = browser.new_context(viewport={"width": 1440, "height": 900})
-                context.add_cookies([{"name": self.view_cookie.split("=", 1)[0], "value": self.view_cookie.split("=", 1)[1], "url": base}])
-                page = context.new_page()
-                errors = []
-                page.on("pageerror", lambda error: errors.append(str(error)))
-                page.goto(f"{base}/dash/showcase")
-                page.wait_for_function("() => window.__ready === true")
-                self.assertEqual(page.text_content("#title"), "1 个 Agent，1 台手机")
-                self.assertIn("测试快照", page.text_content("#src"))
-                page.keyboard.press("ArrowRight")
-                page.wait_for_function("() => location.hash === '#2'")
-                page.wait_for_function("() => document.getElementById('title').textContent === '1 次提交'")
-                page.keyboard.press("End")
-                page.wait_for_function("() => document.getElementById('kicker').textContent === '下一步'")
-                self.assertTrue(page.is_disabled("#next"))
-                page.goto(f"{base}/dash/showcase#5")   # same page: the hash alone moves to step 5
-                page.wait_for_function("() => document.getElementById('title').textContent === '1 份交付报告'")
-                page.reload()
-                page.wait_for_function("() => window.__ready === true")
-                self.assertEqual(page.text_content("#title"), "1 份交付报告", "a reload opens the step the address names")
-                self.assertTrue(page.is_visible('a.back[href="/dash"]'))
-                self.assertTrue(page.is_visible('a[href="/dash/command"]'))
-                self.assertEqual(errors, [])
-            finally:
-                browser.close()
-
-    def test_the_story_on_a_phone_keeps_captions_apart_and_numbers_inside_their_columns(self):
-        """At 390 px the three phones' captions do not run into each other, each number fits its column, and the
-        top bar's 控制台 link stays on one line."""
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            if os.environ.get("CI"):
-                raise
-            self.skipTest("playwright is not installed")
-        data = self.showcase_snapshot()
-        t0 = data["at"] - 3600
-        data["phones"] = [{"serial": f"S{i}", "brand": brand, "model": model, "temp_c": 38.0, "state": "device"}
-                          for i, (brand, model) in enumerate([("REDMAGIC", "NX809J"), ("HONOR", "AAP-AN00"), ("HUAWEI", "EMA-AL00U")])]
-        # 10.5 hours of phone runs in the last day: the widest number the first step shows.
-        data["jobs"] = [dict(data["jobs"][0], id=f"j{i}", started=t0 - 80000 + i * 7000, queued=t0 - 80000 + i * 7000,
-                             claimed=t0 - 80000 + i * 7000, ended=t0 - 80000 + i * 7000 + 5400) for i in range(7)]
-        (Path(self.board.showcase_dir) / "data.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        base = "http://%s:%d" % self.address
-        with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch()
-            except Exception as error:
-                if os.environ.get("CI"):
-                    raise
-                self.skipTest(f"no browser for playwright: {error}")
-            try:
-                context = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
-                context.add_cookies([{"name": self.view_cookie.split("=", 1)[0], "value": self.view_cookie.split("=", 1)[1], "url": base}])
-                page = context.new_page()
-                errors = []
-                page.on("pageerror", lambda error: errors.append(str(error)))
-                page.goto(f"{base}/dash/showcase#1")
-                page.wait_for_function("() => window.__ready === true")
-                page.wait_for_timeout(600)
-                self.assertIn("10.5", page.text_content("#facts"))
-                found = page.evaluate("""() => {
-                  const shown = [...document.querySelectorAll('.tag')].filter(t => !t.classList.contains('off') && !t.classList.contains('crowd') && t.style.display !== 'none');
-                  const boxes = shown.map(t => t.getBoundingClientRect());
-                  let overlaps = 0;
-                  for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
-                    const a = boxes[i], b = boxes[j];
-                    if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) overlaps++;
-                  }
-                  const phones = shown.filter(t => t.classList.contains('big')).length;
-                  const wide = [...document.querySelectorAll('#facts > div')].filter(d => d.querySelector('dt').scrollWidth > d.clientWidth + 1).length;
-                  return {overlaps, phones, wide, back: document.querySelector('.back').getBoundingClientRect().height};
-                }""")
-                self.assertEqual(found["phones"], 3, found)
-                self.assertEqual(found["overlaps"], 0, found)
-                self.assertEqual(found["wide"], 0, found)
-                self.assertLess(found["back"], 40, found)
-                self.assertEqual(errors, [])
-            finally:
-                browser.close()
 
     def test_the_datasets_page_keeps_versions_together_and_always_says_how_they_were_paired(self):
         """Empty, the page just says so. Registered, a name's versions sit together, highest first, and every row says
@@ -3091,154 +2737,6 @@ class CoreFlowTests(unittest.TestCase):
             page.click('tr[data-result="ds-old"]')
             self.assertTrue(page.is_hidden(panel))
             self.assertEqual(errors, [])
-
-    def test_the_story_record_stays_on_screen_however_long_it_gets(self):
-        """A longer record gets more hours to a bar, so the chart never backs the camera away into the fog, and its time
-        labels do not run into each other. The labels are not in the 3D scene, so they alone stayed when it was lost."""
-        import base64
-        data = self.showcase_snapshot()
-        at = data["at"]
-        data["research"][0]["created_at"] = at - 400 * 3600
-        data["jobs"] += [{**data["jobs"][0], "id": f"j-long-{i}", "started": at - i * 21600 - 900, "queued": at - i * 21600 - 900,
-                          "claimed": at - i * 21600 - 800, "ended": at - i * 21600} for i in range(1, 60)]
-        (Path(self.board.showcase_dir) / "data.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        with self._browser_page() as page:
-            page.goto("http://%s:%d/dash/showcase#3" % self.address)
-            page.wait_for_function("() => window.__ready === true")
-            self.assertEqual(page.text_content("#kicker"), "人和 Agent")
-            self.assertFalse(page.evaluate("() => document.body.classList.contains('flat')"), "this test needs the 3D scene")
-            page.wait_for_timeout(2000)   # the camera arrives
-            left = page.evaluate("() => Math.ceil(document.getElementById('copy').getBoundingClientRect().right)")
-            shot = page.screenshot(clip={"x": left, "y": 0, "width": 1280 - left, "height": 800})
-            teal = page.evaluate("""async png => {
-                const image = new Image(); image.src = 'data:image/png;base64,' + png; await image.decode();
-                const canvas = document.createElement('canvas'); canvas.width = image.width; canvas.height = image.height;
-                const g = canvas.getContext('2d', {willReadFrequently: true}); g.drawImage(image, 0, 0);
-                const {data} = g.getImageData(0, 0, image.width, image.height); let n = 0;
-                for (let i = 0; i < data.length; i += 4) if (data[i + 1] > 110 && data[i + 2] > 90 && data[i] < data[i + 1] * .6) n++;
-                return n;
-            }""", base64.b64encode(shot).decode())
-            self.assertGreater(teal, 300, "the bars are on screen, not lost in the fog")
-            labels = page.evaluate("""() => [...document.querySelectorAll('.tag.dim')].filter(e => e.offsetWidth && !e.classList.contains('off')).map(e => {
-                const r = e.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; })""")
-            self.assertGreaterEqual(len(labels), 3)
-            self.assertLessEqual(len(labels), 8)
-            crossing = [(a, b) for i, a in enumerate(labels) for b in labels[i + 1:] if a[2] > b[0] and a[0] < b[2] and a[3] > b[1] and a[1] < b[3]]
-            self.assertEqual(crossing, [], "the time labels do not run into each other")
-
-    def test_the_command_view_follows_this_node_live_and_holds_when_left(self):
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            if os.environ.get("CI"):
-                raise
-            self.skipTest("playwright is not installed")
-        self.assertEqual(self.web("POST", "/research-state/research/sr-live", self.write(
-            "live-task", {"title": "直播里的任务", "objective": "从本节点读出"}))[0], 201)
-        import time
-        for i, jid in enumerate(("aaaaaaaaaa01", "aaaaaaaaaa02", "aaaaaaaaaa03")):   # finished runs of the task, each a leaf
-            Path(self.jobs.path(jid, "out")).mkdir(parents=True)
-            self.jobs._write_meta(jid, {"id": jid, "bin": "fixture", "argv": ["-c", "pass"], "research_id": "sr-live", "actor_id": "agent-a",
-                                        "label": f"run {i}", "started": time.time() - 900 + i * 60, "ended": time.time() - 870 + i * 60, "exit": 0})
-        base = "http://%s:%d" % self.address
-        with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch()
-            except Exception as error:
-                if os.environ.get("CI"):
-                    raise
-                self.skipTest(f"no browser for playwright: {error}")
-            try:
-                context = browser.new_context(viewport={"width": 1440, "height": 900})
-                context.add_cookies([{"name": self.view_cookie.split("=", 1)[0], "value": self.view_cookie.split("=", 1)[1], "url": base}])
-                page = context.new_page()
-                errors = []
-                page.on("pageerror", lambda error: errors.append(str(error)))
-                page.goto(f"{base}/dash/command")
-                page.wait_for_function("() => window.__ready === true")
-                self.assertEqual(page.get_attribute("#t-live", "aria-pressed"), "true", "this node's own view opens live")
-                self.assertIn("直播", page.text_content("#status"))
-                self.assertTrue(page.is_visible('.tree[data-tree="sr-live"] .root'))
-                self.assertEqual(page.get_attribute("#b-follow", "aria-pressed"), "true")
-                page.mouse.move(800, 400)
-                page.mouse.wheel(0, -200)
-                self.assertEqual(page.get_attribute("#b-follow", "aria-pressed"), "false", "moving the map by hand stops following")
-                page.keyboard.press("l")
-                self.assertEqual(page.get_attribute("#t-live", "aria-pressed"), "false")
-                self.assertEqual(page.get_attribute("#t-play", "aria-label"), "播放", "leaving live holds the moment")
-                page.click("#t-live")
-                self.assertEqual(page.get_attribute("#t-live", "aria-pressed"), "true")
-                page.mouse.click(5, 300)  # the rail, so Space is not taken by a focused button
-                page.keyboard.press(" ")
-                self.assertEqual(page.get_attribute("#t-live", "aria-pressed"), "false")
-                self.assertEqual(page.get_attribute("#t-play", "aria-label"), "播放", "pausing live holds now")
-                self.assertLess(page.evaluate("() => Date.now() / 1000 - window.__command.S.now"), 30, "and does not jump back to replay the record")
-                # Clicking a run on the map opens its task and brings that run's row into view, highlighted; it stays marked.
-                leaf = '.leaf[data-key="aaaaaaaaaa01"]'
-                page.evaluate("id => window.__command.select(id)", "sr-live")
-                page.click(leaf)
-                row = '#panel-body li[data-job="aaaaaaaaaa01"]'
-                page.wait_for_selector(row + ".hit")
-                self.assertEqual(page.eval_on_selector_all("#panel-body .hit", "e => e.length"), 1)
-                self.assertIn("marked", page.get_attribute(leaf, "class"))
-                page.keyboard.press("Escape")
-                self.assertEqual(page.eval_on_selector_all(".marked", "e => e.length"), 0)
-                self.assertTrue(page.is_visible('a.back[href="/dash"]'))
-                # A chosen source that cannot be read is reported with a retry, never swapped for another one.
-                page.route("**/dash/api/command", lambda route: route.abort())
-                page.goto(f"{base}/dash/command?src=live")
-                page.wait_for_selector("#retry")
-                self.assertIn("读不到本节点的数据", page.text_content("#empty"))
-                self.assertIn("src=live", page.url)
-                page.unroute("**/dash/api/command")
-                page.click("#retry")  # a plain click: nothing may sit over the error and its buttons
-                page.wait_for_function("() => window.__ready === true")
-                self.assertEqual(page.get_attribute("#t-live", "aria-pressed"), "true")
-                self.assertEqual(errors, [])
-            finally:
-                browser.close()
-
-    def test_an_agent_who_joins_shows_in_the_live_command_view_without_a_reload(self):
-        """Live, the command view takes in a model whose only change is a new agent: the rail counts and lists it."""
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            if os.environ.get("CI"):
-                raise
-            self.skipTest("playwright is not installed")
-        base = "http://%s:%d" % self.address
-        with sync_playwright() as playwright:
-            try:
-                browser = playwright.chromium.launch()
-            except Exception as error:
-                if os.environ.get("CI"):
-                    raise
-                self.skipTest(f"no browser for playwright: {error}")
-            try:
-                context = browser.new_context(viewport={"width": 1440, "height": 900})
-                context.add_cookies([{"name": self.view_cookie.split("=", 1)[0], "value": self.view_cookie.split("=", 1)[1], "url": base}])
-                page = context.new_page()
-                errors = []
-                page.on("pageerror", lambda error: errors.append(str(error)))
-                page.goto(f"{base}/dash/command")
-                page.wait_for_function("() => window.__ready === true")
-                before = len(self.web("GET", "/command")[1]["agents"])
-                self.assertEqual(page.text_content("#agents-n"), f"{before} 个")
-                self.jobs.agents.create({"name": "agent-late"})
-                # Polls go on until one reads a model with the new agent (rebuilt after a few seconds); nothing else changed.
-                for _ in range(4):
-                    with page.expect_response(lambda r: r.url.endswith("/dash/api/command"), timeout=30000) as polled:
-                        pass
-                    if "agent-late" in polled.value.text():
-                        break
-                else:
-                    self.fail("no poll read the new agent")
-                page.wait_for_function(f"() => document.getElementById('agents-n').textContent === '{before + 1} 个'", timeout=3000)
-                self.assertTrue(page.is_visible('#roster li[data-agent="agent-late"]'))
-                self.assertEqual(page.get_attribute("#t-live", "aria-pressed"), "true")
-                self.assertEqual(errors, [])
-            finally:
-                browser.close()
 
     def test_pages_link_versioned_assets_the_browser_may_keep(self):
         def get(path):
@@ -4314,12 +3812,10 @@ class CoreFlowTests(unittest.TestCase):
 
     def test_unlock_resumes_original_task_creation_and_labels_are_tasks(self):
         home = (NODE / "dash_static/home.js").read_text(encoding="utf-8")
-        gol = (NODE / "dash_static/gol.js").read_text(encoding="utf-8")
         research = (NODE / "dash_static/research.js").read_text(encoding="utf-8")
         task = (NODE / "dash_static/research-task.js").read_text(encoding="utf-8")
         page = (NODE / "dash_static/research.html").read_text(encoding="utf-8")
         self.assertIn('needSteer(openResearch)', home)
-        self.assertIn('needSteer(() => openNew(1))', gol)
         self.assertIn('writeContinuation', research)
         self.assertIn('requireWrite(() => openDraft', research)
         self.assertIn('requireWrite(() => form.requestSubmit())', task)
@@ -4486,15 +3982,6 @@ class CoreFlowTests(unittest.TestCase):
             self.assertEqual(here.path + "?" + here.query, wanted)
             self.assertEqual(here.fragment, "task-report", "the #place survives both redirects")
             page.wait_for_function("() => document.body.innerText.includes('登录后回到这里')", timeout=20000)
-
-    def test_maintenance_log_says_there_is_no_log_when_the_node_has_no_jobs(self):
-        """With no job to follow, the log pane stops saying it is reading one."""
-        state = {"now": time.time(), "jobs": [], "hist": [], "fleet_age_s": 3, "fleet_err": None, "fleet_skip": None,
-                 "devices": [], "notes": [], "lock": {"status": "clear"}, "shot": None}
-        with self._browser_page() as page:
-            page.route("**/dash/api/state", lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(state)))
-            page.goto(f"http://%s:%d/dash/maint" % self.address)
-            page.wait_for_function("() => document.getElementById('log').textContent === '这台节点上还没有任务日志'", timeout=15000)
 
     def test_a_page_that_does_not_exist_is_a_page_with_a_way_back(self):
         """A mistyped dashboard address shows a 404 page linking back; API paths keep their JSON 404."""
@@ -4682,37 +4169,6 @@ class CoreFlowTests(unittest.TestCase):
         self.assertEqual(shot("serial=S1&t=1700000000"), (200, "private, max-age=86400", b"\xff\xd8fixture"))
         self.assertEqual(shot("serial=S1&t=1699999999")[1], "no-store", "a newer picture than the one named")
         self.assertEqual(shot("serial=S1")[1], "no-store")
-
-    def test_maintenance_log_never_shows_one_job_under_another_jobs_heading(self):
-        """When the followed job changes, the old job's log leaves at once and the new one is read right away."""
-        job = lambda jid: {"id": jid, "state": "running", "label": "JOB-" + jid, "bin": "fixture", "argv": [], "log_bytes": 10}
-        state = {"now": time.time(), "jobs": [job("aaaaaaaaaaaa")], "hist": [], "fleet_age_s": 3, "fleet_err": None,
-                 "fleet_skip": None, "devices": [], "notes": [], "lock": {"status": "clear"}, "shot": None}
-        held = []
-
-        def log(route):
-            jid = parse_qs(urlparse(route.request.url).query)["job"][0]
-            if jid == "bbbbbbbbbbbb":
-                held.append(route)
-                return
-            route.fulfill(json={"job": jid, "size": 10, "text": "LOG-" + jid})
-        with self._browser_page() as page:
-            page.route("**/dash/api/state", lambda route: route.fulfill(json=state))
-            page.route("**/dash/api/log?*", log)
-            page.goto(f"http://%s:%d/dash/maint" % self.address)
-            page.wait_for_function("() => document.getElementById('log').textContent === 'LOG-aaaaaaaaaaaa'", timeout=15000)
-            state["jobs"] = [job("bbbbbbbbbbbb")]
-            page.wait_for_function("() => document.getElementById('log-title').textContent.includes('bbbbbbbbbbbb')", timeout=15000)
-            self.assertNotIn("LOG-aaaaaaaaaaaa", page.text_content("#log"), "the old log left with its job")
-            for _ in range(100):
-                if held:
-                    break
-                page.wait_for_timeout(20)
-            self.assertTrue(held, "the new job's log is read without waiting for the next poll")
-            held[0].fulfill(json={"job": "bbbbbbbbbbbb", "size": 10, "text": "LOG-bbbbbbbbbbbb"})
-            page.wait_for_function("() => document.getElementById('log').textContent === 'LOG-bbbbbbbbbbbb'", timeout=15000)
-            state["jobs"] = []
-            page.wait_for_function("() => document.getElementById('log').textContent === '这台节点上还没有任务日志'", timeout=15000)
 
     def test_the_live_page_keeps_a_focused_phone_button_across_status_refreshes(self):
         """The live page reads the phones' status every 2 s; an unchanged list keeps the focused phone button."""

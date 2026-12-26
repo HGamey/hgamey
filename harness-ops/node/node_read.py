@@ -219,6 +219,25 @@ class NodeRead:
                             value['capabilities'].append(cap)
         return value
 
+    def _disk_only_job_ids(self, queue, targets_store):
+        """Return any legacy/unindexed job directory IDs on disk absent from SQLite (cached by dir mtime)."""
+        try:
+            st = os.stat(self.jobs.dir)
+            stamp = (st.st_mtime_ns, st.st_nlink)
+        except OSError:
+            return ()
+        cached = getattr(self, "_disk_only_cache", None)
+        if cached and cached[0] == stamp:
+            return cached[1]
+        try:
+            disk_ids = {jid for jid in os.listdir(self.jobs.dir) if re.fullmatch(r"[0-9a-f]{12}", jid)}
+        except OSError:
+            return ()
+        indexed = queue.job_id_set() | targets_store.job_id_set()
+        extras = tuple(sorted(disk_ids - indexed))
+        self._disk_only_cache = (stamp, extras)
+        return extras
+
     def list_jobs(self, query):
         limit = page_size(query)
         search = query.get("query", [""])[0].casefold()
@@ -241,47 +260,117 @@ class NodeRead:
                     cursor[2:] == scope):
                 raise ValueError("cursor must belong to the same query and state")
             after = tuple(cursor[:2])
-        entries, warnings = [], []
-        # These are request-local reads, shared by every status in this page.
-        rows = {row['job_id']: row for row in self.jobs.dispatch.queue.rows()}
-        targets = {record['id']: record for record in self.jobs.center.targets.rows()}
+
+        queue = self.jobs.dispatch.queue
+        targets_store = self.jobs.center.targets
+        # Only active queue rows are needed by _status() for queue position / waiting calculation.
+        active_rows = queue.rows(("preparing", "queued", "claimed", "blocked"))
         nodes = None
-        # Admission is authoritative even if storage failed before mkdir/meta.
-        job_ids = self.jobs.center.job_ids(rows.values(), targets.values())
-        for jid in job_ids:
-            if not re.fullmatch(r"[0-9a-f]{12}", jid):
-                continue
+        entries, warnings = [], []
+        seen_ids = set()
+
+        def _evaluate(jid, row, target):
+            nonlocal nodes
+            if not re.fullmatch(r"[0-9a-f]{12}", jid) or jid in seen_ids:
+                return
+            seen_ids.add(jid)
             try:
-                target = targets.get(jid)
                 if target and target['execution_node_id'] != self.node_id and nodes is None:
                     nodes = self.jobs.directory.list()
-                meta = self.jobs._status(jid, rows.get(jid), target, rows=rows.values(), nodes=nodes)
+                meta = self.jobs._status(jid, row, target, rows=active_rows, nodes=nodes)
                 started = meta.get("started", 0)
                 if not isinstance(started, (int, float)) or not math.isfinite(started):
                     raise ValueError("invalid start time")
                 key = (started, jid)
                 if after is not None and key >= after:
-                    continue
+                    return
                 if state == "lost" and not meta.get("lost"):
-                    continue
+                    return
                 if state == "running" and meta["state"] not in ("running", "preparing", "queued"):
-                    continue
+                    return
                 if state == "finished" and meta["state"] != "finished":
-                    continue
+                    return
                 if state in ("preparing", "queued") and meta.get("phase") != state:
-                    continue
+                    return
                 if state == "blocked" and meta.get("queue", {}).get("state") != "blocked":
-                    continue
+                    return
                 if research and meta.get("research_id") != research:
-                    continue
+                    return
                 if outcome and meta.get("outcome") != outcome:
-                    continue
-                haystack = json.dumps({k: meta.get(k) for k in ("id", "bin", "label", "argv")}, ensure_ascii=False).casefold()
-                if search and search not in haystack:
-                    continue
+                    return
+                if search:
+                    haystack = json.dumps({k: meta.get(k) for k in ("id", "bin", "label", "argv")}, ensure_ascii=False).casefold()
+                    if search not in haystack:
+                        return
                 entries.append((key, meta))
             except (OSError, ValueError, KeyError, TypeError):
                 warnings.append({"job": jid, "error": "metadata_unavailable"})
+
+        # Map requested `state` filter to local SQLite queue states for direct index pushdown.
+        sql_states = None
+        if state == "preparing":
+            sql_states = ("preparing",)
+        elif state == "queued":
+            sql_states = ("queued",)
+        elif state == "blocked":
+            sql_states = ("blocked",)
+        elif state == "running":
+            sql_states = ("preparing", "queued", "claimed", "blocked")
+        elif state == "finished":
+            sql_states = ("done",)
+
+        # 1. Evaluate any disk-only unindexed job dirs (typically empty in production; preserves synthetic test fixtures).
+        for jid in self._disk_only_job_ids(queue, targets_store):
+            _evaluate(jid, None, None)
+
+        # 2. Stream local SQLite rows & remote targets newest-first in bounded batches until we have enough for this page.
+        batch_size = max(limit * 2 + 20, 80)
+        q_offset = 0
+        t_offset = 0
+        q_done = False
+        t_done = False
+        # Because `started` can differ slightly from `submitted_at` (queue wait), once we have >= limit + 1 entries
+        # we only stop when remaining SQLite rows are strictly older than our cutoff minus a generous slack window.
+        SLACK_S = 600.0
+        while not (q_done and t_done):
+            q_batch = [] if q_done else queue.list_recent(
+                batch_size, q_offset, states=sql_states, research=research or None,
+            )
+            q_offset += len(q_batch)
+            if len(q_batch) < batch_size:
+                q_done = True
+
+            t_batch = [] if t_done else targets_store.list_recent(
+                batch_size, t_offset, research=research or None,
+            )
+            t_offset += len(t_batch)
+            if len(t_batch) < batch_size:
+                t_done = True
+
+            t_by_id = {rec["id"]: rec for rec in t_batch}
+            q_by_id = {row["job_id"]: row for row in q_batch}
+
+            for row in q_batch:
+                jid = row["job_id"]
+                target = t_by_id.get(jid) or targets_store.get(jid)
+                _evaluate(jid, row, target)
+            for rec in t_batch:
+                jid = rec["id"]
+                if jid in seen_ids:
+                    continue
+                row = q_by_id.get(jid) or queue.get(jid)
+                _evaluate(jid, row, rec)
+
+            if len(entries) > limit:
+                entries.sort(key=lambda pair: pair[0], reverse=True)
+                cutoff_started = entries[limit][0][0]
+                q_oldest = float(q_batch[-1].get("submitted_at") or 0) if q_batch else -1.0
+                t_oldest = float(t_batch[-1].get("submitted_at") or 0) if t_batch else -1.0
+                q_clear = q_done or (q_oldest + SLACK_S < cutoff_started)
+                t_clear = t_done or (t_oldest + SLACK_S < cutoff_started)
+                if q_clear and t_clear:
+                    break
+
         entries.sort(key=lambda pair: pair[0], reverse=True)
         page = entries[:limit]
         cursor = encode_cursor([*page[-1][0], *scope]) if len(entries) > limit else None

@@ -27,6 +27,30 @@ class JobTargets:
         with self.queue._transaction() as db:
             return [self._value(row) for row in db.execute('SELECT value FROM job_targets')]
 
+    def list_recent(self, limit=200, offset=0, *, research=None, search=None):
+        """SQL-paginated remote job targets ordered newest-first by submitted_at."""
+        clauses, params = [], []
+        if research:
+            clauses.append("json_extract(value, '$.request.spec.research_id') = ?")
+            params.append(research)
+        if search:
+            like = f"%{search}%"
+            clauses.append("(lower(job_id) LIKE ? OR lower(value) LIKE ?)")
+            params.extend((like, like))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT value FROM job_targets{where} "
+            "ORDER BY COALESCE(json_extract(value, '$.submitted_at'), 0) DESC, job_id DESC "
+            "LIMIT ? OFFSET ?"
+        )
+        params.extend((int(limit), int(offset)))
+        with self.queue._transaction() as db:
+            return [self._value(row) for row in db.execute(sql, tuple(params))]
+
+    def job_id_set(self):
+        with self.queue._transaction() as db:
+            return {row[0] for row in db.execute('SELECT job_id FROM job_targets')}
+
     def active_rows(self, states=('queued', 'claimed', 'blocked', 'unknown')):
         """SQL-filtered remote job targets matching `states` (avoids deserializing historical done rows)."""
         states = tuple(states)

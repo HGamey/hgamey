@@ -107,9 +107,6 @@ class CenterJoinTests(unittest.TestCase):
             self.assertEqual(page.eval_on_selector(f'.phone-row[data-ref="{ref}"]', "row => [...row.children].slice(0, 3).map(c => c.textContent)"),
                              ["Xiaomi 23113RKC6CFAKE1", "lab-c", "在线"])
             self.assertTrue(page.is_hidden("#join-open"), "a center with a computer of its own is not offered to join another")
-            page.goto(self.url(self.center, "/dash/structure"))
-            page.wait_for_selector(f'.st-card[data-id="n:{self.node.jobs.node_id}"]')
-            page.wait_for_selector(f'.st-card[data-id="p:{ref}"]')
             self.assertEqual(errors, [])
 
     def test_a_join_needs_the_steer_unlock_and_a_code_the_center_accepts(self):

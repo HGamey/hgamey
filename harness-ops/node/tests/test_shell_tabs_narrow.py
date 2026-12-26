@@ -18,7 +18,7 @@ class ShellTabsNarrowTests(unittest.TestCase):
         base = "http://%s:%d" % self.address
         with self._browser_page() as page:
             page.set_viewport_size({"width": 390, "height": 844})
-            for path in ("/dash", "/dash/research", "/dash/structure"):
+            for path in ("/dash", "/dash/research", "/dash/fleet"):
                 page.goto(base + path)
                 page.wait_for_selector(".shell-tabs .shell-tab")
                 self.assertEqual(page.evaluate(STATE), {"over": 0, "left": False, "right": False, "cut": False}, path)

@@ -25,7 +25,7 @@ class OpPasswordWordingTests(unittest.TestCase):
         self.assertEqual(old, [])
         boxes = [(path.name, tag) for path in sorted(STATIC.glob("*.html"))
                  for tag in re.findall(r'<input[^>]*type="password"[^>]*>', path.read_text())]
-        self.assertGreaterEqual(len(boxes), 10)
+        self.assertGreaterEqual(len(boxes), 5)
         for name, tag in boxes:
             self.assertRegex(tag, r'placeholder="向管理员要', name)
 

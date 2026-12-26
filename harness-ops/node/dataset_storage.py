@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 from artifact_io import RefCommitLock, SafeRoot, open_child, relative_path
+import dash_cache
 import dataset_download
 import redteam_signoff
 from node_results import NodeResults, ResultError, identifier
@@ -4025,6 +4026,12 @@ class DatasetStorage:
         self._space_lock = threading.Lock()
         self._space_cache_lock = threading.Lock()
         self._space_cache = {}  # target_id -> (monotonic_ts, space_dict)
+        self._space_refreshing = set()
+        self._all_datasets_cache = dash_cache.SnapshotCache(
+            "datasets_storage",
+            lambda: self._compute_all_datasets(refresh=False, nonblocking_space=True),
+            ttl_s=60.0,
+        )
         self._auto_sync_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._retry_interval_s = float(auto_sync_retry_interval_s or 0)
@@ -4065,6 +4072,55 @@ class DatasetStorage:
                 self._space_cache.clear()
             else:
                 self._space_cache.pop(target_id, None)
+        self._all_datasets_cache.clear()
+
+    def probe_space_nonblocking(self, target, *, timeout=SPACE_PROBE_TIMEOUT_S):
+        """Return cached space immediately for GET views; trigger async SSH probe without blocking request."""
+        tid = target["id"]
+        now_mono = time.monotonic()
+        min_free = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
+        with self._space_cache_lock:
+            cached = self._space_cache.get(tid)
+            if cached is not None:
+                res = dict(cached[1])
+                res["min_free_bytes"] = min_free
+                res["below_floor"] = (not res["ok"]) or (res["free_bytes"] is None) or (res["free_bytes"] < min_free)
+                if (now_mono - cached[0]) >= SPACE_CACHE_TTL_S and tid not in self._space_refreshing:
+                    self._space_refreshing.add(tid)
+                    threading.Thread(
+                        target=self._refresh_space_async, args=(target, timeout),
+                        daemon=True, name=f"space-{tid[:12]}",
+                    ).start()
+                return res
+        if target.get("kind") == "ssh_tar":
+            with self._space_cache_lock:
+                if tid not in self._space_refreshing:
+                    self._space_refreshing.add(tid)
+                    threading.Thread(
+                        target=self._refresh_space_async, args=(target, timeout),
+                        daemon=True, name=f"space-{tid[:12]}",
+                    ).start()
+            return {
+                "ok": True,
+                "pending": True,
+                "free_bytes": None,
+                "total_bytes": None,
+                "min_free_bytes": min_free,
+                "below_floor": False,
+                "error": None,
+            }
+        return self.probe_space(target, fresh=False, timeout=timeout)
+
+    def _refresh_space_async(self, target, timeout):
+        tid = target["id"]
+        try:
+            self.probe_space(target, fresh=True, timeout=timeout)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            with self._space_cache_lock:
+                self._space_refreshing.discard(tid)
+            self._all_datasets_cache.invalidate()
 
     def probe_space(self, target, *, fresh=False, timeout=SPACE_PROBE_TIMEOUT_S):
         tid = target["id"]
@@ -4928,7 +4984,17 @@ class DatasetStorage:
                 out["redteam_signoff"] = None
         return out
 
-    def all_datasets(self, *, refresh=False):
+    def all_datasets(self, *, refresh=False, cached=False):
+        """Summary of per-version external storage states.
+
+        When `cached=True` (dashboard GETs), serves from materialized SnapshotCache (<5ms) without blocking
+        on synchronous SSH probes; `refresh=True` triggers an async background refresh.
+        """
+        if cached:
+            return self._all_datasets_cache.get(refresh=refresh, sync_refresh=False)
+        return self._compute_all_datasets(refresh=refresh, nonblocking_space=False)
+
+    def _compute_all_datasets(self, *, refresh=False, nonblocking_space=False):
         """Fast summary of per-version external storage states (from SQLite + active storage jobs)."""
         with self._db() as db:
             rows = db.execute(
@@ -4950,12 +5016,14 @@ class DatasetStorage:
         active_map = {}
         active_list = []
         queue = self.jobs.dispatch.queue
+        state_slots = ",".join("?" for _ in ACTIVE_STATES)
         with queue._transaction() as db:
-            qrows = db.execute("SELECT * FROM jobs ORDER BY sequence DESC").fetchall()
+            qrows = db.execute(
+                f"SELECT * FROM jobs WHERE state IN ({state_slots}) ORDER BY sequence DESC",
+                tuple(ACTIVE_STATES),
+            ).fetchall()
         for raw_row in qrows:
             row = queue._row(raw_row)
-            if row["state"] not in ACTIVE_STATES:
-                continue
             spec = row["spec"]
             if spec.get("bin") != "dataset_storage":
                 continue
@@ -4981,7 +5049,10 @@ class DatasetStorage:
         dedup = self._dedup_accounting(force=refresh)
         arch_root = self.jobs.dataset_archive.path if self.jobs.dataset_archive else None
         locations_by_pair = {(r["result_id"], r["target_id"]): dict(r) for r in rows}
-        pub_by_id = {t["id"]: public_target(t, space=self.probe_space(t, fresh=refresh)) for t in self._targets}
+        if nonblocking_space:
+            pub_by_id = {t["id"]: public_target(t, space=self.probe_space_nonblocking(t)) for t in self._targets}
+        else:
+            pub_by_id = {t["id"]: public_target(t, space=self.probe_space(t, fresh=refresh)) for t in self._targets}
         deferred_counts = {t["id"]: 0 for t in self._targets}
         items = {}
         seen = set()
@@ -5615,6 +5686,7 @@ class DatasetStorage:
                 job = self.jobs.start(spec, b"", request_id=request_id, internal=True)
                 if job.get("state") != "finished":
                     self.record_space_reservation(job["id"], target_id, required_bytes)
+        self._all_datasets_cache.clear()
         return {
             "schema_version": 1,
             "result_id": rid,

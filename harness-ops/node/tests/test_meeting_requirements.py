@@ -270,11 +270,26 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
 
     def test_api_reports_unlinked_datasets_and_row_warnings(self):
         self._register_dataset("ds-cited-v1", "被引用集")
+        self._register_dataset("ds-unverified-v1", "待红队复核集")
         self._register_dataset("ds-orphan-v1", "无人引用集")
         self._register_dataset("ds-by-result-v1", "按结果引用集")
+        # Approve ds-cited-v1 via redteam signoff so row-ok has zero warnings; leave ds-unverified-v1 pending.
+        import redteam_signoff
+        self.jobs.redteam_signoff.signoff(
+            "ds-cited-v1",
+            {
+                "verdict": "PASS",
+                "manifest_sha256": redteam_signoff.compute_manifest_sha256(self.jobs.results, "ds-cited-v1"),
+                "audit_git_commit": "abc1234",
+                "gate_verdicts": {"G-RT1": "PASS"},
+            },
+            signer_actor="redteam-1",
+        )
         payload = {"items": [
             {"id": "row-ok", "group": "g", "title": "有证据", "status": "met",
              "evidence": [{"kind": "dataset", "id": "ds-cited-v1"}]},
+            {"id": "row-unverified", "group": "g", "title": "未签字证据", "status": "met",
+             "evidence": [{"kind": "dataset", "id": "ds-unverified-v1"}]},
             {"id": "row-bare", "group": "g", "title": "无证据", "status": "met", "evidence": []},
             {"id": "row-as-result", "group": "g", "title": "按结果引用", "status": "met",
              "evidence": [{"kind": "result", "id": "ds-by-result-v1"}]},
@@ -287,6 +302,7 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
         self.assertEqual(code, 200, listed)
         by_id = {i["id"]: i for i in listed["items"]}
         self.assertEqual(by_id["row-ok"]["warnings"], [])
+        self.assertEqual(by_id["row-unverified"]["warnings"], ["unverified_redteam_evidence"])
         self.assertEqual(by_id["row-bare"]["warnings"], ["no_evidence"])
         code, unlinked = self.request("GET", "/datasets/unlinked", headers=self.admin_headers)
         self.assertEqual(code, 200, unlinked)
@@ -301,6 +317,17 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
     def test_api_superseded_evidence_follows_registered_type(self):
         self._register_dataset("ds-old-v1", "旧数据集")
         self._register_dataset("ds-new-v2", "新数据集", supersedes=["ds-old-v1"])
+        import redteam_signoff
+        self.jobs.redteam_signoff.signoff(
+            "ds-old-v1",
+            {
+                "verdict": "PASS",
+                "manifest_sha256": redteam_signoff.compute_manifest_sha256(self.jobs.results, "ds-old-v1"),
+                "audit_git_commit": "abc1234",
+                "gate_verdicts": {"G-RT1": "PASS"},
+            },
+            signer_actor="redteam-1",
+        )
         self._register_dataset("res-old-v1", "旧结果", plain=True)
         self._register_dataset("res-new-v2", "新结果", supersedes=["res-old-v1"], plain=True)
         rows = [("as-dataset-ds", "dataset", "ds-old-v1"), ("as-result-ds", "result", "ds-old-v1"),
