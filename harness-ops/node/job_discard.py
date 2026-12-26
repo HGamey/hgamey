@@ -23,6 +23,7 @@ import time
 from urllib.parse import quote
 
 from artifact_io import RefCommitLock, SafeRoot, relative_path
+import dash_cache
 import dataset_storage
 import job_runtime
 import node_lease
@@ -1131,6 +1132,9 @@ class JobDiscard:
         self._attachment_ref_cache = {}  # (att_id, mtime_ns, size) -> frozenset(job_ids)
         self._size_cache = {}  # (jid, ended, out_mtime_ns) -> (out_bytes, out_files)
         self._legacy_archive_cache = None  # (cache_key, items)
+        self._unreferenced_caches = {}  # query_key -> SnapshotCache
+        self._retired_caches = []
+        self._closed = False
         root = SafeRoot(jobs.data_root)
         try:
             root.mkdir("_results")
@@ -1198,11 +1202,75 @@ class JobDiscard:
         inst._worker_safe_root = safe_jobs
         return inst
 
-    def close(self):
+    def alive_threads(self) -> list[threading.Thread]:
+        guard = getattr(self, "_guard", None)
+        cache_map = getattr(self, "_unreferenced_caches", None)
+        retired = getattr(self, "_retired_caches", None)
+        caches = []
+        if guard is not None:
+            with guard:
+                if cache_map is not None:
+                    caches.extend(cache_map.values())
+                if retired is not None:
+                    caches.extend(retired)
+        else:
+            if cache_map is not None:
+                caches.extend(cache_map.values())
+            if retired is not None:
+                caches.extend(retired)
+        out = []
+        for c in caches:
+            out.extend(c.alive_threads())
+        return out
+
+    def close(self, *, timeout: float | None = 2.0) -> bool:
+        """Stop all active and evicted caches and wait up to `timeout` seconds (None = wait indefinitely).
+
+        Retains tracking of any still-alive cache threads in `_retired_caches` on timeout and returns
+        False so callers can detect incomplete shutdown and re-wait later.
+        """
+        guard = getattr(self, "_guard", None)
+        cache_map = getattr(self, "_unreferenced_caches", None)
+        retired = getattr(self, "_retired_caches", None)
+        caches = []
+        if guard is not None:
+            with guard:
+                self._closed = True
+                if cache_map is not None:
+                    caches.extend(cache_map.values())
+                    cache_map.clear()
+                if retired is not None:
+                    caches.extend(retired)
+                    self._retired_caches = list(caches)
+        else:
+            self._closed = True
+            if cache_map is not None:
+                caches.extend(cache_map.values())
+                cache_map.clear()
+            if retired is not None:
+                caches.extend(retired)
+                self._retired_caches = list(caches)
+        for c in caches:
+            c.stop()
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        all_done = True
+        still_alive = []
+        for c in caches:
+            rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if not c.close(timeout=rem):
+                all_done = False
+                still_alive.append(c)
+        if retired is not None:
+            if guard is not None:
+                with guard:
+                    self._retired_caches = still_alive
+            else:
+                self._retired_caches = still_alive
         sr = getattr(self, "_worker_safe_root", None)
         if sr is not None:
             sr.close()
             self._worker_safe_root = None
+        return all_done
 
     @contextmanager
     def _ref_commit_lock_ctx(self):
@@ -3282,6 +3350,7 @@ class JobDiscard:
 
                     threading.Thread(target=_catch_up, daemon=True, name="cold-discard-autosync").start()
 
+        self.invalidate_unreferenced_cache(trigger_async=True, wait_s=0.3)
         return {
             "schema_version": 1,
             **{k: v for k, v in record.items() if k != "schema"},
@@ -3648,6 +3717,7 @@ class JobDiscard:
                 job = self.jobs.start(spec, b"", request_id=request_id)
                 if job.get("state") != "finished":
                     storage.record_space_reservation(job["id"], target["id"], required_bytes)
+        self.invalidate_unreferenced_cache(trigger_async=True, wait_s=0.3)
         return {
             "schema_version": 1,
             "job_id": jid,
@@ -3709,6 +3779,7 @@ class JobDiscard:
                 **({"actor_id": actor} if actor else {}),
             }
             job = self.jobs.start(spec, b"", request_id=request_id)
+        self.invalidate_unreferenced_cache(trigger_async=True, wait_s=0.3)
         return {
             "schema_version": 1,
             "job_id": jid,
@@ -3788,6 +3859,7 @@ class JobDiscard:
             )
         with self._guard:
             self._legacy_archive_cache = None
+        self.invalidate_unreferenced_cache(trigger_async=True, wait_s=0.3)
         return {"schema_version": 1, **record}
 
     def batch_cleanup(
@@ -3910,6 +3982,7 @@ class JobDiscard:
                     job = self.jobs.start(spec, b"", request_id=request_id)
                     if job.get("state") != "finished":
                         storage.record_space_reservation(job["id"], target["id"], total_required)
+            self.invalidate_unreferenced_cache(trigger_async=True, wait_s=0.3)
             return {
                 "schema_version": 1,
                 "action": "offload",
@@ -4061,13 +4134,55 @@ class JobDiscard:
             "archive_records": tree_records,
         }
 
-    def list_unreferenced(self, *, min_bytes=0, limit=100, include_empty=False, category="all", ended_before=None):
+    def invalidate_unreferenced_cache(self, *, trigger_async=False, wait_s=0.0):
+        with self._guard:
+            caches = list(self._unreferenced_caches.values())
+        for c in caches:
+            c.invalidate(trigger_async=trigger_async, wait_s=wait_s)
+
+    def list_unreferenced(self, *, min_bytes=0, limit=100, include_empty=False, category="all",
+                          ended_before=None, cached=False, refresh=False):
         if type(min_bytes) is not int or min_bytes < 0:
             raise ValueError("min_bytes must be a non-negative integer")
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
         if category not in VALID_CLEANUP_CATEGORIES:
             raise ValueError(f"category must be one of {sorted(VALID_CLEANUP_CATEGORIES)}")
+        _parse_ended_before(ended_before)
+        if cached:
+            key = (min_bytes, limit, bool(include_empty), category, ended_before)
+            evicted = []
+            with self._guard:
+                if getattr(self, "_closed", False):
+                    snap = None
+                else:
+                    snap = self._unreferenced_caches.get(key)
+                    if snap is None:
+                        if len(self._unreferenced_caches) >= 16:
+                            evicted = list(self._unreferenced_caches.values())
+                            self._unreferenced_caches.clear()
+                            for old in evicted:
+                                old.stop()
+                            self._retired_caches = [
+                                c for c in self._retired_caches if c.has_active_threads()
+                            ] + evicted
+                        snap = dash_cache.SnapshotCache(
+                            f"unref-{category}",
+                            lambda: self._compute_list_unreferenced(
+                                min_bytes=min_bytes, limit=limit, include_empty=include_empty,
+                                category=category, ended_before=ended_before,
+                            ),
+                            ttl_s=90.0,
+                        )
+                        self._unreferenced_caches[key] = snap
+            if snap is not None:
+                return snap.get(refresh=refresh, sync_refresh=False)
+        return self._compute_list_unreferenced(
+            min_bytes=min_bytes, limit=limit, include_empty=include_empty,
+            category=category, ended_before=ended_before,
+        )
+
+    def _compute_list_unreferenced(self, *, min_bytes=0, limit=100, include_empty=False, category="all", ended_before=None):
         ended_before_ts = _parse_ended_before(ended_before)
 
         refs, unknown_refs, detail = self._analyze_references()

@@ -97,13 +97,28 @@ def post(jobs, jid, body, who):
 
 
 def running(jobs, limit=20):
-    """Running jobs that accept messages, newest first, with their messages (dashboard)."""
+    """Running jobs that accept messages, newest first, with their messages (avoids scanning 18k done dirs)."""
     items = []
-    try:
-        names = os.listdir(jobs.dir)
-    except FileNotFoundError:
-        return []
-    for jid in names:
+    queue = getattr(getattr(jobs, "dispatch", None), "queue", None)
+    if queue is not None:
+        candidate_ids = [r["job_id"] for r in queue.rows(("preparing", "queued", "claimed", "blocked"))]
+        disk_names = []
+        try:
+            with os.scandir(jobs.dir) as it:
+                for entry in it:
+                    disk_names.append(entry.name)
+                    if len(disk_names) > 100:
+                        break
+        except FileNotFoundError:
+            disk_names = []
+        if len(disk_names) <= 100:
+            candidate_ids = list(dict.fromkeys([*candidate_ids, *disk_names]))
+    else:
+        try:
+            candidate_ids = os.listdir(jobs.dir)
+        except FileNotFoundError:
+            return []
+    for jid in candidate_ids:
         if not JOB_ID.fullmatch(jid) or not os.path.isfile(os.path.join(jobs.dir, jid, "meta.json")):
             continue
         try:

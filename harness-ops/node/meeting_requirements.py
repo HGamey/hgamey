@@ -15,6 +15,7 @@ import threading
 import time
 from urllib.parse import quote, urlencode
 
+import dash_cache
 from node_results import ResultError
 
 
@@ -330,6 +331,15 @@ def evidence_warnings(status, evidence, auto=None):
     ]
     if stale_signoff:
         out.append("stale_signoff_evidence")
+    if status == "met":
+        unverified = [
+            ev for ev in found
+            if ev["kind"] in ("dataset", "result")
+            and ev["resolved"].get("is_dataset")
+            and ev["resolved"].get("audit_status") in ("pending_redteam", "pending_vlm")
+        ]
+        if unverified:
+            out.append("unverified_redteam_evidence")
     return out
 
 
@@ -360,6 +370,7 @@ class MeetingRequirements:
         self.catalog_ttl = CATALOG_TTL
         self._catalog_cache = (0.0, None)
         self._catalog_lock = threading.Lock()
+        self._list_cache = dash_cache.SnapshotCache("requirements", self._compute_list_all, ttl_s=60.0)
         self._init_db()
 
     @contextmanager
@@ -680,7 +691,26 @@ class MeetingRequirements:
                     ids |= auto_evidence(json.loads(row["auto_evidence_json"]), cards)[1]
         return ids
 
-    def list(self, *, group=None, status=None):
+    def invalidate_cache(self, *, async_refresh=False):
+        with self._catalog_lock:
+            self._catalog_cache = (0.0, None)
+        if async_refresh:
+            self._list_cache.invalidate(trigger_async=False)
+        else:
+            self._list_cache.clear()
+
+    def list(self, *, group=None, status=None, cached=False, refresh=False):
+        if cached and group is None and status is None:
+            return self._list_cache.get(refresh=refresh, sync_refresh=False)
+        if cached:
+            base = self._list_cache.get(refresh=refresh, sync_refresh=False)
+            items = [it for it in base["items"]
+                     if (group is None or it["group"] == group)
+                     and (status is None or it["status"] == status)]
+            return {**base, "items": items}
+        return self._compute_list_all(group=group, status=status)
+
+    def _compute_list_all(self, *, group=None, status=None):
         with self._db() as db:
             rows = db.execute(
                 """
@@ -832,6 +862,7 @@ class MeetingRequirements:
                 db.execute("ROLLBACK")
                 raise
 
+        self.invalidate_cache()
         return {
             "updated": len(cleaned),
             "deleted": deleted,
@@ -845,6 +876,7 @@ class MeetingRequirements:
             cur = db.execute("DELETE FROM requirements WHERE id = ?", (item_id,))
             if cur.rowcount == 0:
                 raise RequirementError(404, "requirement_not_found", f"no such requirement: {item_id}")
+        self.invalidate_cache()
         return {"deleted": True, "id": item_id}
 
     def _source_job_spec(self, job_id):
@@ -946,6 +978,7 @@ class MeetingRequirements:
                 (run_id, item_id, jid, kind, now, actor, source_ref),
             )
             run_row = db.execute("SELECT * FROM requirement_runs WHERE run_id = ?", (run_id,)).fetchone()
+        self.invalidate_cache()
 
         return {
             "requirement_id": item_id,

@@ -77,14 +77,15 @@ class NodeGames:
             raise GameError(409, "this game version is immutable; register a new version for changed contents")
         return self._record(saved)
 
-    def list(self):
+    def list(self, *, dedup=False):
         entries, warnings = [], []
         fd = self.store.open_fd("_games/catalog", directory=True)
         try:
             names = sorted(os.listdir(fd))
         finally:
             os.close(fd)
-        rows = self.jobs.dispatch.queue.rows()
+        queue = self.jobs.dispatch.queue
+        rows = queue.rows_for_bin("bundle_prepare") if hasattr(queue, "rows_for_bin") else queue.rows()
         for game_id in names:
             try:
                 identifier(game_id)
@@ -103,7 +104,25 @@ class NodeGames:
                         warnings.append({"game_id": game_id, "version": name[:-5], "error": "manifest unavailable"})
             except (OSError, ValueError):
                 warnings.append({"game_id": game_id, "error": "catalog entry unavailable"})
-        return {"schema_version": 1, "node_id": self.node_id, "items": entries, "warnings": warnings}
+        hidden_duplicates = 0
+        if dedup:
+            # Collapse historical duplicate entries sharing the same (game_id, title), keeping newest created_at.
+            by_key = {}
+            for item in entries:
+                key = (item.get("game_id"), (item.get("title") or "").strip())
+                prev = by_key.get(key)
+                if prev is None or float(item.get("created_at") or 0) >= float(prev.get("created_at") or 0):
+                    if prev is not None:
+                        hidden_duplicates += 1
+                    by_key[key] = item
+                else:
+                    hidden_duplicates += 1
+            entries = sorted(by_key.values(), key=lambda x: (x.get("game_id") or "", x.get("version") or ""))
+        out = {"schema_version": 1, "node_id": self.node_id, "items": entries, "warnings": warnings}
+        if dedup:
+            out["deduped"] = True
+            out["hidden_duplicates"] = hidden_duplicates
+        return out
 
     def get(self, game_id, version):
         return self._record(self.store.read_json(self._path(game_id, version)))
@@ -136,7 +155,14 @@ class NodeGames:
         return result
 
     def _record(self, entry, rows=None, history=True):
-        rows = self.jobs.dispatch.queue.rows() if rows is None else rows
+        if rows is None:
+            queue = self.jobs.dispatch.queue
+            if history and hasattr(queue, "rows_for_game_ops"):
+                rows = queue.rows_for_game_ops()
+            elif hasattr(queue, "rows_for_bin"):
+                rows = queue.rows_for_bin("bundle_prepare")
+            else:
+                rows = queue.rows()
         preparations = self._preparations(entry, rows)
         latest = preparations[0] if preparations else None
         reported = {a.get("name"): a for a in ((latest or {}).get("report") or {}).get("assets", [])}

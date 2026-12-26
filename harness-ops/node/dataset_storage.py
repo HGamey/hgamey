@@ -17,6 +17,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -26,6 +27,7 @@ import time
 from pathlib import Path
 
 from artifact_io import RefCommitLock, SafeRoot, open_child, relative_path
+import dash_cache
 import dataset_download
 import redteam_signoff
 from node_results import NodeResults, ResultError, identifier
@@ -46,6 +48,86 @@ DEFAULT_MIN_FREE_BYTES = 60 << 30  # 60 GiB (displayed as 60.0 GB)
 MAX_SAFE_INT = (1 << 53) - 1
 SPACE_PROBE_TIMEOUT_S = 15
 SPACE_CACHE_TTL_S = 30.0
+_PROBE_CTX = threading.local()
+
+
+def _pgid_alive(pgid: int) -> bool:
+    if os.name == "nt" or not pgid or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_process_group(pgid: int, popen=None, *, grace_s: float = 0.3, kill_wait_s: float = 0.5) -> bool:
+    """Terminate and verify death of the entire managed POSIX process group (reaping leader if present).
+
+    Returns True iff the process group (and popen leader) is confirmed exited.
+    """
+    if os.name == "nt":
+        if popen is None:
+            return True
+        if popen.poll() is None:
+            try:
+                popen.terminate()
+                popen.wait(timeout=max(0.05, grace_s))
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    popen.kill()
+                    popen.wait(timeout=max(0.05, kill_wait_s))
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        return popen.poll() is not None
+
+    if popen is not None:
+        popen.poll()
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+
+    term_deadline = time.monotonic() + max(0.0, float(grace_s))
+    while True:
+        if popen is not None:
+            popen.poll()
+        if not _pgid_alive(pgid):
+            break
+        if time.monotonic() >= term_deadline:
+            break
+        time.sleep(0.02)
+
+    if _pgid_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        kill_deadline = time.monotonic() + max(0.0, float(kill_wait_s))
+        while True:
+            if popen is not None:
+                popen.poll()
+            if not _pgid_alive(pgid):
+                break
+            if time.monotonic() >= kill_deadline:
+                break
+            time.sleep(0.02)
+
+    if popen is not None:
+        for pipe in (popen.stdout, popen.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if popen.poll() is None:
+            try:
+                popen.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                pass
+    return (not _pgid_alive(pgid)) and (popen is None or popen.poll() is not None)
 AUTO_SYNC_RETRY_INTERVAL_S = 180.0
 SPACE_MARGIN_NUM = 11
 SPACE_MARGIN_DEN = 10
@@ -348,22 +430,80 @@ def probe_target_space(target, *, timeout=SPACE_PROBE_TIMEOUT_S):
                 "print(f'FREE\\t{st.f_bavail * bs}\\t{st.f_blocks * bs}')\n"
             )
             space_cmd = f"python3 -c {shlex.quote(py_space)} {shlex.quote(remote_dir)}"
+        stop_event = getattr(_PROBE_CTX, "stop_event", None)
+        if stop_event is None:
+            try:
+                proc = subprocess.run(
+                    [*ssh_cmd, space_cmd],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                return _fail("SSH 探测目标剩余空间超时")
+            except OSError:
+                return _fail("无法启动 SSH 探测目标剩余空间")
+            returncode, stdout = proc.returncode, proc.stdout
+        else:
+            if stop_event.is_set():
+                return _fail("存储空间探测已取消")
+            try:
+                popen = subprocess.Popen(
+                    [*ssh_cmd, space_cmd],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=(os.name != "nt"),
+                )
+            except OSError:
+                return _fail("无法启动 SSH 探测目标剩余空间")
+            pgid = popen.pid if os.name != "nt" else None
+            pgid_tracker = getattr(_PROBE_CTX, "pgid_tracker", None)
+            if pgid is not None and pgid_tracker is not None:
+                pgid_lock, pgid_set = pgid_tracker
+                with pgid_lock:
+                    pgid_set.add(pgid)
+            deadline = time.monotonic() + max(0.05, float(timeout))
+            stdout = ""
+            cancelled = False
+            timed_out = False
+            try:
+                while True:
+                    if stop_event.is_set():
+                        cancelled = True
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        timed_out = True
+                        break
+                    try:
+                        stdout, _ = popen.communicate(timeout=min(0.05, rem))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if pgid is not None:
+                    if cancelled or timed_out or popen.poll() is None or _pgid_alive(pgid):
+                        gone = _terminate_process_group(pgid, popen, grace_s=0.3, kill_wait_s=0.5)
+                    else:
+                        gone = True
+                    if gone and pgid_tracker is not None:
+                        pgid_lock, pgid_set = pgid_tracker
+                        with pgid_lock:
+                            pgid_set.discard(pgid)
+                elif popen.poll() is None:
+                    _terminate_process_group(0, popen, grace_s=0.3, kill_wait_s=0.5)
+            if cancelled:
+                return _fail("存储空间探测已取消")
+            if timed_out:
+                return _fail("SSH 探测目标剩余空间超时")
+            returncode = popen.returncode
+        if returncode != 0:
+            return _fail(f"SSH 探测目标剩余空间失败（退出码 {returncode}）")
         try:
-            proc = subprocess.run(
-                [*ssh_cmd, space_cmd],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            return _fail("SSH 探测目标剩余空间超时")
-        except OSError:
-            return _fail("无法启动 SSH 探测目标剩余空间")
-        if proc.returncode != 0:
-            return _fail(f"SSH 探测目标剩余空间失败（退出码 {proc.returncode}）")
-        try:
-            free_bytes, total_bytes = _parse_remote_space_output(proc.stdout)
+            free_bytes, total_bytes = _parse_remote_space_output(stdout)
         except StorageError as exc:
             return _fail(str(exc))
         return {
@@ -4025,6 +4165,16 @@ class DatasetStorage:
         self._space_lock = threading.Lock()
         self._space_cache_lock = threading.Lock()
         self._space_cache = {}  # target_id -> (monotonic_ts, space_dict)
+        self._space_gen = {}    # target_id -> int monotonic version
+        self._space_global_gen = 0
+        self._space_refreshing = {}  # target_id -> Thread
+        self._space_threads = set()
+        self._space_pgids = set()
+        self._all_datasets_cache = dash_cache.SnapshotCache(
+            "datasets_storage",
+            lambda: self._compute_all_datasets(refresh=False, nonblocking_space=True),
+            ttl_s=60.0,
+        )
         self._auto_sync_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._retry_interval_s = float(auto_sync_retry_interval_s or 0)
@@ -4035,11 +4185,52 @@ class DatasetStorage:
             )
             self._retry_thread.start()
 
-    def close(self):
+    def alive_threads(self) -> list[threading.Thread]:
+        out = list(self._all_datasets_cache.alive_threads())
+        rt = self._retry_thread
+        if rt is not None and rt.is_alive():
+            out.append(rt)
+        with self._space_cache_lock:
+            out.extend(t for t in self._space_threads if t.is_alive())
+        return out
+
+    def alive_pgids(self) -> list[int]:
+        with self._space_cache_lock:
+            dead = [p for p in self._space_pgids if not _pgid_alive(p)]
+            for p in dead:
+                self._space_pgids.discard(p)
+            return sorted(self._space_pgids)
+
+    def close(self, *, timeout: float | None = 2.0) -> bool:
+        """Stop background retry/space probes and wait up to `timeout` seconds (None = wait indefinitely).
+
+        Returns True only when all tracked threads AND managed probe process groups have exited, or
+        False when timed out (still-alive threads/pgids remain tracked in `alive_threads()` / `alive_pgids()`).
+        """
         self._stop_event.set()
+        self._all_datasets_cache.stop()
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        cur = threading.current_thread()
+        rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+        self._all_datasets_cache.close(timeout=rem)
         t = self._retry_thread
-        if t is not None and t.is_alive():
-            t.join(timeout=2.0)
+        if t is not None and t.is_alive() and t is not cur:
+            rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+            t.join(timeout=rem)
+        with self._space_cache_lock:
+            space_threads = [st for st in self._space_threads if st.is_alive()]
+        for st in space_threads:
+            if st is not cur and st.is_alive():
+                rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+                st.join(timeout=rem)
+        for pgid in self.alive_pgids():
+            rem = 0.5 if deadline is None else max(0.0, deadline - time.monotonic())
+            if rem <= 0:
+                break
+            if _terminate_process_group(pgid, grace_s=min(0.2, rem * 0.4), kill_wait_s=min(0.3, rem * 0.6)):
+                with self._space_cache_lock:
+                    self._space_pgids.discard(pgid)
+        return (not any(th is not cur for th in self.alive_threads())) and (not self.alive_pgids())
 
     def _auto_sync_retry_loop(self):
         while not self._stop_event.wait(self._retry_interval_s):
@@ -4059,14 +4250,86 @@ class DatasetStorage:
         except sqlite3.Error:
             return False
 
-    def invalidate_space_cache(self, target_id=None):
+    def _space_token_locked(self, tid):
+        return (self._space_global_gen, self._space_gen.get(tid, 0))
+
+    def _bump_space_gen_locked(self, tid):
+        nxt = self._space_gen.get(tid, 0) + 1
+        self._space_gen[tid] = nxt
+        return (self._space_global_gen, nxt)
+
+    def invalidate_space_cache(self, target_id=None, *, wait_s=0.3):
         with self._space_cache_lock:
             if target_id is None:
+                self._space_global_gen += 1
                 self._space_cache.clear()
+                self._space_refreshing.clear()
             else:
+                self._space_gen[target_id] = self._space_gen.get(target_id, 0) + 1
                 self._space_cache.pop(target_id, None)
+                self._space_refreshing.pop(target_id, None)
+        self._all_datasets_cache.invalidate(trigger_async=True, wait_s=wait_s)
 
-    def probe_space(self, target, *, fresh=False, timeout=SPACE_PROBE_TIMEOUT_S):
+    def _start_space_refresh_locked(self, target, timeout):
+        tid = target["id"]
+        if self._stop_event.is_set() or tid in self._space_refreshing:
+            return
+        probe_token = self._bump_space_gen_locked(tid)
+        t = threading.Thread(
+            target=self._refresh_space_async, args=(target, timeout, probe_token),
+            daemon=True, name=f"space-{tid[:12]}",
+        )
+        self._space_refreshing[tid] = t
+        self._space_threads.add(t)
+        t.start()
+
+    def probe_space_nonblocking(self, target, *, timeout=SPACE_PROBE_TIMEOUT_S):
+        """Return cached space immediately for GET views; trigger async SSH probe without blocking request."""
+        tid = target["id"]
+        now_mono = time.monotonic()
+        min_free = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
+        with self._space_cache_lock:
+            cached = self._space_cache.get(tid)
+            if cached is not None:
+                res = dict(cached[1])
+                res["min_free_bytes"] = min_free
+                res["below_floor"] = (not res["ok"]) or (res["free_bytes"] is None) or (res["free_bytes"] < min_free)
+                if (now_mono - cached[0]) >= SPACE_CACHE_TTL_S:
+                    self._start_space_refresh_locked(target, timeout)
+                return res
+        if target.get("kind") == "ssh_tar":
+            with self._space_cache_lock:
+                self._start_space_refresh_locked(target, timeout)
+            return {
+                "ok": True,
+                "pending": True,
+                "free_bytes": None,
+                "total_bytes": None,
+                "min_free_bytes": min_free,
+                "below_floor": False,
+                "error": None,
+            }
+        return self.probe_space(target, fresh=False, timeout=timeout)
+
+    def _refresh_space_async(self, target, timeout, probe_token):
+        tid = target["id"]
+        me = threading.current_thread()
+        committed = False
+        try:
+            _, committed = self._probe_space_inner(
+                target, fresh=True, timeout=timeout, expected_token=probe_token,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            with self._space_cache_lock:
+                if self._space_refreshing.get(tid) is me:
+                    self._space_refreshing.pop(tid, None)
+                self._space_threads.discard(me)
+            if committed and not self._stop_event.is_set():
+                self._all_datasets_cache.invalidate(trigger_async=True)
+
+    def _probe_space_inner(self, target, *, fresh=False, timeout=SPACE_PROBE_TIMEOUT_S, expected_token=None):
         tid = target["id"]
         now_mono = time.monotonic()
         if not fresh:
@@ -4077,10 +4340,36 @@ class DatasetStorage:
                     min_free = int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES))
                     res["min_free_bytes"] = min_free
                     res["below_floor"] = (not res["ok"]) or (res["free_bytes"] is None) or (res["free_bytes"] < min_free)
-                    return res
-        probed = probe_target_space(target, timeout=timeout)
+                    return res, False
         with self._space_cache_lock:
-            self._space_cache[tid] = (time.monotonic(), dict(probed))
+            if expected_token is not None:
+                if self._stop_event.is_set() or self._space_token_locked(tid) != expected_token:
+                    return {
+                        "ok": False, "free_bytes": None, "total_bytes": None,
+                        "min_free_bytes": int(target.get("min_free_bytes", DEFAULT_MIN_FREE_BYTES)),
+                        "below_floor": True, "error": "superseded",
+                    }, False
+                probe_token = expected_token
+            else:
+                probe_token = self._bump_space_gen_locked(tid)
+        prev_stop = getattr(_PROBE_CTX, "stop_event", None)
+        prev_tracker = getattr(_PROBE_CTX, "pgid_tracker", None)
+        _PROBE_CTX.stop_event = self._stop_event
+        _PROBE_CTX.pgid_tracker = (self._space_cache_lock, self._space_pgids)
+        try:
+            probed = probe_target_space(target, timeout=timeout)
+        finally:
+            _PROBE_CTX.stop_event = prev_stop
+            _PROBE_CTX.pgid_tracker = prev_tracker
+        committed = False
+        with self._space_cache_lock:
+            if not self._stop_event.is_set() and self._space_token_locked(tid) == probe_token:
+                self._space_cache[tid] = (time.monotonic(), dict(probed))
+                committed = True
+        return probed, committed
+
+    def probe_space(self, target, *, fresh=False, timeout=SPACE_PROBE_TIMEOUT_S):
+        probed, _ = self._probe_space_inner(target, fresh=fresh, timeout=timeout)
         return probed
 
     def _load_or_create_disk_salt(self):
@@ -4928,7 +5217,17 @@ class DatasetStorage:
                 out["redteam_signoff"] = None
         return out
 
-    def all_datasets(self, *, refresh=False):
+    def all_datasets(self, *, refresh=False, cached=False):
+        """Summary of per-version external storage states.
+
+        When `cached=True` (dashboard GETs), serves from materialized SnapshotCache (<5ms) without blocking
+        on synchronous SSH probes; `refresh=True` triggers an async background refresh.
+        """
+        if cached:
+            return self._all_datasets_cache.get(refresh=refresh, sync_refresh=False)
+        return self._compute_all_datasets(refresh=refresh, nonblocking_space=False)
+
+    def _compute_all_datasets(self, *, refresh=False, nonblocking_space=False):
         """Fast summary of per-version external storage states (from SQLite + active storage jobs)."""
         with self._db() as db:
             rows = db.execute(
@@ -4950,12 +5249,14 @@ class DatasetStorage:
         active_map = {}
         active_list = []
         queue = self.jobs.dispatch.queue
+        state_slots = ",".join("?" for _ in ACTIVE_STATES)
         with queue._transaction() as db:
-            qrows = db.execute("SELECT * FROM jobs ORDER BY sequence DESC").fetchall()
+            qrows = db.execute(
+                f"SELECT * FROM jobs WHERE state IN ({state_slots}) ORDER BY sequence DESC",
+                tuple(ACTIVE_STATES),
+            ).fetchall()
         for raw_row in qrows:
             row = queue._row(raw_row)
-            if row["state"] not in ACTIVE_STATES:
-                continue
             spec = row["spec"]
             if spec.get("bin") != "dataset_storage":
                 continue
@@ -4981,7 +5282,10 @@ class DatasetStorage:
         dedup = self._dedup_accounting(force=refresh)
         arch_root = self.jobs.dataset_archive.path if self.jobs.dataset_archive else None
         locations_by_pair = {(r["result_id"], r["target_id"]): dict(r) for r in rows}
-        pub_by_id = {t["id"]: public_target(t, space=self.probe_space(t, fresh=refresh)) for t in self._targets}
+        if nonblocking_space:
+            pub_by_id = {t["id"]: public_target(t, space=self.probe_space_nonblocking(t)) for t in self._targets}
+        else:
+            pub_by_id = {t["id"]: public_target(t, space=self.probe_space(t, fresh=refresh)) for t in self._targets}
         deferred_counts = {t["id"]: 0 for t in self._targets}
         items = {}
         seen = set()
@@ -5412,6 +5716,8 @@ class DatasetStorage:
 
     def retry_deferred_auto_sync(self, target_id=None, *, exclude_result_id=None):
         """Retry auto-sync datasets previously deferred due to insufficient target free space."""
+        if self._stop_event.is_set():
+            return []
         self._reconcile_orphaned_auto_sync()
         with self._db() as db:
             if target_id is not None:
@@ -5615,6 +5921,7 @@ class DatasetStorage:
                 job = self.jobs.start(spec, b"", request_id=request_id, internal=True)
                 if job.get("state") != "finished":
                     self.record_space_reservation(job["id"], target_id, required_bytes)
+        self._all_datasets_cache.invalidate(trigger_async=True, wait_s=0.25)
         return {
             "schema_version": 1,
             "result_id": rid,

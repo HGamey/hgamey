@@ -1540,11 +1540,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             else:
                 # A page shell must load to explain a changed backend. Its
                 # subsequent API/media requests carry the pin and are checked.
-                page = parsed.path.rstrip("/") in {
-                    "/dash", "/dash/gol", "/dash/jobs", "/dash/games", "/dash/fleet",
-                    "/dash/control", "/dash/doctor", "/dash/live", "/dash/maint", "/dash/results", "/dash/datasets", "/dash/requirements", "/dash/research", "/dash/login",
-                }
-                if (page and self.command == "GET" and not headers
+                page = parsed.path.rstrip("/") in (dash.TARGET_PAGES | {"/dash/login"})
+                if (page and self.command in ("GET", "HEAD") and not headers
                         or parsed.path == "/dash/login" and not headers
                         or values[0] == node.node_id):
                     return True
@@ -1575,7 +1572,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 for one in (v if isinstance(v, list) else [v]):
                     self.send_header(k, one)
             self.end_headers()
-            self.wfile.write(data)
+            if not getattr(self, "_head_only", False):
+                self.wfile.write(data)
 
         def _authed(self, allow_ro=False):
             got = self.headers.get("Authorization", "")
@@ -1672,9 +1670,11 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             return True
 
         def do_HEAD(self):
-            if self._legacy_redirect():
-                return
-            self.send_error(501, "Unsupported method ('HEAD')")
+            self._head_only = True
+            try:
+                self.do_GET()
+            finally:
+                self._head_only = False
 
         def do_GET(self):
             if self._legacy_redirect():
@@ -1921,14 +1921,20 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if parts == ["datasets", "specs"]:
                     return self._send(200, dataset_specs_svc.all_datasets())
                 if parts in (["datasets", "catalog"], ["datasets", "catalog.html"]):
-                    catalog = dataset_catalog.collect(results, dataset_specs_svc)
+                    catalog = dataset_catalog.collect(
+                        results, dataset_specs_svc,
+                        include_vetoed=q.get("include_vetoed") == ["1"],
+                    )
                     if parts[1] == "catalog":
                         return self._send(200, catalog)
                     return self._send(200, dataset_catalog.render_html(catalog).encode(), ctype="text/html; charset=utf-8")
                 if parts == ["datasets", "downloads"] and download_log_svc is not None:
                     return self._send(200, download_log_svc.summary())
                 if parts == ["datasets", "storage"]:
-                    return self._send(200, dataset_storage_svc.all_datasets(refresh=q.get("refresh") == ["1"]))
+                    return self._send(200, dataset_storage_svc.all_datasets(
+                        refresh=q.get("refresh") == ["1"],
+                        cached=dashboard,
+                    ))
                 if parts == ["datasets", "storage", "offload-plan"]:
                     if not dashboard and self.agent:
                         raise ResultError(403, "admin_required", "该操作需要管理员权限")
@@ -1947,6 +1953,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(200, requirements_svc.list(
                         group=(q.get("group") or [None])[0],
                         status=(q.get("status") or [None])[0],
+                        cached=dashboard,
+                        refresh=q.get("refresh") == ["1"],
                     ))
                 if parts == ["datasets", "unlinked"]:
                     catalog = requirements_svc.catalog()
@@ -1975,7 +1983,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if len(parts) == 3 and parts[0] == "result-imports" and parts[2] == "source":
                     return self._result_source(results.imported(unquote(parts[1]), source=True), q)
                 if parts == ["games"]:
-                    return self._send(200, games.list())
+                    dedup = (dashboard and q.get("all") != ["1"]) or q.get("dedup") == ["1"]
+                    return self._send(200, games.list(dedup=dedup))
                 if parts[:1] == ["gray-layers"]:
                     if jobs.gray_layers is None:
                         return self._send(404, {"code": "not_found", "error": "gray layers live on the center"})
@@ -2086,6 +2095,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         remote_nodes=remote_nodes,
                         registered_devices=reg_devices,
                         remote_seen_store=getattr(jobs, "remote_seen", None),
+                        include_retired=q.get("include_retired") == ["1"],
                     ))
                 if parts == ["fleet"]:
                     cached = q.get("cached", ["0"])[0]
@@ -2118,6 +2128,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(200, job_discard_svc.list_unreferenced(
                         min_bytes=min_bytes, limit=limit, include_empty=include_empty,
                         category=category, ended_before=ended_before,
+                        cached=dashboard, refresh=q.get("refresh") == ["1"],
                     ))
                 if len(parts) == 2 and parts[0] == "jobs":
                     remote_job = jobs.center.remote(parts[1])
@@ -2271,7 +2282,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             caller = self.agent or ("dashboard" if dashboard else "admin")
             if name is not None and ("tier" in q or "channel" in q):
                 item, filename = dataset.raw(name, (q.get("tier") or [""])[0], (q.get("channel") or [""])[0])
-                if download_log_svc is not None:
+                if download_log_svc is not None and not getattr(self, "_head_only", False):
                     download_log_svc.record(rid, "file", caller, self.headers, frame=name, tier=(q.get("tier") or [""])[0],
                                             channel=(q.get("channel") or [""])[0], size=item.get("bytes"))
                 with dataset.open(item) as blob:
@@ -2287,7 +2298,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(416, b"", extra={"Content-Range": f"bytes */{size}"})
                 status = 206
             archive.check()
-            if download_log_svc is not None:
+            if download_log_svc is not None and not getattr(self, "_head_only", False):
                 download_log_svc.record(rid, "frame" if name is not None else "version", caller, self.headers,
                                         frame=name, range_start=start, size=size)
             self.send_response(status)
@@ -2301,6 +2312,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
             self.end_headers()
+            if getattr(self, "_head_only", False):
+                return
             try:
                 archive.write(self.wfile, start, end)
             except (OSError, ResultError) as exc:
@@ -2977,6 +2990,12 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         raise ResultError(404, "not_found", "redteam signoff lives on the center")
                     actor = self.agent or ("dashboard" if dashboard else "admin")
                     value = redteam_signoff_svc.signoff(unquote(parts[1]), payload, signer_actor=actor)
+                    if requirements_svc is not None:
+                        requirements_svc.invalidate_cache(async_refresh=True)
+                    if dataset_storage_svc is not None:
+                        dataset_storage_svc._all_datasets_cache.invalidate(trigger_async=False)
+                    if board is not None and hasattr(board, "_summary_cache"):
+                        board._summary_cache.invalidate(trigger_async=False)
                     if value.get("audit_status") == "approved" and dataset_storage_svc is not None:
                         try:
                             dataset_storage_svc.maybe_auto_sync(unquote(parts[1]))
@@ -3032,9 +3051,22 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         note=payload.get("note"),
                         allow_protected=not is_agent,
                     )
+                    if dataset_storage_svc is not None:
+                        dataset_storage_svc._all_datasets_cache.invalidate(trigger_async=False)
+                    if job_discard_svc is not None:
+                        job_discard_svc.invalidate_unreferenced_cache(trigger_async=False)
+                    if board is not None and hasattr(board, "_summary_cache"):
+                        board._summary_cache.invalidate(trigger_async=False)
                     return self._send(200, value)
                 if adding:
-                    return self._send(200, results.supersede(unquote(parts[1]), payload))
+                    res = results.supersede(unquote(parts[1]), payload)
+                    if requirements_svc is not None:
+                        requirements_svc.invalidate_cache(async_refresh=True)
+                    if dataset_storage_svc is not None:
+                        dataset_storage_svc._all_datasets_cache.invalidate(trigger_async=False)
+                    if board is not None and hasattr(board, "_summary_cache"):
+                        board._summary_cache.invalidate(trigger_async=False)
+                    return self._send(200, res)
                 actor = self.agent or ("dashboard" if dashboard else "admin")
                 value = results.import_report(payload) if parts == ["result-imports"] else results.register(payload, actor=actor)
                 is_dataset = bool(
@@ -3055,6 +3087,14 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         dataset_storage_svc.maybe_auto_sync(value["result_id"])
                     except Exception as exc:  # noqa: BLE001
                         log(f"auto-sync check failed for {value['result_id']}: {exc!r}")
+                if requirements_svc is not None:
+                    requirements_svc.invalidate_cache(async_refresh=True)
+                if dataset_storage_svc is not None:
+                    dataset_storage_svc._all_datasets_cache.invalidate(trigger_async=False)
+                if job_discard_svc is not None:
+                    job_discard_svc.invalidate_unreferenced_cache(trigger_async=False)
+                if board is not None and hasattr(board, "_summary_cache"):
+                    board._summary_cache.invalidate(trigger_async=False)
                 return self._send(201, value)
             except ResultError as e:
                 body = {"code": e.code, "error": str(e)}
@@ -3171,6 +3211,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
             self.end_headers()
+            if getattr(self, "_head_only", False):
+                return
             if buffered_payload is not None:
                 self.wfile.write(buffered_payload)
                 return
@@ -3397,6 +3439,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if code == 206:
                     self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
                 self.end_headers()
+                if getattr(self, "_head_only", False):
+                    return
                 stream.seek(start)
                 left = end - start
                 while left > 0:

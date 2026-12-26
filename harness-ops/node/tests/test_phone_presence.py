@@ -91,10 +91,6 @@ class OfflinePhoneTests(unittest.TestCase):
             row = f'#all-phones-list li[data-ref="{ref}"]'
             page.wait_for_selector(row)
             self.assertEqual(page.text_content(row + ' .phone-state'), '离线最后在线 3 小时前')
-            page.goto(base + '/dash/structure')
-            note = f'[data-id="p:{ref}"] .st-note'
-            page.wait_for_selector(note)
-            self.assertEqual(page.text_content(note), '离线 · 最后在线 3 小时前')
             self.assertEqual(errors, [])
 
         # Read but not online (adb lists it offline): still not a phone a model picks.

@@ -557,33 +557,85 @@ class RedTeamSignoff:
         return out
 
     def status_summary_map(self, rids=None):
-        """Lightweight DB-only map of `{result_id: {audit_status, verdict, signer_actor, manifest_sha256, updated_at}}`."""
+        """Lightweight DB-only map of `{result_id: {audit_status, verdict, signer_actor, manifest_sha256, manifest_matches, audit_git_commit, gate_verdicts, note, updated_at}}`."""
         with self._db() as db:
             if rids is not None:
                 clean = [r for r in rids if isinstance(r, str) and r]
                 if not clean:
                     return {}
-                placeholders = ",".join("?" for _ in clean)
-                rows = db.execute(
-                    f"SELECT result_id, audit_status, verdict, signer_actor, manifest_sha256, updated_at "
-                    f"FROM dataset_redteam_signoffs WHERE result_id IN ({placeholders})",
-                    clean,
-                ).fetchall()
+                rows = []
+                for idx in range(0, len(clean), 500):
+                    chunk = clean[idx:idx + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows.extend(
+                        db.execute(
+                            f"SELECT result_id, audit_status, verdict, signer_actor, manifest_sha256, "
+                            f"audit_git_commit, gate_verdicts_json, note, updated_at "
+                            f"FROM dataset_redteam_signoffs WHERE result_id IN ({placeholders})",
+                            chunk,
+                        ).fetchall()
+                    )
             else:
                 rows = db.execute(
-                    "SELECT result_id, audit_status, verdict, signer_actor, manifest_sha256, updated_at "
+                    "SELECT result_id, audit_status, verdict, signer_actor, manifest_sha256, "
+                    "audit_git_commit, gate_verdicts_json, note, updated_at "
                     "FROM dataset_redteam_signoffs"
                 ).fetchall()
-        return {
-            r["result_id"]: {
+        # Look up current registered dataset-manifest sha256 in batched SQLite reads (<=500 vars/query).
+        reg_shas = {}
+        if rows and self.results is not None:
+            want = [r["result_id"] for r in rows]
+            try:
+                with self.results._db() as rdb:
+                    for idx in range(0, len(want), 500):
+                        chunk = want[idx:idx + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        for rr in rdb.execute(
+                            f"SELECT result_id, manifest, observations FROM results WHERE result_id IN ({placeholders})",
+                            chunk,
+                        ).fetchall():
+                            man = json.loads(rr["manifest"] or "{}")
+                            obs = json.loads(rr["observations"] or "[]")
+                            sources = man.get("sources") if isinstance(man, dict) else None
+                            if isinstance(sources, list) and isinstance(obs, list):
+                                for src, ob in zip(sources, obs):
+                                    if isinstance(src, dict) and src.get("name") == "dataset-manifest":
+                                        if isinstance(ob, dict) and ob.get("sha256"):
+                                            reg_shas[rr["result_id"]] = ob["sha256"]
+                                        break
+                            elif isinstance(obs, dict):
+                                m_obs = obs.get("dataset-manifest")
+                                if isinstance(m_obs, dict) and m_obs.get("sha256"):
+                                    reg_shas[rr["result_id"]] = m_obs["sha256"]
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+        out = {}
+        for r in rows:
+            rid = r["result_id"]
+            signed_sha = r["manifest_sha256"]
+            cur_sha = reg_shas.get(rid)
+            if cur_sha is None and signed_sha and self.results is not None:
+                try:
+                    cur_sha = compute_manifest_sha256(self.results, rid)
+                except (OSError, ValueError, ResultError):
+                    cur_sha = None
+            matches = bool(signed_sha and cur_sha and signed_sha == cur_sha) if cur_sha is not None else None
+            try:
+                gates = json.loads(r["gate_verdicts_json"] or "{}")
+            except ValueError:
+                gates = {}
+            out[rid] = {
                 "audit_status": r["audit_status"],
                 "verdict": r["verdict"],
                 "signer_actor": r["signer_actor"],
-                "manifest_sha256": r["manifest_sha256"],
+                "manifest_sha256": signed_sha,
+                "manifest_matches": matches,
+                "audit_git_commit": r["audit_git_commit"],
+                "gate_verdicts": gates if isinstance(gates, dict) else {},
+                "note": r["note"],
                 "updated_at": r["updated_at"],
             }
-            for r in rows
-        }
+        return out
 
     def check_replica_allowed(self, rid):
         """Fail-closed gate for replica delivery targets (e.g. office-win).

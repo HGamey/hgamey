@@ -485,12 +485,12 @@ class EndToEndRestartSurvivalTests(unittest.TestCase):
         # drain_intake() wakes up before the HTTP handler finishes writing its reply.
         ns_file = node_dir / "node_service.py"
         ns_src = ns_file.read_text(encoding="utf-8")
-        needle = "self.end_headers()\n            self.wfile.write(data)"
+        needle = 'self.end_headers()\n            if not getattr(self, "_head_only", False):\n                self.wfile.write(data)'
         self.assertIn(needle, ns_src)
         ns_file.write_text(
             ns_src.replace(
                 needle,
-                'self.end_headers()\n            if self.command == "POST" and self.path.startswith("/jobs"): time.sleep(0.25)\n            self.wfile.write(data)',
+                'self.end_headers()\n            if self.command == "POST" and self.path.startswith("/jobs"): time.sleep(0.25)\n            if not getattr(self, "_head_only", False):\n                self.wfile.write(data)',
                 1,
             ),
             encoding="utf-8",
@@ -595,11 +595,11 @@ class EndToEndRestartSurvivalTests(unittest.TestCase):
         ns_src = ns_src.replace("SHUTDOWN_BUDGET_S = 31.0", "SHUTDOWN_BUDGET_S = 2.0", 1)
         ns_src = ns_src.replace("INTAKE_DRAIN_CAP_S = 25.0", "INTAKE_DRAIN_CAP_S = 1.0", 1)
         ns_src = ns_src.replace("RESPONSE_FLUSH_CAP_S = 5.0", "RESPONSE_FLUSH_CAP_S = 0.5", 1)
-        needle = "self.end_headers()\n            self.wfile.write(data)"
+        needle = 'self.end_headers()\n            if not getattr(self, "_head_only", False):\n                self.wfile.write(data)'
         self.assertIn(needle, ns_src)
         ns_src = ns_src.replace(
             needle,
-            'self.end_headers()\n            if self.command == "POST" and self.path.startswith("/jobs"): time.sleep(0.35)\n            self.wfile.write(data)',
+            'self.end_headers()\n            if self.command == "POST" and self.path.startswith("/jobs"): time.sleep(0.35)\n            if not getattr(self, "_head_only", False):\n                self.wfile.write(data)',
             1,
         )
         ns_file.write_text(ns_src, encoding="utf-8")

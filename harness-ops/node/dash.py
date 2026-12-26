@@ -30,15 +30,18 @@
   POST /dash/api/run/human|stop            改 human.md / 停止（掌舵密码）
   POST /dash/api/goal/draft|confirm        新目标起草 / 确认并开跑（掌舵密码）
 """
-import collections, glob, hashlib, hmac, json, os, re, stat, threading, time
+import collections, glob, hashlib, hmac, json, os, re, shutil, stat, threading, time
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from device_scope import scope as device_scope
 from device_registry import DeviceRegistry, RegistryError
 import agent_duties
+import dash_cache
+import fleet_health
 import node_agents
 import job_selection
 from node_directory import DirectoryError
 from node_games import GameError, MAX_MANIFEST
+from node_read import NodeRead
 
 import dash_goals
 import dash_live
@@ -46,14 +49,19 @@ import sqlite3
 from job_queue import RequestConflict
 from job_capacity import CapacityExceeded
 from job_events import public_fields
-import dash_command
-import dash_replay
-import dash_tour
 import dataset_samples
 from node_session import SessionError, MAX_REQUEST
 from node_deployments import DeploymentError
 from node_fleet import (FleetState, read_lock, VIEW_IDLE_S, FLEET_EVERY_FREE_S,
                         FLEET_EVERY_HELD_S, FREE_GRACE_S, SHOT_EVERY_S)
+
+TOUR_PREFIX = agent_duties.TOUR_PREFIX
+ZOMBIE_ITEM_MAX_AGE_S = 30 * 86400.0
+RECENT_JOBS_WINDOW_S = 72 * 3600.0
+
+
+def _is_tour(research_id):
+    return isinstance(research_id, str) and research_id.startswith(TOUR_PREFIX)
 
 CONFIG_DIR = os.path.expanduser(os.environ.get("HG_CONFIG_DIR") or "~/.config/hgamey")  # 测试实例可指向别处
 PASS_FILE = os.path.join(CONFIG_DIR, "dash.pass")     # 查看密码：只能看
@@ -106,17 +114,41 @@ MEETING_TYPES = {
 }
 MEETING_CACHE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".svg"})
 MEETING_MAX_BYTES = 64 << 20
-# The command view (/dash/command) and the showcase story (/dash/showcase), plus three.js r186 flattened for the CSP.
-SHOWCASE_STATIC = frozenset((
-    "command.css", "command.js", "command-util.js", "command-layout.js", "command-camera.js", "command-timeline.js",
-    "command-world.js", "command-overlay.js",
-    "showcase.css", "showcase.js", "showcase-parts.js",
-    "three.module.js", "three.core.js", "three-effect-composer.js", "three-render-pass.js", "three-unreal-bloom-pass.js",
-    "three-output-pass.js", "three-pass.js", "three-shader-pass.js", "three-mask-pass.js", "three-copy-shader.js",
-    "three-luminosity-high-pass-shader.js", "three-output-shader.js", "three-rounded-box-geometry.js", "three-css2d-renderer.js"))
-TARGET_PAGES = {"/dash", "/dash/gol", "/dash/jobs", "/dash/games", "/dash/fleet", "/dash/control", "/dash/live", "/dash/maint", "/dash/results", "/dash/datasets", "/dash/requirements", "/dash/research", "/dash/doctor", "/dash/approvals", "/dash/structure", "/dash/research/report", "/dash/research/flow", "/dash/research/open"}
-# Where a login may return to: a dashboard page, or any same-site dashboard-readable path, with its query and fragment.
-LOGIN_PAGES = TARGET_PAGES | {"/dash/command", "/dash/showcase", "/dash/showcase/command", "/dash/tour", "/dash/tour/replay", "/dash/meeting"}
+
+# Single source of truth for dashboard page routing, login ?next= validation, and retired 302 redirects.
+ACTIVE_PAGES = frozenset({
+    "/dash",
+    "/dash/jobs",
+    "/dash/games",
+    "/dash/fleet",
+    "/dash/control",
+    "/dash/live",
+    "/dash/results",
+    "/dash/datasets",
+    "/dash/requirements",
+    "/dash/research",
+    "/dash/doctor",
+    "/dash/research/report",
+    "/dash/research/flow",
+    "/dash/research/open",
+    "/dash/meeting",
+})
+RETIRED_REDIRECTS = {
+    "/dash/command": "/dash",
+    "/dash/showcase": "/dash",
+    "/dash/showcase/command": "/dash",
+    "/dash/gol": "/dash#goals",
+    "/dash/tour": "/dash",
+    "/dash/tour/replay": "/dash/jobs",
+    "/dash/approvals": "/dash/jobs#approvals",
+    "/dash/maint": "/dash/jobs",
+    "/dash/structure": "/dash/fleet",
+    "/dash/export": "/dash/jobs#export",
+    "/dash/import": "/dash/jobs#import",
+}
+TARGET_PAGES = set(ACTIVE_PAGES) | set(RETIRED_REDIRECTS)
+# Where a login may return to: any active or redirectable dashboard page (single source of truth).
+LOGIN_PAGES = set(TARGET_PAGES)
 
 # Read-only endpoints exposed to view-password dashboard sessions (under /dash/api/<...> and direct browser GET).
 DASH_READ_TOP = frozenset({
@@ -279,6 +311,7 @@ class Dash:
             lease_reader.env if lease_reader else None, os.path.join(os.path.dirname(jobs_dir.rstrip("/")), "_dash", "live"))
         self.live = dash_live.LiveHub(lambda: self.monitor.snapshot()["lock"], live_backend,
                                      device_scopes=jobs.device_scopes if jobs else None)
+        self._summary_cache = dash_cache.SnapshotCache("dash_summary", self._build_summary, ttl_s=30.0)
 
     # ── 认证 ──
     def _pass(self):
@@ -380,10 +413,19 @@ class Dash:
         if sub and sub[0] == "meeting":
             raw_path = urlparse(h.path).path
             if sub == ["meeting"] and not raw_path.endswith("/"):
-                loc = "/dash/meeting/" + ("?" + query if query else "")
+                safe_q = "".join(c for c in query if 33 <= ord(c) < 127)
+                loc = "/dash/meeting/" + ("?" + safe_q if safe_q else "")
                 return h._send(302, b"", "text/plain", {**HEADERS, "Location": loc})
             return self._meeting(h, raw_path)
-        if sub in (["gol"], ["jobs"], ["fleet"], ["games"], ["results"], ["datasets"], ["requirements"], ["research"], ["doctor"], ["structure"], ["export"], ["import"], ["approvals"]):
+        norm_page = "/" + "/".join(parts)
+        if norm_page in RETIRED_REDIRECTS:
+            dest = RETIRED_REDIRECTS[norm_page]
+            safe_q = "".join(c for c in query if 33 <= ord(c) < 127)
+            if safe_q:
+                base_dest, sep, frag = dest.partition("#")
+                dest = f"{base_dest}?{safe_q}" + (f"#{frag}" if sep else "")
+            return h._send(302, b"", "text/plain", {**HEADERS, "Location": dest})
+        if sub in (["jobs"], ["fleet"], ["games"], ["results"], ["datasets"], ["requirements"], ["research"], ["doctor"]):
             return self._static(h, sub[0] + ".html")
         if sub == ["research", "report"]:
             return self._static(h, "report.html")
@@ -391,20 +433,13 @@ class Dash:
             return self._static(h, "game-open.html")
         if sub == ["research", "flow"]:
             return self._static(h, "flow.html")
-        if sub == ["showcase"]:
-            return self._static(h, "showcase.html")
-        if sub == ["tour"]:
-            return self._static(h, "tour.html")
-        if sub == ["tour", "replay"]:
-            return self._static(h, "replay.html")
-        if sub[:2] == ["api", "tour"] and len(sub) <= 3:
-            return self._tour_read(h, sub[2] if len(sub) == 3 else None)
-        if sub in (["command"], ["showcase", "command"]):
-            return self._static(h, "command.html")
-        if sub == ["api", "command"]:
-            return self._command(h)
-        if sub == ["api", "replay"]:
-            return self._replay(h, parse_qs(query))
+        if sub == ["api", "summary"]:
+            q = parse_qs(query)
+            return self._send(h, 200, self.summary(
+                refresh=q.get("refresh") == ["1"],
+                include_archived=q.get("include_archived") == ["1"],
+                include_retired=q.get("include_retired") == ["1"],
+            ))
         if sub == ["api", "tasks"]:
             return self._task_list(h, parse_qs(query))
         if sub == ["api", "datasets", "samples"]:
@@ -413,24 +448,18 @@ class Dash:
             return self._send(h, 200, self._phone_work())
         if sub == ["api", "tasks", "now"]:
             return self._task_now(h, parse_qs(query))
-        if sub == ["api", "showcase"] or sub[:3] == ["api", "showcase", "screen"] and len(sub) == 4:
-            return self._showcase(h, sub[3] if len(sub) == 4 else None)
-        if len(sub) == 2 and sub[0] == "static" and sub[1] in SHOWCASE_STATIC:
-            return self._static(h, sub[1], query)
-        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("approvals.js", "doctor.js", "doctor.css", "target.js", "job-state.js", "gol.js", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "app.css"):
+        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("doctor.js", "doctor.css", "target.js", "job-state.js", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "app.css"):
             return self._static(h, sub[1], query)
         self.last_view = _now()
         self.wake.set()
-        # Only existing observation endpoints enable screenshots; assets and run/log reads do not.
-        if sub in (["api", "home"], ["api", "state"], ["api", "shot"]):
+        # Only explicit screenshot requests wake USB screenshot capture; passive home/summary/state reads do not.
+        if sub == ["api", "shot"]:
             self.monitor.request(observe=True)
         q = parse_qs(query)
         if not sub:
             return self._static(h, "home.html")
-        if sub == ["maint"]:
-            return self._static(h, "maint.html")
         if sub == ["api", "home"]:
-            return self._send(h, 200, self.home(h))
+            return self._send(h, 200, self.home(h, include_archived=q.get("include_archived") == ["1"]))
         if sub == ["api", "run"]:
             try:
                 return self._send(h, 200, self.goals.detail((q.get("id") or [""])[0]))
@@ -505,8 +534,6 @@ class Dash:
             return self._send(h, 200, {"ok": True}, extra={"Set-Cookie": f"{STEER_COOKIE}={self._cookie_attrs(h, 0)}"})
         if not self.steered(h):
             return self._send(h, 403, {"error": "需要操作口令", "need_steer": True})
-        if sub[:2] == ["api", "tour"] and len(sub) in (2, 4):
-            return self._tour_write(h, sub[2:], ip)
         try:
             if sub[:2] == ["api", "games"]:
                 if len(body) > MAX_MANIFEST:
@@ -612,73 +639,6 @@ class Dash:
         cached = ext in (".js", ".css") and parse_qs(query).get("v") == [_asset_version(name)]
         self._send(h, 200, data, STATIC_TYPES[ext], ASSET_CACHE if cached else None)
 
-    def _model(self):
-        model = getattr(self, "_command_model", None)
-        if model is None:
-            model = self._command_model = dash_command.CommandModel(self.job_service, getattr(self, "monitor", None))
-        return model.get()
-
-    def _command(self, h):
-        """The command view's live model, built from this node's own stores (read-only, cached a few seconds)."""
-        try:
-            return self._send(h, 200, self._model())
-        except Exception as error:  # the page shows this and keeps its last good model
-            return self._send(h, 503, {"error": f"指挥中心数据暂不可用：{type(error).__name__}: {error}"[:300]})
-
-    def _replay(self, h, q):
-        """A task played back step by step from what the platform kept of it (dash_replay); reads only."""
-        research = getattr(self.job_service, "research", None) if self.job_service else None
-        if research is None:
-            return self._send(h, 503, {"error": "作业服务不可用"})
-        if set(q) - {"id", "expected_node_id"} or len(q.get("id", [])) != 1:
-            return self._send(h, 400, {"error": "replay takes one id"})
-        try:
-            return self._send(h, 200, dash_replay.build(self.job_service, q["id"][0], self._model()["jobs"]))
-        except ValueError as error:   # a ResearchError carries its own status: 404 for a task that is not there
-            return self._send(h, getattr(error, "status", 400), getattr(error, "payload", None) or {"error": str(error)})
-        except (OSError, sqlite3.Error) as error:
-            return self._send(h, 503, {"error": f"回放暂不可用：{type(error).__name__}"})
-
-    def _tours(self):
-        tours = getattr(self, "_tour_store", None)
-        if tours is None:
-            tours = self._tour_store = dash_tour.Tours(self.job_service)
-        return tours
-
-    def _tour_read(self, h, tid):
-        """我来当一次 Agent: the tours still open, or one tour with what a person sees of each step on the web."""
-        if not self.job_service:
-            return self._send(h, 503, {"error": "作业服务不可用"})
-        try:
-            if tid is None:
-                return self._send(h, 200, {"open": [{"id": t["id"], "created_at": t["created_at"]} for t in self._tours().open()]})
-            return self._send(h, 200, self._tours().view(tid))
-        except dash_tour.TourError as error:
-            return self._send(h, error.status, {"error": str(error)})
-
-    def _tour_write(self, h, rest, ip):
-        """Start a tour, run one of its steps as its identity (pf-node against this center), or end it."""
-        if not self.job_service:
-            return self._send(h, 503, {"error": "作业服务不可用"})
-        host, port = h.server.server_address[:2]
-        host = "127.0.0.1" if host in ("", "0.0.0.0") else "::1" if host == "::" else host
-        base = "http://" + (f"[{host}]" if ":" in host else host) + f":{port}"
-        tid, action = rest or (None, "start")
-        try:
-            if tid is None:
-                tid = self._tours().start()["id"]
-            elif action == "end":
-                self._tours().end(tid)
-            else:
-                self._tours().step(tid, action, base)
-            log_err(f"dash 体验 {tid} {action} 来自 {ip}")
-            return self._send(h, 200, self._tours().view(tid))
-        except dash_tour.TourError as error:
-            failed = {"error": str(error)}
-            if error.status != 404 and tid:   # the page keeps showing the tour, with what the failed step printed
-                failed["tour"] = self._tours().view(tid)
-            return self._send(h, error.status, failed)
-
     def _dataset_samples(self, h):
         """Sample pictures of every dataset, by result ID, from files this center holds (dataset_samples)."""
         results = getattr(self.job_service, "results", None) if self.job_service else None
@@ -697,32 +657,34 @@ class Dash:
             query = {**query, "cursor": [page["next_cursor"]]}
 
     def _task_list(self, h, q):
-        """The task list, most recently active first. A task is as recent as the latest change to it, its directions or
-        notes, or a run of it being queued, claimed, started or ended (`active_at`). Tasks that follow another
-        (`follows`) form a chain under the first one: by default only chain roots are listed, each with its chain
-        (`chain`, ids in order) and the chain's latest activity; `chain=ID` lists the tasks of ID's chain in order;
-        `all=1` lists every task. `state` keeps the chains holding a task in that state, `research_id` the chain holding
-        that task. Same items as the research list plus these fields; no paging."""
+        """Fast SQLite-backed task list ordered by latest activity (no 18k-job CommandModel scan)."""
         research = getattr(self.job_service, "research", None) if self.job_service else None
         if (research is None or set(q) - {"state", "research_id", "chain", "all", "tour", "expected_node_id"}
                 or any(len(v) != 1 for v in q.values())):
             return self._send(h, 400, {"error": "tasks take only state, research_id, chain, all and tour"})
         try:
             items, node_id = self._every_task(research, tours=q.get("tour", [""])[0] == "1")
-            model, at = self._model(), {item["id"]: item["updated_at"] for item in items}
+            at = {item["id"]: item["updated_at"] for item in items}
+            bump = lambda rid, t: at.__setitem__(rid, max(at[rid], t)) if rid in at and t else None  # noqa: E731
+            for kind in ("direction", "note"):
+                for row in research.list(kind, {"limit": ["100"]})["items"]:
+                    bump(row.get("research_id"), row.get("updated_at"))
+            queue = getattr(getattr(self.job_service, "dispatch", None), "queue", None)
+            if queue is not None and hasattr(queue, "list_recent"):
+                for row in queue.list_recent(200):
+                    rid = (row.get("spec") or {}).get("research_id")
+                    bump(rid, row.get("status_committed_at") or row.get("submitted_at"))
+            center = getattr(self.job_service, "center", None)
+            if center is not None and hasattr(center.targets, "list_recent"):
+                for rec in center.targets.list_recent(200):
+                    rid = ((rec.get("request") or {}).get("spec") or {}).get("research_id")
+                    bump(rid, rec.get("status_observed_at") or rec.get("observed_at") or rec.get("submitted_at"))
         except ValueError as error:
             return self._send(h, 400, {"error": str(error)})
         except (OSError, sqlite3.Error) as error:
             return self._send(h, 503, {"error": f"任务列表暂不可用：{type(error).__name__}"})
-        bump = lambda rid, t: at.__setitem__(rid, max(at[rid], t)) if rid in at and t else None
-        for d in model["directions"]:
-            bump(d["research_id"], d["updated_at"])
-        for n in model["notes"]:
-            bump(n["research_id"], n["at"])
-        for j in model["jobs"]:
-            bump(j["research_id"], max((t for t in (j.get("started"), j.get("ended"), j.get("queued"), j.get("claimed")) if t), default=None))
         tasks = {item["id"]: {**item, "active_at": at[item["id"]]} for item in items}
-        roots, chains = self._chains(tasks, {t["id"]: t.get("created_at") or 0 for t in model["research"]})
+        roots, chains = self._chains(tasks, {t["id"]: t.get("created_at") or 0 for t in items})
         if q.get("chain"):
             if q["chain"][0] not in tasks:
                 return self._send(h, 404, {"error": "没有这个任务"})
@@ -771,7 +733,7 @@ class Dash:
             page = research.list("research", query)
             items, node_id = items + page["items"], page["node_id"]
             if not page.get("next_cursor"):
-                return [t for t in items if tours or not dash_tour.is_tour(t["id"])], node_id
+                return [t for t in items if tours or not _is_tour(t["id"])], node_id
             query = {**query, "cursor": [page["next_cursor"]]}
 
     @staticmethod
@@ -854,18 +816,6 @@ class Dash:
         extra = {"Cache-Control": "private, max-age=3600"} if ext in MEETING_CACHE_EXTS else None
         self._send(h, 200, data, MEETING_TYPES[ext], extra=extra)
 
-    def _showcase(self, h, brand=None):
-        """Serve the node-local showcase snapshot as written; this node's own state is not consulted."""
-        if brand is not None and not re.fullmatch(r"[A-Z]{2,16}", brand):
-            return self._send(h, 404, {"error": "not found"})
-        name = "data.json" if brand is None else f"screen-{brand}.jpg"
-        try:
-            with open(os.path.join(getattr(self, "showcase_dir", None) or "/nonexistent", name), "rb") as f:
-                data = f.read()
-        except OSError:
-            return self._send(h, 404, {"error": "此节点还没有展示数据快照" if brand is None else "没有这台手机的截图"})
-        self._send(h, 200, data, "application/json; charset=utf-8" if brand is None else "image/jpeg")
-
     def _login_page(self, h, msg="", code=200):
         html = LOGIN_HTML.replace("{{msg}}", f'<p class="err">{msg}</p>' if msg else "")
         if not self._pass():
@@ -913,23 +863,19 @@ class Dash:
         return out
 
     def jobs(self, limit=JOBS_SHOWN):
-        try:
-            ids = {e.name for e in os.scandir(self.jobs_dir) if e.is_dir() and re.fullmatch(r"[0-9a-f]{12}", e.name)}
-        except OSError:
-            ids = set()
-        if self.job_service:
-            ids.update(r["job_id"] for r in self.job_service.dispatch.queue.rows())
-        metas = []
-        for jid in ids:
+        if self.job_service is not None:
+            reader = NodeRead(self.job_service, self.job_service.data_root, os.path.dirname(os.path.abspath(__file__)))
+            metas = reader.list_jobs({"limit": [str(max(1, min(int(limit), 100)))]})["items"]
+        else:
             try:
-                m = self.job_service.status(jid) if self.job_service else self._job_meta(jid)
-            except (KeyError, OSError, ValueError):
-                continue
-            if m:
-                metas.append(m)
-        metas.sort(key=lambda m: m.get("started", 0), reverse=True)
+                ids = {e.name for e in os.scandir(self.jobs_dir) if e.is_dir() and re.fullmatch(r"[0-9a-f]{12}", e.name)}
+            except OSError:
+                ids = set()
+            metas = [m for jid in ids if (m := self._job_meta(jid))]
+            metas.sort(key=lambda m: m.get("started", 0), reverse=True)
+            metas = metas[:limit]
         out = []
-        for m in metas[:limit * 3]:
+        for m in metas:
             if self.job_service:
                 state = "lost" if m.get("lost") else m["state"]
             elif "exit" in m:
@@ -938,8 +884,6 @@ class Dash:
                 state = "running"
             else:
                 state = "lost"
-            if state not in ("running", "preparing", "queued") and len(out) >= limit:
-                continue
             logp = os.path.join(self.jobs_dir, m["id"], "log")
             argv = m.get("argv") or []
             label = m.get("label") or next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--lock-label"), None)
@@ -1149,7 +1093,23 @@ class Dash:
         return {"id": note["id"], "text": note["text"][:280], "actor_label": note.get("actor_label"),
                 "auth_channel": note.get("auth_channel"), "updated_at": note["updated_at"]}
 
-    def _questions(self, research_id=None):
+    def _disabled_agent_names(self):
+        registry = getattr(self.job_service, "agents", None) if self.job_service else None
+        if registry is None:
+            return set()
+        try:
+            return {e["name"] for e in registry.list() if not e.get("enabled", True)}
+        except (OSError, ValueError, sqlite3.Error):
+            return set()
+
+    def _is_archived_zombie(self, item, disabled_agents, now):
+        updated = item.get("updated_at")
+        if not isinstance(updated, (int, float)) or (now - updated) <= ZOMBIE_ITEM_MAX_AGE_S:
+            return False
+        actor = item.get("actor_label") or item.get("actor") or ""
+        return (not actor) or (actor in disabled_agents)
+
+    def _questions(self, research_id=None, *, include_archived=False, archived_counter=None):
         research = getattr(self.job_service, "research", None) if self.job_service else None
         if research is None:
             return []
@@ -1157,15 +1117,28 @@ class Dash:
             items = research.open_questions(research_id)
         except (OSError, ValueError, sqlite3.Error):
             return []
-        return [{**item, "url": "/dash/research?" + urlencode({"kind": "research", "id": item["research_id"]}) + "#note-" + item["id"]}
-                for item in items]
+        now = _now()
+        disabled = self._disabled_agent_names() if not include_archived else set()
+        out = []
+        archived = 0
+        for item in items:
+            if not include_archived and research_id is None and self._is_archived_zombie(item, disabled, now):
+                archived += 1
+                continue
+            out.append({**item, "url": "/dash/research?" + urlencode({"kind": "research", "id": item["research_id"]}) + "#note-" + item["id"]})
+        if archived_counter is not None:
+            archived_counter.append(archived)
+        return out
 
-    def _reviews(self, research_id=None):
+    def _reviews(self, research_id=None, *, include_archived=False, archived_counter=None):
         """Comparisons waiting for a person: open evaluation requests with no answer yet, newest first."""
         research = getattr(self.job_service, "research", None) if self.job_service else None
         if research is None:
             return []
         try:
+            now = _now()
+            disabled = self._disabled_agent_names() if not include_archived else set()
+            archived = 0
             out, scope = [], {"research_id": [research_id]} if research_id else {}
             for item in research.list("request", {"state": ["open"], "limit": ["100"], **scope})["items"]:
                 if item.get("feedback_count"):
@@ -1174,15 +1147,23 @@ class Dash:
                 data, spec = record["data"], record["data"].get("evaluation") or {}
                 if data.get("type") != "evaluation" or not spec:
                     continue
+                actor_label = (record.get("audit") or {}).get("actor_label")
+                row = {"id": record["id"], "research_id": record["research_id"], "title": data["title"],
+                       "need": (data.get("need") or "")[:280], "actor_label": actor_label,
+                       "updated_at": record["updated_at"], "items": len(spec.get("items") or spec.get("slots") or ())}
+                if not include_archived and research_id is None and self._is_archived_zombie(row, disabled, now):
+                    archived += 1
+                    continue
                 rid = record["research_id"]
                 try:
                     title = research.get("research", rid)["data"].get("title")
                 except ValueError:   # ResearchError: the research is gone
                     title = None
-                out.append({"id": record["id"], "research_id": rid, "research_title": title or rid, "title": data["title"],
-                            "need": (data.get("need") or "")[:280], "actor_label": (record.get("audit") or {}).get("actor_label"),
-                            "updated_at": record["updated_at"], "items": len(spec.get("items") or spec.get("slots") or ()),
-                            "url": "/dash/research?" + urlencode({"kind": "research", "id": rid}) + "#cmp-" + record["id"]})
+                row["research_title"] = title or rid
+                row["url"] = "/dash/research?" + urlencode({"kind": "research", "id": rid}) + "#cmp-" + record["id"]
+                out.append(row)
+            if archived_counter is not None:
+                archived_counter.append(archived)
             return out
         except (OSError, ValueError, KeyError, sqlite3.Error):
             return []
@@ -1247,8 +1228,185 @@ class Dash:
         return lock.get("status") != "free" and not _sampling_only(lock.get("held_by"))
 
     # ── 汇总 ──
-    def home(self, h):
-        """首页：手机槽位 + 目标运行列表。不含开发 agent 的任务、锁队列（那些在维护页）。"""
+    def _build_summary(self, *, include_archived=False, include_retired=False):
+        """Fast (<200ms) materialized overview snapshot for `/dash` — never wakes USB screenshot sampling."""
+        now = _now()
+        js = self.job_service
+        local_node_id = getattr(js, "node_id", "") if js else ""
+        local_name = "local"
+        remote_nodes = []
+        directory = getattr(js, "directory", None) if js else None
+        if directory is not None:
+            try:
+                local_name = directory.get("local").get("name", "local")
+            except Exception:  # noqa: BLE001
+                local_name = "local"
+            try:
+                remote_nodes = directory.list()
+            except Exception:  # noqa: BLE001
+                remote_nodes = []
+        reg_devices = []
+        if js is not None:
+            try:
+                raw_reg = DeviceRegistry(js, js.node_id).read()
+                if isinstance(raw_reg, dict):
+                    reg_devices = raw_reg.get("devices") if isinstance(raw_reg.get("devices"), list) else (raw_reg.get("items") or [])
+            except Exception:  # noqa: BLE001
+                reg_devices = []
+        local_fleet_snap = self.monitor.snapshot()
+        fh = fleet_health.evaluate(
+            local_node_id=local_node_id,
+            local_node_name=local_name,
+            local_fleet=local_fleet_snap,
+            remote_nodes=remote_nodes,
+            registered_devices=reg_devices,
+            remote_seen_store=getattr(js, "remote_seen", None) if js else None,
+            now=now,
+            include_retired=include_retired,
+        )
+        pw = self._phone_work()
+        busy_count = len(pw.get("local") or {}) + len(pw.get("remote") or {})
+
+        redteam = {"approved": 0, "vetoed": 0, "pending_redteam": 0, "pending_vlm": 0, "total_current": 0}
+        results_svc = getattr(js, "results", None) if js else None
+        signoff_svc = getattr(js, "redteam_signoff", None) if js else None
+        if results_svc is not None:
+            try:
+                smap = signoff_svc.status_summary_map() if signoff_svc is not None else {}
+                items, cursor = [], None
+                while True:
+                    q = {"datasets": ["1"], "limit": ["100"]}
+                    if cursor:
+                        q["cursor"] = [cursor]
+                    page = results_svc.list(q)
+                    items.extend(page["items"])
+                    cursor = page.get("next_cursor")
+                    if not cursor:
+                        break
+                for it in items:
+                    rid = it["result_id"]
+                    st = (smap.get(rid) or {}).get("audit_status") or "pending_redteam"
+                    if st in ("vetoed", "quarantined"):
+                        redteam["vetoed"] += 1
+                        continue
+                    if it.get("superseded_by"):
+                        continue
+                    redteam["total_current"] += 1
+                    if st in redteam:
+                        redteam[st] += 1
+            except Exception:  # noqa: BLE001
+                pass
+
+        disks = []
+        try:
+            jobs_dir = getattr(self, "jobs_dir", None) or (getattr(js, "dir", None) if js else None)
+            if jobs_dir:
+                du = shutil.disk_usage(jobs_dir)
+                disks.append({
+                    "id": "center", "name": "中心盘 (ThinkCentre)",
+                    "ok": True, "free_bytes": du.free, "total_bytes": du.total,
+                    "used_pct": round((du.used / du.total) * 100.0, 1) if du.total else None,
+                })
+        except OSError:
+            pass
+        storage_svc = getattr(js, "dataset_storage", None) if js else None
+        if storage_svc is not None:
+            try:
+                snap_cache = getattr(storage_svc, "_all_datasets_cache", None)
+                snap = snap_cache.peek() if snap_cache is not None else None
+                if snap is None:
+                    if snap_cache is not None:
+                        snap_cache.trigger_async()
+                    # Non-blocking fallback while cold cache warms asynchronously
+                    for t in getattr(storage_svc, "_targets", None) or []:
+                        sp = storage_svc.probe_space_nonblocking(t)
+                        tot, free = sp.get("total_bytes"), sp.get("free_bytes")
+                        used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
+                        disks.append({
+                            "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
+                            "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
+                            "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
+                            "below_floor": bool(sp.get("below_floor")),
+                        })
+                else:
+                    for t in (snap.get("targets") or []):
+                        sp = t.get("space") or {}
+                        tot = sp.get("total_bytes")
+                        free = sp.get("free_bytes")
+                        used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
+                        disks.append({
+                            "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
+                            "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
+                            "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
+                            "below_floor": bool(sp.get("below_floor")),
+                        })
+            except Exception:  # noqa: BLE001
+                pass
+
+        recent_jobs = []
+        try:
+            for j in self.jobs(limit=24):
+                ts = j.get("started") or j.get("ended") or 0
+                is_active = j.get("state") in ("running", "preparing", "queued", "blocked")
+                if is_active or (isinstance(ts, (int, float)) and (now - ts) <= RECENT_JOBS_WINDOW_S):
+                    recent_jobs.append({
+                        "id": j["id"], "label": j.get("label"), "bin": j.get("bin"),
+                        "state": j.get("state"), "phase": j.get("phase"), "outcome": j.get("outcome"),
+                        "actor_id": j.get("actor_id"), "started": j.get("started"), "ended": j.get("ended"),
+                    })
+                if len(recent_jobs) >= 8:
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+
+        meeting = {"present": False, "status": "missing", "url": "/dash/meeting/", "approved_db": redteam["approved"]}
+        mdir = getattr(self, "meeting_dir", None)
+        if mdir and os.path.isfile(os.path.join(mdir, "MEETING.html")):
+            meeting["present"] = True
+            meeting["mtime"] = _mtime(os.path.join(mdir, "MEETING.html"))
+            st_meta = _load(os.path.join(mdir, "meeting-status.json"))
+            if isinstance(st_meta, dict) and isinstance(st_meta.get("approved_count"), int):
+                meeting["bundle_approved"] = st_meta["approved_count"]
+                meeting["generated_at"] = st_meta.get("generated_at")
+                meeting["status"] = "synced" if st_meta["approved_count"] == redteam["approved"] else "stale"
+            else:
+                meeting["status"] = "untracked"
+
+        q_arch, r_arch = [], []
+        questions = self._questions(include_archived=include_archived, archived_counter=q_arch)
+        reviews = self._reviews(include_archived=include_archived, archived_counter=r_arch)
+
+        return {
+            "schema_version": 1,
+            "generated_at": now,
+            "fleet_health": {
+                "ok": fh["ok"],
+                "alerts": fh["alerts"],
+                "nodes": fh["nodes"],
+                "online_devices": sum(1 for d in fh["devices"] if d.get("online")),
+                "total_devices": len(fh["devices"]),
+                "busy_devices": busy_count,
+                "retired_nodes_count": len(fh.get("retired_nodes") or []),
+                "retired_devices_count": len(fh.get("retired_devices") or []),
+            },
+            "redteam": redteam,
+            "storage": {"disks": disks},
+            "recent_jobs": recent_jobs,
+            "meeting": meeting,
+            "questions": questions,
+            "reviews": reviews,
+            "archived_questions_count": q_arch[0] if q_arch else 0,
+            "archived_reviews_count": r_arch[0] if r_arch else 0,
+        }
+
+    def summary(self, *, refresh=False, include_archived=False, include_retired=False):
+        cache = getattr(self, "_summary_cache", None)
+        if include_archived or include_retired or cache is None:
+            return self._build_summary(include_archived=include_archived, include_retired=include_retired)
+        return cache.get(refresh=refresh, sync_refresh=False)
+
+    def home(self, h, *, include_archived=False):
+        """首页：手机槽位 + 目标运行列表。"""
         runs = [r for r in self.goals.list() if not r.get("demo")]
         running = [r for r in runs if r["status"] in ("running", "paused") and not r["demo"]]  # 示例不占真手机
         snapshot = self.monitor.snapshot()
@@ -1268,7 +1426,6 @@ class Dash:
             serial = d.get("serial")
             goal = next((r for r in running if r.get("job_id") and any(
                 e.get("job_id") == r["job_id"] and e.get("serial") == serial for e in lease_entries)), None)
-            # 设备意向仅作提示；未取得明确 job/lease 关联时，不声称已经持锁或正在排队。
             waiting = None
             if not goal:
                 waiting = next((r for r in running if r["state"].get("device") in (serial, None, "any")), None)
@@ -1278,7 +1435,6 @@ class Dash:
             global_holder = self._global_holder(serial, lock, known)
             if holder and holder.get("kind") == "global":
                 global_holder, holder = holder, None
-            # A phone with no model reading (offline) is named by its registration, as on the structure page.
             registered = next((device.get("device_id") for device in registry.get("devices", []) if serial in (device.get("aliases") or [])), None)
             slots.append({"serial": serial, "device_id": registered, "online": d.get("online"), "state": d.get("state"),
                           "model": " ".join(x for x in (d.get("brand"), d.get("model")) if x) or None, "os": d.get("os"),
@@ -1295,12 +1451,16 @@ class Dash:
                                                        "holder": _holders(lock.get("held_by"))}})
         while len(slots) < SLOTS_MIN:
             slots.append(None)
-        return {"now": _now(), "slots": slots, "elsewhere": self._elsewhere(), "tasks": self._tasks(), "questions": self._questions(), "reviews": self._reviews(),
-                "agents": self._agents(), "fleet_age_s": snapshot["age_s"],
-                "fleet_err": snapshot["error"], "runs": runs, "steer": self.steered(h), "steer_configured": bool(self._steer_pass()),
+        q_arch, r_arch = [], []
+        return {"now": _now(), "slots": slots, "elsewhere": self._elsewhere(), "tasks": self._tasks(),
+                "questions": self._questions(include_archived=include_archived, archived_counter=q_arch),
+                "reviews": self._reviews(include_archived=include_archived, archived_counter=r_arch),
+                "archived_questions_count": q_arch[0] if q_arch else 0,
+                "archived_reviews_count": r_arch[0] if r_arch else 0,
+                "agents": self._agents(), "fleet_age_s": snapshot.get("age_s"),
+                "fleet_err": snapshot.get("error"), "runs": runs, "steer": self.steered(h), "steer_configured": bool(self._steer_pass()),
                 "harness_ready": self.goals.harness_support(),
                 "busy": lock["status"] != "free" and not _sampling_only(lock.get("held_by")),
-                # 沿 phonefarm 事实展示；标签不作为任务或目标的身份。
                 "lock": {"status": lock.get("status"), "lease": lock.get("lease"),
                          "held_by": lock.get("held_by"), "since": lock.get("since"), "stale": lock.get("stale"),
                          "queue": lock.get("queue") or []}}
@@ -1393,8 +1553,8 @@ class Dash:
         shots = sorted(glob.glob(os.path.join(self.shot_dir, "*.jpg")), key=_mtime)
         shot = {"age_s": int(_now() - _mtime(shots[-1])), "at": int(_mtime(shots[-1]))} if shots else None
         return {"now": _now(), "lock": lock, "devices": fl.get("devices") or [], "notes": fl.get("notes") or [],
-                "fleet_age_s": snapshot["age_s"], "fleet_err": snapshot["error"],
-                "fleet_skip": snapshot["deferred"], "shot": shot, "jobs": self.jobs(), "hist": self.monitor.history(),
+                "fleet_age_s": snapshot.get("age_s"), "fleet_err": snapshot.get("error"),
+                "fleet_skip": snapshot.get("deferred"), "shot": shot, "jobs": self.jobs(), "hist": self.monitor.history(),
                 "policy": {"shot_every_s": SHOT_EVERY_S, "free_grace_s": FREE_GRACE_S,
                            "fleet_every_free_s": FLEET_EVERY_FREE_S, "fleet_every_held_s": FLEET_EVERY_HELD_S}}
 

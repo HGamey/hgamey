@@ -79,7 +79,7 @@ def history_reason(card):
     return None
 
 
-def _card(item, specs, limitations, win_root):
+def _card(item, specs, limitations, win_root, signoff=None):
     rid = item["result_id"]
     d = item.get("dataset") or {}
     specs = specs or {}
@@ -88,6 +88,7 @@ def _card(item, specs, limitations, win_root):
     scenes = (specs.get("scenes") or {}).get("count", d.get("scenes"))
     labels = item.get("labels") or {}
     win_dir = windows_path(win_root, rid)
+    so = signoff or {}
     card = {
         "result_id": rid,
         "name": d.get("name") or item.get("title") or rid,
@@ -111,6 +112,14 @@ def _card(item, specs, limitations, win_root):
         "platform_path": f"平台「数据集」页打开该版本下载；整版 tar：/dash/api/results/{rid}/download（大文件请用 curl -C - 或 aria2c 等能续传的工具）",
         "read_example": read_example(rid, win_dir),
         "registered_at": item.get("registered_at"),
+        "audit_status": so.get("audit_status") or "pending_redteam",
+        "verdict": so.get("verdict"),
+        "signer_actor": so.get("signer_actor"),
+        "manifest_sha256": so.get("manifest_sha256"),
+        "manifest_matches": so.get("manifest_matches"),
+        "audit_git_commit": so.get("audit_git_commit"),
+        "gate_verdicts": so.get("gate_verdicts") or {},
+        "note": so.get("note"),
     }
     card["history_reason"] = history_reason(card)
     return card
@@ -125,20 +134,39 @@ def _group(cards):
             for g in sorted(groups, key=lambda g: (g == UNKNOWN_GAME, -len(groups[g]), g))]
 
 
-def build(result_items, specs_by_id, limitations_by_id, win_root=None, names=None, now=None):
+def build(result_items, specs_by_id, limitations_by_id, win_root=None, names=None, now=None,
+          signoffs_by_id=None, vetoed_items=None):
     """result_items: list items of results.list(datasets=1) (all pages). Only versions nobody replaced are current.
     Two sections: 'native' (a manifest, at least 2 tiers, not simulated/downsampled) and 'history' (everything else, each card
-    carrying history_reason)."""
+    carrying history_reason). Optional `vetoed_items` populates a separate 'vetoed' section for leadership inspection."""
     names = game_names() if names is None else names
-    cards = [_card(i, specs_by_id.get(i["result_id"]), limitations_by_id.get(i["result_id"]), win_root)
+    signoffs = signoffs_by_id or {}
+    cards = [_card(i, specs_by_id.get(i["result_id"]), limitations_by_id.get(i["result_id"]), win_root,
+                   signoff=signoffs.get(i["result_id"]))
              for i in result_items if i.get("dataset") and not i.get("superseded_by")]
     for c in cards:
         c["game"] = names.get(c["game_id"]) or c["game_id"] or UNKNOWN_GAME
     native = [c for c in cards if not c["history_reason"]]
     history = [c for c in cards if c["history_reason"]]
     section = lambda cs: {"total": len(cs), "frames": sum(c["frames"] or 0 for c in cs), "games": _group(cs)}  # noqa: E731
-    return {"schema_version": 2, "generated_at": time.time() if now is None else now, "total": len(cards),
-            "native": section(native), "history": section(history)}
+    counts = {"approved": 0, "pending_redteam": 0, "pending_vlm": 0, "vetoed": 0}
+    for c in cards:
+        st = c["audit_status"]
+        if st in counts:
+            counts[st] += 1
+        elif st == "quarantined":
+            counts["vetoed"] += 1
+    out = {"schema_version": 2, "generated_at": time.time() if now is None else now, "total": len(cards),
+           "redteam_counts": counts, "native": section(native), "history": section(history)}
+    if vetoed_items is not None:
+        vcards = [_card(i, specs_by_id.get(i["result_id"]), limitations_by_id.get(i["result_id"]), win_root,
+                        signoff=signoffs.get(i["result_id"]))
+                  for i in vetoed_items if i.get("dataset")]
+        for c in vcards:
+            c["game"] = names.get(c["game_id"]) or c["game_id"] or UNKNOWN_GAME
+        counts["vetoed"] = len(vcards)
+        out["vetoed"] = section(vcards)
+    return out
 
 
 def _e(value):
@@ -190,7 +218,7 @@ def render_html(catalog):
     return "".join(out)
 
 
-def collect(results, specs_svc, win_root=None, names=None):
+def collect(results, specs_svc, win_root=None, names=None, *, include_vetoed=False):
     """Read everything through the services that already exist; a dataset whose details cannot be read keeps its card."""
     items, cursor = [], None
     while True:
@@ -204,13 +232,17 @@ def collect(results, specs_svc, win_root=None, names=None):
             break
     signoff_svc = getattr(getattr(results, "jobs", None), "redteam_signoff", None)
     signoff_map = signoff_svc.status_summary_map() if signoff_svc is not None else {}
-    filtered_items = [
-        it for it in items
-        if (signoff_map.get(it["result_id"]) or {}).get("audit_status") not in ("vetoed", "quarantined")
-    ]
+    filtered_items, vetoed_items = [], []
+    for it in items:
+        st = (signoff_map.get(it["result_id"]) or {}).get("audit_status")
+        if st in ("vetoed", "quarantined"):
+            vetoed_items.append(it)
+        else:
+            filtered_items.append(it)
     specs, limits = {}, {}
-    for it in filtered_items:
-        if it.get("superseded_by") or not it.get("dataset"):
+    scan_items = filtered_items + (vetoed_items if include_vetoed else [])
+    for it in scan_items:
+        if (it.get("superseded_by") and it not in vetoed_items) or not it.get("dataset"):
             continue
         rid = it["result_id"]
         try:
@@ -222,7 +254,14 @@ def collect(results, specs_svc, win_root=None, names=None):
             limits[rid] = (results.get(rid).get("manifest") or {}).get("limitations") or []
         except Exception:  # noqa: BLE001
             limits[rid] = []
-    return build(filtered_items, specs, limits, win_root=win_root, names=names)
+    out = build(
+        filtered_items, specs, limits, win_root=win_root, names=names,
+        signoffs_by_id=signoff_map,
+        vetoed_items=vetoed_items if include_vetoed else None,
+    )
+    if not include_vetoed:
+        out["redteam_counts"]["vetoed"] = len(vetoed_items)
+    return out
 
 
 if __name__ == "__main__":

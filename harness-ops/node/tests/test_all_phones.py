@@ -6,7 +6,7 @@ from unittest import mock
 
 import test_core_flow_web_cli as core   # puts the node directory on sys.path
 import node_directory
-from test_structure_page import BLUE, CHENGDU, snapshot
+from fleet_fixture_helpers import BLUE, CHENGDU, snapshot
 
 ACTIONS = ["acquire", "screenshot", "tap", "swipe", "text", "key", "shell", "install", "push"]
 

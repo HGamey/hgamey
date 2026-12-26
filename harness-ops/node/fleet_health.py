@@ -16,6 +16,19 @@ DEFAULT_HIGH_TEMP_C = 43.0
 DEFAULT_HIGH_SOC_TEMP_C = 75.0
 DEFAULT_NODE_STALE_S = 90.0
 DEFAULT_DEVICE_MISSING_WINDOW_S = 7 * 86400  # recently seen within 7 days
+DEFAULT_RETIRED_NODE_AGE_S = 3 * 86400.0
+DEFAULT_RETIRED_DEVICE_AGE_S = 3 * 86400.0
+
+
+def normalize_serial(serial):
+    """Strip transport prefixes (`hdc:`, `adb:`) so HM 7.1 devices reported with and without `hdc:` merge as one."""
+    if not isinstance(serial, str):
+        return ""
+    s = serial.strip()
+    low = s.lower()
+    if low.startswith("hdc:") or low.startswith("adb:"):
+        return s[4:].strip()
+    return s
 
 
 class RemoteSeenStore:
@@ -103,6 +116,9 @@ def _extract_device_record(dev, *, node_id, node_name, source):
     if temp_c is None:
         temp_c = thermal.get("battery_c")
     soc_temp_c = thermal.get("soc_max_c")
+    last_seen_at = dev.get("last_seen_at") if isinstance(dev.get("last_seen_at"), (int, float)) else (
+        dev.get("last_seen") if isinstance(dev.get("last_seen"), (int, float)) else None
+    )
     return {
         "node_id": node_id,
         "node_name": node_name,
@@ -114,26 +130,32 @@ def _extract_device_record(dev, *, node_id, node_name, source):
         "charging": charging,
         "temp_c": temp_c,
         "soc_temp_c": soc_temp_c,
+        "last_seen_at": last_seen_at,
         "source": source,
     }
 
 
 def _merge_node_devices(fleet_snap, remote_snap, *, node_id, node_name):
-    by_serial = {}
+    by_norm = {}
     if isinstance(remote_snap, dict):
         for dev in remote_snap.get("devices") or []:
             rec = _extract_device_record(dev, node_id=node_id, node_name=node_name, source="remote")
             if rec:
-                by_serial[rec["serial"]] = rec
+                key = normalize_serial(rec["serial"])
+                rec["normalized_serial"] = key
+                by_norm[key] = rec
     if isinstance(fleet_snap, dict):
         for dev in fleet_snap.get("devices") or []:
             rec = _extract_device_record(dev, node_id=node_id, node_name=node_name, source="fleet")
             if rec:
-                prior = by_serial.get(rec["serial"]) or {}
+                key = normalize_serial(rec["serial"])
+                rec["normalized_serial"] = key
+                prior = by_norm.get(key) or {}
                 merged = {**prior, **{k: v for k, v in rec.items() if v is not None}}
                 merged["online"] = rec["online"]
-                by_serial[rec["serial"]] = merged
-    return by_serial
+                merged["normalized_serial"] = key
+                by_norm[key] = merged
+    return by_norm
 
 
 def evaluate(
@@ -150,16 +172,51 @@ def evaluate(
     high_temp_c=DEFAULT_HIGH_TEMP_C,
     high_soc_temp_c=DEFAULT_HIGH_SOC_TEMP_C,
     node_stale_s=DEFAULT_NODE_STALE_S,
+    include_retired=False,
+    retired_node_age_s=DEFAULT_RETIRED_NODE_AGE_S,
+    retired_device_age_s=DEFAULT_RETIRED_DEVICE_AGE_S,
 ):
     """Build unified health summary + actionable alerts across local and remote nodes."""
     now = time.time() if now is None else float(now)
     alerts = []
     nodes_out = []
+    retired_nodes = []
     devices_out = []
+    retired_devices = []
+    retired_node_ids = set()
+    retired_node_names = {}
+    retired_device_keys = set()
+    retired_serials = set()
+
+    def _record_retired_device(nid, node_name, serial, norm_s, seen_at):
+        retired_device_keys.add((nid, norm_s))
+        retired_serials.add(norm_s)
+        retired_devices.append({
+            "node_id": nid, "node_name": node_name,
+            "serial": serial, "normalized_serial": norm_s,
+            "online": False, "last_seen_at": seen_at, "retired": True,
+        })
 
     # 1. Local node
     local_devs = _merge_node_devices(local_fleet, local_remote, node_id=local_node_id, node_name=local_node_name)
     local_last_seen = (local_fleet or {}).get("last_seen") if isinstance(local_fleet, dict) else {}
+    local_last_seen_norm = {}
+    for s, ts in (local_last_seen or {}).items():
+        if isinstance(ts, (int, float)):
+            ns = normalize_serial(s)
+            prev = local_last_seen_norm.get(ns)
+            if prev is None or float(ts) > prev[1]:
+                local_last_seen_norm[ns] = (s, float(ts))
+    if not include_retired:
+        for norm_s in list(local_devs):
+            rec = local_devs[norm_s]
+            if not rec["online"]:
+                seen_at = rec.get("last_seen_at")
+                if seen_at is None and norm_s in local_last_seen_norm:
+                    seen_at = local_last_seen_norm[norm_s][1]
+                if isinstance(seen_at, (int, float)) and (now - seen_at) > retired_device_age_s:
+                    _record_retired_device(local_node_id, local_node_name, rec["serial"], norm_s, seen_at)
+                    del local_devs[norm_s]
     local_stale = bool((local_fleet or {}).get("stale")) if isinstance(local_fleet, dict) else False
     local_err = (local_fleet or {}).get("error") if isinstance(local_fleet, dict) else None
     local_age = (local_fleet or {}).get("age_s") if isinstance(local_fleet, dict) else None
@@ -187,16 +244,21 @@ def evaluate(
             + (f"（{local_err}）" if local_err else "")
             + (f"（滞后 {int(local_age)}s）" if isinstance(local_age, (int, float)) else ""),
         })
-    for serial, seen_at in (local_last_seen or {}).items():
-        if serial not in local_devs and isinstance(seen_at, (int, float)) and (now - seen_at) <= DEFAULT_DEVICE_MISSING_WINDOW_S:
+    for norm_s, (disp_serial, seen_at) in local_last_seen_norm.items():
+        if norm_s in local_devs or (local_node_id, norm_s) in retired_device_keys:
+            continue
+        if (now - seen_at) <= DEFAULT_DEVICE_MISSING_WINDOW_S:
+            if not include_retired and (now - seen_at) > retired_device_age_s:
+                _record_retired_device(local_node_id, local_node_name, disp_serial, norm_s, seen_at)
+                continue
             alerts.append({
                 "kind": "device_offline",
                 "severity": "critical",
                 "node_id": local_node_id,
                 "node_name": local_node_name,
-                "serial": serial,
+                "serial": disp_serial,
                 "last_seen_at": seen_at,
-                "detail": f"设备 {serial} 已从节点 {local_node_name} 离线消失（上次在线 {int(now - seen_at)}s 前）",
+                "detail": f"设备 {disp_serial} 已从节点 {local_node_name} 离线消失（上次在线 {int(now - seen_at)}s 前）",
             })
 
     # 2. Remote nodes
@@ -213,19 +275,56 @@ def evaluate(
         age_s = max(0.0, now - float(snap_at)) if isinstance(snap_at, (int, float)) else None
         if not status:
             status = "disconnected" if (age_s is None or age_s > node_stale_s) else "ready"
+        is_retired_node = (status != "ready" and age_s is not None and age_s > retired_node_age_s)
         fleet_snap = snap.get("fleet") if isinstance(snap.get("fleet"), dict) else None
         remote_snap = snap.get("remote") if isinstance(snap.get("remote"), dict) else None
         devs = _merge_node_devices(fleet_snap, remote_snap, node_id=nid, node_name=name)
-        remote_by_node[nid] = (name, devs, status)
-        nodes_out.append({
+        node_entry = {
             "node_id": nid,
             "name": name,
             "local": False,
             "status": status,
+            "retired": is_retired_node,
             "age_s": round(age_s, 1) if age_s is not None else None,
             "device_count": len(devs),
             "online_count": sum(1 for d in devs.values() if d["online"]),
-        })
+        }
+        if is_retired_node and not include_retired:
+            retired_node_ids.add(nid)
+            retired_node_names[nid] = name
+            retired_nodes.append(node_entry)
+            continue
+        if remote_seen_store is not None and nid:
+            remote_seen_store.observe(nid, [rec["normalized_serial"] for rec in devs.values() if rec["online"]], now)
+        last_seen = {}
+        if remote_seen_store is not None and nid:
+            for s, ts in remote_seen_store.for_node(nid).items():
+                ns = normalize_serial(s)
+                prev = last_seen.get(ns)
+                if prev is None or float(ts) > prev[1]:
+                    last_seen[ns] = (s, float(ts))
+        fleet_last_seen = (fleet_snap or {}).get("last_seen") if isinstance(fleet_snap, dict) else {}
+        if isinstance(fleet_last_seen, dict):
+            for s, ts in fleet_last_seen.items():
+                if isinstance(ts, (int, float)):
+                    ns = normalize_serial(s)
+                    prev = last_seen.get(ns)
+                    if prev is None or float(ts) > prev[1]:
+                        last_seen[ns] = (s, float(ts))
+        if not include_retired:
+            for norm_s in list(devs):
+                rec = devs[norm_s]
+                if not rec["online"]:
+                    seen_at = rec.get("last_seen_at")
+                    if seen_at is None and norm_s in last_seen:
+                        seen_at = last_seen[norm_s][1]
+                    if isinstance(seen_at, (int, float)) and (now - seen_at) > retired_device_age_s:
+                        _record_retired_device(nid, name, rec["serial"], norm_s, seen_at)
+                        del devs[norm_s]
+            node_entry["device_count"] = len(devs)
+            node_entry["online_count"] = sum(1 for d in devs.values() if d["online"])
+        remote_by_node[nid] = (name, devs, status)
+        nodes_out.append(node_entry)
         if status != "ready" or (age_s is not None and age_s > node_stale_s):
             alerts.append({
                 "kind": "node_disconnected",
@@ -237,39 +336,34 @@ def evaluate(
                 "age_s": round(age_s, 1) if age_s is not None else None,
                 "detail": f"远端节点 {name} ({nid[:8]}) 状态异常：{status}" + (f"（失联 {int(age_s)}s）" if age_s is not None else ""),
             })
-        if remote_seen_store is not None and nid:
-            remote_seen_store.observe(nid, [s for s, rec in devs.items() if rec["online"]], now)
-        last_seen = {}
-        if remote_seen_store is not None and nid:
-            last_seen.update(remote_seen_store.for_node(nid))
-        fleet_last_seen = (fleet_snap or {}).get("last_seen") if isinstance(fleet_snap, dict) else {}
-        if isinstance(fleet_last_seen, dict):
-            for s, ts in fleet_last_seen.items():
-                if isinstance(ts, (int, float)):
-                    last_seen[s] = max(float(last_seen.get(s, 0.0)), float(ts))
-        for serial, seen_at in last_seen.items():
-            if serial not in devs and isinstance(seen_at, (int, float)) and (now - seen_at) <= DEFAULT_DEVICE_MISSING_WINDOW_S:
+        for norm_s, (disp_serial, seen_at) in last_seen.items():
+            if norm_s in devs or (nid, norm_s) in retired_device_keys:
+                continue
+            if (now - seen_at) <= DEFAULT_DEVICE_MISSING_WINDOW_S:
+                if not include_retired and (now - seen_at) > retired_device_age_s:
+                    _record_retired_device(nid, name, disp_serial, norm_s, seen_at)
+                    continue
                 alerts.append({
                     "kind": "device_offline",
                     "severity": "critical",
                     "node_id": nid,
                     "node_name": name,
-                    "serial": serial,
+                    "serial": disp_serial,
                     "last_seen_at": seen_at,
-                    "detail": f"远端设备 {serial} 已从节点 {name} 离线消失（上次在线 {int(now - seen_at)}s 前）",
+                    "detail": f"远端设备 {disp_serial} 已从节点 {name} 离线消失（上次在线 {int(now - seen_at)}s 前）",
                 })
 
     # 3. Cross-check registered expected devices against live devices
     all_live = {}
-    for s, rec in local_devs.items():
-        all_live[(local_node_id, s)] = rec
+    for norm_s, rec in local_devs.items():
+        all_live[(local_node_id, norm_s)] = rec
         devices_out.append(rec)
     for nid, (name, devs, _st) in remote_by_node.items():
-        for s, rec in devs.items():
-            all_live[(nid, s)] = rec
+        for norm_s, rec in devs.items():
+            all_live[(nid, norm_s)] = rec
             devices_out.append(rec)
 
-    seen_missing = {(a["node_id"], a["serial"]) for a in alerts if a["kind"] == "device_offline"}
+    seen_missing = {(a["node_id"], normalize_serial(a["serial"])) for a in alerts if a["kind"] == "device_offline"}
     for reg in (registered_devices or []):
         if not isinstance(reg, dict):
             continue
@@ -278,22 +372,36 @@ def evaluate(
         raw_aliases = reg.get("aliases") if isinstance(reg.get("aliases"), list) else []
         candidates = []
         for cand in (reg.get("serial"), reg.get("device_id"), *raw_aliases):
-            if isinstance(cand, str) and cand.strip() and cand.strip() not in candidates:
-                candidates.append(cand.strip())
+            nc = normalize_serial(cand)
+            if nc and nc not in candidates:
+                candidates.append(nc)
         if not candidates:
             continue
         reg_nid = reg.get("node_id")
         if reg_nid:
+            if not include_retired and reg_nid in retired_node_ids:
+                continue
+            if not include_retired and any((reg_nid, cand) in retired_device_keys for cand in candidates):
+                continue
             is_live = any((reg_nid, cand) in all_live for cand in candidates)
             already_alerted = any((reg_nid, cand) in seen_missing for cand in candidates)
             nid = reg_nid
         else:
+            if not include_retired and any(cand in retired_serials for cand in candidates):
+                continue
             is_live = any(s in candidates for (_, s) in all_live)
             already_alerted = any(s in candidates for (_, s) in seen_missing)
             nid = local_node_id
         if not is_live and not already_alerted:
             display_serial = (raw_aliases[0] if raw_aliases else None) or reg.get("serial") or reg.get("device_id")
-            node_name = remote_by_node[nid][0] if nid in remote_by_node else local_node_name
+            if nid in remote_by_node:
+                node_name = remote_by_node[nid][0]
+            elif nid in retired_node_names:
+                node_name = retired_node_names[nid]
+            elif nid == local_node_id:
+                node_name = local_node_name
+            else:
+                node_name = str(nid)[:8]
             label = reg.get("label") or reg.get("device_id") or display_serial
             alerts.append({
                 "kind": "device_offline",
@@ -311,8 +419,11 @@ def evaluate(
     # 4. Per-device offline / low battery / high temp checks
     for rec in devices_out:
         nid, name, serial = rec["node_id"], rec["node_name"], rec["serial"]
+        norm_s = rec.get("normalized_serial") or normalize_serial(serial)
         if not rec["online"]:
-            if (nid, serial) not in seen_missing:
+            if not include_retired and (nid, norm_s) in retired_device_keys:
+                continue
+            if (nid, norm_s) not in seen_missing:
                 alerts.append({
                     "kind": "device_offline",
                     "severity": "critical",
@@ -372,6 +483,8 @@ def evaluate(
         "alerts": alerts,
         "nodes": nodes_out,
         "devices": devices_out,
+        "retired_nodes": retired_nodes,
+        "retired_devices": retired_devices,
     }
 
 

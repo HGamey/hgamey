@@ -165,13 +165,29 @@ JOB_ID = re.compile(r"[0-9a-f]{12}")
 
 
 def pending_all(jobs, limit=50):
-    """Pending approvals across this node's jobs, newest first (dashboard / Telegram bridge)."""
+    """Pending approvals across active jobs, newest first (avoids scanning 18k done dirs)."""
     items = []
-    try:
-        names = os.listdir(jobs.dir)
-    except FileNotFoundError:
-        return []
-    for jid in names:
+    queue = getattr(getattr(jobs, "dispatch", None), "queue", None)
+    if queue is not None:
+        candidate_ids = [r["job_id"] for r in queue.rows(("preparing", "queued", "claimed", "blocked"))]
+        # Also include small synthetic test dirs without allocating an 18k list via os.listdir().
+        disk_names = []
+        try:
+            with os.scandir(jobs.dir) as it:
+                for entry in it:
+                    disk_names.append(entry.name)
+                    if len(disk_names) > 100:
+                        break
+        except FileNotFoundError:
+            disk_names = []
+        if len(disk_names) <= 100:
+            candidate_ids = list(dict.fromkeys([*candidate_ids, *disk_names]))
+    else:
+        try:
+            candidate_ids = os.listdir(jobs.dir)
+        except FileNotFoundError:
+            return []
+    for jid in candidate_ids:
         if not JOB_ID.fullmatch(jid) or not os.path.isdir(os.path.join(jobs.dir, jid, "approvals")):
             continue
         for item in list_requests(jobs, jid, pending_only=True):
