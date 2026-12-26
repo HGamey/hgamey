@@ -285,10 +285,11 @@ def _redact(s):
 # ═════════════ 主体 ═════════════
 
 class Dash:
-    def __init__(self, phonefarm_root, gol_root, jobs_dir, jobs=None, fleet=None, lan_plain=False):
+    def __init__(self, phonefarm_root, gol_root, jobs_dir, jobs=None, fleet=None, lan_plain=False, remote=None):
         self._lan_plain = lan_plain
         self.pf_root, self.gol_root, self.jobs_dir = phonefarm_root, gol_root, jobs_dir
         self.job_service = jobs
+        self.remote = remote
         node_dir = os.path.dirname(os.path.dirname(jobs_dir.rstrip("/")))  # ~/node
         self.goals = dash_goals.Goals(os.environ.get("HG_GOALS_DIR", os.path.join(node_dir, "goals")),
                                       os.path.join(os.path.dirname(jobs_dir.rstrip("/")), "_dash", "demo-goals"),
@@ -1375,11 +1376,19 @@ class Dash:
                     reg_devices = raw_reg.get("devices") if isinstance(raw_reg.get("devices"), list) else (raw_reg.get("items") or [])
             except Exception:  # noqa: BLE001
                 reg_devices = []
+        local_remote = None
+        remote_svc = getattr(self, "remote", None)
+        if remote_svc is not None:
+            try:
+                local_remote = remote_svc.devices()
+            except Exception:  # noqa: BLE001
+                local_remote = None
         local_fleet_snap = self.monitor.snapshot()
         fh = fleet_health.evaluate(
             local_node_id=local_node_id,
             local_node_name=local_name,
             local_fleet=local_fleet_snap,
+            local_remote=local_remote,
             remote_nodes=remote_nodes,
             registered_devices=reg_devices,
             remote_seen_store=getattr(js, "remote_seen", None) if js else None,

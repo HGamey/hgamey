@@ -138,17 +138,23 @@
       : (center ? `中心已用 ${center.used_pct ?? "—"}%` : "无存储目标");
   }
 
-  let polling = null;
+  let polling = null, summaryPolling = null;
+  function pollSummary() {
+    if (summaryPolling) return summaryPolling;
+    summaryPolling = api("/dash/api/summary")
+      .then(summary => { if (summary) { S.summary = summary; renderSummary(summary); } })
+      .catch(() => null)
+      .finally(() => { summaryPolling = null; });
+    return summaryPolling;
+  }
   async function pollHome() {
     if (polling) return polling;
+    // Fire /dash/api/summary independently so top 4 KPI cards paint in <150ms without waiting on /dash/api/home.
+    pollSummary();
     polling = (async () => {
       try {
-        const [h, summary] = await Promise.all([
-          api("/dash/api/home"),
-          api("/dash/api/summary").catch(() => null),
-        ]);
+        const h = await api("/dash/api/home");
         S.home = h;
-        if (summary) { S.summary = summary; renderSummary(summary); }
         $("live").className = "live ok"; $("live-text").textContent = `实时 · ${hm(h.now)}`;
         $("live").title = `最近更新 ${full(h.now)}`;
         renderQuestions(h); renderReviews(h); renderTasks(h); renderReports(h); renderPhones(h); renderAgents(h); renderSteerBtn(h);

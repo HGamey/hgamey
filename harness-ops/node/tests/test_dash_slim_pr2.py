@@ -778,6 +778,73 @@ class DashSlimPR2Tests(unittest.TestCase):
         finally:
             ds.close()
 
+    def test_home_summary_paints_independently_before_slow_home_api(self):
+        self.board.goals = mock.Mock(list=lambda: [], harness_support=lambda: {"ok": False, "error": None})
+        self.board.shot_dir = str(self.tmp / "screens")
+        self.board.jobs_dir = str(self.jobs.dir)
+        self.board.monitor.history = lambda: []
+        if getattr(self.board, "_summary_cache", None) is not None:
+            self.board._summary_cache.clear()
+
+        home_held = []
+        base = "http://%s:%d" % self.address
+        try:
+            with self._browser_page() as page:
+                # Hold /dash/api/home in-flight so it CANNOT resolve before we assert KPI paint!
+                def hold_home(route):
+                    home_held.append(route)
+
+                page.route("**/dash/api/home", hold_home)
+                page.goto(base + "/dash")
+                # Top 4 KPI cards must paint immediately from /dash/api/summary even while /dash/api/home is pending
+                page.wait_for_selector("#kpi-redteam-val .ov-ok", timeout=5000)
+                self.assertTrue(home_held, "expected /dash/api/home to still be in-flight when summary KPIs painted")
+                self.assertIn("已三签", page.text_content("#kpi-redteam-val"))
+                self.assertIn("在线", page.text_content("#kpi-fleet-val"))
+                # Now fulfill /dash/api/home and confirm progressive completion
+                for route in home_held:
+                    route.fulfill(json={
+                        "now": time.time(), "steer": False, "questions": [], "reviews": [],
+                        "tasks": [], "slots": [], "fleet_age_s": 0, "elsewhere": [], "agents": [],
+                    })
+                page.wait_for_selector("#live.ok", timeout=5000)
+                page.wait_for_load_state("networkidle")
+        finally:
+            self._drain_caches()
+
+    def test_summary_includes_local_remote_devices_and_live_truth_meeting_status(self):
+        mdir = self.tmp / "meeting-live-flag"
+        mdir.mkdir(parents=True)
+        (mdir / "MEETING.html").write_text("<!doctype html><html><body>live</body></html>", encoding="utf-8")
+        (mdir / "meeting-status.json").write_text(json.dumps({"live_truth": True}), encoding="utf-8")
+        self.board.meeting_dir = str(mdir)
+        self.board.goals = mock.Mock(list=lambda: [], harness_support=lambda: {"ok": False, "error": None})
+        self.board.shot_dir = str(self.tmp / "screens")
+        self.board.jobs_dir = str(self.jobs.dir)
+        self.board.monitor.history = lambda: []
+        # Simulate cold restart: local FleetState has NOT sampled USB devices yet (devices=[]),
+        # while node_remote.Remote.devices() already sees 2 live local USB devices.
+        self.board.monitor.snapshot = lambda: {
+            "devices": [], "lock": {"status": "free"}, "age_s": None, "error": None,
+        }
+        self.board.remote = mock.Mock(devices=lambda: {
+            "devices": [
+                {"serial": "USBDEV001", "transport": "adb", "state": "device"},
+                {"serial": "USBDEV002", "transport": "hdc", "state": "device"},
+            ]
+        })
+        if getattr(self.board, "_summary_cache", None) is not None:
+            self.board._summary_cache.clear()
+        try:
+            code, summary = self.web("GET", "/summary?refresh=1")
+            self.assertEqual(code, 200)
+            fh = summary["fleet_health"]
+            self.assertEqual(fh["online_devices"], 2, fh)
+            self.assertEqual(fh["total_devices"], 2, fh)
+            self.assertEqual(summary["meeting"]["status"], "live", summary["meeting"])
+        finally:
+            self._drain_caches()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1463,6 +1463,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
         jobs.remote_seen = fleet_health.RemoteSeenStore(os.path.join(jobs.data_root, "_fleet", "remote_seen.json"))
     from node_remote_center import RemoteCenter
     jobs.remote_center = RemoteCenter(jobs, remote)
+    if board is not None and remote is not None and getattr(board, "remote", None) is None:
+        board.remote = remote
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -4152,6 +4154,8 @@ def main():
                 backend=owner_backend)
         except Exception as e:  # noqa: BLE001
             log(f"node_remote 起不来，/remote 不可用: {e!r}")
+    if board is not None and remote is not None:
+        board.remote = remote
     srv = GracefulThreadingHTTPServer((a.host, a.port), make_handler(McpChild(root), jobs, token, board, fleet=fleet,
                                                                      remote=remote, canonical_host=a.canonical_host))
     if a.auto_offload_below_gib and getattr(jobs, "dataset_storage", None) is not None:
