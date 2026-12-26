@@ -48,6 +48,14 @@ class DashSlimPR2Tests(unittest.TestCase):
         code, res = self.cli("POST", "/results", body)
         self.assertEqual(code, 201, res)
 
+    def _drain_caches(self):
+        ds = getattr(self.jobs, "dataset_storage", None)
+        if ds is not None:
+            ds.close(timeout=5.0)
+        sc = getattr(self.board, "_summary_cache", None)
+        if sc is not None and hasattr(sc, "close"):
+            sc.close(timeout=5.0)
+
     def test_four_tabs_overview_kpis_and_datasets_redteam_badges_and_filters(self):
         jid = "cdcdcdcdcdcd"
         out = Path(self.jobs.path(jid, "out"))
@@ -149,8 +157,10 @@ class DashSlimPR2Tests(unittest.TestCase):
             detail = page.locator('tr.ds-version[data-result="gi-set2-compact"] + tr.ds-detail .ds-rt-detail')
             detail.wait_for(state="visible", timeout=10000)
             self.assertIn("wall clip", detail.text_content())
+            page.wait_for_load_state("networkidle")
 
             self.assertEqual(errors, [], f"unexpected page errors: {errors}")
+        self._drain_caches()
 
     def test_tuesday_meeting_page_live_truth_handbook_and_thumbnail_resizing(self):
         # Set up meeting_dir WITHOUT MEETING.html (tests built-in fallback) + one real PNG image for ?thumb=1
@@ -224,7 +234,9 @@ class DashSlimPR2Tests(unittest.TestCase):
             page.set_viewport_size({"width": 390, "height": 844})
             overflow = page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
             self.assertLessEqual(overflow, 0, f"expected 0 horizontal overflow at 390x844, got {overflow}px")
+            page.wait_for_load_state("networkidle")
             self.assertEqual(errors, [], f"unexpected page errors on /dash/meeting/: {errors}")
+        self._drain_caches()
 
     def test_meeting_thumb_single_flight_no_disk_read_on_hot_hit_and_etag_invalidation(self):
         try:
@@ -449,9 +461,9 @@ class DashSlimPR2Tests(unittest.TestCase):
                 page.wait_for_selector('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge')
                 self.assertIn("摘要漂移", page.text_content('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge'))
                 self.assertIn("已三签可交付", page.text_content('tr.ds-version[data-result="gi-batch-01-compact"] .ds-rt-badge'))
+                page.wait_for_load_state("networkidle")
         finally:
-            if getattr(self.jobs, "dataset_storage", None) is not None:
-                self.jobs.dataset_storage.close()
+            self._drain_caches()
 
     def test_status_summary_map_remote_final_false_zero_targets_get_n_plus_1(self):
         # Synthetic remote jobs with collected receipt `final=False`:
