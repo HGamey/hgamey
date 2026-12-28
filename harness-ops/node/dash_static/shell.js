@@ -1,4 +1,4 @@
-// HGamey 工作台外壳：主导航 6 项 + 「更多」菜单；节点身份收进节点名按钮；窄屏两行，标签可横向滚动。
+// HGamey 工作台外壳：主导航 4 项 + 「更多」菜单；节点身份收进节点名按钮；窄屏两行，标签可横向滚动。
 // 每页引入：紧跟旧 header.top 之后放 <script src="/dash/static/shell.js"></script>，外壳随首屏一起画出、替换旧顶栏；
 // 执行目标框由页尾的 target.js 生成，生成时再接上。
 // crypto.randomUUID 只在安全上下文（HTTPS、localhost）里有；明文入口（frp、局域网地址）上用 getRandomValues 补一个
@@ -94,7 +94,7 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     const moreWrap = el("div", "shell-more");
     const moreBtn = el("button", "shell-tab shell-more-btn");
     moreBtn.type = "button";
-    moreBtn.setAttribute("aria-haspopup", "true");
+    moreBtn.setAttribute("aria-expanded", "false");
     moreBtn.setAttribute("aria-controls", "shell-more-menu");
     moreBtn.innerHTML = `<span>${here ? here[1] : "更多"}</span><svg aria-hidden="true" viewBox="0 0 12 12" width="12" height="12"><path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     if (here) moreBtn.setAttribute("aria-current", "page");
@@ -130,7 +130,13 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     menu.append(list, tech, logout);
     moreWrap.append(moreBtn, menu);
     nav.append(tabs, moreWrap);
-    disclosure(moreBtn, menu);
+    const toggleMenu = disclosure(moreBtn, menu);
+    moreBtn.addEventListener("keydown", event => {
+      if (event.key !== "ArrowDown") return;
+      event.preventDefault();
+      toggleMenu(true);
+      menu.querySelector("a").focus();
+    });
 
     const actBox = el("div", "shell-actions");
     for (const n of actions) actBox.append(n);

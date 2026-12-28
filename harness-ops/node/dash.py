@@ -132,6 +132,7 @@ ACTIVE_PAGES = frozenset({
     "/dash/research/flow",
     "/dash/research/open",
     "/dash/meeting",
+    "/dash/meeting/tuesday",
 })
 RETIRED_REDIRECTS = {
     "/dash/command": "/dash",

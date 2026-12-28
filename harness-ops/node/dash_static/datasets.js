@@ -6,18 +6,21 @@
   const $ = id => document.getElementById(id), API = '/dash/api', DASH = '—';
   const PAIRING = {simulated: ['模拟低清', 'warn'], real: ['真实配对', 'ok'], unpaired: ['无配对', 'off'], mixed: ['混合（含模拟）', 'warn']};
   const REDTEAM_BADGE = {
-    approved: ['🟢 已三签可交付', 'ok'],
-    stale: ['🔴 摘要漂移', 'bad'],
-    vetoed: ['🔴 已拦截 VETO', 'bad'],
-    quarantined: ['🔴 已拦截 VETO', 'bad'],
-    pending_vlm: ['🟡 待视觉复核', 'warn'],
+    approved: ['已三签可交付', 'ok'],
+    stale: ['摘要漂移', 'bad'],
+    vetoed: ['已拦截 VETO', 'bad'],
+    quarantined: ['已拦截 VETO', 'bad'],
+    pending_vlm: ['待视觉复核', 'warn'],
     pending_redteam: ['🟡 待红队签审', 'warn'],
   };
   const COLUMNS = [['版本'], ['配对'], ['游戏'], ['设备', 'ds-dev'], ['采集方法', 'tech ds-method'], ['帧数', 'num'], ['场景', 'num'], ['训练 / 验证 / 测试', 'num'], ['大小', 'num']];
   const PREVIEW = /\.(png|jpe?g|webp|gif|avif)$/i, MIME = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif'};
   const REPORTS = ['qa_report.json', 'manifest.json', 'split.json'], FIRST_PREVIEWS = 8, TEXT_LIMIT = 1 << 20;
   const opened = new Set(), unfolded = new Set();   // result IDs and replaced dataset names open across a refresh
-  const filterState = {status: 'all', game: 'all', showRaw: null, showSuperseded: false};
+  const requested = new URLSearchParams(location.search).get('status');
+  const status = ['approved', 'vetoed', 'pending'].includes(requested) ? requested : 'all';
+  // Summary includes raw sets and counts vetoed versions even after replacement.
+  const filterState = {status, game: 'all', showRaw: status === 'all' ? null : true, showSuperseded: status === 'vetoed'};
   let allLoadedItems = [];
   let hashResult = (() => {
     const m = /^#result=([^&]+)/.exec(location.hash || '');
@@ -151,77 +154,142 @@
     if (tips.length) badge.title = tips.join('\n');
     return badge;
   }
-  function renderFilterBar(items) {
-    const bar = $('ds-filter-bar');
-    if (!bar) return;
-    if (!items.length) { bar.hidden = true; bar.replaceChildren(); return; }
-    const compactCount = items.filter(it => !it.superseded_by && isCompactItem(it)).length;
-    const rawCount = items.filter(it => !it.superseded_by && !isCompactItem(it)).length;
-    const supersededCount = items.filter(it => !!it.superseded_by).length;
-    if (filterState.showRaw === null) {
-      filterState.showRaw = !(compactCount >= 5 && rawCount > 0);
+  const search = $('ds-search'), bar = $('ds-filter-bar');
+  const pills = bar.querySelector('.ds-filter-pills'), controls = bar.querySelector('.ds-filter-controls');
+  const statusGroup = item => {
+    const key = auditKey(item);
+    return key === 'approved' ? key : ['vetoed', 'stale'].includes(key) ? 'vetoed' : 'pending';
+  };
+  function inScope(item) {
+    if (filterState.game !== 'all' && item.labels?.game_id !== filterState.game) return false;
+    if (item.superseded_by) return unfolded.has(nameOf(item));
+    return filterState.showRaw || isCompactItem(item);
+  }
+  // Search the existing rows in place. Typing must not re-fetch storage, previews or open QA panels.
+  function applySearch() {
+    const query = search.value.trim().toLowerCase();
+    const counts = {all: 0, approved: 0, vetoed: 0, pending: 0};
+    const matches = new Set();
+    for (const item of allLoadedItems) {
+      const labels = item.labels || {};
+      if (query && ![nameOf(item), item.result_id, item.dataset.version, labels.game_id,
+        gameName(labels.game_id), labels.device, models.get(labels.device)].join(' ').toLowerCase().includes(query)) continue;
+      matches.add(item.result_id);
+      if (!inScope(item)) continue;
+      counts.all++;
+      counts[statusGroup(item)]++;
     }
-    const basePool = items.filter(it => {
-      if (it.superseded_by && !filterState.showSuperseded) return false;
-      if (!filterState.showRaw && !isCompactItem(it) && !opened.has(it.result_id) && hashResult !== it.result_id) return false;
-      return true;
-    });
-    const counts = {all: basePool.length, approved: 0, vetoed: 0, pending: 0};
-    for (const it of basePool) {
-      const k = auditKey(it);
-      if (k === 'approved') counts.approved++;
-      else if (k === 'vetoed' || k === 'stale') counts.vetoed++;
-      else counts.pending++;
+    for (const btn of pills.children) {
+      const key = btn.dataset.filterStatus;
+      btn.setAttribute('aria-pressed', String(key === filterState.status));
+      btn.lastChild.textContent = counts[key];
+    }
+    let any = false;
+    for (const group of currentTable.tBodies) {
+      let found = false;
+      for (const row of group.querySelectorAll('.ds-version')) {
+        row.hidden = !matches.has(row.dataset.result);
+        if (!row.hidden) found = true;
+      }
+      group.hidden = !found;
+      any ||= found;
+    }
+    $('ds-count').textContent = '显示 ' + counts[filterState.status] + ' 项';
+    $('datasets').hidden = !any;
+    showMessage(any ? '' : '没有匹配的数据集，请调整筛选条件。');
+  }
+  search.oninput = applySearch;
+  document.addEventListener('keydown', event => {
+    if (bar.hidden || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]')) return;
+    if (event.key === '/' && !event.target.matches('input, textarea, select, [contenteditable]')) {
+      event.preventDefault();
+      search.focus();
+      search.select();
+    } else if (event.key === 'Escape' && event.target === search) {
+      event.preventDefault();
+      search.value = '';
+      applySearch();
+    }
+  });
+  for (const [key, label] of [['all', '全部'], ['approved', '已过审'], ['vetoed', 'VETO 硬锁'], ['pending', '待审']]) {
+    const btn = el('button', label, 'ds-filter-pill');
+    btn.dataset.filterStatus = key;
+    btn.append(el('span'));
+    btn.onclick = () => {
+      filterState.status = key;
+      const url = new URL(location.href);
+      if (key === 'all') url.searchParams.delete('status');
+      else url.searchParams.set('status', key);
+      history.replaceState(history.state, '', url);
+      render(allLoadedItems);
+    };
+    pills.append(btn);
+  }
+  function renderFilterBar(items) {
+    bar.hidden = !items.length;
+    if (items === allLoadedItems) return;
+    const firstLoad = !allLoadedItems.length;
+    // A compact job can turn the version being inspected into a predecessor
+    // between polls. Keep that panel in reach without overriding later folds.
+    const inspected = new Set(allLoadedItems.filter(it => !it.superseded_by && opened.has(it.result_id))
+      .map(it => it.result_id));
+    allLoadedItems = items;
+    const current = items.filter(it => !it.superseded_by);
+    const compactCount = current.filter(isCompactItem).length;
+    const rawCount = current.length - compactCount;
+    const supersededCount = items.length - current.length;
+    if (!compactCount || !rawCount) filterState.showRaw = true;
+    else if (filterState.showRaw === null) filterState.showRaw = compactCount < 5;
+    // Mixed groups have always shown their older versions alongside the current one.
+    // Fully superseded names start collapsed but can still be opened individually.
+    const currentNames = new Set(current.map(nameOf));
+    for (const item of items) {
+      if (!item.superseded_by) continue;
+      const name = nameOf(item);
+      if (filterState.showSuperseded || inspected.has(item.result_id) ||
+          (firstLoad && status === 'all' && currentNames.has(name))) unfolded.add(name);
+    }
+    const linked = items.find(it => it.result_id === hashResult);
+    if (linked) {
+      if (linked.superseded_by) unfolded.add(nameOf(linked));
+      else if (!isCompactItem(linked)) filterState.showRaw = true;
+      if (filterState.status !== statusGroup(linked)) filterState.status = 'all';
     }
     const gameSet = new Map();
-    for (const it of items) {
-      const gid = it.labels?.game_id || '';
-      if (!gid) continue;
-      if (!gameSet.has(gid)) gameSet.set(gid, gameName(gid) || gid);
+    for (const item of items) {
+      const id = item.labels?.game_id;
+      if (id) gameSet.set(id, gameName(id) || id);
     }
-    bar.replaceChildren();
-    const pills = el('div', null, 'ds-filter-pills');
-    const specs = [
-      ['all', `全部 (${counts.all})`],
-      ['approved', `🟢 已三签可交付 (${counts.approved})`],
-      ['vetoed', `🔴 已拦截 VETO (${counts.vetoed})`],
-      ['pending', `🟡 待红队签审 (${counts.pending})`],
-    ];
-    for (const [key, text] of specs) {
-      const btn = el('button', text, 'ds-filter-pill' + (filterState.status === key ? ' active' : ''));
-      btn.type = 'button';
-      btn.dataset.filterStatus = key;
-      btn.setAttribute('aria-pressed', String(filterState.status === key));
-      btn.onclick = () => { filterState.status = key; render(allLoadedItems, false); };
-      pills.append(btn);
-    }
-    const controls = el('div', null, 'ds-filter-controls');
-    if (gameSet.size > 0) {
+    controls.replaceChildren();
+    if (!gameSet.has(filterState.game)) filterState.game = 'all';
+    if (gameSet.size) {
       const sel = el('select', null, 'ds-filter-select');
       sel.setAttribute('aria-label', '按游戏筛选');
-      sel.append(new Option('全部游戏', 'all', filterState.game === 'all', filterState.game === 'all'));
-      for (const [gid, label] of [...gameSet.entries()].sort((a, b) => a[1].localeCompare(b[1], 'zh-CN'))) {
-        sel.append(new Option(label, gid, filterState.game === gid, filterState.game === gid));
+      sel.append(new Option('全部游戏', 'all'));
+      for (const [gid, label] of [...gameSet].sort((a, b) => a[1].localeCompare(b[1], 'zh-CN'))) {
+        sel.append(new Option(label, gid));
       }
-      sel.onchange = () => { filterState.game = sel.value; render(allLoadedItems, false); };
+      sel.value = filterState.game;
+      sel.onchange = () => { filterState.game = sel.value; render(allLoadedItems); };
       controls.append(sel);
     }
-    if (rawCount > 0 && compactCount > 0) {
-      const lbl = el('label', null, 'ds-filter-check');
-      const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!filterState.showRaw;
-      cb.onchange = () => { filterState.showRaw = cb.checked; render(allLoadedItems, false); };
-      lbl.append(cb, ` 显示原始 raw (${rawCount})`);
-      controls.append(lbl);
+    function toggle(key, text) {
+      const label = el('label', null, 'ds-filter-check'), cb = el('input');
+      cb.type = 'checkbox';
+      cb.checked = filterState[key];
+      cb.onchange = () => {
+        filterState[key] = cb.checked;
+        if (key === 'showSuperseded') {
+          unfolded.clear();
+          if (cb.checked) for (const item of items) if (item.superseded_by) unfolded.add(nameOf(item));
+        }
+        render(allLoadedItems);
+      };
+      label.append(cb, text);
+      controls.append(label);
     }
-    if (supersededCount > 0) {
-      const lbl = el('label', null, 'ds-filter-check');
-      const cb = el('input'); cb.type = 'checkbox'; cb.checked = !!filterState.showSuperseded;
-      cb.onchange = () => { filterState.showSuperseded = cb.checked; render(allLoadedItems, false); };
-      lbl.append(cb, ` 展开已替代旧版 (${supersededCount})`);
-      controls.append(lbl);
-    }
-    bar.append(pills, controls);
-    bar.hidden = false;
+    if (rawCount && compactCount) toggle('showRaw', '显示原始 raw (' + rawCount + ')');
+    if (supersededCount) toggle('showSuperseded', '展开已替代旧版 (' + supersededCount + ')');
   }
 
   function row(item) {
@@ -232,6 +300,12 @@
     if (item.superseded_by) tr.classList.add('ds-superseded');
     const verBox = el('div', null, 'ds-ver-cell');
     verBox.append(open, auditBadge(item));
+    if (item.audit_status === 'approved' || item.verdict) {
+      const match = item.manifest_matches === true;
+      const digest = el('span', match ? 'SHA-256 一致' : 'SHA-256 未通过', 'ds-digest ' + (match ? 'match' : 'mismatch'));
+      digest.title = 'manifest_sha256 · 当前清单与签审快照' + (match ? '一致' : '未能匹配');
+      verBox.append(digest);
+    }
     const cells = [verBox, el('span', word, `tag ${tone} ds-pairing`), game(item.labels), device(item.labels?.device),
       d.capture_method || DASH, count(d.frames), count(d.scenes), splits(d.splits), size(d.size_bytes)];
     cells.forEach((value, i) => { const td = el('td', value instanceof Node ? null : value, COLUMNS[i][1]); if (value instanceof Node) td.append(value); tr.append(td); });
@@ -246,7 +320,6 @@
     return [tr, panel];
   }
   function render(items, forceRefresh = false) {
-    allLoadedItems = items;
     renderFilterBar(items);
     const box = $('datasets'), empty = !items.length;
     box.hidden = empty; showMessage(empty ? '还没有登记过数据集。' : '');
@@ -256,23 +329,11 @@
         .then(found => renderStorageTargets(found.targets || []), () => {});
       return;
     }
-    const visibleItems = items.filter(it => {
-      if (it.result_id === hashResult || opened.has(it.result_id)) return true;
-      if (!filterState.showRaw && !isCompactItem(it) && !it.superseded_by) return false;
-      if (filterState.game !== 'all' && (it.labels?.game_id || '') !== filterState.game) return false;
-      if (filterState.status !== 'all') {
-        const k = auditKey(it);
-        if (filterState.status === 'approved' && k !== 'approved') return false;
-        if (filterState.status === 'vetoed' && k !== 'vetoed' && k !== 'stale') return false;
-        if (filterState.status === 'pending' && (k === 'approved' || k === 'vetoed' || k === 'stale')) return false;
-      }
-      return true;
+    const visibleItems = items.filter(item => {
+      // Preserve individually expandable historical groups on the unfiltered index.
+      if (item.superseded_by && filterState.status === 'all' && filterState.game === 'all') return true;
+      return inScope(item) && (filterState.status === 'all' || statusGroup(item) === filterState.status);
     });
-    if (!visibleItems.length) {
-      box.hidden = true;
-      showMessage('当前筛选条件下没有匹配的数据集。');
-      return;
-    }
     const table = el('table', null, 'ds-table'), head = el('tr');
     head.append(...COLUMNS.map(([label, kind]) => el('th', label, kind)));
     const thead = el('thead'); thead.append(head); table.append(thead);
@@ -283,8 +344,8 @@
       if (gone) {   // folded and grey, named by what replaced it
         const fold = el('button', name, 'ds-fold'), by = [...new Set(list.map(item => byId.has(item.superseded_by) ? nameOf(byId.get(item.superseded_by)) : item.superseded_by))];
         const show = open => { body.classList.toggle('open', open); fold.setAttribute('aria-expanded', String(open)); if (open) unfolded.add(name); else unfolded.delete(name); };
-        fold.type = 'button'; fold.addEventListener('click', () => show(!body.classList.contains('open')));
-        body.classList.add('ds-replaced'); show(filterState.showSuperseded || unfolded.has(name) || list.some(item => opened.has(item.result_id)));
+        fold.type = 'button'; fold.addEventListener('click', () => { show(!body.classList.contains('open')); applySearch(); });
+        body.classList.add('ds-replaced'); show(unfolded.has(name));
         th.append(fold, el('small', `${list.length} 个版本`), el('small', `已被 ${by.join('、')} 取代`, 'ds-replaced-by'));
       } else th.append(el('span', name), el('small', `${list.length} 个版本`));
       const purpose = list.find(item => item.dataset.purpose)?.dataset.purpose || about(list[0]);   // the newest version that says it
@@ -294,12 +355,16 @@
         th.append(samples);
       }
       title.append(th); body.append(title);
-      for (const item of list) body.append(...row(item));
+      for (const item of list) {
+        if (!gone && item.superseded_by && !unfolded.has(name)) continue;
+        body.append(...row(item));
+      }
       table.append(body);
     }
     currentItems = items;
     currentTable = table;
     box.replaceChildren(table);
+    applySearch();
     if (hashResult) {
       const target = [...table.querySelectorAll('tr.ds-version')].find(r => r.dataset.result === hashResult);
       hashResult = null;
@@ -660,8 +725,11 @@
         const figure = el('figure', null, 'ds-sample'), image = el('img');
         Object.assign(image, {alt: sample.label, loading: 'lazy', src: HGTarget.url(sample.url)});
         image.onerror = () => { figure.remove(); box.hidden = !box.children.length; };
-        image.onclick = () => { $('zoom').querySelector('img').src = image.src; $('zoom').querySelector('img').alt = sample.label; $('zoom').showModal(); };
-        figure.append(image, el('figcaption', sample.label));
+        const preview = el('button');
+        preview.type = 'button';
+        preview.onclick = () => enlarge(image.src, sample.label);
+        preview.append(image);
+        figure.append(preview, el('figcaption', sample.label));
         box.append(figure);
       }
       box.hidden = false;
@@ -1729,14 +1797,16 @@
       if (info.redteam_signoff) {
         const rs = info.redteam_signoff, latest = rs.latest || rs;
         const rtRow = el('div', null, 'ds-storage-row ds-rt-detail');
-        const k = (rs.audit_status === 'approved' && rs.manifest_matches === false) ? 'stale' : (rs.audit_status || 'pending_redteam');
+        const k = auditKey(rs);
         const [rtLabel, rtTone] = REDTEAM_BADGE[k] || REDTEAM_BADGE.pending_redteam;
         rtRow.append(el('span', `红队签审 · ${rtLabel}`, `tag ${rtTone}`));
         const rtParts = [];
         if (latest.signer_actor) rtParts.push(`签审人 ${latest.signer_actor}`);
         if (latest.verdict) rtParts.push(`结论 ${latest.verdict}`);
-        if (rs.manifest_matches === false) rtParts.push('⚠️ 清单摘要已漂移，交付同步已锁定');
-        else if (rs.audit_status !== 'approved') rtParts.push('🔒 #258 硬锁：未三签 PASS 禁止同步交付机');
+        if (rs.manifest_matches === true) rtParts.push('manifest_sha256 一致');
+        else if (latest.manifest_sha256 || k === 'stale') rtParts.push('manifest_sha256 未通过校验');
+        else rtParts.push('暂无签审摘要');
+        if (k !== 'approved') rtParts.push('#258 硬锁 · 禁止同步交付机');
         if (latest.audit_git_commit) rtParts.push(`门禁版本 ${latest.audit_git_commit.slice(0, 7)}`);
         if (latest.note) rtParts.push(latest.note);
         if (rtParts.length) rtRow.append(el('span', rtParts.join(' · '), 'ds-compact-summary'));
@@ -2165,7 +2235,7 @@
       const image = el('img'); image.alt = source.name;
       image.src = URL.createObjectURL(new Blob([bytes], {type: MIME[fileName(source).split('.').pop().toLowerCase()]}));
       tile.append(image);
-      tile.onclick = () => { $('zoom').querySelector('img').src = image.src; $('zoom').querySelector('img').alt = source.name; $('zoom').showModal(); };
+      tile.onclick = () => enlarge(image.src, source.name);
     } catch (_) { tile.textContent = '没读到，点这里重试'; tile.classList.add('failed'); tile.onclick = () => picture(tile, source, state); }
   }
   function whereFrom(item, value, sources, others, current) {
@@ -2217,10 +2287,24 @@
 
   // A tier's original picture shows one picture pixel to a screen pixel, scrolling where it is bigger than the screen;
   // its preview stands in until it has arrived.
+  const zoom = $('zoom'), zoomImage = zoom.querySelector('img');
+  function setPixels(on) {
+    zoomImage.style.width = on ? zoomImage.naturalWidth / devicePixelRatio + 'px' : '';
+    zoomImage.classList.toggle('ds-original', on);
+    $('zoom-toggle').textContent = on ? '适应屏幕' : '1:1 原像素';
+    zoom.scrollTo(0, 0);
+  }
+  $('zoom-toggle').onclick = () => setPixels(!zoomImage.classList.contains('ds-original'));
+  $('zoom-close').onclick = () => zoom.close();
+  zoom.onclick = event => { if (event.target === zoom || event.target === zoomImage) zoom.close(); };
   let zooming = null;
   async function enlarge(src, alt, pixels, original) {
-    const dialog = $('zoom'), image = dialog.querySelector('img'), wanted = zooming = {};
-    image.src = src; image.alt = alt; image.classList.toggle('ds-pixels', pixels); dialog.showModal();
+    const image = zoomImage, wanted = zooming = {};
+    $('zoom-caption').textContent = alt;
+    $('zoom-status').textContent = original?.url ? '加载原图…' : '';
+    $('zoom-toggle').disabled = !!original?.url;
+    image.src = src; image.alt = alt; image.classList.toggle('ds-pixels', !!pixels); zoom.showModal();
+    setPixels(false);
     if (!original?.url) return;
     image.classList.add('ds-loading');
     try {
@@ -2229,15 +2313,24 @@
       full.src = wanted.url = URL.createObjectURL(blob);
       await full.decode();
       if (zooming !== wanted) { URL.revokeObjectURL(wanted.url); return; }
-      image.src = full.src; image.alt = original.path; image.style.width = `${full.naturalWidth / devicePixelRatio}px`;
-      image.classList.add('ds-original');
-    } catch (_) { /* the preview stays */ }
-    if (zooming === wanted) image.classList.remove('ds-loading');
+      image.src = full.src; image.alt = original.path;
+      await image.decode();
+      if (zooming !== wanted) return;
+      $('zoom-caption').textContent = original.path;
+      $('zoom-status').textContent = '';
+      setPixels(true);
+    } catch (_) {
+      if (zooming === wanted) $('zoom-status').textContent = '原图不可用，显示预览';
+    }
+    if (zooming === wanted) {
+      image.classList.remove('ds-loading');
+      $('zoom-toggle').disabled = false;
+    }
   }
-  $('zoom').addEventListener('click', () => $('zoom').close());
-  $('zoom').addEventListener('close', () => {
-    const image = $('zoom').querySelector('img');
+  zoom.addEventListener('close', () => {
+    const image = zoomImage;
     if (zooming?.url) URL.revokeObjectURL(zooming.url);
+    image.removeAttribute('src');
     zooming = null; image.classList.remove('ds-pixels', 'ds-loading', 'ds-original'); image.style.width = '';
   });
   $('refresh').addEventListener('click', () => load(true));

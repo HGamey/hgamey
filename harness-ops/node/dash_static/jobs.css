@@ -17,7 +17,7 @@
 .jobs-view button:disabled { opacity: .6; cursor: wait; }
 .jobs-view button[aria-busy="true"] { opacity: .75; }
 .jobs-view :is(button, a, input, select, textarea, summary, pre, [tabindex]):focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
-.skip-link { position: absolute; left: 16px; top: -80px; padding: 8px 14px; z-index: 10; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 6px; }
+.skip-link { position: absolute; left: 16px; top: -80px; padding: 8px 14px; z-index: 31; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 6px; }
 .skip-link:focus { top: 12px; }
 .jobs-page { max-width: 1440px; margin: 0 auto; padding: 32px 32px 0; }
 .page-heading { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-bottom: 24px; }

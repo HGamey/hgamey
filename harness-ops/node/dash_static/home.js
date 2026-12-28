@@ -83,20 +83,22 @@
   }
   function renderSummary(s) {
     if (!s || !$("overview-kpi")) return;
+    $("overview-kpi").setAttribute("aria-busy", "false");
     const rt = s.redteam || {};
-    const approved = rt.approved ?? 0, vetoed = rt.vetoed ?? 0, pending = rt.pending_redteam ?? 0;
-    const frames = rt.approved_frames ? ` · ${rt.approved_frames.toLocaleString("zh-CN")} 帧` : "";
+    const approved = rt.approved ?? 0, vetoed = rt.vetoed ?? 0, pending = (rt.pending_redteam ?? 0) + (rt.pending_vlm ?? 0);
+    const frames = rt.approved_frames ? `${rt.approved_frames.toLocaleString("zh-CN")} 帧` : "";
     $("kpi-redteam-val").innerHTML = `<span class="ov-ok">${approved} 套已三签</span>`;
     const pendDetail = (rt.pending_compact || rt.pending_raw)
-      ? `（精简 ${rt.pending_compact || 0} / 原始 ${rt.pending_raw || 0}）` : "";
+      ? `（精简 ${rt.pending_compact || 0} / 原始 ${rt.pending_raw || 0}${rt.pending_vlm ? " / 视觉复核 " + rt.pending_vlm : ""}）` : "";
     $("kpi-redteam-sub").innerHTML =
-      `<span class="ov-pill ov-bad">🔴 VETO ${vetoed}</span> `
-      + `<span class="ov-pill ov-warn">🟡 待审 ${pending}${esc(pendDetail)}</span>`
+      `<span class="ov-pill ov-bad">VETO ${vetoed}</span> `
+      + `<span class="ov-pill ov-warn">待审 ${pending}${esc(pendDetail)}</span>`
       + (frames ? `<span class="ov-muted">${esc(frames)}</span>` : "");
 
     const fh = s.fleet_health || {};
     const online = fh.online_devices ?? 0, total = fh.total_devices ?? 0, busy = fh.busy_devices ?? 0;
     const alerts = fh.alerts || [];
+    $("kpi-fleet").classList.toggle("warning", !!alerts.length);
     $("kpi-fleet-val").innerHTML = `<span class="${alerts.length ? "ov-warn-txt" : "ov-ok"}">${online} / ${total} 在线</span>`;
     const alertLine = alerts.length
       ? `<span class="ov-pill ov-bad">${alerts.length} 条告警</span> ${esc((alerts[0].detail || alerts[0].kind || "").slice(0, 42))}`
@@ -111,7 +113,8 @@
         const parts = [];
         if (rNodes.length) parts.push(`已退役节点 ${rNodes.length} 台（${rNodes.map(n => n.name || n.node_id?.slice(0, 8)).join("、")}）`);
         if (rDevs.length) parts.push(`已退役设备 ${rDevs.length} 台（${rDevs.map(d => d.serial).join("、")}）`);
-        rSec.innerHTML = `<details><summary>已归档退役资产（不计入活跃告警）：${esc(parts.join(" · "))}</summary><p class="ov-muted">超过 3 天离线节点/设备已自动与现役机群分离，完整历史见 <a href="/dash/fleet">手机与节点页</a>。</p></details>`;
+        const open = rSec.querySelector("details")?.open;
+        rSec.innerHTML = `<details${open ? " open" : ""}><summary>已归档退役资产（不计入活跃告警）：${esc(parts.join(" · "))}</summary><p class="ov-muted">超过 3 天离线节点/设备已自动与现役机群分离，完整历史见 <a href="/dash/fleet">手机与节点页</a>。</p></details>`;
       } else {
         rSec.hidden = true;
       }
@@ -120,8 +123,8 @@
     const rj = s.recent_jobs || [];
     const activeJobs = rj.filter(j => ["running", "preparing", "queued", "blocked"].includes(j.state));
     $("kpi-jobs-val").innerHTML = activeJobs.length
-      ? `<span class="ov-acc">${activeJobs.length} 个在跑</span>`
-      : `<span class="ov-muted-big">空闲（0 在跑）</span>`;
+      ? `<span class="ov-acc">${activeJobs.length} 个进行中</span>`
+      : `<span class="ov-muted-big">暂无进行中任务</span>`;
     $("kpi-jobs-sub").innerHTML = activeJobs.length
       ? esc(activeJobs.slice(0, 2).map(j => j.label || j.id).join(" · "))
       : `近 72h 记录 ${rj.length} 笔 · <a href="/dash/jobs">查看作业队列</a>`;
@@ -130,6 +133,7 @@
     const center = disks.find(d => d.id === "center") || disks[0];
     const others = disks.filter(d => d !== center);
     const anyLow = disks.some(d => d.below_floor);
+    $("kpi-storage").classList.toggle("critical", anyLow);
     $("kpi-storage-val").innerHTML = center
       ? `<span class="${anyLow ? "ov-bad-txt" : ""}">${esc(fmtBytes(center.free_bytes))} 空闲</span>`
       : "—";
@@ -143,7 +147,12 @@
     if (summaryPolling) return summaryPolling;
     summaryPolling = api("/dash/api/summary")
       .then(summary => { if (summary) { S.summary = summary; renderSummary(summary); } })
-      .catch(() => null)
+      .catch(() => {
+        if (!S.summary) {
+          $("overview-kpi").setAttribute("aria-busy", "false");
+          for (const sub of document.querySelectorAll(".ov-kpi-sub")) sub.textContent = "暂时无法读取，稍后自动重试";
+        }
+      })
       .finally(() => { summaryPolling = null; });
     return summaryPolling;
   }

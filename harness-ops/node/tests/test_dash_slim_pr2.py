@@ -134,11 +134,21 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertNotIn("/dash/tour", page.content())
 
             # 2) /dash/datasets shows #258 badges, folds raw by default, and filters by status
-            page.goto(base + "/dash/datasets")
+            card = page.locator("#kpi-redteam").bounding_box()
+            page.mouse.click(card["x"] + 24, card["y"] + 55)
+            page.wait_for_url(base + "/dash/datasets*")
             page.wait_for_selector('tr.ds-version[data-result="gi-set1-compact"] .ds-rt-badge')
             self.assertIn("已三签可交付", page.text_content('tr.ds-version[data-result="gi-set1-compact"] .ds-rt-badge'))
             self.assertIn("已拦截 VETO", page.text_content('tr.ds-version[data-result="gi-set2-compact"] .ds-rt-badge'))
             self.assertIn("待红队签审", page.text_content('tr.ds-version[data-result="gi-set3-compact"] .ds-rt-badge'))
+
+            self.assertIn("SHA-256 一致", page.inner_text('tr[data-result="gi-set1-compact"]'))
+            page.keyboard.press("/")
+            self.assertTrue(page.evaluate("document.activeElement.id === 'ds-search'"))
+            page.keyboard.type("gi-set1")
+            self.assertEqual(page.inner_text("#ds-count"), "显示 1 项")
+            page.keyboard.press("Escape")
+            self.assertEqual(page.input_value("#ds-search"), "")
 
             # Raw capture is folded by default when >=5 compact sets exist
             self.assertEqual(page.locator('tr.ds-version[data-result="gi-raw-capture-1"]').count(), 0)
@@ -160,13 +170,16 @@ class DashSlimPR2Tests(unittest.TestCase):
             detail = page.locator('tr.ds-version[data-result="gi-set2-compact"] + tr.ds-detail .ds-rt-detail')
             detail.wait_for(state="visible", timeout=10000)
             self.assertIn("wall clip", detail.text_content())
+            page.goto(base + "/dash/datasets?status=vetoed")
+            page.wait_for_selector('button[data-filter-status="vetoed"][aria-pressed="true"]')
+            self.assertEqual(page.locator("tr.ds-version").count(), 1)
             page.wait_for_load_state("networkidle")
 
             self.assertEqual(errors, [], f"unexpected page errors: {errors}")
         self._drain_caches()
 
     def test_tuesday_meeting_page_live_truth_handbook_and_thumbnail_resizing(self):
-        # Set up meeting_dir WITHOUT MEETING.html (tests built-in fallback) + one real PNG image for ?thumb=1
+        # Set up meeting_dir WITHOUT MEETING.html (tests built-in fallback) + two PNGs for ?thumb=1 and navigation
         mdir = self.tmp / "meeting-live"
         (mdir / "08-RedTeam-Audit-20261224").mkdir(parents=True)
         try:
@@ -180,6 +193,7 @@ class DashSlimPR2Tests(unittest.TestCase):
             png_bytes = b"\x89PNG\r\n\x1a\nfake"
             has_pil = False
         (mdir / "08-RedTeam-Audit-20261224" / "08_hm71_shadow_csm_4way_2x.png").write_bytes(png_bytes)
+        (mdir / "08-RedTeam-Audit-20261224" / "12_hm71_chinju_csm4_shadow_2x.png").write_bytes(png_bytes)
         self.board.meeting_dir = str(mdir)
         self.board.goals = mock.Mock(list=lambda: [], harness_support=lambda: {"ok": False, "error": None})
         self.board.shot_dir = str(self.tmp / "screens")
@@ -207,7 +221,7 @@ class DashSlimPR2Tests(unittest.TestCase):
         self.assertEqual(code_s, 200)
         self.assertEqual(summary["meeting"]["status"], "live")
 
-        # Verify /dash/meeting/ in real browser: back link, live KPI truth, 4 defenses, 10 defect rows, search filter
+        # Verify /dash/meeting/ in real browser: back link, live KPI truth, 4 defenses, 14 defect rows, search filter
         base = "http://%s:%d" % self.address
         errors = []
         with self._browser_page() as page:
@@ -215,23 +229,57 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertEqual(page.goto(base + "/dash/meeting/").status, 200)
             page.wait_for_function("() => document.getElementById('m-kpi-approved').textContent.includes('套')")
             self.assertEqual(page.get_attribute("a.m-back", "href"), "/dash")
-            self.assertEqual(page.locator("#m-defect-table tbody tr").count(), 10)
+            self.assertEqual(page.locator("#m-defect-table tbody tr").count(), 14)
             self.assertIn("G-RT11", page.text_content("#sec-extend"))
             self.assertIn("632043c", page.text_content("#m-defect-table"))
 
-            # Filter 10-row defect table by keyword
+            self.assertIn("20/20", page.text_content("#m-defect-table"))
+            for selector in ("#sec-defenses tbody tr:first-child", "#m-defect-table tbody tr:nth-child(14)"):
+                row = page.text_content(selector)
+                self.assertIn("internal#44@4511322", row)
+                self.assertIn("gles-ohos-4511322", row)
+                self.assertIn("非默认金丝雀灰层", row)
+            self.assertIn("待签审", page.inner_text(".m-kpi-grid"))
+            page.click("#m-present")
+            self.assertEqual(page.get_attribute("#m-present", "aria-pressed"), "true")
+            page.click("#m-theme")
+            self.assertEqual(page.evaluate("getComputedStyle(document.documentElement).colorScheme"), "dark")
+            with page.expect_request("**/dash/api/summary?refresh=1"):
+                page.click("#m-refresh")
+            page.click('.m-stage[data-layer="打包导出"]')
+            self.assertEqual(page.inner_text("#m-count"), "显示 3 / 14 项")
+            page.fill("#m-defect-search", "TBDR")
+            self.assertIn("G-Buffer", page.inner_text("#m-defect-table"))
+            page.click('#m-tags [data-layer="阴影渲染"]')
+            self.assertTrue(page.is_visible("#m-empty"))
+            page.click("#m-reset")
+            self.assertEqual(page.inner_text("#m-count"), "显示 14 / 14 项")
+            page.click('.m-stage[data-layer="平台强锁"]')
+            page.click("#m-clear")
+            # Keyword search after clearing the stage filter
             page.fill("#m-defect-search", "G-RT9")
             visible_rows = page.locator("#m-defect-table tbody tr:not([hidden])").count()
             self.assertEqual(visible_rows, 1)
 
             # Gallery card must unhide automatically (no hidden + loading="lazy" deadlock) and lightbox opens 1:1 original
             page.wait_for_selector("#m-gallery-card:not([hidden]) .m-shot img", timeout=10000)
-            page.click("#m-gallery .m-shot")
+            page.wait_for_function("document.querySelectorAll('#m-gallery .m-shot:not([hidden])').length === 2")
+            page.locator("#m-gallery .m-shot").first.click()
             page.wait_for_selector("#m-lb.open")
             lb_src = page.get_attribute("#m-lb-img", "src")
             self.assertTrue(lb_src.endswith("/dash/meeting/08-RedTeam-Audit-20261224/08_hm71_shadow_csm_4way_2x.png"), lb_src)
             self.assertNotIn("thumb=1", lb_src)
-            page.click("#m-lb-close")
+            page.keyboard.press("ArrowRight")
+            self.assertEqual(page.inner_text("#m-index"), "2 / 2")
+            self.assertIn("12_hm71", page.get_attribute("#m-lb-img", "src"))
+            page.keyboard.press("ArrowLeft")
+            self.assertEqual(page.inner_text("#m-index"), "1 / 2")
+            page.click("#m-zoom")
+            self.assertEqual(page.inner_text("#m-zoom"), "适应屏幕")
+            self.assertEqual(page.locator("#m-lb-img").evaluate("img => img.offsetWidth"), 1600)
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#m-lb", state="hidden")
+            page.click("#m-present")
 
             # 390x844 mobile viewport must have zero horizontal overflow
             page.set_viewport_size({"width": 390, "height": 844})

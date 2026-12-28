@@ -9,11 +9,30 @@
 <a class="skip-link" href="#datasets-heading">跳到数据集</a>
 <header class="top"><div class="top-right"><button id="refresh" class="ghost" type="button">刷新</button></div></header><script src="/dash/static/shell.js"></script>
 <main class="jobs-page datasets-page">
-  <div class="page-heading"><div><h1 id="datasets-heading" tabindex="-1">数据集</h1><p class="note"><a href="/dash/meeting/">周二复盘汇报</a> · <a href="/dash/api/datasets/catalog.html" target="_blank" rel="noopener">交付总目录</a>：全部现行数据集按 `#258` 红队签审真值展示。报告见<a href="/dash/research/report">交付报告总目录</a>。</p></div></div>
-  <section id="ds-filter-bar" class="ds-filter-bar" aria-label="数据集筛选" hidden></section>
+  <div class="page-heading">
+    <div><h1 id="datasets-heading" tabindex="-1">数据集交付与签审</h1>
+      <p class="note">交付前需通过三签与清单摘要校验。展开版本可查看审核记录、样图和存储状态。</p></div>
+    <nav aria-label="交付资料"><a href="/dash/meeting/tuesday">周二评审</a>
+      <a href="/dash/api/datasets/catalog.html" target="_blank" rel="noopener">交付总目录 ↗</a>
+      <a href="/dash/research/report">交付报告总目录</a></nav>
+  </div>
+  <section id="ds-filter-bar" class="ds-filter-bar" aria-label="数据集筛选" hidden>
+    <div class="ds-filter-pills" role="group" aria-label="签审状态"></div>
+    <div class="ds-filter-controls"></div>
+    <input id="ds-search" type="search" placeholder="搜索数据集、游戏或设备  /" aria-label="搜索数据集、游戏或设备" aria-keyshortcuts="/">
+    <output id="ds-count" for="ds-search"></output>
+  </section>
   <p id="message" class="note" role="status" hidden></p>
   <div id="datasets" class="ds-scroll" hidden></div>
   <section id="unreferenced-jobs" class="ds-unreferenced" aria-labelledby="unreferenced-heading" hidden></section>
 </main>
-<dialog id="zoom" class="ds-zoom" aria-label="放大预览"><img alt=""></dialog>
+<dialog id="zoom" class="ds-zoom viewer" aria-labelledby="zoom-caption" closedby="any">
+  <div class="viewer-bar">
+    <span class="viewer-title" id="zoom-caption"></span>
+    <span id="zoom-status" role="status"></span>
+    <button id="zoom-toggle">1:1 原像素</button>
+    <button id="zoom-close" autofocus>关闭</button>
+  </div>
+  <img alt="">
+</dialog>
 <script src="/dash/static/target.js"></script><script src="/dash/static/game-names.js"></script><script src="/dash/static/datasets.js"></script>

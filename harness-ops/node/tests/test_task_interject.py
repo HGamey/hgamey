@@ -25,7 +25,7 @@ class TaskInterjectTests(unittest.TestCase):
             page.route("**/dash/api/home", lambda route: route.fulfill(json={**HOME, "now": time.time()}))
             page.goto("http://%s:%d/dash" % self.address)
             page.wait_for_selector(".home-intro")
-            self.assertIn("Agent 在真手机上做实验，人随时插话 →", page.text_content(".home-intro"))
+            self.assertIn("任务进行中可随时留言", page.inner_text(".home-intro"))
 
     def test_a_running_task_offers_to_step_in_and_a_closed_one_does_not(self):
         self.task("sr-talk", state="active")

@@ -53,6 +53,8 @@ h2 { font-size: 14px; margin: 0; font-weight: 650; }
 .muted, .sub { color: var(--muted); font-size: 14px; }
 .k { color: var(--muted); font-size: 14px; }
 .note { color: var(--ink2); font-size: 14px; margin: 8px 0 0; }
+button.ghost:hover:not(:disabled) { background: var(--wash); border-color: var(--muted); }
+button.ghost:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
 button.ghost { font: inherit; font-size: 14px; background: none; border: 1px solid var(--line); color: var(--ink2); border-radius: 8px; padding: 4px 10px; cursor: pointer; }
 
 .top { position: sticky; top: 0; z-index: 5; display: flex; justify-content: space-between; align-items: center; gap: 12px;
@@ -65,7 +67,8 @@ button.ghost { font: inherit; font-size: 14px; background: none; border: 1px sol
 .pill.free { border-color: color-mix(in srgb, var(--good) 50%, transparent); }
 .live { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; color: var(--ink2); }
 .live i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
-.live.ok i { background: var(--good); animation: pulse 2s infinite; }
+.live.ok i { background: var(--good); }
+@media (prefers-reduced-motion: no-preference) { .live.ok i { animation: pulse 2s infinite; } }
 .live.bad i { background: var(--bad); }
 @keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
 
