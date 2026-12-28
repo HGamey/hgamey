@@ -229,6 +229,10 @@
     bar.hidden = !items.length;
     if (items === allLoadedItems) return;
     const firstLoad = !allLoadedItems.length;
+    // A compact job can turn the version being inspected into a predecessor
+    // between polls. Keep that panel in reach without overriding later folds.
+    const inspected = new Set(allLoadedItems.filter(it => !it.superseded_by && opened.has(it.result_id))
+      .map(it => it.result_id));
     allLoadedItems = items;
     const current = items.filter(it => !it.superseded_by);
     const compactCount = current.filter(isCompactItem).length;
@@ -238,14 +242,12 @@
     else if (filterState.showRaw === null) filterState.showRaw = compactCount < 5;
     // Mixed groups have always shown their older versions alongside the current one.
     // Fully superseded names start collapsed but can still be opened individually.
-    if (firstLoad && status === 'all') {
-      const currentNames = new Set(current.map(nameOf));
-      for (const item of items) {
-        if (item.superseded_by && currentNames.has(nameOf(item))) unfolded.add(nameOf(item));
-      }
-    }
-    if (filterState.showSuperseded) {
-      for (const item of items) if (item.superseded_by) unfolded.add(nameOf(item));
+    const currentNames = new Set(current.map(nameOf));
+    for (const item of items) {
+      if (!item.superseded_by) continue;
+      const name = nameOf(item);
+      if (filterState.showSuperseded || inspected.has(item.result_id) ||
+          (firstLoad && status === 'all' && currentNames.has(name))) unfolded.add(name);
     }
     const linked = items.find(it => it.result_id === hashResult);
     if (linked) {
