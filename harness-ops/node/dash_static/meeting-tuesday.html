@@ -103,7 +103,7 @@
         <tbody>
           <tr>
             <td><strong>灰层采集</strong></td>
-            <td>HGamey/internal<br><code>#41@22c7005</code> <code>#42@1e4c1c7</code> <code>#43@ea7c418f</code> <code>#44@4511322</code></td>
+            <td>HGamey/internal<br><code>#41@22c7005</code> <code>#42@1e4c1c7</code> <code>#43@ea7c418f</code> <code>internal#44@4511322</code><br>OHOS 非默认金丝雀灰层<br><code>gles-ohos-4511322</code></td>
             <td>非法参数、FBO 不完整或显存不足即停止。Android TBDR 回放强制 <code>force_store=1</code>。按 OpenGL ES 3.2 §13.7.2 保留 D16 的 <code>glPolygonOffset</code> 常量 <code>units</code>，修复远坡掠射角阴影粉刺。</td>
             <td>Host C++ <strong>23/23</strong>，ASan/UBSan 通过。Android NDK 与 OHOS 交叉编译 0 警告。</td>
           </tr>
@@ -156,7 +156,7 @@
           <tr data-tags="出厂门禁"><td>11</td><td><strong>UE4 近距相机淡出产生 1px 棋盘格重影</strong></td><td><code>experiments#141@332db7a</code></td><td>出厂检查识别近距淡出时的单像素交错图案，纳入数据集回归测试。</td><td>交付前拦截棋盘格残影。</td></tr>
           <tr data-tags="灰层采集 打包导出 深度几何"><td>12</td><td><strong>Android TBDR 回放丢失 G-Buffer 通道</strong></td><td><code>internal#43@ea7c418f</code> <code>experiments#142@db6faed7</code></td><td>回放强制 <code>force_store=1</code>，防止 <code>storeOp=DONT_CARE</code> 丢弃分块缓存。导出覆盖 EXR / D24S8 / D32F 全路径。</td><td>单向采集，导出时复核通道完整性。</td></tr>
           <tr data-tags="出厂门禁 查重空间"><td>13</td><td><strong>跨集同景重拍漏检</strong></td><td><code>experiments#143@a1b62fdd</code></td><td>增加 3D 相机空间邻近度围栏，在不同数据集间比较相机位置，补充图像查重。</td><td>实盘 <strong>0.14s</strong> 拦截同景重拍，53 套 0 误杀。</td></tr>
-          <tr data-tags="灰层采集 阴影渲染"><td>14</td><td><strong>CSM 4× 远坡掠射角出现 D16 阴影粉刺</strong></td><td><code>internal#44@4511322</code></td><td>按 OpenGL ES 3.2 §13.7.2 修正 <code>glPolygonOffset</code> 常量 <code>units</code> 误缩，保留原斜率和常量偏移。</td><td>灰层修复已合入，OHOS 交叉编译通过。</td></tr>
+          <tr data-tags="灰层采集 阴影渲染"><td>14</td><td><strong>CSM 4× 远坡掠射角出现 D16 阴影粉刺</strong></td><td><code>internal#44@4511322</code></td><td>按 OpenGL ES 3.2 §13.7.2 修正 <code>glPolygonOffset</code> 常量 <code>units</code> 误缩，保留原斜率和常量偏移。</td><td>修复已合入 <code>gray-layer</code>，OHOS 交叉编译通过。<code>gles-ohos-4511322</code> 已注册为非默认金丝雀灰层。</td></tr>
         </tbody>
       </table>
     </div>

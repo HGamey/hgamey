@@ -234,7 +234,11 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertIn("632043c", page.text_content("#m-defect-table"))
 
             self.assertIn("20/20", page.text_content("#m-defect-table"))
-            self.assertIn("4511322", page.text_content("#m-defect-table"))
+            for selector in ("#sec-defenses tbody tr:first-child", "#m-defect-table tbody tr:nth-child(14)"):
+                row = page.text_content(selector)
+                self.assertIn("internal#44@4511322", row)
+                self.assertIn("gles-ohos-4511322", row)
+                self.assertIn("非默认金丝雀灰层", row)
             self.assertIn("待签审", page.inner_text(".m-kpi-grid"))
             page.click("#m-present")
             self.assertEqual(page.get_attribute("#m-present", "aria-pressed"), "true")
