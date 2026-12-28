@@ -69,6 +69,13 @@ class DatasetSampleTests(unittest.TestCase):
             self.assertEqual(shown, [len(LOW), len(HIGH)])
             page.click('.ds-name:has-text("gi-sim") .ds-sample img')
             page.wait_for_selector("#zoom[open]")
+            self.assertEqual(page.inner_text("#zoom-caption"), "高清原图")
+            page.click("#zoom-toggle")
+            self.assertEqual(page.locator("#zoom img").evaluate("img => img.offsetWidth"), 2)
+            page.click("#zoom-toggle")
+            self.assertEqual(page.inner_text("#zoom-toggle"), "1:1 原像素")
+            page.keyboard.press("Escape")
+            self.assertFalse(page.is_visible("#zoom"))
 
 
 if __name__ == "__main__":

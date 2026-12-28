@@ -120,6 +120,18 @@ class DashMeetingTests(unittest.TestCase):
         self.assertEqual(hdrs3.get("Cache-Control"), "no-store")
         self.assertIn(b"meeting.js", body3)
 
+    def test_tuesday_login_returns_to_builtin_review_even_with_custom_index(self):
+        path = "/dash/meeting/tuesday"
+        status, headers, _ = self.req("GET", path, headers={"Accept": BROWSER_ACCEPT})
+        self.assertEqual(status, 303)
+        self.assertEqual(parse_qs(urlparse(headers["Location"]).query)["next"], [path])
+        status, location, cookie = self._login(path)
+        self.assertEqual((status, location), (303, path))
+        status, _, body = self.req("GET", location, headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        self.assertIn(b"meeting-tuesday.js", body)
+        self.assertNotIn(b"meeting.js", body)
+
     def test_assets_and_traversal_protection(self):
         _, _, cookie = self._login("/dash/meeting")
         hdrs_auth = {"Cookie": cookie}
