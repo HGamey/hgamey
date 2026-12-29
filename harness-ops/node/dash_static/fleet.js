@@ -390,7 +390,7 @@
     accessBusy = true; renderManagement();
     try { access = await json('/dash/api/access'); accessError = ''; }
     catch (error) { access = null; accessError = error.message; }
-    finally { accessBusy = false; renderManagement(); }
+    finally { accessBusy = false; renderManagement(); document.dispatchEvent(new CustomEvent('fleet-access', {detail:access})); }
   }
   function closeUnlock() { $('unlock-form').hidden = true; $('steer-password').value = ''; }
   async function setAccess(unlock) {
@@ -782,7 +782,11 @@
     busy(false);
     refreshNote();
   }
-  $('refresh-fleet').addEventListener('click', () => refresh(true, false, true));
+  document.addEventListener('fleet-unlocked', loadAccess);
+  $('refresh-fleet').addEventListener('click', async () => {
+    await refresh(true, false, true);
+    document.dispatchEvent(new Event('fleet-refresh'));
+  });
   $('refresh-runtime').addEventListener('click', refreshRuntime);
   $('device-registry-refresh').addEventListener('click', readDeviceRegistry);
   $('device-registry-create').addEventListener('click', () => openDeviceEditor());
