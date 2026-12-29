@@ -1658,6 +1658,13 @@ class Dash:
                     reg_devices = raw_reg.get("devices") if isinstance(raw_reg.get("devices"), list) else (raw_reg.get("items") or [])
             except Exception:  # noqa: BLE001
                 reg_devices = []
+        local_queue_snap = {}
+        if js is not None and getattr(js, "dispatch", None) is not None and hasattr(js.dispatch, "snapshot"):
+            try:
+                local_queue_snap = js.dispatch.snapshot() or {}
+            except (OSError, ValueError, sqlite3.Error):
+                local_queue_snap = {}
+        local_scopes_devs = list((((local_queue_snap.get("lease") or {}).get("device_scopes") or {}).get("devices") or []))
         local_remote = self._local_remote_nonblocking()
         local_fleet_snap = self.monitor.snapshot()
         fh = fleet_health.evaluate(
@@ -1667,6 +1674,7 @@ class Dash:
             local_remote=local_remote,
             remote_nodes=remote_nodes,
             registered_devices=reg_devices,
+            local_scopes_devices=local_scopes_devs,
             remote_seen_store=getattr(js, "remote_seen", None) if js else None,
             now=now,
             include_retired=include_retired,
@@ -1675,12 +1683,6 @@ class Dash:
         # Derive busy device refs directly from the canonical `job_selection.phones` projection over the
         # exact same local/remote snapshots so `busy_device_refs` matches `/dash/api/phones` 1-to-1,
         # deduplicates dual-alias registrations, and excludes disappeared devices even on ready nodes.
-        local_queue_snap = {}
-        if js is not None and getattr(js, "dispatch", None) is not None and hasattr(js.dispatch, "snapshot"):
-            try:
-                local_queue_snap = js.dispatch.snapshot() or {}
-            except (OSError, ValueError, sqlite3.Error):
-                local_queue_snap = {}
         local_fleet_for_phones = local_fleet_snap
         if not (local_fleet_for_phones or {}).get("devices"):
             # Keep consistency when `fleet_health.evaluate` was mocked or supplied synthetic online local devices.
@@ -1932,33 +1934,145 @@ class Dash:
                 registry = DeviceRegistry(self.job_service, self.job_service.node_id).read()
             except RegistryError:
                 pass
+        local_scopes_devs = list((((lock.get("lease") or {}).get("device_scopes") or {}).get("devices") or []))
+        if not local_scopes_devs and self.job_service and getattr(self.job_service, "dispatch", None) is not None:
+            try:
+                qsnap = self.job_service.dispatch.snapshot() or {}
+                local_scopes_devs = list((((qsnap.get("lease") or {}).get("device_scopes") or {}).get("devices") or []))
+            except (OSError, ValueError, sqlite3.Error):
+                local_scopes_devs = []
+        reg_devs = registry.get("devices") if isinstance(registry.get("devices"), list) else []
+        local_node_id = getattr(self.job_service, "node_id", None) or "local"
+        entity_of, peers_of, primary_of = fleet_health._build_entity_map(
+            local_node_id, is_local=True, scopes_devices=local_scopes_devs, registered_devices=reg_devs,
+        )
+        local_last_seen_norm = {}
+        for s_k, ts_v in (fl.get("last_seen") or {}).items():
+            if isinstance(ts_v, (int, float)) and not isinstance(ts_v, bool):
+                ns_k = fleet_health.normalize_serial(s_k)
+                if ns_k and (ns_k not in local_last_seen_norm or float(ts_v) > local_last_seen_norm[ns_k]):
+                    local_last_seen_norm[ns_k] = float(ts_v)
+
+        def _dev_online(d_row):
+            if d_row.get("online") is not None:
+                return bool(d_row.get("online"))
+            return str(d_row.get("state") or "").lower() == "device"
+
+        def _dev_own_seen(d_row):
+            return fleet_health.latest_seen_at(d_row.get("last_seen_at"), d_row.get("last_seen"))
+
+        entity_order = []
+        entity_groups = {}
         for d in fl.get("devices") or []:
-            serial = d.get("serial")
+            s_raw = d.get("serial")
+            ns = fleet_health.normalize_serial(s_raw) if s_raw else ""
+            ekey = entity_of(ns) if ns else (str(id(d)),)
+            if ekey not in entity_groups:
+                entity_order.append(ekey)
+                entity_groups[ekey] = []
+            entity_groups[ekey].append(d)
+
+        now_home = _now()
+        for ekey in entity_order:
+            group = entity_groups[ekey]
+            peers = peers_of.get(ekey, frozenset(ekey))
+            primary = primary_of.get(ekey)
+
+            def _slot_rank(d_row):
+                s_r = d_row.get("serial") or ""
+                ns_r = fleet_health.normalize_serial(s_r)
+                own_ts = fleet_health.latest_seen_at(_dev_own_seen(d_row), local_last_seen_norm.get(ns_r))
+                return (
+                    1 if _dev_online(d_row) else 0,
+                    own_ts if own_ts is not None else -1.0,
+                    1 if ns_r == primary else 0,
+                    ns_r,
+                    str(s_r),
+                )
+
+            ranked = sorted(group, key=_slot_rank, reverse=True)
+            rep = ranked[0]
+            serial = rep.get("serial")
+            group_serials = [d_row.get("serial") for d_row in ranked if d_row.get("serial")]
+            any_online = any(_dev_online(d_row) for d_row in ranked)
+            ts_cands = [_dev_own_seen(d_row) for d_row in ranked]
+            for p in peers:
+                if p in local_last_seen_norm:
+                    ts_cands.append(local_last_seen_norm[p])
+            merged_seen = fleet_health.latest_seen_at(*ts_cands)
+            is_retired = fleet_health.is_device_retired(online=any_online, seen_at=merged_seen, now=now_home)
+
             goal = next((r for r in running if r.get("job_id") and any(
-                e.get("job_id") == r["job_id"] and e.get("serial") == serial for e in lease_entries)), None)
+                e.get("job_id") == r["job_id"] and e.get("serial") in group_serials for e in lease_entries)), None)
             waiting = None
             if not goal:
-                waiting = next((r for r in running if r["state"].get("device") in (serial, None, "any")), None)
-            shot = os.path.join(self.shot_dir, re.sub(r"[^0-9A-Za-z_-]", "_", serial or "") + ".jpg")
-            b, t = d.get("battery") or {}, d.get("thermal") or {}
-            holder = self._holder(serial, lock, known) or self._reserved(serial, owners, known)
-            global_holder = self._global_holder(serial, lock, known)
-            if holder and holder.get("kind") == "global":
-                global_holder, holder = holder, None
-            registered = next((device.get("device_id") for device in registry.get("devices", []) if serial in (device.get("aliases") or [])), None)
-            slots.append({"serial": serial, "device_id": registered, "online": d.get("online"), "state": d.get("state"),
-                          "model": " ".join(x for x in (d.get("brand"), d.get("model")) if x) or None, "os": d.get("os"),
-                          "battery_pct": b.get("level_pct"), "battery_status": b.get("status"), "on_battery": b.get("on_battery"),
-                          "soc_c": t.get("soc_max_c"), "gpu_c": t.get("gpu_c"), "battery_c": b.get("temp_c") or t.get("battery_c"),
-                          "busy": self._device_busy(serial, lock, registry), "light": d.get("probe_depth") == "light",
-                          "screen_on": d.get("screen_on"),
-                          "holder": holder, "global_holder": global_holder, "cleanups": d.get("cleanups") or [],
-                          "shot_at": int(_mtime(shot)) if os.path.exists(shot) else None,
-                          "goal": goal and {"run_id": goal["run_id"], "summary": goal["state"].get("goal_summary") or goal["intent"],
-                                            "demo": goal["demo"]},
-                          "waiting_goal": waiting and {"run_id": waiting["run_id"],
-                                                       "summary": waiting["state"].get("goal_summary") or waiting["intent"],
-                                                       "holder": _holders(lock.get("held_by"))}})
+                waiting = next((r for r in running if r["state"].get("device") in (*group_serials, None, "any")), None)
+            shot_at = None
+            for s_cand in group_serials:
+                shot = os.path.join(self.shot_dir, re.sub(r"[^0-9A-Za-z_-]", "_", s_cand) + ".jpg")
+                if os.path.exists(shot):
+                    shot_at = int(_mtime(shot))
+                    break
+            holder = None
+            global_holder = None
+            for s_cand in group_serials:
+                if holder is None:
+                    h_cand = self._holder(s_cand, lock, known) or self._reserved(s_cand, owners, known)
+                    if h_cand and h_cand.get("kind") == "global":
+                        global_holder = global_holder or h_cand
+                    elif h_cand:
+                        holder = h_cand
+                if global_holder is None:
+                    global_holder = self._global_holder(s_cand, lock, known)
+            registered = None
+            for src_list in (reg_devs, local_scopes_devs):
+                for device in src_list:
+                    if not isinstance(device, dict):
+                        continue
+                    did = device.get("device_id") or device.get("id")
+                    dev_aliases = device.get("aliases") or []
+                    if any(s_cand in dev_aliases or s_cand == did for s_cand in group_serials):
+                        registered = did
+                        break
+                if registered:
+                    break
+
+            def _first_val(fn):
+                for d_row in ranked:
+                    v = fn(d_row)
+                    if v is not None:
+                        return v
+                return None
+
+            model_str = _first_val(lambda r: " ".join(x for x in (r.get("brand"), r.get("model")) if x) or None)
+            cleanups = []
+            for d_row in ranked:
+                for c_item in (d_row.get("cleanups") or []):
+                    if c_item not in cleanups:
+                        cleanups.append(c_item)
+            online_out = True if any_online else (rep.get("online") if len(ranked) == 1 else False)
+            slots.append({
+                "serial": serial, "device_id": registered, "online": online_out, "state": rep.get("state"),
+                "retired": is_retired,
+                **({"last_seen": merged_seen} if merged_seen is not None else {}),
+                "model": model_str, "os": _first_val(lambda r: r.get("os")),
+                "battery_pct": _first_val(lambda r: (r.get("battery") or {}).get("level_pct")),
+                "battery_status": _first_val(lambda r: (r.get("battery") or {}).get("status")),
+                "on_battery": _first_val(lambda r: (r.get("battery") or {}).get("on_battery")),
+                "soc_c": _first_val(lambda r: (r.get("thermal") or {}).get("soc_max_c")),
+                "gpu_c": _first_val(lambda r: (r.get("thermal") or {}).get("gpu_c")),
+                "battery_c": _first_val(lambda r: (r.get("battery") or {}).get("temp_c") or (r.get("thermal") or {}).get("battery_c")),
+                "busy": any(self._device_busy(s_cand, lock, registry) for s_cand in group_serials),
+                "light": rep.get("probe_depth") == "light",
+                "screen_on": _first_val(lambda r: r.get("screen_on")),
+                "holder": holder, "global_holder": global_holder, "cleanups": cleanups,
+                "shot_at": shot_at,
+                "goal": goal and {"run_id": goal["run_id"], "summary": goal["state"].get("goal_summary") or goal["intent"],
+                                  "demo": goal["demo"]},
+                "waiting_goal": waiting and {"run_id": waiting["run_id"],
+                                             "summary": waiting["state"].get("goal_summary") or waiting["intent"],
+                                             "holder": _holders(lock.get("held_by"))},
+            })
         while len(slots) < SLOTS_MIN:
             slots.append(None)
         q_arch, r_arch = [], []

@@ -342,26 +342,68 @@ def _extract_device_record(dev, *, node_id, node_name, source):
     }
 
 
+def _merge_same_source_records(records):
+    """Merge records within a single source (`fleet` or `remote`) that collide on `normalize_serial`.
+
+    Strictly order-independent: `online=True` beats offline, newest `last_seen_at` wins, and missing
+    metadata fields are backfilled deterministically from lower-ranked colliding rows.
+    """
+    grouped = {}
+    for rec in records:
+        grouped.setdefault(rec["normalized_serial"], []).append(rec)
+    out = {}
+    for key, group in grouped.items():
+        if len(group) == 1:
+            out[key] = group[0]
+            continue
+
+        def _rank(r):
+            ts = r.get("last_seen_at")
+            ts_val = float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else -1.0
+            return (1 if r.get("online") else 0, ts_val, str(r.get("serial") or ""))
+
+        ranked = sorted(group, key=_rank, reverse=True)
+        merged = {}
+        for r in reversed(ranked):
+            for k, v in r.items():
+                if v is not None:
+                    merged[k] = v
+        # Ensure all keys from the top-ranked row exist even if None, with top-ranked non-None values winning.
+        for k, v in ranked[0].items():
+            merged.setdefault(k, v)
+            if v is not None:
+                merged[k] = v
+        merged["online"] = any(bool(r.get("online")) for r in group)
+        merged["last_seen_at"] = latest_seen_at(*(r.get("last_seen_at") for r in group))
+        merged["normalized_serial"] = key
+        out[key] = merged
+    return out
+
+
 def _merge_node_devices(fleet_snap, remote_snap, *, node_id, node_name):
-    by_norm = {}
+    remote_recs = []
     if isinstance(remote_snap, dict):
         for dev in remote_snap.get("devices") or []:
             rec = _extract_device_record(dev, node_id=node_id, node_name=node_name, source="remote")
             if rec:
-                key = normalize_serial(rec["serial"])
-                rec["normalized_serial"] = key
-                by_norm[key] = rec
+                rec["normalized_serial"] = normalize_serial(rec["serial"])
+                remote_recs.append(rec)
+    by_norm = _merge_same_source_records(remote_recs)
+
+    fleet_recs = []
     if isinstance(fleet_snap, dict):
         for dev in fleet_snap.get("devices") or []:
             rec = _extract_device_record(dev, node_id=node_id, node_name=node_name, source="fleet")
             if rec:
-                key = normalize_serial(rec["serial"])
-                rec["normalized_serial"] = key
-                prior = by_norm.get(key) or {}
-                merged = {**prior, **{k: v for k, v in rec.items() if v is not None}}
-                merged["online"] = rec["online"]
-                merged["normalized_serial"] = key
-                by_norm[key] = merged
+                rec["normalized_serial"] = normalize_serial(rec["serial"])
+                fleet_recs.append(rec)
+    for key, rec in _merge_same_source_records(fleet_recs).items():
+        prior = by_norm.get(key) or {}
+        merged = {**prior, **{k: v for k, v in rec.items() if v is not None}}
+        merged["online"] = rec["online"]
+        merged["last_seen_at"] = latest_seen_at(prior.get("last_seen_at"), rec.get("last_seen_at"))
+        merged["normalized_serial"] = key
+        by_norm[key] = merged
     return by_norm
 
 
@@ -373,6 +415,7 @@ def evaluate(
     local_remote=None,
     remote_nodes=None,
     registered_devices=None,
+    local_scopes_devices=None,
     remote_seen_store=None,
     now=None,
     low_battery_pct=DEFAULT_LOW_BATTERY_PCT,
@@ -410,7 +453,7 @@ def evaluate(
     # 1. Local node
     local_devs_raw = _merge_node_devices(local_fleet, local_remote, node_id=local_node_id, node_name=local_node_name)
     local_entity_of, local_peers_of, local_primary_of = _build_entity_map(
-        local_node_id, is_local=True, registered_devices=registered_devices
+        local_node_id, is_local=True, scopes_devices=local_scopes_devices, registered_devices=registered_devices
     )
     local_last_seen = (local_fleet or {}).get("last_seen") if isinstance(local_fleet, dict) else {}
     local_last_seen_norm = {}

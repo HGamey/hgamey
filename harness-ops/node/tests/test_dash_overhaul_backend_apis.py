@@ -2169,6 +2169,96 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertTrue(ew_on[0]["phones"][0]["connected"])
             self.assertFalse(ew_on[0]["phones"][0]["retired"])
 
+        # 3g. R6: Local Dash.home() entity grouping across all 3 multi-alias combos (both orders) +
+        #     same-source normalize_serial collision ["USB-B", "hdc:USB-B"] (both orders).
+        local_reg_dual = {"devices": [{"device_id": "phone", "aliases": ["USB-B", "USB-B-wifi"]}]}
+        local_queue_dual = {"items": [], "lease": {"device_scopes": {
+            "registry_revision": 1, "global": {"status": "clear"},
+            "devices": [{"device_id": "phone", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"}],
+        }}}
+        loc_4d = {"serial": "USB-B", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400}
+        loc_on = {"serial": "USB-B-wifi", "model": "NX809J", "online": True, "last_seen_at": now_ts}
+        loc_3h = {"serial": "USB-B-wifi", "model": "NX809J", "online": False, "last_seen_at": now_ts - 3 * 3600}
+        loc_8d = {"serial": "USB-B-wifi", "model": "NX809J", "online": False, "last_seen_at": now_ts - 8 * 86400}
+        from types import SimpleNamespace
+        fake_goals = SimpleNamespace(list=lambda: [], harness_support=lambda: False)
+        for pair, exp_online, exp_retired, exp_active_cards in (
+            ((loc_4d, loc_on), True, False, 1),
+            ((loc_4d, loc_3h), False, False, 1),
+            ((loc_4d, loc_8d), False, True, 0),
+        ):
+            for order in ([pair[0], pair[1]], [pair[1], pair[0]]):
+                snap_loc = {"devices": order, "last_seen": {}, "stale": False, "lock": {"status": "free", "lease": local_queue_dual["lease"]}}
+                with mock.patch.object(self.board, "goals", getattr(self.board, "goals", fake_goals), create=True), \
+                        mock.patch.object(self.board, "shot_dir", getattr(self.board, "shot_dir", self.jobs.dir), create=True), \
+                        mock.patch.object(self.board.monitor, "snapshot", return_value=snap_loc), \
+                        mock.patch.object(self.jobs.fleet, "snapshot", return_value=snap_loc), \
+                        mock.patch.object(self.jobs.dispatch, "snapshot", return_value=local_queue_dual), \
+                        mock.patch("device_registry.DeviceRegistry.read", return_value=local_reg_dual):
+                    c_h, h_doc = self.web("GET", "/home", steer=False)
+                    c_s, s_doc = self.web("GET", "/summary?refresh=1", steer=False)
+                    c_p, p_doc = self.web("GET", "/phones", steer=False)
+                self.assertEqual((c_h, c_s, c_p), (200, 200, 200))
+                non_null_slots = [sl for sl in h_doc["slots"] if sl is not None]
+                self.assertEqual(len(non_null_slots), 1)
+                self.assertIs(bool(non_null_slots[0]["online"]), exp_online)
+                self.assertIs(non_null_slots[0]["retired"], exp_retired)
+                active_home_cards = [sl for sl in non_null_slots if not sl["retired"]]
+                self.assertEqual(len(active_home_cards), exp_active_cards)
+                self.assertEqual(len(p_doc["items"]), 1)
+                self.assertIs(p_doc["items"][0]["online"], exp_online)
+                self.assertIs(p_doc["items"][0]["retired"], exp_retired)
+                self.assertEqual(s_doc["fleet_health"]["online_devices"], 1 if exp_online else 0)
+                self.assertEqual(s_doc["fleet_health"]["retired_devices_count"], 1 if exp_retired else 0)
+                if exp_retired:
+                    self.assertEqual(non_null_slots[0]["serial"], s_doc["fleet_health"]["retired_devices"][0]["serial"])
+
+        # Same-source normalize_serial collision: ["USB-B", "hdc:USB-B"] in BOTH [a, b] and [b, a] order!
+        col_reg = {"devices": [{"device_id": "hdc-phone", "aliases": ["USB-B", "hdc:USB-B"]}]}
+        col_queue = {"items": [], "lease": {"device_scopes": {
+            "registry_revision": 1, "global": {"status": "clear"},
+            "devices": [{"device_id": "hdc-phone", "aliases": ["USB-B", "hdc:USB-B"], "status": "clear"}],
+        }}}
+        col_a = {"serial": "USB-B", "model": "LMR-AL10", "online": False, "last_seen_at": now_ts - 4 * 86400}
+        col_b_on = {"serial": "hdc:USB-B", "model": "LMR-AL10", "online": True, "last_seen_at": now_ts}
+        col_b_3h = {"serial": "hdc:USB-B", "model": "LMR-AL10", "online": False, "last_seen_at": now_ts - 3 * 3600}
+        for b_row, exp_on, exp_alerts in ((col_b_on, True, 0), (col_b_3h, False, 1)):
+            for order in ([col_a, b_row], [b_row, col_a]):
+                snap_col = {"at": now_ts, "devices": order, "last_seen": {}, "stale": False,
+                            "lock": {"status": "free", "lease": col_queue["lease"]}}
+                # Direct fleet_health check (local + remote)
+                fh_col = fleet_health.evaluate(
+                    local_node_id="node-local", local_node_name="local",
+                    local_fleet={"stale": False, "devices": order, "last_seen": {}},
+                    local_scopes_devices=col_queue["lease"]["device_scopes"]["devices"],
+                    now=now_ts,
+                )
+                self.assertEqual(sum(1 for d in fh_col["devices"] if d["online"]), 1 if exp_on else 0)
+                self.assertEqual(fh_col["retired_devices"], [])
+                self.assertEqual(len([a for a in fh_col["alerts"] if a["kind"] == "device_offline"]), exp_alerts)
+                # Remote /phones + _elsewhere + local /home + /summary all agree
+                rem_snap_col = {"at": now_ts, "fleet": {"stale": False, "devices": order, "last_seen": {}}, "queue": col_queue}
+                ph_col = job_selection.phones("node-col", "host-col", rem_snap_col, connected=True)
+                self.assertEqual(len(ph_col), 1)
+                self.assertIs(ph_col[0]["online"], exp_on)
+                self.assertFalse(ph_col[0]["retired"])
+                with mock.patch.object(self.board, "goals", getattr(self.board, "goals", fake_goals), create=True), \
+                        mock.patch.object(self.board, "shot_dir", getattr(self.board, "shot_dir", self.jobs.dir), create=True), \
+                        mock.patch.object(self.board.monitor, "snapshot", return_value=snap_col), \
+                        mock.patch.object(self.jobs.fleet, "snapshot", return_value=snap_col), \
+                        mock.patch.object(self.jobs.dispatch, "snapshot", return_value=col_queue), \
+                        mock.patch.object(self.jobs.directory, "list", return_value=[{
+                            "node_id": "node-col", "name": "host-col", "connection": {"status": "ready"}, "snapshot": rem_snap_col,
+                        }]), \
+                        mock.patch("device_registry.DeviceRegistry.read", return_value=col_reg):
+                    _, h_col = self.web("GET", "/home", steer=False)
+                non_null_c = [sl for sl in h_col["slots"] if sl is not None]
+                self.assertEqual(len(non_null_c), 1)
+                self.assertIs(bool(non_null_c[0]["online"]), exp_on)
+                self.assertFalse(non_null_c[0]["retired"])
+                self.assertIs(h_col["elsewhere"][0]["phones"][0]["connected"], exp_on)
+                self.assertFalse(h_col["elsewhere"][0]["phones"][0]["retired"])
+
         # 4. G-RT6 no double-rounding (52/55 -> pass_pct == 94.5, NOT 94.6!) & Chinese skip_reason_zh
         svc = skills_gates.SkillsGatesService(jobs=self.jobs)
         with mock.patch.object(svc, "_gate_telemetry", return_value=(
