@@ -256,14 +256,14 @@ class DashSlimPR1IntegrationTests(unittest.TestCase):
             self.assertIn("/dash/login", hdrs_u.get("Location", ""), retired)
 
         # Purged Three.js & dead-page static assets are gone (404)
-        for dead_static in ("three.module.js", "command.js", "approvals.js", "gol.js", "tour.js", "maint.js"):
+        for dead_static in ("three.module.js", "approvals.js", "gol.js", "tour.js", "maint.js"):
             code, _, _ = self._raw("GET", f"/dash/static/{dead_static}", login=True)
             self.assertEqual(code, 404, dead_static)
 
         # Open Redirect & CRLF injection rejections on _login_next and login?next=
         for evil in ("//evil.com/dash", "/\\evil.com", "https://evil.com/dash", "/dash\r\nX-Inject: 1", "/dash/../etc"):
             self.assertFalse(dash._login_next(evil), evil)
-        code, hdrs, _ = self._raw("GET", "/dash/command?ok=1%0d%0aSet-Cookie:%20evil=1", login=True)
+        code, hdrs, _ = self._raw("GET", "/dash/structure?ok=1%0d%0aSet-Cookie:%20evil=1", login=True)
         self.assertEqual(code, 302)
         self.assertNotIn("\r", hdrs.get("Location", ""))
         self.assertNotIn("\n", hdrs.get("Location", ""))
@@ -282,10 +282,10 @@ class DashSlimPR1IntegrationTests(unittest.TestCase):
         self.assertGreater(int(hdrs.get("Content-Length", "0")), 0)
 
         # Retired page HEAD -> 302
-        code, hdrs, body = self._raw("HEAD", "/dash/command", login=True)
+        code, hdrs, body = self._raw("HEAD", "/dash/structure", login=True)
         self.assertEqual(code, 302)
         self.assertEqual(body, b"")
-        self.assertEqual(hdrs.get("Location"), "/dash")
+        self.assertEqual(hdrs.get("Location"), "/dash/fleet")
 
         # /dash/meeting/ static asset HEAD
         meeting_dir = self.tmp / "meeting"

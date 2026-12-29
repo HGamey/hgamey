@@ -137,13 +137,13 @@ ACTIVE_PAGES = frozenset({
     "/dash/research/flow",
     "/dash/research/open",
     "/dash/meeting",
+    "/dash/command",
+    "/dash/showcase",
+    "/dash/showcase/command",
     "/dash/meeting/tuesday",
 })
 RETIRED_REDIRECTS = {
     "/dash/results": "/dash/datasets",
-    "/dash/command": "/dash",
-    "/dash/showcase": "/dash",
-    "/dash/showcase/command": "/dash",
     "/dash/gol": "/dash#goals",
     "/dash/tour": "/dash",
     "/dash/tour/replay": "/dash/jobs",
@@ -527,6 +527,29 @@ class Dash:
             return self._static(h, "game-open.html")
         if sub == ["research", "flow"]:
             return self._static(h, "flow.html")
+        if len(sub) == 2 and sub[0] == "static" and sub[1].startswith(("command.", "command-", "showcase.")):
+            return self._static(h, sub[1], query)
+        if sub in (["command"], ["showcase"], ["showcase", "command"]):
+            q = parse_qs(query)
+            replay = sub == ["showcase", "command"] or (sub == ["command"] and (
+                q.get("view") == ["map"] or set(q) & {"task", "t", "panel", "src", "range"}))
+            return self._static(h, "command.html" if replay else "showcase.html")
+        if sub == ["api", "command"]:
+            # Heavy history is read only for the explicit task map.
+            import dash_command
+            model = getattr(self, "_command_model", None)
+            if model is None:
+                self._command_model = model = dash_command.CommandModel(self.job_service, getattr(self, "monitor", None))
+            try:
+                return self._send(h, 200, model.get())
+            except (OSError, ValueError, KeyError, AttributeError, sqlite3.Error):
+                return self._send(h, 503, {"error": "暂时读不到本节点任务记录"})
+        if sub == ["api", "showcase"]:
+            try:
+                with open(os.path.join(self.showcase_dir, "data.json"), "rb") as snapshot:
+                    return self._send(h, 200, snapshot.read(), "application/json; charset=utf-8")
+            except OSError:
+                return self._send(h, 404, {"error": "本节点没有历史展示快照"})
         if sub == ["api", "summary"]:
             q = parse_qs(query)
             return self._send(h, 200, self.summary(

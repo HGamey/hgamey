@@ -29,6 +29,8 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     ["/dash/control", "远程调试", "工具"],
     ["/dash/games", "游戏与资源", "工具"],
     ["/dash/doctor", "环境诊断", "工具"],
+    ["/dash/command", "指挥中心", "演示"],
+    ["/dash/showcase", "讲解大屏", "演示"],
   ];
   const path = location.pathname.replace(/\/+$/, "") || "/dash";
   function current(p) {
