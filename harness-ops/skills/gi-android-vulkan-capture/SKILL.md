@@ -1,6 +1,12 @@
 ---
 name: gi-android-vulkan-capture
-version: "1.0.0"
+version: "1.1.0"
+review_points:
+  - 画质对照时在相同机位检查投影抖动、曝光与历史帧。
+  - 切换抗锯齿前后，按档核对投影与逆矩阵是否仍然互逆。
+  - 双目先检查零扰动基线，再对照左右眼视差和深度。
+  - 战斗特效按连续帧查看，静帧容易漏掉短暂重影。
+  - 自动开图先验证设备独占，再由短程控制执行路线，异常交给路线规划复核。
 layer: game-platform
 summary_20zh: "安卓Vulkan原神8通道标杆无糊连拍"
 tags:

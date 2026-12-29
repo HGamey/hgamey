@@ -489,6 +489,7 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1280, "height": 900})
             self.assertEqual(page.goto(base + "/dash/fleet").status, 200)
+            page.click("#host-tools > summary")
             page.wait_for_selector('#tethering-list li[data-serial="PH1"]')
 
             # Relay is initially down, Start Relay button works directly after unlock; PH1 shows 后台豁免：未豁免

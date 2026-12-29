@@ -55,9 +55,6 @@
 .phones { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 420px)); gap: 12px; }
 .phone-card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px; display: grid;
   grid-template-columns: 72px minmax(0, 1fr); gap: 14px; }
-.phone-card .thumb { width: 72px; height: 124px; border-radius: 8px; background: var(--wash); overflow: hidden; display: grid; place-items: center; border: 1px solid var(--line); }
-.phone-card .thumb img { width: 100%; height: 100%; object-fit: cover; }
-.phone-card .thumb .ph { font-size: 14px; color: var(--ink2); text-align: center; padding: 4px; line-height: 1.4; }
 .phone-card .meta { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .phone-card .name { font-size: 18px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .phone-card .status { font-size: 15px; color: var(--ink2); display: inline-flex; align-items: center; gap: 6px; }
@@ -180,12 +177,11 @@ details.gm pre { font-size: 14px; }
 .home-view .sec-head { display: flex; align-items: baseline; gap: var(--sp-2); margin: 0 0 var(--sp-2); padding: 0 2px; }
 .home-view .sec-head h2 { font-size: var(--fs-md); font-weight: 650; margin: 0; letter-spacing: 0; }
 .home-view .sec-head h2:focus { outline: none; }
-.home-view .count { color: var(--muted); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.home-view .count { color: var(--ink2); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
 .home-view :is(.task-list, .report-list, .agent-list, .q-list) { list-style: none; margin: 0; padding: 0; }
 .home-view :is(.task-list, .report-list, .agent-list, .q-list, .phone-list) { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius-lg); overflow: hidden; }
 .home-view :is(.task-list, .report-list, .agent-list, .q-list) > li + li, .home-view .phone-list > * + * { border-top: 1px solid var(--grid); }
-.home-view .empty-row, .home-view .loading-row { padding: var(--sp-4); color: var(--muted); font-size: var(--fs-sm); margin: 0; }
-.home-view .loading-row { color: var(--faint); }
+.home-view .empty-row, .home-view .loading-row { padding: var(--sp-4); color: var(--ink2); font-size: var(--fs-sm); margin: 0; }
 .link-btn { appearance: none; background: none; border: 0; padding: 0; margin-left: 4px; font: inherit; color: var(--acc-ink); cursor: pointer;
   text-decoration: underline; text-underline-offset: 3px; }
 .clamp-1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -210,7 +206,7 @@ details.gm pre { font-size: 14px; }
 /* How the system runs, in one line, and the way to try it. */
 .home-view .home-intro { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-1) var(--sp-4); margin: 0; font-size: var(--fs-md); color: var(--ink2); }
 .home-view .home-intro { align-items: center; justify-content: space-between; }
-.home-view .home-intro h1 { font-size: var(--fs-xl); font-weight: 650; color: var(--ink); }
+.home-view .home-intro h1 { font-size: 24px; font-weight: 650; color: var(--ink); }
 .home-view .home-intro p { margin: 3px 0; font-size: var(--fs-base); }
 .home-view .home-intro a { font-size: var(--fs-base); font-weight: 600; white-space: nowrap; text-decoration: none; }
 .home-view .home-intro a:hover { text-decoration: underline; }
@@ -242,16 +238,8 @@ details.gm pre { font-size: 14px; }
 .home-view .report-meta { color: var(--muted); font-size: var(--fs-sm); white-space: nowrap; flex: none; }
 
 /* 手机 */
-.home-view .phone-card { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: var(--sp-3); padding: 16px; background: none; border: 0; border-radius: 0; }
-.home-view .phone-card .thumb { width: 56px; height: 120px; border-radius: var(--radius); overflow: hidden; background: var(--panel); border: 1px solid var(--line);
-  display: grid; place-items: center; text-decoration: none; }
-.home-view .phone-card .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.home-view .phone-card .thumb:has(.ph), .home-view .phone-card .thumb.remote { height: 90px; }
-.home-view .phone-card .thumb:has(.asleep) { position: relative; }
-.home-view .phone-card .thumb .asleep { position: absolute; left: 4px; right: 4px; bottom: 6px; padding: 1px 0; border-radius: 4px; text-align: center;
-  font-size: var(--fs-xs); color: #fff; background: rgba(0, 0, 0, .6); }
-.home-view .phone-card .ph { font-size: var(--fs-xs); color: var(--muted); padding: 0; }
-.home-view .phone-card .thumb.remote { color: var(--faint); }
+.home-view .phone-card { display: grid; grid-template-columns: minmax(0,1fr); gap: var(--sp-3); padding: 16px; background: none; border: 0; border-radius: 0; }
+.phone-detail { display:flex; gap:8px; font-size:var(--fs-sm); color:var(--ink2); }
 .home-view .phone-card .meta { min-width: 0; display: flex; flex-direction: column; gap: 9px; }
 .home-view .phone-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); min-width: 0; }
 .home-view .phone-head .name { margin-right: auto; }   /* the state and any warnings keep to the right together */
@@ -332,7 +320,7 @@ details.gm pre { font-size: 14px; }
 .home-view .dlg .msg:empty { display: none; }
 .home-view .dlg .msg.err { color: var(--bad); }
 @media (max-width: 520px) { .home-view .dlg-grid { grid-template-columns: 1fr; } }
-.home-view .sec-link { margin-left: auto; font-size: var(--fs-sm); color: var(--muted); text-decoration: none; }
+.home-view .sec-link { margin-left: auto; font-size: var(--fs-sm); color: var(--ink2); text-decoration: none; }
 .home-view .sec-link:hover { color: var(--acc-ink); text-decoration: underline; }
 
 /* 接入新 agent */

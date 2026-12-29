@@ -60,6 +60,7 @@ class CenterJoinTests(unittest.TestCase):
             page.on("pageerror", lambda error: errors.append(str(error)))
             # On the center: a code for a node that is already running needs only its name.
             page.goto(self.url(self.center, "/dash/fleet"))
+            page.click("#host-tools > summary")
             page.wait_for_selector("#invite-open:not([disabled])")
             page.click("#invite-open")
             page.fill("#invite-name", "lab-c")
@@ -70,6 +71,7 @@ class CenterJoinTests(unittest.TestCase):
 
             # On the node: 接入中心 is offered to a center with no computers of its own; paste, click.
             page.goto(self.url(self.node, "/dash/fleet"))
+            page.click("#host-tools > summary")
             page.wait_for_selector("#join-open:not([hidden]):not([disabled])")
             page.click("#join-open")
             page.set_viewport_size({"width": 390, "height": 844})
@@ -103,6 +105,7 @@ class CenterJoinTests(unittest.TestCase):
 
             ref = f"{self.node.jobs.node_id}/FAKE1"
             page.goto(self.url(self.center, "/dash/fleet"))
+            page.click("#host-tools > summary")
             page.wait_for_selector(f'#all-phones-list .phone-row[data-ref="{ref}"]')
             self.assertEqual(page.eval_on_selector(f'.phone-row[data-ref="{ref}"]', "row => [...row.children].slice(0, 3).map(c => c.textContent)"),
                              ["Xiaomi 23113RKC6CFAKE1", "lab-c", "在线"])

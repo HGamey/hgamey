@@ -1,6 +1,11 @@
 ---
 name: yh-vulkan-ue5-capture
-version: "1.0.0"
+version: "1.1.0"
+review_points:
+  - 把相机运动和物体速度分开核对，静态像素需用深度和矩阵重投影。
+  - 对照走动和静止时的 B 分量，确认角色轮廓与写入速度的区域一致。
+  - 把材质附加字节单独保存为灰度图，核对拆分前后逐字节一致。
+  - 移动端回放逐附件核对落盘，排查瓦片缓存丢弃导致的空通道。
 layer: game-platform
 summary_20zh: "异环UE5全栈8通道与皮肤ID连拍"
 tags: [game:yh, os:android, os:harmonyos-4.3, api:vulkan, engine:ue5, gpu:tbdr, stage:capture]

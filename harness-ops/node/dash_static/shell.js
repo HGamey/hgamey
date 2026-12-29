@@ -23,6 +23,7 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
   const MORE = [
     ["/dash/meeting/", "复盘汇报", "交付与研究"],
     ["/dash/requirements", "要求对照", "交付与研究"],
+    ["/dash/skills", "门禁与 Skill", "交付与研究"],
     ["/dash/research", "研究与报告", "交付与研究"],
     ["/dash/live", "实时画面", "工具"],
     ["/dash/control", "远程调试", "工具"],

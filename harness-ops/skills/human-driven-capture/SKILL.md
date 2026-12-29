@@ -1,6 +1,10 @@
 ---
 name: human-driven-capture
-version: "1.0.0"
+version: "1.1.0"
+review_points:
+  - 先确认游戏已进世界并收到交接提示，再由玩家接管。
+  - 交接后只读采集状态，卡住时向玩家说明，不代替玩家操作。
+  - 收尾核对停止原因、采样间隔、设备状态和原始帧序。
 layer: mode
 summary_20zh: "真人手动游玩运镜，平台仅挂载灰层静默截帧"
 tags:

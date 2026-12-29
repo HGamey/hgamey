@@ -24,6 +24,7 @@ class FleetRegistryTests(unittest.TestCase):
         page.route(re.compile(r".*/dash/api/node(\?.*)?$"), identity)
         page.route(re.compile(r".*/dash/api/node/devices(\?.*)?$"), registry)
         page.goto("http://%s:%d/dash/fleet" % self.address)
+        page.click("#host-tools > summary")
 
     def test_a_registration_reads_as_its_phones(self):
         with self._browser_page() as page:

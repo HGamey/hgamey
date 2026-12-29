@@ -35,6 +35,7 @@
   }
   function facts(node, rows) {
     node.replaceChildren(...rows.flatMap(([label, value]) => {
+      if (!(value instanceof Node) && /^(?:unknown|未知|未提供|未记录|—)?$/i.test(String(value ?? '').trim())) return [];
       if (!(value instanceof Node)) return [el('dt', label), el('dd', text(value))];
       const cell = el('dd'); cell.append(value); return [el('dt', label), cell];
     }));

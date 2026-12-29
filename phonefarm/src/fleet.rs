@@ -124,6 +124,9 @@ pub struct Card {
     pub fan: Fan,
     pub screen_on: Option<bool>,
     pub foreground: Option<String>,
+    /// Only the games supported by the dashboard. No field for light, offline or failed reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_games: Option<Vec<String>>,
     pub keepalive: Keepalive,
     /// 开机到现在多少秒。
     pub uptime_s: Option<u64>,
@@ -492,12 +495,50 @@ pub fn parse_lock_event(line: &str) -> Option<LockEvent> {
 
 // ══════════════ 设备端脚本 ══════════════
 
+// Filter on the phone. An empty list is conclusive only after a successful package
+// listing with a recognizable shape. Never return unrelated app names in the snapshot.
+const GAMES: &[&str] = &[
+    "com.miHoYo.Yuanshen", "com.miHoYo.GenshinImpact", "com.hottagames.yh.laohu",
+    "com.tencent.nrc", "com.tencent.ig", "com.pubg.krmobile", "com.tencent.tmgp.pubgmhd",
+    "com.miHoYo.hkrpg", "com.miHoYo.Nap", "com.tencent.tmgp.sgame", "com.unity.megacity.metro",
+];
+
+fn with_games(script: &str, list: &str) -> String {
+    let filter = GAMES.join("|");
+    format!(r#"{script}
+echo "-----PF:games-----"
+if inventory=$({list} 2>/dev/null); then
+  printf '%s\n' "$inventory" | (
+    found=
+    while read -r entry; do
+      pkg=${{entry#package:}}
+      case "$pkg" in
+        {filter}) printf '%s\n' "$pkg"; found=1 ;;
+        *.*.*) case "$entry" in *" "*) ;; *) found=1 ;; esac ;;
+      esac
+    done
+    if [ -n "$found" ]; then echo complete; fi
+  )
+fi
+echo "-----PF:end-----""#)
+}
+
+fn installed_games(sections: &[(String, String)]) -> Option<Vec<String>> {
+    let listing = sec(sections, "games")?;
+    let lines: Vec<_> = listing.lines().map(str::trim).collect();
+    if lines.last() != Some(&"complete") {
+        return None;
+    }
+    Some(GAMES.iter().filter(|p| lines.contains(p)).map(|p| (*p).to_string()).collect())
+}
+
 /// Android 一趟读齐的脚本。段名与 `telemetry::split_sections` 的哨兵约定一致。
 ///
 /// 全是读命令。`su -c` 一律带 `2>/dev/null` 兜底: 没 root 的机器上它只是空输出,
 /// 不该让整段脚本报错。
 fn probe_script_android() -> &'static str {
-    r#"echo "-----PF:props-----"; getprop ro.product.model; getprop ro.product.brand; getprop ro.build.version.release; getprop ro.build.version.sdk
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| with_games(r#"echo "-----PF:props-----"; getprop ro.product.model; getprop ro.product.brand; getprop ro.build.version.release; getprop ro.build.version.sdk
 echo "-----PF:root-----"; if [ "$(id -u 2>/dev/null)" = 0 ]; then echo 0; else su -c 'id -u' 2>/dev/null; fi
 echo "-----PF:uptime-----"; cat /proc/uptime 2>/dev/null
 echo "-----PF:battery-----"; dumpsys battery 2>/dev/null
@@ -505,8 +546,7 @@ echo "-----PF:thermal-----"; for z in /sys/class/thermal/thermal_zone*; do echo 
 echo "-----PF:power-----"; dumpsys power 2>/dev/null | grep -m1 mWakefulness=
 echo "-----PF:focus-----"; dumpsys window 2>/dev/null | grep -m2 -E 'mCurrentFocus|mFocusedApp'
 echo "-----PF:ka-----"; settings get system screen_off_timeout 2>/dev/null; settings get global stay_on_while_plugged_in 2>/dev/null
-echo "-----PF:fan-----"; for f in /sys/kernel/fan/fan_enable /sys/kernel/fan/fan_speed_level; do echo "$f=$(cat $f 2>/dev/null || ([ "$(id -u 2>/dev/null)" != 0 ] && su -c "cat $f" 2>/dev/null))"; done
-echo "-----PF:end-----""#
+echo "-----PF:fan-----"; for f in /sys/kernel/fan/fan_enable /sys/kernel/fan/fan_speed_level; do echo "$f=$(cat $f 2>/dev/null || ([ "$(id -u 2>/dev/null)" != 0 ] && su -c "cat $f" 2>/dev/null))"; done"#, "pm list packages"))
 }
 
 /// Android 轻量档: 只读 sysfs, 不拉任何 dumpsys 进程。
@@ -558,14 +598,14 @@ pub fn parse_sysfs_battery(text: &str) -> Battery {
 /// OH 侧能读的比安卓少, 而且本机没有 OH 真机可验 —— 这里只放公开可读的几项,
 /// 采不到的字段照常留空并进 `unknown`。**不要**按安卓的字段名硬套 OH 的输出。
 fn probe_script_oh() -> &'static str {
-    r#"echo "-----PF:props-----"; param get const.product.model 2>/dev/null; param get const.product.brand 2>/dev/null; param get const.ohos.fullname 2>/dev/null; echo ""
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| with_games(r#"echo "-----PF:props-----"; param get const.product.model 2>/dev/null; param get const.product.brand 2>/dev/null; param get const.ohos.fullname 2>/dev/null; echo ""
 echo "-----PF:root-----"; id -u 2>/dev/null || id 2>/dev/null
 echo "-----PF:uptime-----"; cat /proc/uptime 2>/dev/null
 echo "-----PF:battery-----"; hidumper -s BatteryService -a -i 2>/dev/null
 echo "-----PF:thermal-----"; for z in /sys/class/thermal/thermal_zone*; do echo "$(cat $z/type 2>/dev/null) $(cat $z/temp 2>/dev/null)"; done
 echo "-----PF:screen-----"; hidumper -s RenderService -a screen 2>/dev/null
-echo "-----PF:focus-----"; aa dump -l 2>/dev/null
-echo "-----PF:end-----""#
+echo "-----PF:focus-----"; aa dump -l 2>/dev/null"#, "bm dump -a"))
 }
 
 /// Busy domains get only cheap reads: no hidumper, aa or privileged fallback.
@@ -742,6 +782,7 @@ pub fn card_from_android(serial: &str, state: &str, raw: &str, probe_ms: u64, de
         fan,
         screen_on,
         foreground,
+        installed_games: installed_games(&ss),
         keepalive,
         uptime_s: sec(&ss, "uptime").and_then(parse_uptime_s),
         screenshot: None,
@@ -864,6 +905,7 @@ fn card_from_oh_depth(serial: &str, raw: &str, probe_ms: u64, depth: &'static st
         fan: Fan::default(),
         screen_on,
         foreground,
+        installed_games: installed_games(&ss),
         keepalive: Keepalive::default(),
         uptime_s: sec(&ss, "uptime").and_then(parse_uptime_s),
         screenshot: None,
@@ -1151,6 +1193,7 @@ fn offline_card(serial: &str, transport: &'static str, state: &str, model: Optio
         fan: Fan::default(),
         screen_on: None,
         foreground: None,
+        installed_games: None,
         keepalive: Keepalive::default(),
         uptime_s: None,
         screenshot: None,
@@ -1772,6 +1815,36 @@ mod tests {
         let s = render_text(&fleet);
         assert!(s.contains("sysparam=no"), "{s}");
         assert!(s.contains("measure=yes"), "{s}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_script_filters_packages_before_reporting() {
+        for (list, games) in [
+            ("printf 'package:com.example.private\\npackage:com.tencent.nrc\\n'", Some(vec!["com.tencent.nrc".into()])),
+            ("echo com.example.private", Some(vec![])),
+            ("echo com.example.private; exit 1", None),
+            ("echo unavailable", None),
+        ] {
+            let out = std::process::Command::new("sh")
+                .args(["-c", &with_games(":", list)])
+                .output().unwrap();
+            let raw = String::from_utf8(out.stdout).unwrap();
+            assert!(!raw.contains("private"));
+            assert_eq!(card_from_oh("hdc:test", &raw, 1).installed_games, games);
+        }
+    }
+
+    #[test]
+    fn inventory_only_lists_supported_games_on_a_complete_read() {
+        let raw = "-----PF:games-----\ncom.example.unrelated\ncom.tencent.nrc\ncom.tencent.nrc\ncomplete\n";
+        let card = card_from_android("dev", "device", raw, 1, "full");
+        assert_eq!(card.installed_games.unwrap(), vec!["com.tencent.nrc"]);
+        assert_eq!(card_from_oh("hdc:test", "-----PF:games-----\ncomplete\n", 1).installed_games, Some(vec![]));
+        assert!(card_from_oh("hdc:test", "-----PF:games-----\ncom.tencent.nrc", 1).installed_games.is_none());
+        for script in [probe_script_android_light(), probe_script_oh_light()] {
+            assert!(!script.contains("inventory"));
+        }
     }
 
     #[test]

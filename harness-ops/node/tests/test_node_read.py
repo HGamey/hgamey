@@ -244,6 +244,7 @@ class NodeReadTests(unittest.TestCase):
                                           "value": self.board._cookie_val(self.board._steer_pass(), b"hgamey-steer-v1")}])
                     page = context.new_page()
                     page.goto(base + "/dash/fleet")
+                    page.click("#host-tools > summary")
                     page.wait_for_selector("#node-directory li:nth-child(2)")
                     self.assertIn("已连接", page.text_content("#node-directory li:nth-child(2)"))
                     self.assertEqual(page.eval_on_selector_all("input[type=url], input[type=password]:not(#steer-password), #registration-form", "e => e.length"), 0)

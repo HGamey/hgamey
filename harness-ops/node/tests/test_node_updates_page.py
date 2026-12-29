@@ -58,6 +58,7 @@ class NodeUpdatesPageTests(unittest.TestCase):
         page.route("**/dash/api/nodes?*", reported)
         page.set_viewport_size({"width": 1280, "height": 900})
         self.assertEqual(page.goto("http://%s:%d/dash/fleet" % self.address).status, 200)
+        page.click("#host-tools > summary")
         page.wait_for_selector("#node-directory .node-version .task-state")
 
     def test_each_computer_shows_its_version_how_far_behind_and_where_its_update_stands(self):

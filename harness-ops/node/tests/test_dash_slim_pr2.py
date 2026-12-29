@@ -28,13 +28,13 @@ class DashSlimPR2Tests(unittest.TestCase):
     cli = core.CoreFlowTests.cli
     write = core.CoreFlowTests.write
 
-    def _reg_ds(self, jid, rid, *, game_id="com.miHoYo.Yuanshen", frames=30, supersedes=None):
+    def _reg_ds(self, jid, rid, *, game_id="com.miHoYo.Yuanshen", frames=30, supersedes=None, device="REDMAGIC"):
         body = {
             "schema": "phonefarm/result@1",
             "result_id": rid,
             "title": rid,
             "job_id": jid,
-            "labels": {"game_id": game_id, "device": "REDMAGIC"},
+            "labels": {"game_id": game_id, "device": device},
             "origin": {"evidence_origin": "synthetic"},
             "limitations": ["fixture"],
             "sources": [
@@ -73,11 +73,11 @@ class DashSlimPR2Tests(unittest.TestCase):
             (root / f"{h}.png").write_bytes(data)
             tiers[f"{w}x{h}"] = {"tonemapped": {"path": f"job:{jid}:{h}.png", "bytes": len(data), "size": [w, h]}}
         doc = {"missing_channels": {"ui_layer": "只采三维场景"}, "frames": [
-            {"job": jid, "frame": 1816, "tiers": tiers, "quality_pass": False,
+            {"job": jid, "name": "scene-1816", "frame": 1816, "tiers": tiers, "quality_pass": False,
              "quality_failed_gates": ["G-RT9"], "quality_flags": ["occlusion"], "quality_reason_zh": "前景遮挡"},
             {"job": jid, "frame": 1817, "tiers": {}, "quality_pass": True}]}
         (root / "dataset-manifest.json").write_text(json.dumps(doc))
-        self._reg_ds(jid, rid, frames=2)
+        self._reg_ds(jid, rid, frames=2, device="OpenHarmony 7.1 GLES")
         base = "http://%s:%d" % self.address
         requests = []
         try:
@@ -107,7 +107,7 @@ class DashSlimPR2Tests(unittest.TestCase):
                 page.click("button.ds-open")
                 page.wait_for_selector(".frame-notes")
                 self.assertIn("1/2 帧带标签", page.inner_text(".frame-notes"))
-                self.assertIn("前景遮挡", page.inner_text(".frame-notes"))
+                self.assertIn("· scene-1816 前景遮挡", page.inner_text(".frame-notes"))
                 self.assertIn("只采三维场景", page.inner_text(".channel-list"))
                 self.assertEqual(page.locator(".channel-list > div").count(), 8)
                 self.assertEqual(requests, [])
@@ -121,7 +121,7 @@ class DashSlimPR2Tests(unittest.TestCase):
                 page.click('[data-zoom="4"]')
                 self.assertEqual(page.locator("#zoom img").evaluate_all("a=>a.map(i=>i.offsetWidth)"), [6424, 2408])
                 self.assertEqual(len(requests), 2)
-                self.assertTrue(all("thumb" not in url and "channel=tonemapped" in url for url in requests))
+                self.assertTrue(all("thumb" not in url and "channel=tonemapped" in url and "inline=1" in url for url in requests))
                 page.keyboard.press("Escape")
                 page.wait_for_selector("#zoom", state="hidden")
         finally:

@@ -22,6 +22,7 @@ class FleetLockTests(unittest.TestCase):
         page.route(re.compile(r".*/dash/api/fleet(\?.*)?$"), lambda route: route.fulfill(json={
             "schema_version": 1, "lock": lock, "devices": [], "sampled_at": time.time(), "age_s": 0, "stale": False}))
         page.goto("http://%s:%d/dash/fleet" % self.address)
+        page.click("#host-tools > summary")
         page.wait_for_function("() => !['尚未读取', ''].includes(document.getElementById('lock-owner').textContent)")
 
     def test_an_idle_lock_is_one_line(self):
