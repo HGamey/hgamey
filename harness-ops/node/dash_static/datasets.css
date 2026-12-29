@@ -30,10 +30,17 @@
 .ds-ver-cell .ds-rt-badge { font-size: 12px; line-height: 1.85; padding: 0 9px; font-weight: 600; }
 .ds-digest { font-size: 12px; }
 .ds-sample button { padding: 0; border: 0; background: none; }
-.ds-version[hidden] + .ds-detail { display: none; }
+.ds-version[hidden] + .ds-detail, .ds-version[hidden] + .ds-detail + .ds-reason-row,
+.ds-detail:not([hidden]) + .ds-reason-row { display: none; }
+.ds-table .ds-reason-row td { padding: 0 12px 10px; }
+.ds-reason { padding: 7px 12px; border-inline-start: 3px solid var(--bad); border-radius: 6px;
+  color: var(--bad-ink); background: var(--bad-soft); font-weight: 600; line-height: 1.65;
+  white-space: normal; overflow-wrap: anywhere; }
+.ds-reason-row .ds-reason { position: sticky; left: 12px; max-width: calc(100cqw - 24px); }
+.ds-rt-detail .ds-reason, .ds-signoff-note { flex-basis: 100%; min-width: 0; }
+.ds-signoff-note { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink2); }
 .ds-table .ds-name th { white-space: normal; overflow-wrap: anywhere; }
 .ds-table .ds-version td { padding-block: 9px; }
-.ds-rt-badge[data-audit=pending_redteam]::before { display: none; }
 .ds-table thead { background: var(--wash); }
 .ds-table .ds-open { color: var(--acc-ink); }
 .ds-table .ds-version:has(.ds-open[aria-expanded=true]) { background: var(--acc-soft); }

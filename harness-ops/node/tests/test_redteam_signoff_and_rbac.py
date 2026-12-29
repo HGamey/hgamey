@@ -39,6 +39,33 @@ def _make_png(color=(10, 20, 30)):
     )
 
 
+class RejectionSummaryTests(unittest.TestCase):
+    def test_one_sentence_preserves_evidence_and_uses_specific_defect_before_gate(self):
+        for note, keyword in (
+            ("UE4 DitherTemporalAA screen-door", "棋盘格"), ("diamond / texel blocking", "阴影"),
+            ("baked Lv. NPC UI icon", "文字"), ("cross-set duplicate, 3D pose recapture", "跨集重复"),
+            ("low-parallax near_dup=80% stalled", "重复帧"), ("clipped-in-rock", "贴岩"),
+            ("swimming", "游泳"), ("label mismatch", "标注"), ("motion blur", "模糊"),
+        ):
+            with self.subTest(note=note):
+                evidence = note + "; replaced by newer capture"
+                info = {"audit_status": "quarantined", "gate_verdicts": {"G-RT9": "FAIL"}, "note": evidence}
+                reason = dataset_catalog.rejection_fields(info)["reject_reason"]
+                self.assertIn(keyword, reason)
+                self.assertTrue(reason.endswith("（已由洁净新版替代）"))
+                self.assertTrue(15 <= len(reason) <= 38)
+                self.assertEqual(info["note"], evidence)
+        note = "近处的树枝挡住了镜头，人物无法辨认"
+        self.assertEqual(dataset_catalog.rejection_fields({"audit_status": "vetoed", "note": note + "。后附记录"})["reject_reason"], note)
+
+    def test_gate_only_and_unsigned(self):
+        self.assertEqual(dataset_catalog.rejection_fields({"audit_status": "pending_redteam", "manifest_matches": False}),
+                         {"failed_gates": []})
+        for n, word in enumerate(("透明", "深度", "渲染", "阴影", "重复帧", "跨集", "分类", "视差", "遮挡", "时间"), 1):
+            info = {"audit_status": "vetoed", "gate_verdicts": {f"G-RT{n}": "FAIL"}}
+            self.assertIn(word, dataset_catalog.rejection_fields(info)["reject_reason"])
+
+
 class RedTeamSignoffAndRBACTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
