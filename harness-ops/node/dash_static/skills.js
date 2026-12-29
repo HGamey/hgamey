@@ -46,6 +46,8 @@ window.HGSkills = (() => {
       update([...$('tag-picks').querySelectorAll(':checked')].map(i => i.value));
     };
   }
+  const gateLabels = {SPATIAL_FENCE:'空间围栏',CHANNEL_BASELINE:'8通道标注',REDTEAM_SIGNOFF_HARD_LOCK:'三签锁'};
+  const gateLabel = id => gateLabels[id] || id;
   function skill(item, meta, selected) {
     const row = el('details', null, 'skill-branch');
     if (selected) row.dataset.tags = item.matched_tags.join(' ');
@@ -61,14 +63,13 @@ window.HGSkills = (() => {
     if (t && t.gate_pass_rate != null) row.append(el('p','关联门禁通过率 ' + rate(t.gate_pass_rate) +
       ' · 通过 ' + t.gate_pass + ' · 异常 ' + t.gate_fail));
     if (t?.recent_job_hits) row.append(el('p','近期作业标签命中 ' + t.recent_job_hits + ' 次，失败 ' + t.recent_job_failures + ' 次。需复核具体版本和原因。'));
-    if (meta.gates.length) row.append(el('small',meta.gates.join(' · ')));
+    if (meta.gates.length) row.append(el('small',meta.gates.map(gateLabel).join(' · ')));
     return row;
   }
   const rate = x => (100 * x).toFixed(1).replace(/\.0$/,'') + '%';
   function gate(item, active) {
     const row = el('article', null, active ? 'is-active' : '');
-    const ids = {SPATIAL_FENCE:'#143',CHANNEL_BASELINE:'#144',REDTEAM_SIGNOFF_HARD_LOCK:'#258'};
-    const id = ids[item.id] || item.id;
+    const id = gateLabel(item.id);
     const required = item.category === 'platform_lock';
     if (required) row.classList.add('always');
     row.setAttribute('aria-label',id + (required ? ' 交付必检' : active ? ' 匹配' : ' 未匹配'));
