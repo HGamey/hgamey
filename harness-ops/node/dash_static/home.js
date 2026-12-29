@@ -131,7 +131,7 @@
     }
 
     const rj = s.recent_jobs || [];
-    const activeJobs = rj.filter(j => ["running", "preparing", "queued", "blocked"].includes(j.state));
+    const activeJobs = rj.filter(j => !unconfirmed(j) && ["running", "preparing", "queued", "blocked"].includes(j.state));
     $("kpi-jobs-val").innerHTML = activeJobs.length
       ? `<span class="ov-acc">${activeJobs.length} 个进行中</span>`
       : `<span class="ov-muted-big">暂无活跃作业</span>`;
@@ -181,7 +181,7 @@
       }
       const samples = (await api('/dash/api/datasets/samples')).items || {};
       if (deliveryKey !== key) return;
-      const links = [...groups].sort((a,b) => b[1].length - a[1].length).slice(0,4).map(([name,group]) => {
+      const links = [...groups].sort((a,b) => b[1].length - a[1].length).map(([name,group]) => {
         const item = group.find(a => samples[a.result_id]?.length) || group[0];
         const link = document.createElement("a");
         link.href = HGTarget.url("/dash/datasets#result=" + encodeURIComponent(item.result_id));
@@ -252,6 +252,10 @@
     b.classList.toggle("on", !!h.steer);
     b.title = h.steer ? "已解锁，点一下重新上锁" : "只读；点一下输入操作口令解锁";
     b.setAttribute("aria-label", h.steer ? "操作已解锁，点一下上锁" : "只读，点一下解锁操作");
+    const create = $("new-btn");
+    create.disabled = !h.steer;
+    create.title = h.steer ? "新建任务" : "只读预览，需操作权限";
+    create.setAttribute("aria-label", "新任务 · " + create.title);
     $("invite-open").hidden = !h.steer;   // 接入新 agent is for whoever has unlocked steer, as on the Agent page
   }
 
@@ -263,6 +267,17 @@
   const ownerLine = t => t.owner ? `<span class="who">${avatar(t.owner)}${esc(t.owner)}</span>` : `<span class="tag warn">无人负责</span>`;
   function phoneOf(h, jobId) {
     return h.slots.find(s => s && (s.holder?.job_id === jobId || s.global_holder?.job_id === jobId));
+  }
+  function unconfirmed(job) {
+    const current = job.public || job;
+    return current.phase === 'submission_unknown' || current.state === 'unknown';
+  }
+  function taskJobs(h, jobs) {
+    const waiting = jobs.filter(unconfirmed);
+    const current = jobs.filter(j => !unconfirmed(j)).map(j => jobChip(h, j)).join("");
+    if (!waiting.length) return current;
+    return current + `<details class="submission-history"><summary>受理未确认 ${waiting.length} 笔 · 不计入活跃作业</summary>
+      ${waiting.map(j => jobChip(h, j)).join("")}</details>`;
   }
   function jobChip(h, j) {
     const state = j.public || j, phone = phoneOf(h, j.job_id);
@@ -276,10 +291,10 @@
       const note = t.latest_note;
       return `<li data-task="${esc(t.id)}" class="task-row">
         <a class="task-title" href="${esc(taskURL(t))}" title="${esc(t.title || t.id)}">${esc(t.title || t.id)}</a>
-        <div class="task-meta">${ownerLine(t)}${t.now ? `<span>${chainNow(t)}</span>` : t.follow_ons ? `<span>${chainOf(t)}</span>` : ""}${t.jobs.map(j => jobChip(h, j)).join("")}<span class="task-time">${when(h.now, note?.updated_at || t.updated_at)}</span></div>
+        <div class="task-meta">${ownerLine(t)}${t.now ? `<span>${chainNow(t)}</span>` : t.follow_ons ? `<span>${chainOf(t)}</span>` : ""}${taskJobs(h, t.jobs)}<span class="task-time">${when(h.now, note?.updated_at || t.updated_at)}</span></div>
         ${note ? `<p class="task-note${["dashboard_steer","admin_token"].includes(note.auth_channel) ? "" : " tech"}"><span><b>${esc(speaker(note))}</b>${esc(note.text)}</span></p>` : ""}
       </li>`;
-    }).join("") || `<li class="empty-row">没有进行中的任务。<button class="link-btn" type="button" data-new>新建任务</button></li>`;
+    }).join("") || `<li class="empty-row">没有进行中的任务。<button class="link-btn" type="button" data-new>${h.steer ? "新建任务" : "解锁后新建任务"}</button></li>`;
   }
   function renderReports(h) {
     const reports = (h.tasks || []).filter(t => t.state === "delivered");
@@ -312,7 +327,7 @@
     return `<div class="doing"><a href="/dash/jobs">${esc(entry?.label || "核对在用作业 →")}</a></div>`;
   }
   function phoneStatus(s, job, global) {
-    if (!s.online) return `<span class="tag bad">${esc(s.state || "离线")}</span>`;
+    if (!s.online) return `<span class="tag bad">${esc(s.state === "unauthorized" ? "设备待授权" : s.state === "offline" ? "离线" : s.state || "离线")}</span>`;
     if (job) return `<span class="tag acc">${job.reserved ? "已预留" : "使用中"}</span>`;
     if (global) return `<span class="tag acc">${global.reserved ? "全局预留" : "全局锁"}</span>`;
     if (s.holder?.kind === "external") return `<span class="tag warn">外部占用</span>`;
@@ -544,7 +559,10 @@
     if (!$("dlg-research").open) $("dlg-research").showModal();
     $("research-objective").focus();
   }
-  $("new-btn").addEventListener("click", async () => { if (await needSteer(openResearch)) openResearch(); });
+  async function newResearch() {
+    if (await needSteer(openResearch)) openResearch();
+  }
+  $("new-btn").addEventListener("click", newResearch);
   $("research-form").addEventListener("submit", async ev => {
     ev.preventDefault();
     if (S.busy) return;
@@ -572,7 +590,7 @@
   });
   document.querySelectorAll("dialog [data-close]").forEach(b => b.addEventListener("click", () => b.closest("dialog").close()));
   document.addEventListener("click", ev => {
-    if (ev.target.closest("[data-new]")) $("new-btn").click();
+    if (ev.target.closest("[data-new]")) newResearch();
     if (ev.target.closest("[data-retry]")) pollHome();
   });
   document.addEventListener("hgamey-target-change", () => { const button = $("research-submit"); if (button && !S.busy) button.disabled = !HGTarget.canWrite(); });

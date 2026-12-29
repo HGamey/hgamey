@@ -20,7 +20,13 @@
   const offlineSince = entry => '离线' + (entry.connection?.last_seen_at ? ` · 从 ${since(entry.connection.last_seen_at)} 起` : '');
   const text = value => value == null || value === '' ? '未知' : String(value);
   const numeric = (value, unit) => typeof value === 'number' && Number.isFinite(value) ? `${value}${unit}` : '未知';
-  const time = value => value == null ? '未记录' : new Date(value * 1000).toLocaleString();
+  function time(value) {
+    if (value == null) return '未记录';
+    const date = new Date(typeof value === 'number' ? value * 1000 : value);
+    return Number.isNaN(date.getTime()) ? '未记录' : date.toLocaleString('zh-CN', {
+      month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false,
+    });
+  }
   function duration(value) {
     if (typeof value !== 'number' || !Number.isFinite(value)) return '未知';
     if (value < 60) return `${Math.floor(value)} 秒`;
@@ -185,6 +191,11 @@
     timer = setTimeout(() => refresh(), Math.max(AUTO_MS, lastStartedAt + AUTO_MS - Date.now()));
   }
   async function json(path, signal, body, method = body === undefined ? 'GET' : 'POST') {
+    if (method === 'GET' && path === '/dash/api/nodes') {
+      const value = await HGFleetPhones.read(path, true);
+      signal?.throwIfAborted();
+      return value;
+    }
     const response = await HGTarget.fetch(path, {credentials: 'same-origin', cache: 'no-store', signal, method,
       ...(method === 'GET' ? {} : {headers: {'Content-Type': 'application/json', 'X-HG': '1'}, ...(body === undefined ? {} : {body: JSON.stringify(body)})})});
     if (response.status === 401 || response.status === 403 || (response.redirected && new URL(response.url).pathname === '/dash/login')) {
@@ -266,15 +277,17 @@
   async function readDeviceRegistry() {
     if (selected !== 'local' || !registrySupported() || registryBusy || registryWriting || disposed) return null;
     const expectedNode = localIdentity.node_id, pending = new AbortController();
+    const initial = !registryAttempted;
     registryController = pending; registryBusy = true; registryAttempted = true; registryNotice = '';
     const timeout = setTimeout(() => pending.abort(), 15000); renderManagement();
     try {
-      const value = await json('/dash/api/node/devices', pending.signal);
+      const value = initial ? await HGFleetPhones.read('/dash/api/node/devices', true) : await json('/dash/api/node/devices', pending.signal);
+      pending.signal.throwIfAborted();
       acceptDeviceRegistry(value, expectedNode);
       registryNotice = '已读取设备登记；列表读取不会更新已打开草稿的编辑 revision。';
       return value;
     } catch (error) {
-      registryError = error.name === 'AbortError' ? '读取已中止或超时' : error.message;
+      registryError = HGFleetPhones.readError(error);
       if (error.auth) await loadAccess();
       return null;
     } finally { clearTimeout(timeout); registryBusy = false; registryController = null; if (!disposed) renderManagement(); }
@@ -388,8 +401,8 @@
   }
   async function loadAccess() {
     accessBusy = true; renderManagement();
-    try { access = await json('/dash/api/access'); accessError = ''; }
-    catch (error) { access = null; accessError = error.message; }
+    try { access = await json('/dash/api/access', AbortSignal.timeout(9000)); accessError = ''; }
+    catch (error) { access = null; accessError = HGFleetPhones.readError(error); }
     finally { accessBusy = false; renderManagement(); document.dispatchEvent(new CustomEvent('fleet-access', {detail:access})); }
   }
   // Zone editing and directory management use the same permission and password form.
@@ -559,7 +572,7 @@
       '心跳已过期，需核查租约状态；仍按占用显示。' : held ? '占用记录不代表正在测量；请结合租约与任务原件核对。' :
       historical ? '上次锁记录为空，不代表现在空闲。' : '当前锁记录为空；设备可用性还需结合采样与恢复状态。');
     $('lock-message').className = `lock-message ${reason ? 'error' : historical || blocked || unknown || held && lock.stale ? 'warning' : ''}`;
-    facts($('lock-info'), known ? [['记录开始', lock.since], [historical ? '观测时心跳年龄' : '心跳距今', duration(lock.heartbeat_age_s)],
+    facts($('lock-info'), known ? [['记录开始', time(lock.since)], [historical ? '观测时心跳年龄' : '心跳距今', duration(lock.heartbeat_age_s)],
       ...(!held ? [[historical ? '观测时空闲时长' : '空闲时长', duration(lock.free_for_s)]] : [])] : []);
     const expanded = new Set([...$('lock-leases').querySelectorAll('details[open]')].map(node => node.dataset.lease));
     $('lock-leases').replaceChildren(...entries.map(entry => {
@@ -588,7 +601,7 @@
     const events = Array.isArray(lock?.recent) ? lock.recent : [];
     $('lock-events').replaceChildren(...events.map(event => {
       const item = el('li');
-      item.append(el('time', event.at), el('span', `${({acquire: '获取', release: '释放', steal: '接管'})[event.action] || text(event.action)} · ${text(event.label)}`));
+      item.append(el('time', time(event.at)), el('span', `${({acquire: '获取', release: '释放', steal: '接管'})[event.action] || text(event.action)} · ${text(event.label)}`));
       return item;
     }));
     $('events-empty').hidden = events.length > 0;
@@ -716,7 +729,7 @@
     const requestController = new AbortController();
     controller = requestController;
     const signal = requestController.signal;
-    const timeout = setTimeout(() => requestController.abort(), 15000);
+    const timeout = setTimeout(() => requestController.abort(), pull ? 15000 : 9000);
     lastStartedAt = Date.now();
     busy(true);
     const name = selected, current = () => version === revision && selected === name && !disposed;
@@ -736,18 +749,18 @@
         message('directory-message', '此节点尚未提供共享目录，仍可查看本节点设备。');
         const node = await json('/dash/api/node', signal);
         if (current()) { localIdentity = node; renderDirectory(); }
-      } else { message('directory-message', `目录读取失败：${error.message}。保留上次观测。`, true); throw error; }
+      } else { message('directory-message', `目录读取失败：${HGFleetPhones.readError(error)}。保留上次观测。`, true); throw error; }
     });
     try {
       if (name === 'local') {
-        const [directory, fleet, queue] = await Promise.allSettled([directoryRequest, json('/dash/api/fleet?wait=5', signal), json('/dash/api/queue', signal)]);
+        const [directory, fleet, queue] = await Promise.allSettled([directoryRequest, json('/dash/api/fleet?cached=1', signal), json('/dash/api/queue', signal)]);
         if (!current()) return;
         if (fleet.status === 'fulfilled') {
           if (fleet.value.schema_version !== 1) throw new Error('节点设备接口版本不支持。');
           latest = fleet.value; localReceivedAt = Date.now();
         }
         if (queue.status === 'fulfilled') { localQueue = queue.value; localQueueError = ''; }
-        else localQueueError = queue.reason.message;
+        else localQueueError = HGFleetPhones.readError(queue.reason);
         if (directory.status === 'rejected') throw directory.reason;
         if (fleet.status === 'rejected') throw fleet.reason;
         if (queue.status === 'rejected' && queue.reason.auth) throw queue.reason;
@@ -769,7 +782,7 @@
     } catch (error) {
       if (!current()) return;
       authLost = !!error.auth;
-      $('page-error').textContent = error.name === 'AbortError' ? '读取超时，请重试。设备与锁的当前状态尚未确认。' : error.message;
+      $('page-error').textContent = HGFleetPhones.readError(error);
       $('page-error').hidden = false;
       $('login-link').hidden = !authLost;
       renderSelected(true);

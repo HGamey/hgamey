@@ -52,6 +52,8 @@ class AllPhonesTests(unittest.TestCase):
 
     def test_every_computers_phones_are_listed_with_what_can_be_done_and_links_to_do_it(self):
         self.fixture()
+        # /phone-work needs the observed lock before it can confirm an idle phone.
+        self.jobs.fleet.snapshot.return_value["lock"] = {"status": "free"}
         center = self.cli("GET", "/nodes")[1]["local"]
         host, local = center["host"]["hostname"], center["node_id"]
         blue = BLUE + "/RM1"

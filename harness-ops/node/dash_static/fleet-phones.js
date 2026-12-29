@@ -31,7 +31,7 @@ window.HGFleetPhones = (() => {
     return cell;
   }
 
-  function fields(item, node, holder, running) {
+  function fields(item, node, holder, running, workKnown) {
     const phone = HGPhoneState.of(item), note = HGPhoneState.note(phone);
     const name = el('div', null, 'phone-name');
     const topology = view.dataset.layout === 'tree';
@@ -51,14 +51,18 @@ window.HGFleetPhones = (() => {
     const cleanup = HGPhoneState.cleaned(item.observation);
     if (cleanup) { const tag = el('span', cleanup.text, 'task-state warn phone-cleaned'); tag.title = cleanup.title; state.append(tag); }
     const task = doing(holder, phone);
+    if (!workKnown && !running && phone.online && (phone.state === 'on' || view.dataset.layout === 'list')) {
+      task.textContent = '占用待核实';
+      task.classList.remove('is-idle');
+    }
     if (running && !holder && phone.online) {
       task.textContent = '运行中';
       task.classList.remove('is-idle');
     }
     return {phone, name, host:el('span', node, 'phone-node'), state, task};
   }
-  function row(item, node, holder, running) {
-    const {phone, name, host, state, task} = fields(item, node, holder, running);
+  function row(item, node, holder, running, workKnown) {
+    const {phone, name, host, state, task} = fields(item, node, holder, running, workKnown);
     const li = el('li', null, `phone-row is-${phone.state}`);
     li.dataset.ref = item.ref;
     const actions = ACTIONS.filter(([action]) => (item.remote_actions || []).includes(action)).map(([, label]) => label);
@@ -92,5 +96,35 @@ window.HGFleetPhones = (() => {
     if (phone.state === 'on' && !blocked) meta.append(link('安排采集 →', HGTarget.url('/dash/skills?phone=' + encodeURIComponent(item.ref) + '#schedule')));
     return meta;
   }
-  return {row, fields, describe};
+  // The topology starts both reads. Diagnostics may mount after a fast
+  // response, so let them consume that same first snapshot once. Later
+  // refreshes share only pending work, never a pre-edit revision.
+  const shared = new Map(), initial = new Map();
+  const first = new Set(['/dash/api/nodes','/dash/api/node/devices']);
+  function read(path, diagnostics = false) {
+    if (diagnostics && initial.has(path)) {
+      const result = initial.get(path);
+      initial.delete(path);
+      return result;
+    }
+    if (shared.has(path)) return shared.get(path);
+    const request = HGTarget.fetch(path, {
+      credentials:'same-origin', cache:'no-store', signal:AbortSignal.timeout(9000),
+    }).then(async response => {
+      if (response.ok && response.headers.get('content-type')?.includes('application/json')) return response.json();
+      const auth = [401,403].includes(response.status) || response.redirected;
+      const body = await response.json().catch(() => null);
+      const why = typeof body?.error === 'string' ? body.error : body?.error?.message;
+      throw Object.assign(new Error(auth ? '请重新登录后刷新' : why || '目录暂不可用'), {status:response.status,auth});
+    }).finally(() => shared.delete(path));
+    shared.set(path, request);
+    if (first.delete(path) && !diagnostics) initial.set(path, request);
+    return request;
+  }
+  function readError(error) {
+    if (error?.auth || error?.status === 401) return '登录已失效，请重新登录';
+    if (['TimeoutError','AbortError'].includes(error?.name) || /timed? ?out/i.test(error?.message)) return '连接超时，请重试';
+    return error?.message && /[\u4e00-\u9fff]/.test(error.message) ? error.message : '连接中断，请重试';
+  }
+  return {row, fields, describe, read, readError};
 })();

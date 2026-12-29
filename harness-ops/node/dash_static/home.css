@@ -222,6 +222,10 @@ details.gm pre { font-size: 14px; }
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .home-view .task-title:hover { text-decoration: underline; }
 .home-view .task-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--sp-3); font-size: var(--fs-sm); color: var(--muted); min-width: 0; }
+.submission-history { color:var(--muted); max-width:100%; }
+.submission-history summary { cursor:pointer; }
+.submission-history .run { margin-top:6px; flex-wrap:wrap; }
+.home-view #new-btn:disabled { opacity:1; color:var(--muted); background:transparent; border-color:var(--line); }
 .home-view .run { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
 .home-view .run-label { color: var(--ink2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .home-view .run-phone { color: var(--muted); white-space: nowrap; }
@@ -345,8 +349,7 @@ details.gm pre { font-size: 14px; }
 .home-view .phone-computer { margin: 0; padding: 12px 14px 0; font-size: var(--fs-sm); font-weight: 600; color: var(--ink2); display: flex; gap: 8px; align-items: baseline; }
 .home-view .phone-computer span { font-weight: 400; color: var(--muted); }
 
-html:not(.show-tech) .home-view .shell-node-name { display:none; }
-html:not(.show-tech) .home-view .shell-node::after { content:"连接详情"; }
+
 .ov-kpi-grid { padding-block:10px; }
 #kpi-fleet { --zone:var(--z1); }
 #kpi-jobs { --zone:var(--z2); }

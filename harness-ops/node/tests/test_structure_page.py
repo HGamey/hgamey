@@ -42,6 +42,47 @@ class StructurePageTests(unittest.TestCase):
             return [item.dataset.id || item.dataset.zone || item.getAttribute('class'), [r.left, r.top, r.right, r.bottom]];
         }))""")
 
+    def test_first_paint_uses_one_snapshot_and_separates_retired_nodes(self):
+        self.fixture()
+        requests = []
+
+        def retired(route):
+            data = route.fetch().json()
+            for entry in data["items"]:
+                entry["retired"] = entry["node_id"] == CHENGDU
+            route.fulfill(json=data)
+
+        with self._browser_page() as page:
+            page.on("request", lambda r: requests.append(urlsplit(r.url)))
+            page.route("**/api/nodes", retired)
+            self.open(page, 1440)
+            page.wait_for_selector("#refresh-fleet:enabled")
+            for path in ("/nodes", "/node/devices", "/fleet"):
+                self.assertEqual(sum(r.path == "/dash/api" + path for r in requests), 1, path)
+            query = next(parse_qs(r.query) for r in requests if r.path == "/dash/api/fleet")
+            self.assertEqual(query.get("cached"), ["1"])
+            self.assertNotIn("wait", query)
+            self.assertIn("1 台", page.inner_text("#retired-nodes summary"))
+            self.assertEqual(page.locator(f'.st-node[data-id="n:{CHENGDU}"]').count(), 0)
+            self.assertIn("2 个节点", page.inner_text("#facts"))
+            self.assertIn("只读预览", page.inner_text("#fleet-access-note"))
+
+    def test_temporary_read_failure_keeps_devices_and_retries_the_missing_data(self):
+        self.fixture()
+        with self._browser_page() as page:
+            page.route("**/api/phone-work", lambda r: r.fulfill(status=500, json={"error": "Failed to fetch"}))
+            self.open(page, 1440)
+            notice = page.locator("#all-phones-message")
+            self.assertIn("手机占用", notice.inner_text())
+            self.assertNotIn("Failed to fetch", notice.inner_text())
+            self.assertTrue(page.is_visible(".st-phone"))
+            page.click("[data-layout-choice=list]")
+            self.assertIn("占用待核实", page.inner_text("#all-phones-list"))
+            page.unroute("**/api/phone-work")
+            notice.locator("button").click()
+            notice.wait_for(state="hidden")
+            self.assertTrue(page.is_enabled("#refresh-fleet"))
+
     def test_fleet_map_assets_do_not_wake_background_sampling(self):
         for name in ("structure.js", "structure.css", "fleet-phones.js", "phone-state.js", "game-names.js"):
             with self.subTest(name=name):

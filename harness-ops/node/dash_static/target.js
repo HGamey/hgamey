@@ -1,6 +1,25 @@
 /* One connection target for dashboard reads, observations and writes. No credentials are stored. */
 (() => {
   'use strict';
+  // Standalone displays and the shared header use the same preference.
+  const scheme = matchMedia('(prefers-color-scheme: dark)');
+  const themeKey = 'hgamey-theme';
+  let preference;
+  try { preference = localStorage.getItem(themeKey); } catch (_) {}
+  function applyTheme() {
+    const dark = ['dark', 'light'].includes(preference) ? preference === 'dark' : scheme.matches;
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    document.querySelector('[data-theme-toggle]')?.setAttribute('aria-pressed', String(dark));
+  }
+  applyTheme();
+  scheme.addEventListener('change', applyTheme);
+  document.addEventListener('DOMContentLoaded', applyTheme);
+  document.addEventListener('click', event => {
+    if (!event.target.closest('[data-theme-toggle]')) return;
+    preference = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem(themeKey, preference); } catch (_) {}
+    applyTheme();
+  });
   const KEY='hgamey.target.pin', ID=/^[0-9a-f]{32}$/, origin=location.origin;
   const rawFetch=window.fetch.bind(window), operator=location.pathname==='/dash/control';
   // Standalone displays have no controls or target selector. Share only the GET retry policy.

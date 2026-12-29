@@ -66,10 +66,8 @@ h1 { margin: .55em 0 0; font-size: clamp(2.4rem, -.5rem + 3.75vw, 4rem); line-he
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; } }
 
 :root { --muted:#9bafc0; --tile:#172630; --surface:#132832; --grid:#28424f; --shadow:rgba(0,0,0,.38); color-scheme:dark; }
-@media(prefers-color-scheme:light) {
-  :root { --bg:#f4f7fa; --ink:#122638; --ink2:#365165; --muted:#516a7f; --gold:#925514; --teal:#007263; --ice:#1657a1;
+:root[data-theme="light"] { --bg:#f4f7fa; --ink:#122638; --ink2:#365165; --muted:#516a7f; --gold:#925514; --teal:#007263; --ice:#1657a1;
     --line:#c2d0da; --tile:white; --surface:#e3f4f6; --grid:#adc7cd; --shadow:rgba(17,54,76,.12); color-scheme:light; }
-}
 .button, button { background:var(--tile); }
 .button:hover,button:hover { background:var(--surface); }
 .bar .back { color:var(--ink); font-weight:600; }

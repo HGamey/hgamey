@@ -103,7 +103,7 @@
   const fileName = source => base(source.path || source.name);
 
   async function read(path, init) {
-    const response = await HGTarget.fetch(API + path, {credentials: 'same-origin', cache: /[?&]inline=1(?:&|$)|\/sources\//.test(path) ? 'default' : 'no-store', ...init});
+    const response = await HGTarget.fetch(API + path, {credentials: 'same-origin', cache: /[?&](?:list|inline)=1(?:&|$)|\/sources\//.test(path) ? 'default' : 'no-store', ...init});
     if (response.ok) return response;
     const body = await response.json().catch(() => null), reason = typeof body?.error === 'string' ? body.error : body?.error?.message;
     const err = new Error(reason || `HTTP ${response.status}`);
@@ -354,9 +354,10 @@
         el('code', key, 'tech'), el('span', reason || catalog.explain(key,c,s)));
       list.append(node);
     }
-    const contract = s.channel_contract || leafIndex.get(item.result_id)?.channel_contract;
-    const status = contract?.met === true ? ' · 符合管线要求' : contract?.met === false ? ' · 未达到管线要求' : '';
+    const contract = leafIndex.get(item.result_id)?.channel_contract || s.channel_contract;
+    const status = contract?.met === true ? ' · 核心通道齐全' : contract?.met === false ? ' · 核心管线待复核' : '';
     box.append(el('h3', '通道核对' + status), list);
+    if (contract?.missing_notes_complete === false) box.append(el('small', '可选通道缺失说明待补'));
     const qa = s?.quality_annotations;
     const annotations = s?.frame_annotations?.length ? s.frame_annotations : qa?.flagged_frames_sample?.map(f =>
       ({frame:f.frame,reason:f.reason_zh,flags:f.flags || [],gates:f.failed_gates || []}));
@@ -647,7 +648,7 @@
     sampleObserver?.disconnect();
     if (items !== allLoadedItems) {
       if (readings) for (const url of readings.urls) URL.revokeObjectURL(url);
-      readings = {details:new Map(),urls:new Set()};
+      readings = {details:new Map(),lists:new Map(),urls:new Set()};
       specsById.clear();
       specsReady = false;
     }
@@ -1094,11 +1095,12 @@
         preview.type = 'button';
         preview.onclick = () => sampleZoom(image, sample, rid);
         preview.append(image);
-        figure.append(preview, el('figcaption', sample.label));
+        const caption = el('figcaption', sample.label);
+        if (!box.childElementCount) caption.dataset.hint = '轻载缩略图';
+        figure.append(preview, caption);
         box.append(figure);
       }
       box.hidden = false;
-      box.dataset.hint = '轻载缩略图';
     }
   }
   function showMessage(text, retry) {
@@ -1843,7 +1845,7 @@
     head.append(el('span', m.title), el('span', new Date(value.registered_at * 1000).toLocaleString()));
     if (ran && ran !== value.node_id) head.append(el('span', `在 ${computers.get(ran) || `电脑 ${ran.slice(0, 8)}`} 上采集`));
     const get = {rid: item.result_id, list: sources.some(s => s.name === MANIFEST)
-      ? json(`/results/${encodeURIComponent(item.result_id)}/download?list=1`).then(found => ({...found, names: new Set(found.frames.map(f => f.name))}), () => null)
+      ? fileList(item.result_id)
       : Promise.resolve(null)};
     const getBar = getting(get, current.get(MANIFEST));
     getBar.append(specsPanel(item.result_id), compactPanel(item.result_id, current), storagePanel(item.result_id, evidence));
@@ -2718,22 +2720,35 @@
     });
     return line;
   }
+  // The row, thumbnail and comparison share the same manifest for one refresh.
+  function fileList(rid) {
+    const {lists} = readings;
+    if (!lists.has(rid)) {
+      lists.set(rid, json(`/results/${encodeURIComponent(rid)}/download?list=1`)
+        .then(found => ({...found, names:new Set(found.frames.map(f => f.name))}))
+        .catch(() => { lists.delete(rid); return null; }));
+    }
+    return lists.get(rid);
+  }
+  let sampleRequest = 0;
   async function sampleZoom(image, sample, rid) {
+    const seq = ++sampleRequest;
     const source = sample.original;
     if (!source) {
       const full = new URL(HGTarget.url(sample.url), location.origin);
       full.searchParams.delete('thumb');
       return enlarge(full.href, sample.label);
     }
-    const list = await json('/results/' + encodeURIComponent(rid) + '/download?list=1').catch(() => null);
+    const list = await fileList(rid);
+    if (seq !== sampleRequest || !image.isConnected || zoom.open) return;
     const shots = pngs(rid, list, source.frame, source.channel);
     return enlarge(image.src, sample.label, false, originalAt(shots, source.tier));
   }
 
-  const zoom = $('zoom'), zoomImage = new Image(), stage = zoom.querySelector('.pixel-stage');
+  const zoom = $('zoom'), stage = zoom.querySelector('.pixel-stage');
   const pane = stage.firstElementChild;
+  let zoomImage = new Image(), zooming, scale = 0;
   pane.append(zoomImage);
-  let zooming, scale = 0;
   const sizeOf = img => img.naturalWidth + ' × ' + img.naturalHeight;
   function centerOf(box) {
     return [(box.scrollLeft + box.clientWidth / 2) / box.scrollWidth, (box.scrollTop + box.clientHeight / 2) / box.scrollHeight];
@@ -2746,8 +2761,9 @@
     scale = level;
     // Equal pane and image dimensions keep the same UV window, even for rounded tier widths.
     const images = [...stage.querySelectorAll('img')];
+    if (!images.length) return;
     const ref = images.reduce((a,b) => a.naturalHeight >= b.naturalHeight ? a : b);
-    if (!ref.naturalHeight) return;
+    if (!ref?.naturalHeight) return;
     const factor = scale ? scale / devicePixelRatio : Math.min(...images.flatMap(i =>
       [i.parentNode.clientWidth / ref.naturalWidth, i.parentNode.clientHeight / ref.naturalHeight]));
     for (const img of images) {
@@ -2788,16 +2804,37 @@
   };
   window.addEventListener('resize', () => { if (zoom.open) setPixels(scale); });
   async function decode(source, request) {
+    const {signal} = request.controller;
     const timer = setTimeout(() => request.controller.abort(), 120000);
-    let blob;
-    try { blob = await (await read(source.url, {signal:request.controller.signal})).blob(); }
-    finally { clearTimeout(timer); }
-    if (zooming !== request) return;
-    const img = new Image();
-    img.src = URL.createObjectURL(blob);
-    request.urls.push(img.src);
-    await img.decode();
-    if (zooming === request) return img;
+    try {
+      // readWithBackoff handles the headers only. A PNG body can still be interrupted.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const response = await read(source.url, {signal, ...(attempt ? {cache:'reload'} : {})});
+        if (response.redirected && new URL(response.url).pathname === '/dash/login') throw Object.assign(Error(), {status:401});
+        try {
+          const blob = await response.blob();
+          if (zooming !== request) return;
+          const img = new Image();
+          img.src = URL.createObjectURL(blob);
+          request.urls.push(img.src);
+          await img.decode();
+          if (zooming === request) return img;
+          return;
+        } catch (error) {
+          if (signal.aborted || attempt === 2 || !['TypeError','EncodingError'].includes(error.name)) throw error;
+          $('zoom-status').textContent = '原图传输中断，正在重试…';
+          await new Promise(resolve => setTimeout(resolve, 250 * 2 ** attempt));
+          if (zooming !== request || signal.aborted) return;
+        }
+      }
+    } finally { clearTimeout(timer); }
+  }
+  function imageError(error) {
+    if ([401,403].includes(error.status)) return '原图访问受限，请核对登录权限';
+    if (error.status === 404) return '清单中的对照原图未找到';
+    if (error.status === 415) return '此通道不支持原图预览';
+    if (error.name === 'EncodingError') return '原图无法解码，请核对文件';
+    return '原图传输中断，请重试';
   }
   const compare = $('zoom-compare');
   compare.onclick = async () => {
@@ -2821,9 +2858,9 @@
       $('zoom-status').textContent = sizeOf(zoomImage) + ' 对照 ' + sizeOf(img);
       compare.textContent = '单图';
       setPixels(scale, at);
-    } catch {
-      if (zooming === request) $('zoom-status').textContent = sizeOf(zoomImage) + ' · 对照原图不可用';
-    } finally { compare.disabled = false; }
+    } catch (error) {
+      if (zooming === request) $('zoom-status').textContent = imageError(error);
+    } finally { if (zooming === request) compare.disabled = false; }
   };
   // Only the actively manipulated pane drives the other. Avoid reciprocal scroll events at image edges.
   let driver = pane;
@@ -2834,6 +2871,8 @@
     if (stage.children.length === 2 && e.target === driver) move(driver === pane ? stage.lastChild : pane, centerOf(driver));
   }, true);
   async function enlarge(src, alt, pixels, original) {
+    if (zoom.open) return;
+    const snapshot = readings;
     const wanted = zooming = {urls:[], controller:new AbortController(), compare:original?.compare};
 
     $('zoom-caption').textContent = alt;
@@ -2842,20 +2881,39 @@
     for (const b of buttons) b.disabled = true;
     compare.hidden = true;
     compare.textContent = '同区对照';
-    zoomImage.classList.toggle('ds-pixels', !!pixels);
-    zoomImage.alt = alt;
+    compare.disabled = false;
     zoom.showModal();
-    setPixels(0);
+    scale = 0;
     let full;
     if (original?.url) {
-      try { full = await decode(original, wanted); } catch { /* Explicit preview-only fallback below. */ }
+      // Keep just the last primary image decoded. A new snapshot releases its URL.
+      if (snapshot.last?.url === original.url) full = snapshot.last.image;
+      else {
+        try { full = await decode(original, wanted); }
+        catch (error) {
+          if (zooming !== wanted) return;
+          if (!src) { $('zoom-status').textContent = imageError(error); return; }
+        }
+        if (full && snapshot === readings) {
+          if (snapshot.last) {
+            snapshot.urls.delete(snapshot.last.image.src);
+            URL.revokeObjectURL(snapshot.last.image.src);
+          }
+          snapshot.last = {url:original.url, image:full};
+          snapshot.urls.add(full.src);
+          wanted.urls = wanted.urls.filter(url => url !== full.src);
+        }
+      }
     }
     if (zooming !== wanted) return;
     try {
       if (!full && !src) throw Error();
-      zoomImage.src = full?.src || src;
+      zoomImage = full || new Image();
+      zoomImage.classList.toggle('ds-pixels', !!pixels);
       zoomImage.alt = full ? original.path : alt;
-      await zoomImage.decode();
+      if (!full) zoomImage.src = src;
+      pane.replaceChildren(zoomImage);
+      if (!full) await zoomImage.decode();
       if (zooming !== wanted) return;
       const mismatch = full && original.height && original.height !== zoomImage.naturalHeight;
       $('zoom-status').textContent = (full ? '原图 ' : '仅预览 ') + sizeOf(zoomImage) + (mismatch ? ' · 与登记档位不符' : '');
@@ -2870,9 +2928,8 @@
     zooming?.controller.abort();
     for (const url of zooming?.urls || []) URL.revokeObjectURL(url);
     stage.replaceChildren(pane);
-    zoomImage.removeAttribute('src');
-    zoomImage.className = '';
-    zoomImage.removeAttribute('style');
+    zoomImage = new Image();
+    pane.replaceChildren(zoomImage);
     zooming = null;
     driver = pane;
   });

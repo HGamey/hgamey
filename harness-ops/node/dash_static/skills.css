@@ -65,7 +65,7 @@
   #routes path { stroke:var(--blue-ink); stroke-width:1.25; fill:none; opacity:.3; }
   #routes path.traced { opacity:1; stroke-width:2.5; }
   #matched .skill-branch { border-left-color:transparent; }
-  #matched .skill-branch::before { background:var(--blue-ink); border-radius:50%; width:6px; height:6px; top:19px; left:-4px; }
+  #matched .skill-branch::before { display:none; }
 }
 @media (max-width:960px) {
   #gate-list,#lifecycle { grid-template-columns:repeat(2,1fr); }
@@ -87,3 +87,6 @@
 #gate-list article > small:last-child { font-variant-numeric:tabular-nums; }
 #routes path.traced { filter:drop-shadow(0 0 4px var(--acc-soft)); stroke:var(--teal-ink); }
 #routes circle { fill:var(--teal-ink); }
+:root[data-theme="dark"] #routes path { stroke:#86caff; opacity:.67; }
+:root[data-theme="dark"] #routes path.traced { stroke:#70efd3; opacity:1; filter:drop-shadow(0 0 3px #37d9b488); }
+:root[data-theme="dark"] #routes circle { fill:#9affea; }

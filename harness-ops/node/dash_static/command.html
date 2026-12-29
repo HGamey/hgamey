@@ -15,7 +15,7 @@
       <span class="mark" aria-hidden="true">HG</span>
       <button type="button" class="icon" id="rail-toggle" aria-label="收起侧栏" aria-expanded="true" title="收起侧栏（[）">⟨</button>
     </header>
-    <section class="clock" aria-live="off"><b id="clock">--:--</b><span id="date"></span><small id="source"></small>
+    <section class="clock" aria-live="off"><b id="clock"></b><span id="date"></span><small id="source"></small>
       <div class="status" id="status" role="status"></div>
       <div class="seg" id="src" role="group" aria-label="数据" hidden><button type="button" data-src="live" title="本节点的实时数据">本节点</button><button type="button" data-src="snapshot" title="展示用的只读快照">快照</button></div>
     </section>
@@ -30,13 +30,15 @@
   </aside>
 
   <header class="top" id="top">
+    <button type="button" id="rail-open" aria-controls="rail" aria-label="展开概况" aria-expanded="false">☰ <span id="map-clock">概况</span></button>
     <span class="mode" id="mode" role="status"><i></i><b>读取中</b></span>
     <div class="counts" id="counts"></div>
     <div class="actions">
       <button type="button" class="follow" id="b-follow" aria-pressed="false" title="镜头跟随正在发生的事（F 看全部，C 跟随）">跟随</button>
       <button type="button" id="b-fit" title="看全部任务（F）">全部</button>
       <button type="button" id="b-wins" aria-pressed="false" title="成果（W）">成果</button>
-      <a class="button" id="b-story" href="/dash/showcase" title="讲解页">讲解</a>
+      <a class="button" id="b-story" href="/dash/showcase" title="演示模式">演示</a>
+      <button type="button" class="icon" data-theme-toggle aria-label="深色模式" title="切换深浅色">◐</button>
       <button type="button" class="icon" id="b-help" aria-label="快捷键" title="快捷键（?）">?</button>
     </div>
   </header>

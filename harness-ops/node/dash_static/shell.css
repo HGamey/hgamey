@@ -117,7 +117,7 @@ html { scrollbar-color: var(--line) transparent; }
 .shell-menu a:hover, .shell-menu button:hover { background: var(--wash); color: var(--ink); }
 .shell-menu :is(a, button)[aria-current="page"] { color: var(--ink); font-weight: 600; background: var(--wash); }
 .shell-menu .shell-logout { margin: 6px 0 0; padding-top: 6px; border-top: 1px solid var(--grid); }
-.shell-menu .shell-tech { display: block; width: 100%; margin: 6px 0 0; padding-top: 8px; border-top: 1px solid var(--grid); border-radius: 0; color: var(--ink2); }
+
 /* 技术细节：只在「显示技术细节」打开时出现 */
 html:not(.show-tech) .tech { display: none !important; }
 .shell-centers { display: none; margin: 6px 0 0; padding-top: 6px; border-top: 1px solid var(--grid); }
@@ -283,4 +283,13 @@ header.top:not(.shell-top) { display: none !important; }
 .shell-mode { display:inline-flex; align-items:center; gap:6px; border:0; background:none; color:var(--ink2); font:500 13px var(--font); padding:6px 2px; cursor:pointer; }
 .shell-mode::before { content:""; width:28px; height:16px; border-radius:12px; background:radial-gradient(circle at 8px,white 5px,transparent 6px),var(--muted); }
 .shell-mode[aria-pressed=true]::before { background:radial-gradient(circle at 20px,white 5px,transparent 6px),var(--acc); }
-@media (max-width:1020px) { .shell-actions .shell-mode { display:none; } }
+.shell-theme { min-width:32px; height:32px; font:20px/1 system-ui; color:var(--ink2); border:none; background:none; cursor:pointer; }
+.shell-theme:hover { background:var(--wash); border-radius:8px; }
+.shell-mode { font-size:0; gap:0; }
+.shell-mode::after { content:"工程师"; font-size:13px; margin-left:6px; }
+html:not(.show-tech) .shell-node-name { position:absolute; width:0; }
+html:not(.show-tech) .shell-node::after { content:"连接详情"; }
+@media (max-width:480px) {
+  .shell-actions { gap:4px; }
+  .shell-mode::after { margin-left:4px; }
+}

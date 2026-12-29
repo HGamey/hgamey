@@ -74,7 +74,7 @@ class DatasetPairedPreviewTests(unittest.TestCase):
         self.register_datasets()
         leaf = {"result_id": "ds-paired", "status_bucket": "approved", "manifest_matches": True,
                 "os_label": "Android", "game_name": "示例", "standard_channels": {},
-                "channel_contract": {"met": True, "profile_zh": "前向渲染"}}
+                "channel_contract": {"met": True, "profile_zh": "前向渲染", "missing_notes_complete": False}}
         tree = {"standard_channels": [], "tree": [{"games": [{"modalities": [{"datasets": [leaf]}]}]}]}
         with self._browser_page() as page:
             def summary(route):
@@ -94,6 +94,7 @@ class DatasetPairedPreviewTests(unittest.TestCase):
             page.keyboard.press("3")
             self.assertIn("1 / 1 套达标", page.inner_text("#title"))
             self.assertIn("前向渲染 1/1 套达标", page.inner_text("#lead"))
+            self.assertIn("1 套待补可选通道缺失说明", page.inner_text("#lead"))
             # Named pictures use registered result URLs. Convert only available sources
             # to the thumbnail API, and never fetch a full image into the display stack.
             leaf["result_id"] = "ds-named"

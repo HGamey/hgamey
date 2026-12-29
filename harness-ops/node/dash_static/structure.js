@@ -50,7 +50,8 @@
   const zoneOf = tags => (tags.find(tag => tag.startsWith(ZONE_TAG)) || ZONE_TAG + NO_ZONE).slice(ZONE_TAG.length);
 
   async function json(path) {
-    const response = await HGTarget.fetch(API + path, {credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(15000)});
+    if (path === '/nodes' || path === '/node/devices') return HGFleetPhones.read(API + path);
+    const response = await HGTarget.fetch(API + path, {credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(9000)});
     if (response.ok) return response.json();
     const body = await response.json().catch(() => null), error = new Error(body?.error || `HTTP ${response.status}`);
     error.status = response.status;
@@ -82,14 +83,16 @@
               jobs: on(item.node_id, job => job.device_binding?.device_id === item.device_id)};
     };
     const registered = phones.items.filter(item => item.node_id !== local.node_id || !disabled.has(item.device_id));
-    const devices = registered.filter(item => !item.retired).map(phone);
-    const retired = registered.filter(item => item.retired);
+    const retiredNodes = nodes.items.filter(entry => entry.retired === true);
+    const retiredIds = new Set(retiredNodes.map(n => n.node_id));
+    const devices = registered.filter(item => !item.retired && !retiredIds.has(item.node_id)).map(phone);
+    const retired = registered.filter(item => item.retired || retiredIds.has(item.node_id));
     const phonesOf = id => devices.filter(p => p.item.node_id === id).sort((a,b) => Number(b.online) - Number(a.online));
     const center = {id: 'n:' + local.node_id, kind: 'node', role: 'center', title: local.host?.hostname || '中心', host: null,
                     platform: PLATFORMS[local.host?.platform] || local.host?.platform, revision: local.service?.revision,
                     online: true, seen: null, zone: zoneOf(local.tags || []), jobs: on(local.node_id), phones: phonesOf(local.node_id),
                     edit: {path: '/nodes/local', revision: local.revision, tags: local.tags || []}};
-    const joined = nodes.items.map(entry => {
+    const joined = nodes.items.filter(entry => entry.retired !== true).map(entry => {
       const identity = entry.snapshot?.identity;
       return {id: 'n:' + entry.node_id, kind: 'node', role: 'node', title: entry.name, host: identity?.host?.hostname,
               platform: identity ? PLATFORMS[identity.host?.platform] || identity.host?.platform : null,
@@ -109,7 +112,7 @@
     const zones = names.map(name => ({name, tone: name === NO_ZONE ? null : tone++ % 4,
       agents: people.filter(agent => agent.zone === name), nodes: all.filter(node => node.zone === name)}));
     const hosts = new Map(all.map(n => [n.id,n.title]));
-    return {center, nodes: all, agents: people, zones, jobs: active.length, devices, retired, hosts, workKnown: !!work};
+    return {center, nodes: all, agents: people, zones, jobs: active.length, devices, retired, retiredNodes, hosts, workKnown: !!work};
   }
   const members = zone => [...zone.agents.map(agent => agent.id), ...zone.nodes.flatMap(node => [node.id, ...node.phones.map(phone => phone.id)])];
 
@@ -128,26 +131,21 @@
     const center = node.role === 'center', role = center ? '主节点' : '从节点';
     card.className = `st-card st-node${center ? ' st-center' : ''}${node.online ? '' : ' is-off'}${node.jobs ? ' is-running' : ''}`;
     const head = el('div', 'st-head'), line = el('div', 'st-line', [node.platform, node.host].filter(Boolean).join(' · ') || '未上报');
-    head.append(icon(center ? 'center' : 'node'), title(node), el('span', 'st-role', role), zoneButton(node));
+    head.append(icon(center ? 'center' : 'node'), title(node), zoneButton(node));
     line.title = line.textContent;
     const status = node.online ? (node.jobs ? `运行 ${node.jobs} 个作业` : '在线') : `离线${node.seen ? ' · 最后在线 ' + when(node.seen) : ''}`;
     const state = el('div', 'st-state'), revision = el('span', 'st-revision tech', node.revision ? node.revision.slice(0, 7) : '');
     if (node.revision) revision.title = node.revision;
-    state.append(el('i', 'st-dot'), el('span', 'st-status', status), revision);
+    state.append(el('span', 'st-role', role), el('i', 'st-dot'), el('span', 'st-status', status), revision);
     card.replaceChildren(head, line, state);
     card.setAttribute('aria-label', [node.title, role, line.textContent, status, `${node.phones.length} 台手机`].join('，'));
   }
   function phoneCard(phone, card) {
     const {item, holder, jobs} = phone;
-    const {name, host, state, task} = HGFleetPhones.fields(item, item.node_name, holder, jobs);
+    const {name, host, state, task} = HGFleetPhones.fields(item, item.node_name, holder, jobs, data.workKnown);
     card.dataset.ref = item.ref;
     card.className = 'st-card st-phone phone-row is-' + phone.state + (jobs ? ' is-running' : '');
     name.prepend(icon('phone'));
-    if (!data.workKnown && !jobs && phone.state === 'on') {
-      task.textContent = '占用待核实';
-      task.classList.remove('is-idle');
-    }
-
     const facts = el('span', 'st-line', phone.facts[0]);
     if (phone.facts.length > 1) facts.append(el('span','tech',' · ' + phone.facts.slice(1).join(' · ')));
     const use = HGFleetPhones.describe(item, holder);
@@ -185,6 +183,10 @@
     const focus = document.activeElement;
     const ref = focus.closest('[data-ref]')?.dataset.ref, edit = focus.dataset.edit;
     const phones = data.devices;
+    const computers = $('retired-nodes');
+    computers.hidden = !data.retiredNodes.length;
+    computers.querySelector('summary').textContent = `已退役节点 · ${data.retiredNodes.length} 台`;
+    computers.querySelector('ul').replaceChildren(...data.retiredNodes.map(n => el('li', null, n.name)));
     const archive = $('retired-phones');
     archive.hidden = !data.retired.length;
     archive.querySelector('summary').textContent = `已退役手机 · ${data.retired.length} 台`;
@@ -198,7 +200,7 @@
       const ul = el('ul','phone-list');
       for (const p of phones) {
         const host = data.hosts.get('n:' + p.item.node_id) || p.item.node_name;
-        ul.append(HGFleetPhones.row(p.item, host, p.holder, p.jobs));
+        ul.append(HGFleetPhones.row(p.item, host, p.holder, p.jobs, data.workKnown));
       }
       list.replaceChildren(ul);
       if (ref) [...ul.querySelectorAll('a')].find(a => a.closest('[data-ref]').dataset.ref === ref && a.href === focus.href)?.focus({preventScroll:true});
@@ -528,7 +530,14 @@
     box.hidden = !text;
   }
   function showReadError() {
-    message(`读取失败：${readError.message}${data ? '。当前显示上次快照。' : ''}`, readError.status === 401);
+    const login = readError.status === 401;
+    message(HGFleetPhones.readError(readError) + (data && !readError.partial ? '。当前显示上次快照。' : ''), login);
+    if (!login) {
+      const retry = el('button','ghost','重试');
+      retry.type = 'button';
+      retry.onclick = () => { retry.disabled = true; refresh(); };
+      $('all-phones-message').append(' ', retry);
+    }
   }
   let again = false;
   async function refresh() {
@@ -539,18 +548,26 @@
     busy = true;
     list.setAttribute('aria-busy','true');
     try {
-      const [nodes, phones, listed, jobs, registry, work] = await Promise.all([json('/nodes'), json('/phones'), json('/agents'),
-        runningJobs(), json('/node/devices').catch(error => {
-          if (![404,503].includes(error.status)) throw error;
-          return {devices: []};
-        }), json('/phone-work').catch(() => null)]);
+      const missing = [];
+      const partial = (label, fallback) => error => {
+        if (error.auth || [401,403].includes(error.status)) throw error;
+        missing.push(label);
+        return fallback;
+      };
+      const [nodes, phones, listed, jobs, registry, work] = await Promise.all([
+        json('/nodes'), json('/phones'), json('/agents').catch(partial('执行者', {agents:[]})),
+        runningJobs().catch(partial('运行作业', [])), json('/node/devices').catch(error => {
+          if (error.status === 404) return {devices:[]};
+          return partial('设备登记', {devices:[]})(error);
+        }), json('/phone-work').catch(partial('手机占用', null)),
+      ]);
       if (dragged) { again = true; return; }
       // Archived agents (nothing for three days, archived by hand, disabled) are drawn only when asked for.
       const folded = listed.agents.filter(agent => agent.archived).length;
       $('archived-agents').hidden = !folded;
       $('archived-agents').textContent = `${showArchived ? '收起' : '显示'}已归档的 ${folded} 个 Agent`;
       data = model(nodes, phones, {...listed, agents: listed.agents.filter(agent => showArchived || !agent.archived)}, jobs, registry, work);
-      readError = null;
+      readError = missing.length ? {partial:true, message:missing.join('、') + '暂不可用'} : null;
       render();
     } catch (error) {
       readError = error;
@@ -612,7 +629,10 @@
   }
   function showAccess(value) {
     access = value;
-    stage.classList.toggle('st-editable', !!access?.steer);
+    const preview = !access?.steer;
+    $('fleet-access-note').hidden = !preview;
+    view.closest('main').classList.toggle('is-readonly', preview);
+    stage.classList.toggle('st-editable', !preview);
     $('zone-edit').hidden = !!access?.steer || !access?.steer_configured;
     if (editing) renderZone();
   }

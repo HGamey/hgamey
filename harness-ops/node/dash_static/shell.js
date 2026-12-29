@@ -30,7 +30,6 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     ["/dash/games", "游戏与资源", "工具"],
     ["/dash/doctor", "环境诊断", "工具"],
     ["/dash/command", "指挥中心", "演示"],
-    ["/dash/showcase", "讲解大屏", "演示"],
   ];
   const path = location.pathname.replace(/\/+$/, "") || "/dash";
   function current(p) {
@@ -38,7 +37,7 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     if (clean === "/dash") return path === "/dash" || path === "/dash/";
     return path === clean || path.startsWith(clean + "/");
   }
-  // 技术细节（各种 ID、hash、命令、原始记录）默认收起：页面上标了 .tech 的地方只在「更多 → 显示技术细节」打开时出现。
+  // 技术细节（各种 ID、hash、命令、原始记录）默认收起：页面上标了 .tech 的地方只在「工程师」打开时出现。
   // 记在这个浏览器上；先于页面内容设好，不闪。
   const TECH = "hgamey-tech";
   const techShown = () => { try { return localStorage.getItem(TECH) === "1"; } catch (_) { return false; } };
@@ -114,18 +113,17 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
       li.append(a);
       list.append(li);
     }
-    const tech = el("button", "shell-tech");
-    tech.type = "button"; tech.id = "shell-tech";
-    const mode = el("button", "shell-mode", "工程师");
+    const mode = el("button", "shell-mode");
     mode.type = "button";
-    mode.title = "工程师模式 · 显示技术细节和运维工具";
-    mode.onclick = () => tech.click();
+    mode.id = "shell-tech";
     const label = () => {
       const on = document.documentElement.classList.contains("show-tech");
       mode.setAttribute("aria-pressed", String(on));
-      tech.textContent = on ? "隐藏技术细节" : "显示技术细节"; tech.setAttribute("aria-pressed", String(on));
+      mode.textContent = on ? "隐藏技术细节" : "显示技术细节";
+      mode.title = "工程师模式 · " + mode.textContent;
+      mode.setAttribute("aria-label", mode.title);
     };
-    tech.addEventListener("click", () => {
+    mode.addEventListener("click", () => {
       const on = document.documentElement.classList.toggle("show-tech");
       try { localStorage.setItem(TECH, on ? "1" : "0"); } catch (_) { /* 存不下就只对这一页生效 */ }
       label();
@@ -135,7 +133,7 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     logout.method = "post";
     logout.action = "/dash/logout";
     logout.innerHTML = '<button type="submit" id="shell-logout">退出登录</button>';
-    menu.append(list, tech, logout);
+    menu.append(list, logout);
     moreWrap.append(moreBtn, menu);
     nav.append(tabs, moreWrap);
     const toggleMenu = disclosure(moreBtn, menu);
@@ -147,7 +145,12 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     });
 
     const actBox = el("div", "shell-actions");
-    actBox.append(mode);
+    const theme = el("button", "shell-theme", "◐");
+    theme.type = "button";
+    theme.title = "切换深浅色";
+    theme.setAttribute("aria-label", "深色模式");
+    theme.dataset.themeToggle = "";
+    actBox.append(theme, mode);
     for (const n of actions) actBox.append(n);
 
     // 节点名按钮：圆点表示目标身份状态，点开看完整的执行目标（target.js 的 #connection-target）

@@ -110,7 +110,9 @@ window.HGSkills = (() => {
     row.append(el('small',(required ? '交付必检 · ' : active ? '✓ ' : '') + id),
       el('h3',item.name_zh.replace(/^#\d+\s*/,'')),el('p',item.summary_20zh));
     const s = item.stats;
-    if (s?.evaluated && s.pass_rate != null) {
+    if (Object.hasOwn(gateLabels, item.id)) {
+      row.append(el('small', '硬门禁 · 强制启用'));
+    } else if (s?.evaluated && s.pass_rate != null) {
       const bar = el('progress');
       bar.max = 1;
       bar.value = s.pass_rate;
