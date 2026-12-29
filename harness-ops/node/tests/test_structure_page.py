@@ -1,5 +1,6 @@
 """The 结构 page: the center, the computers that joined it, their phones and the agents, drawn by network zone from the
 same APIs the other pages read. Cards and zones can be moved; only what is running is marked as running."""
+import http.client
 import time
 import unittest
 from unittest import mock
@@ -40,6 +41,20 @@ class StructurePageTests(unittest.TestCase):
             const r = item.getBoundingClientRect();
             return [item.dataset.id || item.dataset.zone || item.getAttribute('class'), [r.left, r.top, r.right, r.bottom]];
         }))""")
+
+    def test_fleet_map_assets_do_not_wake_background_sampling(self):
+        for name in ("structure.js", "structure.css", "fleet-phones.js", "phone-state.js", "game-names.js"):
+            with self.subTest(name=name):
+                connection = http.client.HTTPConnection(*self.address, timeout=10)
+                try:
+                    connection.request("GET", "/dash/static/" + name, headers={"Cookie": self.view_cookie})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertTrue(response.read())
+                finally:
+                    connection.close()
+                self.assertEqual(self.board.last_view, 0)
+                self.assertFalse(self.board.wake.is_set())
 
     def test_cards_sit_in_their_zones_and_only_running_things_are_marked(self):
         self.fixture()
