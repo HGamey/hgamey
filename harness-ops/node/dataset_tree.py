@@ -157,12 +157,17 @@ def _leaf_channel_state(ch_info):
 
 
 _NON_WORD_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_EDGE_PUNCT_RE = re.compile(r"^[\s\W_]+|[\s\W_]+$", re.UNICODE)
 _PLACEHOLDER_EXACT_RE = re.compile(
-    r"^(?:[\s\W_]+|无|暂无|待定|未知|未提供|未记录|未说明|待补充|待补录|原因待补录|n/?a|none|null|unknown|todo|tbd)$",
+    r"^(?:无|暂无|待定|待核|待补充|待补录|原因待补录|未知|原因未知|原因不明|无原因|无说明|未说明|未提供|未记录"
+    r"|缺少原因|缺失原因|原因缺失|缺原因|未提供原因|未记录原因|未说明原因|原因未提供|原因未记录|原因未说明"
+    r"|n/?a|none|null|unknown|todo|tbd|missing|not\s+provided|no\s+reason)$",
     re.I | re.UNICODE,
 )
 _DEFECT_MISSING_RE = re.compile(
-    r"(?:原因待补录|待补录|待补充|待定|待核|未提供|未记录|未说明|未知|暂无|无说明|丢失|缺失|损坏|丢帧|黑屏|失败|错误|异常|截断|崩溃|漏导"
+    r"(?:原因待补录|待补录|待补充|待定|待核|缺少原因|缺失原因|原因缺失|缺原因|原因未知|原因不明|无原因|无说明"
+    r"|未提供原因|未记录原因|未说明原因|原因未提供|原因未记录|原因未说明"
+    r"|丢失|损坏|丢帧|黑屏|失败|错误|异常|截断|崩溃|漏导|漏采"
     r"|\bn/?a\b|\bnone\b|\bnull\b|\bunknown\b|\btodo\b|\btbd\b|\bmissing\b|\blost\b|\bdrop(?:ped)?\b"
     r"|defect|corrupt|broken|error|failed)",
     re.I,
@@ -170,13 +175,14 @@ _DEFECT_MISSING_RE = re.compile(
 
 
 def _is_valid_missing_reason(reason):
-    """True only when a manifest-declared missing-channel reason is substantive (not placeholder/punctuation/defect)."""
+    """True only when a manifest-declared missing-channel reason is a substantive technical explanation."""
     txt = str(reason or "").strip()
     if not txt:
         return False
-    if _PLACEHOLDER_EXACT_RE.match(txt):
+    core = _EDGE_PUNCT_RE.sub("", txt)
+    if not core or _PLACEHOLDER_EXACT_RE.match(core):
         return False
-    if len(_NON_WORD_RE.sub("", txt)) < 2:
+    if len(_NON_WORD_RE.sub("", core)) < 2:
         return False
     if _DEFECT_MISSING_RE.search(txt):
         return False

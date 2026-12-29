@@ -1993,6 +1993,72 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertEqual(fh_merged["retired_devices"], [])
         self.assertEqual(len(fh_merged["devices"]), 2)
 
+        # 3e. Cross-transport multi-alias parity (`USB-B` 4d + `USB-B-wifi` 3h, both with devices=[offline] and devices=[])
+        #     AND >7d missing-window decoupling (`devices=[]` + `USB-B` 8d -> retired in /phones, /summary, AND _elsewhere!)
+        for variant_devs in (
+            [{"serial": "USB-B", "model": "NX809J", "online": False}],
+            [],
+        ):
+            rem_snap_dual = {
+                "at": now_ts,
+                "fleet": {
+                    "stale": False,
+                    "devices": variant_devs,
+                    "last_seen": {"USB-B": now_ts - 4 * 86400, "USB-B-wifi": now_ts - 3 * 3600},
+                },
+                "queue": {
+                    "items": [],
+                    "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                        {"device_id": "dual-phone", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"},
+                    ]}},
+                },
+            }
+            ph_dual = job_selection.phones("node-dual", "dual-host", rem_snap_dual, connected=True)
+            self.assertEqual(len(ph_dual), 1)
+            self.assertFalse(ph_dual[0]["retired"])
+            fh_dual = fleet_health.evaluate(
+                local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+                remote_nodes=[{"node_id": "node-dual", "name": "dual-host",
+                               "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": rem_snap_dual}],
+                now=now_ts,
+            )
+            self.assertEqual(fh_dual["retired_devices"], [])
+            with mock.patch.object(self.jobs.directory, "list", return_value=[{
+                "node_id": "node-dual", "name": "dual-host",
+                "connection": {"status": "ready"}, "snapshot": rem_snap_dual,
+            }]):
+                ew_dual = self.board._elsewhere()
+            self.assertFalse(ew_dual[0]["phones"][0]["retired"])
+
+        # >7d unobserved device (`devices=[]` + `USB-B` 8d ago): retired in /phones, /summary (retired_devices), and _elsewhere!
+        rem_snap_8d = {
+            "at": now_ts,
+            "fleet": {"stale": False, "devices": [], "last_seen": {"USB-B": now_ts - 8 * 86400}},
+            "queue": {
+                "items": [],
+                "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                    {"device_id": "old-phone-8d", "aliases": ["USB-B"], "status": "clear"},
+                ]}},
+            },
+        }
+        ph_8d = job_selection.phones("node-8d", "host-8d", rem_snap_8d, connected=True)
+        self.assertEqual(len(ph_8d), 1)
+        self.assertTrue(ph_8d[0]["retired"])
+        fh_8d = fleet_health.evaluate(
+            local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+            remote_nodes=[{"node_id": "node-8d", "name": "host-8d",
+                           "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": rem_snap_8d}],
+            now=now_ts,
+        )
+        self.assertEqual([d["serial"] for d in fh_8d["retired_devices"]], ["USB-B"])
+        self.assertEqual(fh_8d["alerts"], [])
+        with mock.patch.object(self.jobs.directory, "list", return_value=[{
+            "node_id": "node-8d", "name": "host-8d",
+            "connection": {"status": "ready"}, "snapshot": rem_snap_8d,
+        }]):
+            ew_8d = self.board._elsewhere()
+        self.assertTrue(ew_8d[0]["phones"][0]["retired"])
+
         # 4. G-RT6 no double-rounding (52/55 -> pass_pct == 94.5, NOT 94.6!) & Chinese skip_reason_zh
         svc = skills_gates.SkillsGatesService(jobs=self.jobs)
         with mock.patch.object(svc, "_gate_telemetry", return_value=(
@@ -2104,12 +2170,32 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             10,
         )
         self.assertFalse(cc_gi_missing_req["met"])
-        # Unexplained or placeholder/defect non-required missing channel yields met=False on BOTH leaf & summary
-        for bad_reason in ("", "—", "。", "a", "无", "未提供", "未记录", "待定", "未说明", "N/A", "unknown", "待补充", "原因待补录", "丢失"):
+        # Unexplained or placeholder/defect non-required missing channel yields met=False on BOTH leaf & summary,
+        # while genuine technical explanations containing "未提供" / "不提供" yield met=True on BOTH leaf & summary!
+        reason_cases = [
+            ("", False),
+            ("—", False),
+            ("。", False),
+            ("a", False),
+            ("无", False),
+            ("未提供", False),
+            ("未记录", False),
+            ("缺少原因", False),
+            ("待定", False),
+            ("未说明", False),
+            ("N/A", False),
+            ("unknown", False),
+            ("待补充", False),
+            ("原因待补录", False),
+            ("丢失", False),
+            ("管线未提供独立界面层，UI 已合成到成片", True),
+            ("管线不提供独立界面层，UI 已合成到成片", True),
+        ]
+        for ui_reason, expected_met in reason_cases:
             spec_ph = dataset_specs.compute_specs({
                 "missing_channels": {
                     "lit_hdr": "本管线精简采集未导出线性光照",
-                    **({"ui_layer": bad_reason} if bad_reason else {}),
+                    **({"ui_layer": ui_reason} if ui_reason else {}),
                 },
                 "frames": [{"frame": "0", "tiers": {"1080p": {
                     "tonemapped": {"path": "t.png", "bytes": 10},
@@ -2131,9 +2217,9 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
                 game_names_map={"com.miHoYo.Yuanshen": "原神"},
             )
             lf_ph = tree_ph["tree"][0]["games"][0]["modalities"][0]["datasets"][0]
-            self.assertFalse(lf_ph["channel_contract"]["met"], repr(bad_reason))
-            self.assertEqual(tree_ph["summary"]["contract_met_sets"], 0, repr(bad_reason))
-            self.assertEqual(tree_ph["summary"]["contract_evaluated_sets"], 1, repr(bad_reason))
+            self.assertIs(lf_ph["channel_contract"]["met"], expected_met, repr(ui_reason))
+            self.assertEqual(tree_ph["summary"]["contract_met_sets"], 1 if expected_met else 0, repr(ui_reason))
+            self.assertEqual(tree_ph["summary"]["contract_evaluated_sets"], 1, repr(ui_reason))
         # UE4 Forward (roco) 3 core channels -> met=True when non-required channels explicitly explained
         cc_roco = dataset_tree._evaluate_channel_contract(
             "roco",

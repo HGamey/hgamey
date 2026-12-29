@@ -45,6 +45,62 @@ def latest_seen_at(*candidates):
     return max(nums) if nums else None
 
 
+def _build_alias_peers(nid, *, is_local, scopes_devices=None, registered_devices=None):
+    """Map every normalized alias on `nid` to the full set of normalized aliases of its registered device."""
+    groups = []
+    for dev in (scopes_devices or []):
+        if not isinstance(dev, dict):
+            continue
+        cands = {normalize_serial(x) for x in (dev.get("device_id"), *(dev.get("aliases") or [])) if x}
+        cands.discard("")
+        if cands:
+            groups.append(cands)
+    for reg in (registered_devices or []):
+        if not isinstance(reg, dict) or reg.get("enabled") is False:
+            continue
+        reg_nid = reg.get("node_id")
+        if is_local and reg_nid and reg_nid != nid:
+            continue
+        if (not is_local) and reg_nid != nid:
+            continue
+        raw_aliases = reg.get("aliases") if isinstance(reg.get("aliases"), list) else []
+        cands = {normalize_serial(x) for x in (reg.get("serial"), reg.get("device_id"), *raw_aliases) if x}
+        cands.discard("")
+        if cands:
+            groups.append(cands)
+    # Merge overlapping alias sets (transitive union) so every alias sees all sibling aliases.
+    merged = []
+    for g in groups:
+        hit = [m for m in merged if m & g]
+        if not hit:
+            merged.append(set(g))
+        else:
+            combined = set(g)
+            for m in hit:
+                combined |= m
+                merged.remove(m)
+            merged.append(combined)
+    peers = {}
+    for g in merged:
+        for alias in g:
+            peers[alias] = g
+    return peers
+
+
+def _merged_alias_status(norm_s, devs, last_seen_map, alias_peers):
+    """Return `(any_peer_online, latest_seen_at)` merged across all registered aliases of the same device."""
+    peers = alias_peers.get(norm_s) or {norm_s}
+    if any(p in devs and devs[p].get("online") for p in peers):
+        return True, None
+    cands = []
+    for p in peers:
+        if p in devs:
+            cands.append(devs[p].get("last_seen_at"))
+        if p in last_seen_map:
+            cands.append(last_seen_map[p][1])
+    return False, latest_seen_at(*cands)
+
+
 def is_device_retired(*, online, seen_at, now, retired_device_age_s=DEFAULT_RETIRED_DEVICE_AGE_S):
     """Canonical device retirement predicate shared by `fleet_health` and `job_selection`."""
     return (
@@ -256,10 +312,11 @@ def evaluate(
 
     # 1. Local node
     local_devs = _merge_node_devices(local_fleet, local_remote, node_id=local_node_id, node_name=local_node_name)
+    local_alias_peers = _build_alias_peers(local_node_id, is_local=True, registered_devices=registered_devices)
     local_last_seen = (local_fleet or {}).get("last_seen") if isinstance(local_fleet, dict) else {}
     local_last_seen_norm = {}
     for s, ts in (local_last_seen or {}).items():
-        if isinstance(ts, (int, float)):
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
             ns = normalize_serial(s)
             prev = local_last_seen_norm.get(ns)
             if prev is None or float(ts) > prev[1]:
@@ -268,11 +325,10 @@ def evaluate(
         for norm_s in list(local_devs):
             rec = local_devs[norm_s]
             if not rec["online"]:
-                seen_at = latest_seen_at(
-                    rec.get("last_seen_at"),
-                    local_last_seen_norm[norm_s][1] if norm_s in local_last_seen_norm else None,
-                )
-                if is_device_retired(online=False, seen_at=seen_at, now=now, retired_device_age_s=retired_device_age_s):
+                peer_online, seen_at = _merged_alias_status(norm_s, local_devs, local_last_seen_norm, local_alias_peers)
+                if not peer_online and is_device_retired(
+                    online=False, seen_at=seen_at, now=now, retired_device_age_s=retired_device_age_s
+                ):
                     _record_retired_device(local_node_id, local_node_name, rec["serial"], norm_s, seen_at)
                     del local_devs[norm_s]
     local_stale = bool((local_fleet or {}).get("stale")) if isinstance(local_fleet, dict) else False
@@ -302,13 +358,21 @@ def evaluate(
             + (f"（{local_err}）" if local_err else "")
             + (f"（滞后 {int(local_age)}s）" if isinstance(local_age, (int, float)) else ""),
         })
-    for norm_s, (disp_serial, seen_at) in local_last_seen_norm.items():
+    for norm_s, (disp_serial, raw_seen_at) in local_last_seen_norm.items():
         if norm_s in local_devs or (local_node_id, norm_s) in retired_device_keys:
             continue
+        peer_online, seen_at = _merged_alias_status(norm_s, local_devs, local_last_seen_norm, local_alias_peers)
+        if peer_online:
+            continue
+        if seen_at is None:
+            seen_at = raw_seen_at
+        # Separate 3-day retirement status from the 7-day missing-device alert window.
+        if not include_retired and is_device_retired(
+            online=False, seen_at=seen_at, now=now, retired_device_age_s=retired_device_age_s
+        ):
+            _record_retired_device(local_node_id, local_node_name, disp_serial, norm_s, seen_at)
+            continue
         if (now - seen_at) <= DEFAULT_DEVICE_MISSING_WINDOW_S:
-            if not include_retired and (now - seen_at) > retired_device_age_s:
-                _record_retired_device(local_node_id, local_node_name, disp_serial, norm_s, seen_at)
-                continue
             alerts.append({
                 "kind": "device_offline",
                 "severity": "critical",
@@ -364,20 +428,23 @@ def evaluate(
         fleet_last_seen = (fleet_snap or {}).get("last_seen") if isinstance(fleet_snap, dict) else {}
         if isinstance(fleet_last_seen, dict):
             for s, ts in fleet_last_seen.items():
-                if isinstance(ts, (int, float)):
+                if isinstance(ts, (int, float)) and not isinstance(ts, bool):
                     ns = normalize_serial(s)
                     prev = last_seen.get(ns)
                     if prev is None or float(ts) > prev[1]:
                         last_seen[ns] = (s, float(ts))
+        remote_scopes_devs = ((((snap.get("queue") or {}).get("lease") or {}).get("device_scopes") or {}).get("devices") or [])
+        remote_alias_peers = _build_alias_peers(
+            nid, is_local=False, scopes_devices=remote_scopes_devs, registered_devices=registered_devices
+        )
         if not include_retired:
             for norm_s in list(devs):
                 rec = devs[norm_s]
                 if not rec["online"]:
-                    seen_at = latest_seen_at(
-                        rec.get("last_seen_at"),
-                        last_seen[norm_s][1] if norm_s in last_seen else None,
-                    )
-                    if is_device_retired(online=False, seen_at=seen_at, now=now, retired_device_age_s=retired_device_age_s):
+                    peer_online, seen_at = _merged_alias_status(norm_s, devs, last_seen, remote_alias_peers)
+                    if not peer_online and is_device_retired(
+                        online=False, seen_at=seen_at, now=now, retired_device_age_s=retired_device_age_s
+                    ):
                         _record_retired_device(nid, name, rec["serial"], norm_s, seen_at)
                         del devs[norm_s]
             node_entry["device_count"] = len(devs)
@@ -395,13 +462,21 @@ def evaluate(
                 "age_s": round(age_s, 1) if age_s is not None else None,
                 "detail": f"远端节点 {name} ({nid[:8]}) 状态异常：{status}" + (f"（失联 {int(age_s)}s）" if age_s is not None else ""),
             })
-        for norm_s, (disp_serial, seen_at) in last_seen.items():
+        for norm_s, (disp_serial, raw_seen_at) in last_seen.items():
             if norm_s in devs or (nid, norm_s) in retired_device_keys:
                 continue
+            peer_online, seen_at = _merged_alias_status(norm_s, devs, last_seen, remote_alias_peers)
+            if peer_online:
+                continue
+            if seen_at is None:
+                seen_at = raw_seen_at
+            # Separate 3-day retirement status from the 7-day missing-device alert window.
+            if not include_retired and is_device_retired(
+                online=False, seen_at=seen_at, now=now, retired_device_age_s=retired_device_age_s
+            ):
+                _record_retired_device(nid, name, disp_serial, norm_s, seen_at)
+                continue
             if (now - seen_at) <= DEFAULT_DEVICE_MISSING_WINDOW_S:
-                if not include_retired and (now - seen_at) > retired_device_age_s:
-                    _record_retired_device(nid, name, disp_serial, norm_s, seen_at)
-                    continue
                 alerts.append({
                     "kind": "device_offline",
                     "severity": "critical",

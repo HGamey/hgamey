@@ -2003,7 +2003,8 @@ class Dash:
                 seen = phone["observation"] or {}
                 b, t = seen.get("battery") or {}, seen.get("thermal") or {}
                 row.append({"ref": phone["ref"], "serial": phone["serial"], "idle": phone["idle"],
-                            "connected": phone["connected"], "last_seen": phone["last_seen"],
+                            "connected": phone["connected"], "retired": bool(phone.get("retired")),
+                            "last_seen": phone["last_seen"],
                             "model": " ".join(x for x in (seen.get("brand"), seen.get("model")) if x) or None,
                             "battery_pct": b.get("level_pct"), "soc_c": t.get("soc_max_c"),
                             "battery_c": b.get("temp_c") or t.get("battery_c"), "holder": held.get(phone["ref"]),
