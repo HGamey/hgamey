@@ -1,5 +1,10 @@
 ---
 name: hgamey-research
+version: "1.0.0"
+layer: universal
+summary_20zh: "研究目标认领、方向协作与交付汇报规范"
+tags: [stage:research, scope:platform]
+gates: [REDTEAM_SIGNOFF_HARD_LOCK]
 description: 在 HGamey 节点上接续游戏或系统优化研究，消费人类反馈，选择可行方向，提交已有实验工具并登记证据。适用于外部 Agent 维护多方向研究和跨工具交接；不要求使用 GOL 或内置 Agent。
 ---
 

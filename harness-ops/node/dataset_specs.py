@@ -22,18 +22,150 @@ MANIFEST_SOURCE = "dataset-manifest"
 QC_SOURCE = "release-qc"
 MANIFEST_LIMIT = 64 << 20
 QC_LIMIT = 32 << 20
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 DEFAULT_SEGMENT_MAX_GAP_S = 0.5
 
-CHANNEL_ORDER = ("tonemapped", "lit_hdr", "albedo", "depth", "motion_vectors", "ui")
+STANDARD_8_CHANNELS = (
+    "tonemapped",
+    "lit_hdr",
+    "depth",
+    "motion_vectors",
+    "albedo",
+    "normal",
+    "material",
+    "ui_layer",
+)
+CHANNEL_ORDER = (
+    "tonemapped",
+    "lit_hdr",
+    "albedo",
+    "depth",
+    "motion_vectors",
+    "ui",
+    "normal",
+    "material",
+    "ui_layer",
+    "dynamic_mask",
+)
 CHANNEL_LABELS = {
     "tonemapped": "彩色",
     "lit_hdr": "HDR",
     "albedo": "本色",
+    "normal": "法线",
+    "material": "材质",
     "depth": "深度",
     "motion_vectors": "运动矢量",
     "ui": "界面",
+    "ui_layer": "独立透明 UI",
+    "dynamic_mask": "75 骨动体掩码",
 }
+CHANNEL_NOTES_ZH = {
+    "tonemapped": "无 HUD 纯 3D 成品色，防黑块纯 RGB",
+    "lit_hdr": "色调映射前线性高动态光照缓冲",
+    "depth": "统一 Reverse-Z 深度，近亮远暗天空为 0",
+    "motion_vectors": "屏幕空间运动矢量，异环B=1标动体",
+    "albedo": "物体漫反射本色，Alpha 拆独立灰度图",
+    "normal": "表面朝向法线，支持高精度光照重建",
+    "material": "粗糙度/皮肤/头发 ID，Alpha 拆灰度图",
+    "ui_layer": "黑白底解算的独立透明 HUD 叠加层",
+    "ui": "3D 画面叠加界面后的最终合成图",
+    "dynamic_mask": "UE4 75 骨蒙皮动态角色实例掩码",
+}
+_STEREO_PREFIX_RE = re.compile(r"^(?:left|right)_(.+)\Z")
+
+
+def _base_standard_channel(ch_name):
+    """Map a manifest channel key to `(standard_channel_or_None, is_stereo, is_sidecar)`."""
+    name = str(ch_name or "").strip()
+    is_stereo = False
+    m = _STEREO_PREFIX_RE.fullmatch(name)
+    if m:
+        is_stereo = True
+        name = m.group(1)
+    if name.endswith("_alpha"):
+        return None, is_stereo, True
+    if name == "mv":
+        return "motion_vectors", is_stereo, False
+    if name in STANDARD_8_CHANNELS:
+        return name, is_stereo, False
+    return None, is_stereo, False
+
+
+def _extract_quality_annotations(manifest_doc, frames):
+    """Extract structured `hgamey/quality-annotations@1` dataset & per-frame summary."""
+    top_qa = manifest_doc.get("quality_annotations")
+    has_top = isinstance(top_qa, dict)
+    ds_level = top_qa.get("dataset") if (has_top and isinstance(top_qa.get("dataset"), dict)) else (top_qa if has_top else {})
+    annotated_frames = 0
+    passed_frames = 0
+    flagged_frames = 0
+    flags_counts = Counter()
+    failed_gates_counts = Counter()
+    flagged_sample = []
+
+    for idx, entry in enumerate(frames):
+        q_pass = entry.get("quality_pass")
+        q_flags = entry.get("quality_flags")
+        q_gates = entry.get("quality_failed_gates")
+        q_reason = entry.get("quality_reason_zh")
+        if q_pass is None and not q_flags and not q_gates and not q_reason:
+            continue
+        annotated_frames += 1
+        is_ok = (q_pass is not False) and not q_flags and not q_gates
+        if is_ok:
+            passed_frames += 1
+        else:
+            flagged_frames += 1
+            for fl in (q_flags if isinstance(q_flags, list) else []):
+                if isinstance(fl, str) and fl.strip():
+                    flags_counts[fl.strip()] += 1
+            for gt in (q_gates if isinstance(q_gates, list) else []):
+                if isinstance(gt, str) and gt.strip():
+                    failed_gates_counts[gt.strip()] += 1
+            if len(flagged_sample) < 20:
+                job = entry.get("job")
+                frame_val = entry.get("frame")
+                fname = f"{job[:8]}-{frame_val}" if isinstance(job, str) and frame_val is not None else f"frame-{idx + 1:04d}"
+                flagged_sample.append({
+                    "frame": fname,
+                    "flags": [str(f) for f in (q_flags or []) if str(f).strip()][:8],
+                    "failed_gates": [str(g) for g in (q_gates or []) if str(g).strip()][:8],
+                    "reason_zh": str(q_reason or "").strip()[:120],
+                })
+
+    available = bool(has_top or annotated_frames > 0)
+    if not available:
+        return {
+            "available": False,
+            "schema": None,
+            "policy": None,
+            "passed": None,
+            "verdict": None,
+            "summary_zh": None,
+            "total_frames": len(frames),
+            "annotated_frames": 0,
+            "passed_frames": 0,
+            "flagged_frames": 0,
+            "flags_counts": {},
+            "failed_gates_counts": {},
+            "flagged_frames_sample": [],
+        }
+
+    return {
+        "available": True,
+        "schema": top_qa.get("schema") if has_top else None,
+        "policy": top_qa.get("policy") if has_top else "annotate_no_drop",
+        "passed": ds_level.get("passed") if isinstance(ds_level, dict) else None,
+        "verdict": ds_level.get("verdict") if isinstance(ds_level, dict) else None,
+        "summary_zh": ds_level.get("summary_zh") if isinstance(ds_level, dict) else None,
+        "total_frames": len(frames),
+        "annotated_frames": annotated_frames,
+        "passed_frames": passed_frames if annotated_frames else int(ds_level.get("passed_frames") or 0),
+        "flagged_frames": flagged_frames if annotated_frames else int(ds_level.get("flagged_frames") or 0),
+        "flags_counts": dict(flags_counts.most_common(16)),
+        "failed_gates_counts": dict(failed_gates_counts.most_common(16)),
+        "flagged_frames_sample": flagged_sample,
+    }
 TIER_RE = re.compile(r"(\d+)x(\d+)\Z")
 FRAME_INT_RE = re.compile(r"(?:f)?(\d+)\Z", re.I)
 
@@ -403,12 +535,74 @@ def compute_specs(manifest_doc, qc_doc=None):
         {
             "key": ch,
             "label": CHANNEL_LABELS.get(ch, ch),
+            "note_zh": CHANNEL_NOTES_ZH.get(ch, ""),
             "formats": sorted(channel_info[ch]["formats"]),
             "extensions": sorted(channel_info[ch]["extensions"]),
             "frames": channel_info[ch]["frames"],
         }
         for ch in ordered_channels
     ]
+
+    # Standard 8-channel baseline coverage + `experiments#144` missing_channels & quality_annotations.
+    std_present = {ch: {"present": False, "frames": 0, "aliases": []} for ch in STANDARD_8_CHANNELS}
+    is_stereo = False
+    has_rgb_sidecar = False
+    extra_channels = []
+    for ch_name, cinfo in channel_info.items():
+        std_key, ch_stereo, ch_sidecar = _base_standard_channel(ch_name)
+        if ch_stereo:
+            is_stereo = True
+        if ch_sidecar:
+            has_rgb_sidecar = True
+            if ch_name not in extra_channels:
+                extra_channels.append(ch_name)
+        elif std_key is not None:
+            slot = std_present[std_key]
+            slot["present"] = True
+            slot["frames"] = max(slot["frames"], int(cinfo["frames"]))
+            if ch_name not in slot["aliases"]:
+                slot["aliases"].append(ch_name)
+        else:
+            if ch_name not in extra_channels:
+                extra_channels.append(ch_name)
+
+    total_frames = len(frames)
+    standard_channels = {}
+    for ch in STANDARD_8_CHANNELS:
+        ch_frames = std_present[ch]["frames"]
+        is_present = std_present[ch]["present"]
+        all_frames = bool(is_present and total_frames > 0 and ch_frames >= total_frames)
+        cov_state = "full" if all_frames else ("partial" if is_present else "missing")
+        standard_channels[ch] = {
+            "present": is_present,
+            "all_frames": all_frames,
+            "coverage_state": cov_state,
+            "frames": ch_frames,
+            "total_frames": total_frames,
+            "aliases": sorted(std_present[ch]["aliases"]),
+            "label": CHANNEL_LABELS.get(ch, ch),
+            "note_zh": CHANNEL_NOTES_ZH.get(ch, ""),
+        }
+    missing_std = [ch for ch in STANDARD_8_CHANNELS if not standard_channels[ch]["present"]]
+    partial_std = [ch for ch in STANDARD_8_CHANNELS if standard_channels[ch]["coverage_state"] == "partial"]
+    raw_missing = manifest_doc.get("missing_channels")
+    missing_channels = (
+        {k.strip(): v.strip() for k, v in raw_missing.items()
+         if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()}
+        if isinstance(raw_missing, dict) else {}
+    )
+
+    standard_coverage = {
+        "present": len(STANDARD_8_CHANNELS) - len(missing_std),
+        "full": sum(1 for ch in STANDARD_8_CHANNELS if standard_channels[ch]["coverage_state"] == "full"),
+        "partial": partial_std,
+        "total": len(STANDARD_8_CHANNELS),
+        "missing": missing_std,
+        "is_stereo": is_stereo,
+        "has_rgb_sidecar": has_rgb_sidecar,
+        "extra_channels": sorted(extra_channels),
+    }
+    quality_annotations = _extract_quality_annotations(manifest_doc, frames)
 
     qc_out = _compute_qc(frames, qc_doc)
     computed_from = [MANIFEST_SOURCE]
@@ -420,9 +614,11 @@ def compute_specs(manifest_doc, qc_doc=None):
         "frames": len(frames),
         "tiers": tiers_out,
         "channels": channels_out,
-        "missing_channels": {k.strip(): v.strip() for k, v in manifest_doc["missing_channels"].items()
-                             if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()} if isinstance(manifest_doc.get("missing_channels"), dict) else {},
+        "standard_channels": standard_channels,
+        "standard_coverage": standard_coverage,
+        "missing_channels": missing_channels,
         "frame_annotations": _annotations(manifest_doc, frames),
+        "quality_annotations": quality_annotations,
         "scenes": {"count": len(scene_counts), "counts": dict(scene_counts.most_common(32))},
         "segments": _compute_segments(frames),
         "timing": _compute_timing(manifest_doc, frames),

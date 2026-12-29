@@ -163,10 +163,12 @@ DASH_READ_TOP = frozenset({
     "results", "result-imports", "result-cross-compare", "result-compare",
     "research-state", "research-attachments", "research-operations", "research-events",
     "agents", "experiments", "dataset-storage", "requirements", "tethering",
+    "skills-gates",
 })
 DASH_READ_PAIRS = frozenset({
     ("datasets", "specs"), ("datasets", "storage"), ("datasets", "catalog"),
     ("datasets", "catalog.html"), ("datasets", "downloads"), ("datasets", "unlinked"),
+    ("datasets", "tree"),
 })
 
 

@@ -128,6 +128,8 @@ class JobDispatch:
                 **({"direction_id": spec["direction_id"]} if "direction_id" in spec else {}),
                 **({"experiment": dict(spec["experiment"])} if "experiment" in spec else {}),
                 **({"gray_layer": dict(spec["gray_layer"])} if "gray_layer" in spec else {}),
+                **({"capture_mode": spec["capture_mode"]} if "capture_mode" in spec else {}),
+                **({"skill_tags": list(spec["skill_tags"])} if "skill_tags" in spec else {}),
                 **request_facts(spec),
                 "request_id": row["request_id"], "started": row["submitted_at"],
                 "device_access": device_access(spec), "recovery_for": spec.get("recovery_for"),
@@ -720,6 +722,12 @@ class JobDispatch:
                     [s["jobs_root"] for s in self.jobs.history_sources if s.get("jobs_root")]
                 )
         env.pop("PF_RECOVERY_OUT", None)
+        env.pop("PF_CAPTURE_MODE", None)
+        env.pop("PF_SKILL_TAGS", None)
+        if spec.get("capture_mode"):
+            env["PF_CAPTURE_MODE"] = spec["capture_mode"]
+        if spec.get("skill_tags"):
+            env["PF_SKILL_TAGS"] = ",".join(spec["skill_tags"])
         if execution_binding and not execution_binding.get("legacy_serial"):
             env.pop("DEVLOCK_INSTANCE_ID", None)
         if recovery_out is not None:

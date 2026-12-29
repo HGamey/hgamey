@@ -1,5 +1,10 @@
 ---
 name: game_opt_loop
+version: "1.1"
+layer: platform
+summary_20zh: "单机游戏帧率、GPU与功耗闭环调优"
+tags: [stage:optimize, os:android, os:openharmony-7.1]
+gates: []
 description: Optimize one game on one real Android/OpenHarmony phone, end to end. Use when asked to make a game run faster, smoother, or cooler on a device — `game_opt_loop optimize --game <name>` probes what the device actually allows (root, charge suspend, Vulkan layer injection, white-box carrier), opens whichever of the three change surfaces are available (system parameters / render-flow rewrites / image operators), has an LLM propose candidates for each, gets every candidate measured and judged on the real device by phonefarm, and writes one unified archive plus report.json + report.md. Also covers `--plan` (read-only survey, no device writes), the device lock used to share one phone between agents (including how a lead-assigned queue decides which label you must use), and the known traps on Genshin Impact 7.1.0.
 license: MIT
 metadata:
