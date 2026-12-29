@@ -1,6 +1,4 @@
-"""A phone whose screen is off says so on its picture on the home page (息屏), so a black picture reads as a phone
-asleep, not as a picture that failed; one with no picture yet says 息屏 in its place. A phone with its screen on, or
-one that does not report it, has no mark."""
+"""A sleeping phone stays labelled without loading a screenshot on the dashboard."""
 import time
 import types
 import unittest
@@ -15,7 +13,7 @@ class HomeScreenOffTests(unittest.TestCase):
     setUp = core.CoreFlowTests.setUp
     _browser_page = core.CoreFlowTests._browser_page
 
-    def test_a_phone_asleep_is_marked_on_its_picture(self):
+    def test_a_phone_asleep_is_marked_without_a_picture(self):
         phones = [{**device("HN1", "HONOR", "AAP-AN00", 50, 33), "screen_on": False},
                   {**device("RM1", "REDMAGIC", "NX809J", 36, 40), "screen_on": True},
                   {**device("OP1", "OnePlus", "PLC110", 84, None)},
@@ -26,10 +24,10 @@ class HomeScreenOffTests(unittest.TestCase):
         self.board.goals = types.SimpleNamespace(list=lambda: [], harness_support=lambda: True)
         with self._browser_page() as page, mock.patch.object(self.board, "_elsewhere", return_value=[]):
             page.goto("http://%s:%d/dash" % self.address)
-            page.wait_for_selector(".phone-card .thumb")
+            page.wait_for_selector(".phone-card .phone-detail")
             cards = page.eval_on_selector_all(".phone-card", """cards => cards.map(c => [c.querySelector('.name').textContent,
-                !!c.querySelector('.thumb img'), c.querySelector('.thumb').innerText.trim()])""")
-            self.assertEqual(cards, [["HONOR AAP-AN00", True, "息屏"], ["REDMAGIC NX809J", True, ""], ["OnePlus PLC110", True, ""],
+                !!c.querySelector('img, .thumb'), c.querySelector('.asleep')?.innerText || ''])""")
+            self.assertEqual(cards, [["HONOR AAP-AN00", False, "息屏"], ["REDMAGIC NX809J", False, ""], ["OnePlus PLC110", False, ""],
                                      ["OnePlus PKG110", False, "息屏"]])
 
 

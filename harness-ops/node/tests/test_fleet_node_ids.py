@@ -18,6 +18,7 @@ class FleetNodeIdTests(unittest.TestCase):
         directory.join({"invite": directory.invite()["code"], "name": "mini3", "node_id": REMOTE, "tags": ["zone:深圳公司", "gray"]})
         with self._browser_page() as page:
             page.goto("http://%s:%d/dash/fleet" % self.address)
+            page.click("#host-tools > summary")
             page.wait_for_selector('#node-directory .node-choice:has-text("mini3")')
             page.wait_for_function("() => document.getElementById('node-summary').textContent.includes('本节点')")
             shown = lambda selector: page.inner_text(selector)   # noqa: E731

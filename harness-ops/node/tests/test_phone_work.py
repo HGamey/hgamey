@@ -52,6 +52,7 @@ class PhoneWorkTests(unittest.TestCase):
         with self._browser_page() as page:
             page.route(re.compile(r".*/dash/api/phones(\?.*)?$"), lambda route: route.fulfill(json={"items": phones}))
             page.goto("http://%s:%d/dash/fleet" % self.address)
+            page.click("[data-layout-choice=list]")
             page.wait_for_selector('#all-phones-list li[data-ref$="/GONE"] .phone-work')
             cells = dict(page.eval_on_selector_all("#all-phones-list li", "rows => rows.map(r => [r.dataset.ref.split('/').pop(), r.querySelector('.phone-work').innerText.trim()])"))
             self.assertRegex(cells["S1"], r"^原神超分：帧率能提高多少\n已跑 \d+ 分钟$")

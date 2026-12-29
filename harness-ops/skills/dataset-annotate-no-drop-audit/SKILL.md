@@ -1,6 +1,12 @@
 ---
 name: dataset-annotate-no-drop-audit
-version: "1.0.0"
+version: "1.1.0"
+review_points:
+  - 通道复核直接读 PNG、EXR 和帧清单，逐档对照尺寸与编码。
+  - 按同游戏跨集比较相机位姿与视野，复核换平台重拍的同场景。
+  - 逐段检查视差、连续静止与贴墙遮挡，异常位置保留帧号和证据。
+  - 盲审分别核对通道、跨集重复和画面质量，签审绑定同一清单摘要。
+  - 分开统计训练集与功能样本，复核交付目录和归档目录的边界。
 layer: universal
 summary_20zh: "门禁只打标不剔除，全保连续帧与8通道核对"
 tags: [stage:audit, policy:annotate-no-drop, baseline:8ch, scope:all-games]

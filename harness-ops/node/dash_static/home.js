@@ -239,7 +239,6 @@
   }
   // Phones on other joined computers, from their last report: no live view, 空闲 only means last seen idle, and a phone
   // not online in the newest reading is 离线, with when one last had it online.
-  const PHONE_OUTLINE = `<svg viewBox="0 0 24 24" width="22" height="22"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 18.5h3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
   function remotePhone(computer, p, now) {
     const job = p.holder;
     const there = computer.connected && p.connected !== false;
@@ -247,8 +246,7 @@
       : job ? `<span class="tag acc">使用中</span>` : computer.stale ? `<span class="tag warn">读数过期</span>`
       : p.idle ? `<span class="tag ok" title="最近看到空闲，用时由那台电脑加锁">空闲</span>`
       : p.registered === false ? `<span class="tag" title="不在那台电脑的设备登记里，作业不会排到它">未登记</span>` : `<span class="tag warn">不空闲</span>`;
-    // Another computer's phones are not screenshotted here: a phone's outline stands in for the picture.
-    return `<div class="phone-card" data-ref="${esc(p.ref)}"><span class="thumb remote" aria-hidden="true">${PHONE_OUTLINE}</span><div class="meta">
+    return `<div class="phone-card" data-ref="${esc(p.ref)}"><div class="meta">
       <div class="phone-head"><span class="name" title="${esc(p.serial)}">${esc(model(p) || "未知型号")}</span>${status}${warned(p, there)}</div>
       <div class="stats">${stats(p, there)}</div>
       ${!there && p.last_seen ? `<div class="doing muted">最后在线 ${when(now, p.last_seen)}</div>` : ""}${job ? holderLine("任务", job) : ""}${cleanedLine(p)}</div></div>`;
@@ -269,20 +267,18 @@
     const offline = on.filter(s => s.online === false).length + usable.reduce((n, c) => n + c.phones.filter(p => p.connected === false).length, 0);
     const local = on.map(s => {
       const job = s.holder?.kind === "job" ? s.holder : null, global = s.global_holder;
-      // A phone asleep says so on its picture: a black one is a screen off, not a picture that failed.
-      const thumb = s.shot_at && HGTarget.canWrite()
-        ? `<img alt="${esc(model(s))} 的画面" width="56" height="120" loading="lazy" src="${esc(HGTarget.url(`/dash/api/shot?serial=${encodeURIComponent(s.serial)}&t=${s.shot_at}`))}">${s.screen_on === false ? `<span class="asleep">息屏</span>` : ""}`
-        : `<span class="ph">${s.screen_on === false ? "息屏" : s.busy ? "占用中" : "无画面"}</span>`;
       const doing = (job ? holderLine(job.reserved ? "预留" : "任务", job) : "")
         + (global ? holderLine(global.reserved ? "全局预留" : "全局锁", global) : "")
         + (s.holder?.kind === "external" ? `<div class="doing"><span class="doing-k">外部</span><span class="doing-what">${esc(s.holder.label)}</span></div>`
           : !job && s.goal ? `<div class="doing"><span class="doing-k">目标</span><span class="doing-what">${esc(s.goal.summary)}</span></div>`
           : !job && s.waiting_goal ? `<div class="doing"><span class="doing-k">目标记录</span><span class="doing-what">${esc(s.waiting_goal.summary)} · 设备归属未确认</span></div>`
           : !job && !global && s.busy ? `<div class="doing muted">已占用，未记录占用者</div>` : "");
-      return `<div class="phone-card"><a class="thumb" href="${esc(HGTarget.url(`/dash/live?serial=${encodeURIComponent(s.serial)}`))}" aria-label="看 ${esc(model(s))} 的实时画面">${thumb}</a><div class="meta">
+      return `<div class="phone-card"><div class="meta">
         <div class="phone-head"><span class="name" title="${esc(s.serial)}">${esc(model(s) || "未知型号")}</span>${phoneStatus(s, job, global)}${warned(s, s.online)}</div>
         <div class="stats">${stats(s, s.online !== false)}</div>
-        ${doing}${cleanedLine(s, h.now)}</div></div>`;
+        ${doing}${cleanedLine(s, h.now)}
+        <div class="phone-detail">${s.screen_on === false ? '<span class="asleep">息屏</span>' : ''}
+        <a href="${esc(HGTarget.url('/dash/live?serial=' + encodeURIComponent(s.serial)))}">查看画面</a></div></div></div>`;
     }).join("");
     const empty = `<p class="empty-row">${h.fleet_age_s == null ? (h.fleet_err ? "读不到手机：" + esc(h.fleet_err) : "正在读手机状态…") : "现在没有手机接入"}</p>`;
     // One computer reads as before; with phones elsewhere, each computer gets its own heading.

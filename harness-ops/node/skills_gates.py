@@ -757,6 +757,8 @@ class SkillsGatesService:
                     "gates": gates,
                     "source_path": f"{rel_dir}/{entry}/SKILL.md",
                     "headings": headings,
+                    "review_points": [v.strip() for v in front["review_points"]
+                                      if isinstance(v, str) and v.strip()] if isinstance(front.get("review_points"), list) else [],
                     "char_count": len(raw),
                     "updated_at": round(st.st_mtime, 1),
                 }
@@ -911,7 +913,14 @@ class SkillsGatesService:
                     ns, _, val = tag.partition(":")
                     sk_by_ns.setdefault(ns, set()).add(val)
             conflict_reason = None
-            for ns in ("game", "os", "api", "engine", "mode"):
+            # A shared OS is insufficient to inject a diagnostic or optimization
+            # skill into a capture. The universal all-games audit applies at every stage.
+            universal = sk.get("layer") == "universal" and "scope:all-games" in stags
+            if "mode" in sk_by_ns and not wanted_by_ns.get("mode"):
+                conflict_reason = "需要明确选择操控模式"
+            for ns in ("game", "os", "api", "engine", "mode", "stage", "gpu"):
+                if ns == "stage" and universal:
+                    continue
                 if ns in wanted_by_ns and ns in sk_by_ns and not (wanted_by_ns[ns] & sk_by_ns[ns]):
                     w_str = "/".join(sorted(wanted_by_ns[ns]))
                     s_str = "/".join(sorted(sk_by_ns[ns]))

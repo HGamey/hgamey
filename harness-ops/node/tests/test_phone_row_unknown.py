@@ -28,6 +28,7 @@ class PhoneRowUnknownTests(unittest.TestCase):
             page.route(re.compile(r".*/dash/api/phones(\?.*)?$"), lambda route: route.fulfill(json={"items": phones}))
             page.set_viewport_size({"width": 1280, "height": 900})
             page.goto("http://%s:%d/dash/fleet" % self.address)
+            page.click("[data-layout-choice=list]")
             page.wait_for_selector(off_row)
             self.assertEqual(page.evaluate(CELLS, off_row).count("—"), 3, "under their headings on a computer")
             page.set_viewport_size({"width": 390, "height": 844})

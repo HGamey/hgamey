@@ -44,6 +44,7 @@ class KnownGameNameTests(unittest.TestCase):
                 "schema_version": 1, "lock": None, "devices": devices, "sampled_at": time.time(), "age_s": 0, "stale": False}))
             page.route(re.compile(r".*/dash/api/games(\?.*)?$"), lambda route: route.fulfill(json=NO_GAMES))
             page.goto("http://%s:%d/dash/fleet" % self.address)
+            page.click("#host-tools > summary")
             page.wait_for_function("() => document.querySelectorAll('#devices .device-card').length === 2")
             read = """cards => cards.map(c => { const dt = [...c.querySelectorAll('dt')].find(d => d.textContent === '前台应用');
                 return dt.nextElementSibling.innerText.trim(); })"""

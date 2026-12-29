@@ -45,6 +45,7 @@ class PhoneCleanupShownTests(unittest.TestCase):
                 "schema_version": 1, "lock": None, "devices": [honor, quiet], "sampled_at": now, "age_s": 0, "stale": False}))
             page.route(re.compile(r".*/dash/api/phones(\?.*)?$"), lambda route: route.fulfill(json={"items": phones}))
             page.goto("http://%s:%d/dash/fleet" % self.address)
+            page.click("#host-tools > summary")
             page.wait_for_selector('#all-phones-list li[data-ref$="/OP1"]')
             page.wait_for_selector("#devices .device-card")
             for where in ('#all-phones-list li[data-ref$="/HN1"]', '#devices .device-card:has(h3:text-is("AAP-AN00"))'):

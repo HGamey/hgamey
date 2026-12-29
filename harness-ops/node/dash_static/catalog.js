@@ -30,15 +30,19 @@ window.HGCatalog = (() => {
     if (/harmony|ohos|鸿蒙/i.test(text)) return '鸿蒙（版本待核）';
     return '系统待核';
   }
-  function classify(item, gameName, model) {
+  function branchName(branch) {
+    return branch.os_family === 'desktop' ? branch.os_label : system(branch.os_detail || branch.os_label);
+  }
+  function classify(item, gameName, model, branch) {
     const d = item.dataset, l = item.labels || {};
     const text = [l.device, model, l.system, l.os, l.api, d.capture_method, d.name, item.title, item.result_id, d.purpose].join(' ');
-    const os = system(text);
+    const os = branch && branch.os_key !== 'android-other' ? branchName(branch) : system(text);
     const game = gameName || (/原神|genshin|yuanshen|\bgi\b/i.test(text) ? '原神' :
       /异环|nte\b|\byh\b/i.test(text) ? '异环' : /洛克王国|\bnrc\b|\broco\b/i.test(text) ? '洛克王国' :
       /pubg/i.test(text + ' ' + l.game_id) ? 'PUBG' : '其他游戏');
     const api = /gles|opengl es/i.test(text) ? 'GLES' : /vulkan|\bvk\b/i.test(text) ? 'Vulkan' : '';
-    const type = Object.keys(types).find(t => t !== '连续帧连拍' && t !== '通用场景' && types[t][0].test(text)) ||
+    const type = (branch?.modality_key !== 'general' && Object.hasOwn(types,branch?.modality_label) && branch.modality_label) ||
+      Object.keys(types).find(t => t !== '连续帧连拍' && t !== '通用场景' && types[t][0].test(text)) ||
       (types['连续帧连拍'][0].test(text) ? '连续帧连拍' : '通用场景');
     const training = !/功能样本|功能验证|functional|probe/i.test(text) && (/训练|training/i.test(text) || ['通用场景','连续帧连拍'].includes(type));
     const hint = game === '异环' ? '动体位移与材质编号分开存' :
@@ -64,6 +68,8 @@ window.HGCatalog = (() => {
     }[key] || '扩展通道，按采集清单存储';
   }
   function channel(spec, key) {
+    const standard = spec?.standard_channels?.[key];
+    if (standard) return standard.present ? standard : undefined;
     return spec?.channels?.find(ch => ch.key === key);
   }
   function reason(spec, key) {
@@ -80,5 +86,5 @@ window.HGCatalog = (() => {
     const wanted = systems.filter(os => !actual.some(name => name.startsWith(os)));
     return {systems:[...actual, ...wanted], games:[...new Set([...games, ...collect('game')])], types:Object.keys(types)};
   }
-  return {classify, dimensions, standard, keys, channel, reason, explain, clean};
+  return {branchName, classify, dimensions, standard, keys, channel, reason, explain, clean};
 })();

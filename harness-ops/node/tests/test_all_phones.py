@@ -60,6 +60,15 @@ class AllPhonesTests(unittest.TestCase):
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.set_viewport_size({"width": 1280, "height": 900})
             self.assertEqual(page.goto("http://%s:%d/dash/fleet" % self.address).status, 200)
+            page.wait_for_selector(".topology-host .phone-row")
+            self.assertEqual(page.get_attribute("#all-phones", "data-layout"), "tree")
+            self.assertEqual(page.locator(".topology-host").count(), 3)
+            self.assertTrue(page.locator(".topology-host svg").count() >= 3)
+            self.assertEqual(page.locator(".topology-host img").count(), 0)
+            self.assertEqual(page.locator(".topology-host .is-old .phone-use a").count(), 0)
+            self.assertIn("刷新快照", page.inner_text(".topology-host .is-old .phone-work"))
+            self.assertIn("游戏安装与调试", page.inner_text(".topology-host .is-on .phone-use"))
+            page.click("[data-layout-choice=list]")
             rows = self.rows(page)
             self.assertEqual(rows, {
                 blue: ["REDMAGIC NX809JRM1", "office", "在线", "空闲", "Android 16", "root", "装包 · 推文件 · 命令 · 截图",

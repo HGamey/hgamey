@@ -172,6 +172,15 @@
     return key === 'approved' && !item.superseded_by ? key : ['vetoed', 'stale'].includes(key) ? 'vetoed' : 'pending';
   };
   const catalog = window.HGCatalog;
+  const leafIndex = new Map(), gapIndex = new Map();
+  function indexBranches(tree) {
+    leafIndex.clear();
+    gapIndex.clear();
+    for (const os of tree || []) for (const game of os.games) {
+      if (game.missing_reason_zh) gapIndex.set(catalog.branchName(os) + '/' + game.game_name, game.missing_reason_zh);
+      for (const type of game.modalities) for (const leaf of type.datasets) leafIndex.set(leaf.result_id,leaf);
+    }
+  }
   const coverage = $('ds-coverage');
   let branches = [], matrixButtons = [];
   function fits(item) {
@@ -261,13 +270,17 @@
       list.append(node);
     }
     box.append(el('h3', '通道核对'), list);
-    if (s?.frame_annotations?.length) {
+    const qa = s?.quality_annotations;
+    const annotations = s?.frame_annotations?.length ? s.frame_annotations : qa?.flagged_frames_sample?.map(f =>
+      ({frame:f.frame,reason:f.reason_zh,flags:f.flags || [],gates:f.failed_gates || []}));
+    if (annotations?.length) {
       const note = el('details', null, 'frame-notes');
-      const lines = s.frame_annotations.map(f => (/^f/.test(f.frame) ? '' : 'f') + f.frame + ' ' + [f.reason, ...f.flags, ...f.gates].filter(Boolean).join(' · '));
-      note.append(el('summary', lines.length + '/' + s.frames + ' 帧带标签 · ' + lines[0]));
+      const lines = annotations.map(f => (/^\d+$/.test(f.frame) ? 'f' : '') + f.frame + ' ' + [f.reason, ...f.flags, ...f.gates].filter(Boolean).join(' · '));
+      note.append(el('summary', Math.max(lines.length,qa?.flagged_frames || 0) + '/' + s.frames + ' 帧带标签 · ' + lines[0]));
       for (const line of lines.slice(1)) note.append(el('div', line));
       box.append(note);
     }
+    if (!annotations?.length && qa?.summary_zh && qa.flagged_frames) box.append(el('p',qa.summary_zh));
     return box;
   }
   function drawTree(root, items, visibleItems, dims) {
@@ -344,7 +357,7 @@
       if (b.node.hidden) continue;
       if (query || (single && (rows.length || b.field !== 'type')) || (filterState.os !== 'all' && b.field === 'os')) b.node.open = true;
       const issues = b.subset.filter(it => fits(it) && statusGroup(it) === 'vetoed').length;
-      const emptyReason = b.subset.some(fits) ? '此筛选下无匹配，切至全部核对版本' : '尚无此组合的采集登记';
+      const emptyReason = b.subset.some(fits) ? '此筛选下无匹配，切至全部核对版本' : gapIndex.get(os + '/' + game) || '尚无此组合的采集登记';
       b.meter.replaceChildren(el('span', rows.length ? rows.length + ' 套' : b.subset.some(fits) ? '其他分区' : '未采集'));
       if (issues) b.meter.append(el('span', '问题 ' + issues, 'is-issue'));
       if (rows.length) b.meter.append(track(rows,specsReady));
@@ -413,7 +426,8 @@
     allLoadedItems = items;
     for (const it of items) {
       const l = it.labels || {};
-      it.catalog = catalog.classify(it, gameName(l.game_id), models.get(l.device));
+      const leaf = leafIndex.get(it.result_id);
+      it.catalog = catalog.classify(it, gameName(l.game_id) || leaf?.game_name, models.get(l.device),leaf);
       it.searchText = [nameOf(it), it.result_id, it.dataset.version, it.dataset.purpose, l.game_id, l.device,
         models.get(l.device), rejectionText(it), ...Object.values(it.catalog)].join(' ').toLowerCase();
     }
@@ -957,7 +971,9 @@
     try {
       const node = await HGTarget.ready();
       if (!node.capabilities?.includes('results.index-v1')) return showMessage('这个节点读不了数据集。');
-      const [items] = await Promise.all([all(), json('/nodes').then(value => { computers = new Map((value.items || []).map(item => [item.node_id, item.name])); }, () => {}),
+      const [items] = await Promise.all([all(),
+        json('/datasets/tree?include_raw=1&include_superseded=1').then(value => indexBranches(value.tree), () => indexBranches([])),
+        json('/nodes').then(value => { computers = new Map((value.items || []).map(item => [item.node_id, item.name])); }, () => {}),
         json('/phones').then(value => {
           models = new Map();
           for (const phone of value.items || []) {
@@ -2517,7 +2533,7 @@
     return entries.filter(entry => entry.endsWith('/' + channel)).map(entry => {
       const tier = entry.split('/')[0];
       const height = specsById.get(rid)?.tiers.find(t => t.tier === tier)?.height || Number(tier.match(/(?:x|^)(\d+)p?$/)?.[1]);
-      return {height, tier, path: '第 ' + (listing.frames.findIndex(f => f.name === frame) + 1) + ' 帧 · ' + (catalog.standard[channel] || channel), url: downloadUrl(rid,{frame,tier,channel}).slice(API.length)};
+      return {height, tier, path: '第 ' + (listing.frames.findIndex(f => f.name === frame) + 1) + ' 帧 · ' + (catalog.standard[channel] || channel), url: downloadUrl(rid,{frame,tier,channel,inline:1}).slice(API.length)};
     }).sort((a,b) => b.height - a.height);
   }
   function originalAt(list, tier) {

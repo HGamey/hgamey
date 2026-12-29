@@ -31,6 +31,7 @@ class PhoneWarningTests(unittest.TestCase):
                 "schema_version": 1, "lock": None, "devices": devices, "sampled_at": now, "age_s": 0, "stale": False}))
             page.route(re.compile(r".*/dash/api/phones(\?.*)?$"), lambda route: route.fulfill(json={"items": phones}))
             page.goto("http://%s:%d/dash/fleet" % self.address)
+            page.click("#host-tools > summary")
             page.wait_for_selector("#devices .device-card")
             page.wait_for_selector('#all-phones-list li[data-ref$="/GONE"]')
             cards = page.eval_on_selector_all("#devices .device-card", """cards => cards.map(c => [c.querySelector('h3').textContent,

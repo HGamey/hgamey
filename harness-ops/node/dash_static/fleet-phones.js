@@ -27,7 +27,11 @@
   const ran = s => s < 3600 ? `${Math.max(1, Math.round(s / 60))} 分钟` : s < 172800 ? `${Math.round(s / 3600)} 小时` : `${Math.round(s / 86400)} 天`;
   function doing(holder, phone) {
     const cell = el('span', null, 'phone-work');
-    if (!phone.online) { cell.textContent = '—'; return unknown(cell); }
+    if (!phone.online) { cell.textContent = view.dataset.layout === 'tree' ? '连接后核对游戏与采集能力' : '—'; return unknown(cell); }
+    if (!holder && phone.state === 'old' && view.dataset.layout === 'tree') {
+      cell.textContent = '请先刷新快照，核对是否空闲';
+      return cell;
+    }
     if (!holder) { cell.textContent = '空闲'; cell.classList.add('is-idle'); return cell; }
     const what = holder.research_title || holder.label || (holder.kind === 'external' ? '别的程序' : '一个作业');
     cell.append(holder.research_id ? link(what, `/dash/research?kind=research&id=${encodeURIComponent(holder.research_id)}`) : el('span', what));
@@ -59,6 +63,85 @@
     return li;
   }
 
+  const view = $('all-phones'), list = $('all-phones-list');
+  let snapshot;
+  function connector() {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('viewBox','0 0 30 28');
+    svg.setAttribute('aria-hidden','true');
+    svg.innerHTML = '<path d="M1 0v18q0 9 9 9h20" fill="none" stroke="currentColor" stroke-width="1.5"/>';
+    return svg;
+  }
+  function describe(item, holder) {
+    const phone = HGPhoneState.of(item), seen = item.observation || {};
+    const meta = el('div', null, 'phone-use');
+    const foreground = HGGameNames[seen.foreground?.split?.('/')[0]];
+    const packages = item.installed_games || seen.installed_games || seen.installed_packages;
+    const names = new Set((Array.isArray(packages) ? packages : []).map(g =>
+      HGGameNames[g.package || g.game_id || g] || g.title || g.name || (typeof g === 'string' && !g.includes('.') ? g : '')).filter(Boolean));
+    const gray = seen.layers?.find(l => l.layer === 'gray');
+    const role = names.size ? '游戏画面采集' : item.remote_actions?.includes('install') ? '游戏安装与调试' : '';
+    const purpose = item.purpose || holder?.research_title || (phone.state === 'on' ? role : '');
+    if (purpose && purpose !== holder?.research_title) meta.append(el('strong',purpose));
+    if (names.size) meta.append(el('span', (phone.state === 'on' ? '已装 · ' : '上次已装 · ') + [...names].join('、')));
+    else if (foreground) meta.append(el('span','前台 · ' + foreground));
+    else if (phone.state === 'on') meta.append(el('span', Array.isArray(packages) ?
+      '未发现登记游戏' : holder ? '空闲后核对游戏' : '安装情况待核实'));
+    const blocked = holder?.blocked_reason || (phone.state === 'on' && gray?.blocked_by);
+    if (blocked) meta.append(el('span', blocked, 'task-state warn'));
+    if (phone.state === 'on' && !blocked) meta.append(link('安排采集 →', HGTarget.url('/dash/skills?phone=' + encodeURIComponent(item.ref) + '#schedule')));
+    return meta;
+  }
+  function draw() {
+    if (!snapshot) return;
+    const {hosts, items, holder, center} = snapshot;
+    const flat = view.dataset.layout === 'list';
+    const closed = new Set([...list.querySelectorAll('details:not([open])')].map(el => el.dataset.host));
+    const focused = document.activeElement.closest('#all-phones-list [data-ref]');
+    const focusedHost = document.activeElement.closest('.topology-host > summary')?.parentElement.dataset.host;
+    const href = focused && document.activeElement.getAttribute('href');
+    const nodes = document.createDocumentFragment();
+    if (flat) {
+      const ul = el('ul', null, 'phone-list');
+      ul.append(...items.map(item => row(item, hosts.get(item.node_id), holder(item))));
+      nodes.append(ul);
+    } else {
+      const heading = el('div', null, 'topology-root');
+      heading.append(el('i', null, 'phone-dot'), el('strong','调度中心'), el('span',hosts.size + ' 个节点'));
+      nodes.append(heading);
+      const trunk = el('div', null, 'topology-hosts');
+      for (const [id, name] of hosts) {
+        const onHost = items.filter(item => item.node_id === id);
+        const online = onHost.filter(item => HGPhoneState.of(item).online).length;
+        const branch = el('details',null,'topology-host'), label = el('summary');
+        branch.dataset.host = id;
+        branch.open = !closed.has(id);
+        label.append(connector(), el('strong',name), el('span',id === center ? '本机' : '执行节点'),
+          el('span',onHost.length ? online + ' / ' + onHost.length + ' 在线' : '暂无手机登记'));
+        const ul = el('ul',null,'phone-list');
+        for (const item of onHost) {
+          const job = holder(item);
+          const card = row(item, name, job);
+          card.append(describe(item,job),connector());
+          ul.append(card);
+        }
+        branch.append(label,ul);
+        trunk.append(branch);
+      }
+      nodes.append(trunk);
+    }
+    list.replaceChildren(nodes);
+    if (focusedHost) [...list.querySelectorAll('.topology-host')].find(el =>
+      el.dataset.host === focusedHost)?.querySelector('summary')?.focus({preventScroll:true});
+    if (href) [...list.querySelectorAll('a')].find(a => a.closest('[data-ref]')?.dataset.ref === focused.dataset.ref &&
+      a.getAttribute('href') === href)?.focus({preventScroll:true});
+  }
+  for (const btn of view.querySelectorAll('[data-layout-choice]')) btn.onclick = () => {
+    view.dataset.layout = btn.dataset.layoutChoice;
+    for (const option of view.querySelectorAll('[data-layout-choice]')) option.setAttribute('aria-pressed',String(option === btn));
+    draw();
+  };
+
   async function refresh() {
     if (busy || document.hidden) return;
     busy = true;
@@ -73,7 +156,9 @@
       const online = items.filter(item => HGPhoneState.of(item).online).length;
       $('all-phones-count').textContent = `${items.length} 台 · ${online} 台在线`;
       const holder = item => item.node_id === local.node_id ? work.local[item.serial] : work.remote[item.ref];
-      $('all-phones-list').replaceChildren(...items.map(item => row(item, names.get(item.node_id) || item.node_name, holder(item))));
+      for (const item of items) if (!names.has(item.node_id)) names.set(item.node_id,item.node_name || '执行节点');
+      snapshot = {hosts:names, center:local.node_id, items, holder};
+      draw();
       $('all-phones-message').textContent = items.length ? '' : '还没有手机。';
     } catch (error) {
       $('all-phones-message').textContent = `读取失败：${error.message}`;

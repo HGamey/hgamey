@@ -89,7 +89,7 @@ html:not(.show-tech) .lock-idle :is(#lock-state, #lock-message, #lock-info, .loc
 .node-directory li { min-width: 0; }
 .node-choice { width: 100%; height: 100%; padding: 14px; text-align: left; font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
 .node-choice:hover { background: var(--panel); }
-.node-choice[aria-current="true"] { background: var(--wash); border-color: var(--line); box-shadow: inset 3px 0 0 var(--ink2); }
+.node-choice[aria-current="true"] { background: var(--blue-soft); border-color: var(--blue); }
 .node-choice-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; }
 .node-choice-head strong { font-size: 14px; overflow-wrap: anywhere; }
 .node-choice-meta { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin-top: 6px; }
@@ -184,3 +184,46 @@ html:not(.show-tech) .lock-idle :is(#lock-state, #lock-message, #lock-info, .loc
   .phone-row .phone-unknown { display: none; }
   .phone-links { flex: 1 1 100%; justify-content: flex-start; }
 }
+
+.layout-choice { margin-left:auto; display:inline-flex; border-radius:9px; padding:3px; background:var(--wash); }
+.layout-choice button { background:none; border:none; border-radius:6px; font:600 14px var(--font); color:var(--ink2); padding:7px 12px; cursor:pointer; }
+.layout-choice button[aria-pressed=true] { color:var(--acc-ink); background:var(--card); box-shadow:var(--shadow); }
+.topology-root, .topology-host summary { display:flex; gap:12px; align-items:center; font-size:14px; color:var(--ink2); }
+.topology-root { margin-top:16px; width:fit-content; padding:6px 12px; }
+.topology-hosts { margin:0 0 0 18px; padding:18px 0 0 30px; border-left:1px solid var(--axis); }
+.topology-host + .topology-host { margin-top:20px; }
+.topology-host summary { position:relative; cursor:pointer; padding:9px 14px; background:var(--wash); flex-wrap:wrap; }
+.topology-host summary strong { overflow-wrap:anywhere; font-size:16px; color:var(--ink); }
+.topology-host summary::before { content:""; width:7px; height:7px; border:solid currentColor; border-width:0 2px 2px 0; transform:rotate(-45deg); }
+.topology-host[open] summary::before { transform:rotate(45deg); }
+.topology-host summary span:last-child { margin-left:auto; font-variant-numeric:tabular-nums; }
+.topology-host summary svg, .topology-host .phone-row svg { position:absolute; width:31px; left:-31px; bottom:50%; color:var(--axis); }
+.topology-host .phone-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr)); gap:14px; margin:0 0 0 19px; padding:22px 0 0 20px; }
+.topology-host .phone-row { position:relative; display:flex; flex-wrap:wrap; gap:6px 12px; padding:6px 12px; border:0; align-items:center; align-content:flex-start; min-width:0; overflow-wrap:anywhere; }
+.topology-host .phone-row svg { height:23px; width:24px; top:-24px; left:10px; transform:scaleX(-1); }
+.topology-host .phone-row:hover { background:var(--wash); }
+.topology-host .phone-name { font-size:15px; }
+.topology-host .phone-state { margin-left:auto; color:var(--teal-ink); }
+.topology-host .phone-os { order:2; color:var(--ink2); }
+.topology-host .phone-work { order:4; flex-basis:100%; font-size:15px; color:var(--ink); }
+.topology-host .phone-links { order:6; flex-wrap:wrap; }
+.topology-host .phone-use { order:5; display:flex; align-items:center; flex-wrap:wrap; gap:8px 16px; flex-basis:100%; color:var(--ink2); }
+.topology-host .phone-use a { width:fit-content; }
+.topology-host .phone-node, [data-layout=tree] .phone-head, .topology-host .phone-unknown:not(.phone-work),
+html:not(.show-tech) .topology-host :is(.phone-root,.phone-serial,.phone-actions,.phone-links) { display:none; }
+#host-tools > summary { font-size:15px; font-weight:600; color:var(--ink2); cursor:pointer; padding:16px 0; }
+@media(max-width:650px) {
+  .topology-hosts { padding-left:12px; margin-left:6px; }
+  .topology-host summary svg { width:13px; left:-13px; }
+  .topology-host .phone-list { margin-left:10px; padding:10px 0 0 14px; grid-template-columns:1fr; border-left:1px solid var(--axis); }
+  .topology-host .phone-row svg { left:-15px; width:15px; top:4px; transform:none; }
+  .topology-host summary { padding:8px; gap:6px; }
+}
+
+.fleet-page .selected-node-links { gap:8px 18px; }
+.fleet-page .selected-node-links a:first-child { font-weight:650; }
+.topology-host .phone-row.is-off .phone-state { color:var(--muted); }
+.topology-host .phone-use a { margin-left:auto; }
+.topology-host .phone-row.is-on .phone-work { font-weight:600; }
+.topology-host .phone-row { background:var(--card); }
+.fleet-view button.ghost.primary:hover:not(:disabled) { background:var(--blue); color:var(--on-blue); }

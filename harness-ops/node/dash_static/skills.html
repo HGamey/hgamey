@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>门禁与 Skill · HGamey</title>
+<link rel="icon" href="/dash/static/mark.svg">
+<link rel="stylesheet" href="/dash/static/app.css">
+<link rel="stylesheet" href="/dash/static/shell.css">
+<link rel="stylesheet" href="/dash/static/skills.css">
+</head>
+<body>
+<a class="skip-link" href="#simulation">跳至标签模拟器</a>
+<header class="top"><div class="brand-row"><a class="logo" href="/dash">HG</a></div>
+<div class="top-right"><form method="post" action="/dash/logout"><button class="ghost">退出</button></form></div></header>
+<script src="/dash/static/shell.js"></script>
+<main class="govern">
+  <div class="sg-heading"><h1>门禁与 Skill</h1>
+    <nav aria-label="本页目录"><a href="#simulation">匹配模拟</a><a href="#rules">门禁覆盖</a><a href="#cycle">纠偏流程</a><a href="#schedule">安排采集 →</a></nav>
+  </div>
+  <p id="registry-message" role="status">正在读取已注册的能力与门禁…</p>
+  <section id="simulation" class="sg-board">
+    <div><h2>模拟匹配</h2><p>修改条件只更新预览，不会下发任务。</p><div id="tag-picks"></div></div>
+    <svg id="routes" aria-hidden="true"></svg>
+    <div><h2 id="matched-count" aria-live="polite">匹配结果</h2><p id="match-status"></p>
+      <div id="matched"></div>
+      <details id="skipped"><summary></summary><div></div></details>
+    </div>
+  </section>
+  <section id="rules">
+    <h2>门禁覆盖</h2>
+    <p>绿色标出本次匹配的门禁。通过率不计跳过项。</p>
+    <div id="gate-list"></div>
+  </section>
+  <section id="cycle">
+    <h2>Skill 复核与修订</h2>
+    <ol id="lifecycle"></ol>
+    <div class="sg-policy"><div><h3>发现与纠偏</h3><ol id="feedback"></ol></div>
+    <div><h3>样本留存</h3><p id="priority"></p>
+    <p>#144 整组保留，异常帧打标。空间紧张时先清理重复数据，保留局部异常样本供复核。</p>
+    <a href="/dash/datasets?status=vetoed">查看带问题标签的样本 →</a></div></div>
+  </section>
+  <section id="schedule">
+    <div class="sg-heading"><h2>安排采集</h2><a href="/dash/jobs">任务中心 →</a></div>
+    <div class="sg-board">
+      <form id="capture">
+        <label>手机<select id="device" required></select></label>
+        <label>游戏与采集方案<select id="recipe" required></select></label>
+        <fieldset id="modes"><legend>采集方式</legend>
+          <label><input type="radio" name="mode" value="auto" checked>全自动采集</label>
+          <label><input type="radio" name="mode" value="human_only">人工操作 · AI 仅采集</label>
+        </fieldset>
+        <p id="mode-note"></p>
+        <label>采集灰层<select id="layer" required></select></label>
+        <label>场景名称<input id="scene" type="text" maxlength="64" required placeholder="例如 城郊远景"></label>
+        <label id="burst-field">采集帧数<input id="burst" type="number" min="1" max="120" value="20" required></label>
+        <div id="human-fields" hidden>
+          <label>游玩时长（秒）<input id="duration" type="number" min="60" max="1800" value="600" required></label>
+          <label>采样间隔（秒）<input id="interval" type="number" min="5" max="60" value="12" required></label>
+        </div>
+      </form>
+      <div>
+        <h3>下发前核对</h3><div id="plan"></div>
+        <form id="access-form" hidden>
+          <label id="access-pw">操作口令<input type="password" id="password" placeholder="向管理员要" autocomplete="current-password"></label>
+          <button id="access-action" class="ghost">解锁操作</button>
+        </form>
+        <p id="access-state" role="status"></p>
+        <button id="launch" form="capture" disabled>下发采集</button>
+        <p id="receipt" role="status"></p>
+        <button id="recover" class="ghost" hidden>核对原请求</button>
+        <div id="job-tools" hidden>
+          <a id="job-link">查看作业</a><p id="job-state" role="status"></p>
+          <button id="pause" class="ghost" disabled>暂停排队</button>
+          <button id="resume" class="ghost" disabled>恢复排队</button>
+          <button id="next" class="ghost">安排下一项</button>
+        </div>
+        <details id="guidance"><summary>给研究任务插话</summary>
+          <p>留言会发给任务负责人，运行中的脚本不会自动改动。</p>
+          <form id="note-form">
+            <label>接收任务<select id="research" required></select></label>
+            <label>调整建议<textarea id="note" maxlength="2000" required></textarea></label>
+            <button class="ghost" id="send-note" disabled>发送留言</button>
+          </form>
+          <p id="note-state" role="status"></p>
+        </details>
+      </div>
+    </div>
+  </section>
+</main>
+<script src="/dash/static/target.js"></script>
+<script src="/dash/static/skills.js"></script>
+<script src="/dash/static/schedule.js"></script>
+</body>
+</html>
