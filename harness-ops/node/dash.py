@@ -31,7 +31,7 @@
   POST /dash/api/goal/draft|confirm        新目标起草 / 确认并开跑（掌舵密码）
 """
 import collections, glob, gzip, hashlib, hmac, json, math, os, re, shutil, stat, threading, time
-from urllib.parse import parse_qs, unquote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 from device_scope import scope as device_scope
 from device_registry import DeviceRegistry, RegistryError
 import agent_duties
@@ -1643,22 +1643,70 @@ class Dash:
         )
         pw = self._phone_work()
         # Only count busy devices that belong to currently active/online nodes (ignore historical ghost target rows).
+        # Resolve local serials to the canonical `/dash/api/phones` ref (`<node_id>/<quote(device_id_or_serial)>`).
+        local_dev_id_by_serial = {}
+        for rd in (reg_devices or []):
+            if not isinstance(rd, dict):
+                continue
+            did = rd.get("device_id") or rd.get("id")
+            if not did:
+                continue
+            for alias in [rd.get("serial"), *(rd.get("aliases") or [])]:
+                if alias:
+                    local_dev_id_by_serial[fleet_health.normalize_serial(alias)] = str(did)
         active_local_serials = {
             fleet_health.normalize_serial(d.get("serial"))
             for d in fh["devices"]
             if d.get("node_id") == local_node_id and d.get("online")
         }
         active_remote_nodes = {n["node_id"] for n in fh["nodes"] if not n.get("local") and n.get("status") == "ready"}
-        active_local_busy = [
-            f"{local_node_id}/{s}"
-            for s in (pw.get("local") or {})
-            if fleet_health.normalize_serial(s) in active_local_serials
-        ]
-        active_remote_busy = [
-            ref for ref in (pw.get("remote") or {})
-            if isinstance(ref, str) and ref.partition("/")[0] in active_remote_nodes
-        ]
-        busy_device_refs = active_local_busy + active_remote_busy
+        remote_serial_by_ref = {}
+        for entry in (remote_nodes or []):
+            if not isinstance(entry, dict) or entry.get("node_id") not in active_remote_nodes:
+                continue
+            rnid = entry["node_id"]
+            rscopes = (((entry.get("snapshot") or {}).get("queue") or {}).get("lease") or {}).get("device_scopes") or {}
+            for rd in (rscopes.get("devices") or []):
+                if isinstance(rd, dict) and rd.get("device_id"):
+                    rref = f"{rnid}/{quote(str(rd['device_id']), safe='')}"
+                    aliases = rd.get("aliases") or []
+                    if aliases:
+                        remote_serial_by_ref[rref] = str(aliases[0])
+        busy_device_entries = []
+        for s, holder in (pw.get("local") or {}).items():
+            norm_s = fleet_health.normalize_serial(s)
+            if norm_s not in active_local_serials:
+                continue
+            dev_id = local_dev_id_by_serial.get(norm_s) or str(s)
+            ref = f"{local_node_id}/{quote(dev_id, safe='')}"
+            h = holder if isinstance(holder, dict) else {}
+            busy_device_entries.append({
+                "ref": ref,
+                "node_id": local_node_id,
+                "device_id": dev_id,
+                "serial": str(s),
+                "local": True,
+                "job_id": h.get("job_id"),
+                "label": h.get("label"),
+            })
+        for ref, holder in (pw.get("remote") or {}).items():
+            if not isinstance(ref, str) or "/" not in ref:
+                continue
+            rnid, _, encoded_id = ref.partition("/")
+            if rnid not in active_remote_nodes:
+                continue
+            dev_id = unquote(encoded_id)
+            h = holder if isinstance(holder, dict) else {}
+            busy_device_entries.append({
+                "ref": ref,
+                "node_id": rnid,
+                "device_id": dev_id,
+                "serial": remote_serial_by_ref.get(ref) or dev_id,
+                "local": False,
+                "job_id": h.get("job_id"),
+                "label": h.get("label"),
+            })
+        busy_device_refs = [e["ref"] for e in busy_device_entries]
         busy_count = len(busy_device_refs)
 
         redteam = {
@@ -1792,6 +1840,7 @@ class Dash:
                 "total_devices": len(fh["devices"]),
                 "busy_devices": busy_count,
                 "busy_device_refs": busy_device_refs,
+                "busy_device_entries": busy_device_entries,
                 "retired_nodes_count": len(fh.get("retired_nodes") or []),
                 "retired_devices_count": len(fh.get("retired_devices") or []),
             },

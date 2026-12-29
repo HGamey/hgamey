@@ -156,6 +156,61 @@ def _leaf_channel_state(ch_info):
     return "missing"
 
 
+_DEFECT_MISSING_RE = re.compile(
+    r"(?:原因待补录|待补录|未知|损坏|丢帧|黑屏|失败|错误|异常|截断|崩溃|漏导|\btodo\b|\btbd\b|defect|corrupt|broken|error|failed)",
+    re.I,
+)
+
+
+def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
+    """Strictly evaluate channel completeness against provable pipeline contracts (zero fabrication).
+
+    Returns `{"met": True | False | None, "required": [...], "profile_zh": "..."}`.
+    `met` is `None` when the capture pipeline cannot be provably identified (`required == []`).
+    `met` is `True` only when `frames > 0`, `required` is non-empty, every required channel has
+    `coverage_state == "full"`, and no remaining standard channel is partial or has an
+    unexplained / placeholder / defective omission.
+    """
+    extra = {str(x).lower() for x in ((std_cov or {}).get("extra_channels") or [])}
+    has_full_gbuffer = all(
+        _leaf_channel_state((std_ch or {}).get(c)) == "full" for c in ("albedo", "normal", "material")
+    )
+    if game_key == "roco" or ("dynamic_mask" in extra and not has_full_gbuffer):
+        required = ["tonemapped", "lit_hdr", "depth"]
+        profile_zh = "UE4 前向渲染 · 3 核心通道（配动体掩码）"
+    elif game_key == "yh":
+        required = ["tonemapped", "lit_hdr", "depth", "motion_vectors", "albedo", "normal", "material"]
+        profile_zh = "UE5 延迟渲染 Vulkan · 7 核心通道"
+    elif game_key == "genshin":
+        required = ["tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"]
+        profile_zh = "Unity 延迟渲染 · 6 核心通道"
+    else:
+        return {"met": None, "required": [], "profile_zh": "管线待核"}
+
+    if int(frames or 0) <= 0:
+        return {"met": False, "required": required, "profile_zh": profile_zh}
+
+    for ch in required:
+        if _leaf_channel_state((std_ch or {}).get(ch)) != "full":
+            return {"met": False, "required": required, "profile_zh": profile_zh}
+
+    req_set = set(required)
+    missing_map = missing_ch if isinstance(missing_ch, dict) else {}
+    for ch in STANDARD_8_CHANNELS:
+        if ch in req_set:
+            continue
+        st = _leaf_channel_state((std_ch or {}).get(ch))
+        if st == "full":
+            continue
+        if st == "partial":
+            return {"met": False, "required": required, "profile_zh": profile_zh}
+        reason = str(missing_map.get(ch) or "").strip()
+        if not reason or _DEFECT_MISSING_RE.search(reason):
+            return {"met": False, "required": required, "profile_zh": profile_zh}
+
+    return {"met": True, "required": required, "profile_zh": profile_zh}
+
+
 def _rollup_empty():
     return {
         "total_sets": 0,
@@ -165,6 +220,8 @@ def _rollup_empty():
         "pending_sets": 0,
         "total_frames": 0,
         "approved_frames": 0,
+        "contract_met_sets": 0,
+        "contract_evaluated_sets": 0,
         "channel_present_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
         "channel_full_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
         "channel_partial_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
@@ -182,6 +239,11 @@ def _add_leaf_to_rollup(rollup, leaf):
         rollup["vetoed_sets"] += 1
     else:
         rollup["pending_sets"] += 1
+    cc = leaf.get("channel_contract") or {}
+    if cc.get("met") is not None:
+        rollup["contract_evaluated_sets"] += 1
+        if cc.get("met") is True:
+            rollup["contract_met_sets"] += 1
     qa = leaf.get("quality_annotations") or {}
     has_qa_issue = (
         int(qa.get("flagged_frames") or 0) > 0
@@ -586,6 +648,7 @@ def build_dataset_tree(
         qa = specs.get("quality_annotations") or {"available": False, "flagged_frames": 0}
 
         hw_leaf = fleet_health.describe_device_model(dev_label)
+        channel_contract = _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames)
         leaf = {
             "result_id": rid,
             "name": ds.get("name") or rid,
@@ -613,6 +676,7 @@ def build_dataset_tree(
             "tiers": specs.get("tiers") or [],
             "standard_channels": std_ch,
             "standard_coverage": std_cov,
+            "channel_contract": channel_contract,
             "missing_channels": missing_ch,
             "quality_annotations": qa,
             "native_preview_list_url": f"/dash/api/results/{rid}/download?list=1",

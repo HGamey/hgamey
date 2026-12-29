@@ -1935,8 +1935,132 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertIn("vetoed_active", summary["redteam"])
         self.assertIn("vetoed_superseded", summary["redteam"])
         self.assertIn("busy_device_refs", summary["fleet_health"])
+        self.assertIn("busy_device_entries", summary["fleet_health"])
         self.assertIn("task_counts", summary)
         self.assertGreaterEqual(summary["task_counts"]["active_chains"], 1)
+
+        # 6. Strict `channel_contract` on /dash/api/datasets/tree leaves & rollups (zero fabrication)
+        def _std_full(present_keys):
+            return {
+                ch: {"present": ch in present_keys, "coverage_state": "full" if ch in present_keys else "missing",
+                     "frames": 10 if ch in present_keys else 0, "total_frames": 10}
+                for ch in dataset_tree.STANDARD_8_CHANNELS
+            }
+
+        cc_gi_ok = dataset_tree._evaluate_channel_contract(
+            "genshin",
+            _std_full({"tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"}),
+            {"extra_channels": []},
+            {"lit_hdr": "本管线当前精简采集未导出线性光照（lit_hdr）通道", "ui_layer": "本批纯 3D 无 HUD 场景采集"},
+            10,
+        )
+        self.assertTrue(cc_gi_ok["met"])
+        self.assertEqual(cc_gi_ok["required"], ["tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"])
+        # Missing a required channel (motion_vectors) MUST yield met=False even when missing_channels text exists!
+        cc_gi_missing_req = dataset_tree._evaluate_channel_contract(
+            "genshin",
+            _std_full({"tonemapped", "depth", "albedo", "normal", "material"}),
+            {"extra_channels": []},
+            {"motion_vectors": "未导出", "lit_hdr": "本管线未导出", "ui_layer": "纯 3D 无 HUD"},
+            10,
+        )
+        self.assertFalse(cc_gi_missing_req["met"])
+        # Unexplained or placeholder non-required missing channel yields met=False
+        cc_gi_placeholder = dataset_tree._evaluate_channel_contract(
+            "genshin",
+            _std_full({"tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"}),
+            {"extra_channels": []},
+            {"lit_hdr": "原因待补录", "ui_layer": "纯 3D 无 HUD"},
+            10,
+        )
+        self.assertFalse(cc_gi_placeholder["met"])
+        # UE4 Forward (roco) 3 core channels + dynamic_mask -> met=True
+        cc_roco = dataset_tree._evaluate_channel_contract(
+            "roco",
+            _std_full({"tonemapped", "lit_hdr", "depth"}),
+            {"extra_channels": ["dynamic_mask"]},
+            {
+                "motion_vectors": "前向渲染管线无 G-Buffer，改配 75 骨动体掩码",
+                "albedo": "前向渲染管线无 G-Buffer，改配 75 骨动体掩码",
+                "normal": "前向渲染管线无 G-Buffer，改配 75 骨动体掩码",
+                "material": "前向渲染管线无 G-Buffer，改配 75 骨动体掩码",
+                "ui_layer": "本批纯 3D 无 HUD 场景采集",
+            },
+            20,
+        )
+        self.assertTrue(cc_roco["met"])
+        self.assertEqual(cc_roco["required"], ["tonemapped", "lit_hdr", "depth"])
+        # UE5 Deferred (yh) 7 core channels -> met=True
+        cc_yh = dataset_tree._evaluate_channel_contract(
+            "yh",
+            _std_full({"tonemapped", "lit_hdr", "depth", "motion_vectors", "albedo", "normal", "material"}),
+            {"extra_channels": []},
+            {"ui_layer": "本批纯 3D 无 HUD 场景采集"},
+            15,
+        )
+        self.assertTrue(cc_yh["met"])
+        self.assertEqual(len(cc_yh["required"]), 7)
+        # Unknown pipeline -> met=None, required=[]
+        cc_unk = dataset_tree._evaluate_channel_contract("custom_app", _std_full({"tonemapped"}), {}, {}, 5)
+        self.assertIsNone(cc_unk["met"])
+        self.assertEqual(cc_unk["required"], [])
+        self.assertEqual(cc_unk["profile_zh"], "管线待核")
+        # Live /dash/api/datasets/tree exposes leaf channel_contract and rollup/summary counters
+        code_tr, tree_doc = self.web("GET", "/datasets/tree?include_raw=1", steer=False)
+        self.assertEqual(code_tr, 200, tree_doc)
+        self.assertIn("contract_met_sets", tree_doc["summary"])
+        self.assertIn("contract_evaluated_sets", tree_doc["summary"])
+        blitz_leaves = [
+            lf for osn in tree_doc["tree"] for gn in osn["games"] for mn in gn["modalities"] for lf in mn["datasets"]
+            if lf["result_id"] == "gi-blitz-inferred-compact"
+        ]
+        self.assertEqual(len(blitz_leaves), 1)
+        # gi-blitz-inferred-compact had 5 channels (missing motion_vectors) -> strictly met=False!
+        self.assertFalse(blitz_leaves[0]["channel_contract"]["met"])
+
+        # 7. Canonical `busy_device_refs` & `busy_device_entries` match `/dash/api/phones` `<node_id>/<device_id>` format
+        fake_reg = {"devices": [{"device_id": "RM11Pro", "serial": "LOCALSER1", "aliases": ["LOCALSER1"]}]}
+        fake_fh = {
+            "ok": True,
+            "nodes": [
+                {"node_id": self.node_id, "name": "local", "local": True, "status": "ready"},
+                {"node_id": "remote-node-1", "name": "remote-1", "local": False, "status": "ready"},
+            ],
+            "devices": [
+                {"node_id": self.node_id, "serial": "LOCALSER1", "online": True},
+                {"node_id": "remote-node-1", "serial": "REMSER1", "online": True},
+            ],
+            "retired_nodes": [], "retired_devices": [], "alerts": [],
+        }
+        fake_remote_nodes = [{
+            "node_id": "remote-node-1", "name": "remote-1",
+            "connection": {"status": "ready"},
+            "snapshot": {"queue": {"lease": {"device_scopes": {"devices": [
+                {"device_id": "HM71-Pura80Ultra", "aliases": ["REMSER1"]},
+            ]}}}},
+        }]
+        fake_pw = {
+            "now": now_ts,
+            "local": {"LOCALSER1": {"job_id": "222222222222", "label": "capture-gi"}},
+            "remote": {"remote-node-1/HM71-Pura80Ultra": {"job_id": "333333333333", "label": "capture-hm71"}},
+        }
+        with mock.patch("dash.fleet_health.evaluate", return_value=fake_fh), \
+                mock.patch.object(self.board, "_phone_work", return_value=fake_pw), \
+                mock.patch.object(self.jobs.directory, "list", return_value=fake_remote_nodes), \
+                mock.patch("device_registry.DeviceRegistry.read", return_value=fake_reg):
+            code_sb, sum_busy = self.web("GET", "/summary?refresh=1", steer=False)
+        self.assertEqual(code_sb, 200, sum_busy)
+        expected_local_ref = f"{self.node_id}/RM11Pro"
+        expected_remote_ref = "remote-node-1/HM71-Pura80Ultra"
+        self.assertEqual(sum_busy["fleet_health"]["busy_devices"], 2)
+        self.assertEqual(sum_busy["fleet_health"]["busy_device_refs"], [expected_local_ref, expected_remote_ref])
+        entries_by_ref = {e["ref"]: e for e in sum_busy["fleet_health"]["busy_device_entries"]}
+        self.assertEqual(entries_by_ref[expected_local_ref]["device_id"], "RM11Pro")
+        self.assertEqual(entries_by_ref[expected_local_ref]["serial"], "LOCALSER1")
+        self.assertTrue(entries_by_ref[expected_local_ref]["local"])
+        self.assertEqual(entries_by_ref[expected_remote_ref]["device_id"], "HM71-Pura80Ultra")
+        self.assertEqual(entries_by_ref[expected_remote_ref]["serial"], "REMSER1")
+        self.assertFalse(entries_by_ref[expected_remote_ref]["local"])
 
 
 if __name__ == "__main__":
