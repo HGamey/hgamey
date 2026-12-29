@@ -87,12 +87,16 @@ step "4. 网页看板（README「登记手机，接入 agent」末尾）"
 PASS=$(cat "$HG_CONFIG_DIR/dash.pass")
 code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/dash/")
 [ "$code" = 303 ] || fail "/dash/ 未登录应转到登录页（303），实际 $code"
-for page in /dash/ /dash/fleet /dash/datasets /dash/jobs /dash/requirements /dash/api/summary /dash/api/datasets/catalog.html /dash/research/report; do
+for page in /dash/ /dash/fleet /dash/datasets /dash/jobs /dash/requirements \
+            /dash/command "/dash/command?view=map" /dash/showcase /dash/api/command \
+            /dash/api/summary /dash/api/datasets/catalog.html /dash/research/report; do
   code=$(curl -s --noproxy '*' -u "x:$PASS" -o /dev/null -w '%{http_code}' "$URL$page")
   [ "$code" = 200 ] || fail "$page 带查看口令应为 200，实际 $code"
 done
-code=$(curl -s --noproxy '*' -u "x:$PASS" -o /dev/null -w '%{http_code}' "$URL/dash/command")
-[ "$code" = 302 ] || fail "/dash/command 退役路由应返回 302，实际 $code"
+for page in /dash/structure /dash/results; do
+  code=$(curl -s --noproxy '*' -u "x:$PASS" -o /dev/null -w '%{http_code}' "$URL$page")
+  [ "$code" = 302 ] || fail "$page 退役路由应返回 302，实际 $code"
+done
 
 step "5. 管理员命令行与 agent 接入（README「接入外部 agent」）"
 export PF_NODE_URL=$URL PF_NODE_TOKEN_FILE=$ROOT/.state/node.token

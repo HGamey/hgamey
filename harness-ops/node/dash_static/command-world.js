@@ -216,5 +216,5 @@ function ringSvg(done) {
 export const tipFor = {
   root: tr => `<b>${esc(tr.shape.task.title)}</b><span class="mono">${TASK_STATE[tr.state] || TASK_STATE.active} · ${esc(agentName(tr.shape.task.owner))} · ${tr.done || 0} 次实验 · 成功 ${tr.ok || 0}</span>`,
   chip: (tr, part) => `<b>${esc(part.n.dir ? part.n.dir.title : '未归入方向的实验')}</b><span class="mono">${part.n.dir ? esc(DIR_STATE[dirAt(part.n.dir, Infinity)] || part.n.dir.state) + ' · ' : ''}${part.n.jobs.length} 次实验</span>`,
-  stub: (tr, part) => `<b>${esc(part.n.stub.title)}</b><span class="mono">${TASK_STATE[part.n.stub.state] || part.n.stub.state} · ${esc(agentName(part.n.stub.owner))} · 还没有方向</span>`,
+  stub: (tr, part) => `<b>${esc(part.n.stub.title)}</b><span class="mono">${esc(TASK_STATE[part.n.stub.state] || part.n.stub.state)} · ${esc(agentName(part.n.stub.owner))} · 还没有方向</span>`,
 };

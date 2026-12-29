@@ -434,7 +434,7 @@ function panelTask(update) {
   $('panel-title').textContent = short(task.title, 24);
   const jobRow = j => {
     const s = jobAt(j, t), name = `${esc(j.kind)} · ${esc(brandOf(j))}`;
-    return `<li class="${s === 'succeeded' ? 'ok' : ''}${S.mark === 'j:' + j.id ? ' hit' : ''}" data-job="${esc(j.id)}">${live ? `<a href="/dash/jobs#job=${encodeURIComponent(j.id)}">${name}</a>` : `<span>${name}</span>`}<span class="state">${s === 'running' ? '进行中' : OUTCOME[s] || s}</span><small>${esc(agentName(j.agent))} · ${stamp(begun(j))}${s !== 'running' && mins(j) ? ` · ${mins(j)} 分钟` : ''}${j.claimed && j.queued && j.claimed - j.queued > 30 ? ` · 排队 ${ago(j.claimed - j.queued)}` : ''}</small></li>`;
+    return `<li class="${s === 'succeeded' ? 'ok' : ''}${S.mark === 'j:' + j.id ? ' hit' : ''}" data-job="${esc(j.id)}">${live ? `<a href="/dash/jobs#job=${encodeURIComponent(j.id)}">${name}</a>` : `<span>${name}</span>`}<span class="state">${s === 'running' ? '进行中' : esc(OUTCOME[s] || s)}</span><small>${esc(agentName(j.agent))} · ${stamp(begun(j))}${s !== 'running' && mins(j) ? ` · ${mins(j)} 分钟` : ''}${j.claimed && j.queued && j.claimed - j.queued > 30 ? ` · 排队 ${ago(j.claimed - j.queued)}` : ''}</small></li>`;
   };
   $('panel-body').innerHTML = `
     <div class="title">${esc(task.title)}</div>
@@ -482,7 +482,7 @@ function tipHtml(node) {
   const part = tr.parts.get((node.dataset.kind === 'chip' ? 'g:' : 'j:') + node.dataset.key); if (!part) return '';
   if (node.dataset.kind === 'chip') return tipFor.chip(tr, part);
   const j = part.j, s = jobAt(j, S.now), waited = j.claimed && j.queued && j.claimed - j.queued > 30;
-  return `<b>${esc(j.kind)}${j.label ? ' · ' + esc(short(j.label, 24)) : ''} · ${s === 'running' ? '进行中' : OUTCOME[s] || s}</b>${esc(short(tr.shape.task.title))}<br><span class="mono">${esc(agentName(j.agent))} · ${esc(brandOf(j))} · ${hm(begun(j))}${j.ended && s !== 'running' ? `–${hm(j.ended)} · ${mins(j)} 分钟` : ''}${waited ? ` · 排队 ${ago(j.claimed - j.queued)}` : ''}</span>`;
+  return `<b>${esc(j.kind)}${j.label ? ' · ' + esc(short(j.label, 24)) : ''} · ${s === 'running' ? '进行中' : esc(OUTCOME[s] || s)}</b>${esc(short(tr.shape.task.title))}<br><span class="mono">${esc(agentName(j.agent))} · ${esc(brandOf(j))} · ${hm(begun(j))}${j.ended && s !== 'running' ? `–${hm(j.ended)} · ${mins(j)} 分钟` : ''}${waited ? ` · 排队 ${ago(j.claimed - j.queued)}` : ''}</span>`;
 }
 // Tabbing to a task brings it into view through the camera (the stage itself never scrolls).
 stage.addEventListener('focusin', e => {
