@@ -327,7 +327,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertIn("UE4 Forward", roco_leaf["missing_channels"]["motion_vectors"])
 
             # 3. True lossless 1440p & 540p inline image serving + exact dimensions + #264 per-frame png + fail-closed 415
-            self.assertEqual(dataset_specs.CACHE_VERSION, 8)
+            self.assertEqual(dataset_specs.CACHE_VERSION, 9)
             self.assertEqual(dataset_specs.CHANNEL_NOTES_ZH["motion_vectors"], "屏幕空间运动矢量，异环B=1标动体")
             # Legacy composited `ui` must NOT count as independent transparent `ui_layer`!
             legacy_ui_specs = dataset_specs.compute_specs({
@@ -2639,7 +2639,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         )
         self.assertFalse(cc_partial_opt["met"])
         self.assertFalse(cc_partial_opt["missing_notes_complete"])
-        # Explicit empty/placeholder missing_channels entry STILL fails met=False
+        # Explicit empty/placeholder missing_channels entry STILL fails met=False (both via helper AND full specs->tree pipeline!)
         cc_explicit_empty = dataset_tree._evaluate_channel_contract(
             "genshin",
             _std_full({"tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"}),
@@ -2647,6 +2647,42 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         )
         self.assertFalse(cc_explicit_empty["met"])
         self.assertFalse(cc_explicit_empty["missing_notes_complete"])
+        # End-to-end dataset_specs -> dataset_tree: explicit empty "" AND defect claim on PRESENT channel MUST fail met=False!
+        spec_empty_str = dataset_specs.compute_specs({
+            "missing_channels": {"lit_hdr": "", "ui_layer": "纯 3D 无 HUD"},
+            "frames": [{"frame": "0", "tiers": {"1080p": {
+                "tonemapped": {"path": "t.png", "bytes": 10}, "depth": {"path": "d.exr", "bytes": 10},
+                "motion_vectors": {"path": "mv.exr", "bytes": 10}, "albedo": {"path": "a.png", "bytes": 10},
+                "normal": {"path": "n.png", "bytes": 10}, "material": {"path": "m.png", "bytes": 10},
+            }}}],
+        })
+        self.assertIn("lit_hdr", spec_empty_str["invalid_missing_channels"])
+        tree_empty_str = dataset_tree.build_dataset_tree(
+            result_items=[{"result_id": "gi-empty-mc-compact", "dataset": {"name": "gi", "version": "compact", "frames": 1},
+                           "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"}}],
+            specs_by_id={"gi-empty-mc-compact": spec_empty_str}, signoff_map={},
+            game_names_map={"com.miHoYo.Yuanshen": "原神"},
+        )
+        self.assertFalse(tree_empty_str["tree"][0]["games"][0]["modalities"][0]["datasets"][0]["channel_contract"]["met"])
+        self.assertEqual(tree_empty_str["summary"]["contract_met_sets"], 0)
+        for bad_mc in ({"depth": "深度文件丢失"}, {"ui_layer": "导出失败"}):
+            spec_8ch_bad = dataset_specs.compute_specs({
+                "missing_channels": bad_mc,
+                "frames": [{"frame": "0", "tiers": {"1080p": {
+                    ch: {"path": f"{ch}.png", "bytes": 10} for ch in dataset_tree.STANDARD_8_CHANNELS
+                }}}],
+            })
+            tree_8ch_bad = dataset_tree.build_dataset_tree(
+                result_items=[{"result_id": "gi-8ch-bad-compact", "dataset": {"name": "gi", "version": "compact", "frames": 1},
+                               "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"}}],
+                specs_by_id={"gi-8ch-bad-compact": spec_8ch_bad}, signoff_map={},
+                game_names_map={"com.miHoYo.Yuanshen": "原神"},
+            )
+            lf_bad = tree_8ch_bad["tree"][0]["games"][0]["modalities"][0]["datasets"][0]
+            self.assertFalse(lf_bad["channel_contract"]["met"], bad_mc)
+            self.assertFalse(lf_bad["channel_contract"]["missing_notes_complete"], bad_mc)
+            self.assertEqual(tree_8ch_bad["summary"]["contract_met_sets"], 0, bad_mc)
+            self.assertEqual(tree_8ch_bad["summary"]["notes_complete_sets"], 0, bad_mc)
         # #144+ complete notes -> met=True, missing_notes_complete=True
         cc_144_full = dataset_tree._evaluate_channel_contract(
             "roco",
@@ -2703,6 +2739,32 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         done_t_ids = {r["id"] for r in done_t}
         self.assertIn(done_jid, done_t_ids)
         self.assertNotIn(run_jid, done_t_ids)
+        # Verify EXPLAIN QUERY PLAN for `running` uses indexed SEARCH (NOT SCAN!) and preserves unsent cancelled jobs on `finished`
+        with sqlite3.connect(self.jobs.dispatch.queue.path) as qdb:
+            plan_rows = qdb.execute(
+                "EXPLAIN QUERY PLAN SELECT value FROM job_targets "
+                "WHERE COALESCE(json_extract(value, '$.observation.queue.state'), '') "
+                "IN ('preparing', 'queued', 'claimed', 'blocked', 'unknown', '') "
+                "ORDER BY COALESCE(json_extract(value, '$.observation.started'), "
+                "CASE WHEN json_extract(value, '$.observation') IS NULL "
+                "THEN json_extract(value, '$.submitted_at') ELSE 0 END, 0) DESC, job_id DESC LIMIT 200 OFFSET 0"
+            ).fetchall()
+            plan_txt = " ".join(str(r[-1]) for r in plan_rows)
+            self.assertIn("SEARCH job_targets USING INDEX idx_job_targets_obs_state", plan_txt)
+            self.assertNotIn("SCAN job_targets", plan_txt)
+        # Remote unsent cancelled target (observation=None, sent_at=None, stop=cancel) MUST appear in ?state=finished
+        canc_jid = "a10000000004"
+        targets_store.reserve({
+            "id": canc_jid, "request_id": "req-r2-canc", "fingerprint": "fp-r2-canc",
+            "execution_node_id": "remote-node-r2", "submitted_at": now_ts - 15, "sent_at": None,
+            "stop": {"action": "cancel", "at": now_ts - 10, "reason": "user"},
+            "device_selection": {"serial": "remote-phone"},
+            "request": {"spec": {"bin": "experiment", "argv": ["d.py"], "label": "r2-canc"}},
+            "observation": None,
+        })
+        code_fin, fin_jobs = self.web("GET", "/jobs?state=finished&outcome=cancelled&limit=50", steer=False)
+        self.assertEqual(code_fin, 200, fin_jobs)
+        self.assertIn(canc_jid, {j["id"] for j in fin_jobs["items"]})
 
         # ── 3. P1-1 / P1-4: ETag + 304 + Vary on tree / specs / samples / download?list=1 / image source ──
         jid_img = "444444444444"
@@ -2773,6 +2835,24 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertEqual(st_img_304, 304)
         self.assertEqual(b_img_304, b"")
         self.assertNotIn("content-length", h_img_304)
+        # RFC 9110 §14.2: If-None-Match takes precedence over Range on immutable image sources -> 304 (not 206)
+        st_img_rng304, h_img_rng304, b_img_rng304 = raw_req(
+            "/dash/api/results/r2-img-source-test/sources/frame0",
+            {"If-None-Match": h_img_src["etag"], "Range": "bytes=0-15"},
+        )
+        self.assertEqual(st_img_rng304, 304)
+        self.assertEqual(b_img_rng304, b"")
+        self.assertNotIn("content-length", h_img_rng304)
+        # If-Range mismatch on immutable image source falls back to full 200 WITH image/jpeg + private max-age=300 + ETag
+        st_img_ifr, h_img_ifr, b_img_ifr = raw_req(
+            "/dash/api/results/r2-img-source-test/sources/frame0",
+            {"If-Range": '"stale-etag"', "Range": "bytes=0-15"},
+        )
+        self.assertEqual(st_img_ifr, 200)
+        self.assertEqual(b_img_ifr, src_jpg)
+        self.assertEqual(h_img_ifr.get("content-type"), "image/jpeg")
+        self.assertEqual(h_img_ifr.get("cache-control"), "private, max-age=300")
+        self.assertEqual(h_img_ifr.get("etag"), h_img_src["etag"])
 
         # Formal non-inline download STILL stays `Cache-Control: no-store`
         f0 = self.web("GET", f"/results/{rid_r2}/download?list=1", steer=False)[1]["frames"][0]["name"]
@@ -2780,24 +2860,115 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertEqual(st_dl, 200)
         self.assertEqual(b_dl, png_bytes)
         self.assertEqual(h_dl.get("cache-control"), "no-store")
+        # Expired 600s SWR on /datasets/samples returns immediately AND actually recomputes in background (not no-op)
+        with self.board._samples_cache_lock:
+            sig_s, _, out_s, err_s = self.board._samples_snapshot
+            self.board._samples_snapshot = (sig_s, time.monotonic() - (dash.SAMPLES_CACHE_TTL_S + 5.0), out_s, err_s)
+        recomp_ev = threading.Event()
 
-        # ── 4. P1-1: `_keep_fleet_fresh` wakes metadata-only (observe=False) ONLY on known stale nodes ──
-        cold_mon = mock.MagicMock()
-        cold_mon._last_seen = {}
-        cold_mon._sampled_at = None
+        def _fake_samples(_js, _rid):
+            recomp_ev.set()
+            return []
+
+        with mock.patch("dataset_samples.samples", side_effect=_fake_samples):
+            st_swr, _, _ = raw_req("/dash/api/datasets/samples")
+            self.assertEqual(st_swr, 200)
+            self.assertTrue(recomp_ev.wait(timeout=3.0), "expired SWR background refresh must actually recompute")
+        # Wait for single-flight background thread to settle before continuing
+        for _ in range(50):
+            if not getattr(self.board, "_samples_bg_inflight", False):
+                break
+            time.sleep(0.02)
+        # Concurrent refresh generation guard: slower earlier refresh MUST NOT overwrite newer refresh's cached result
+        gate_old = threading.Event()
+        started_old = threading.Event()
+        call_n = [0]
+
+        def _racy_samples(_js, rid):
+            if rid != rid_r2:
+                return []
+            call_n[0] += 1
+            if call_n[0] == 1:
+                started_old.set()
+                gate_old.wait(timeout=3.0)
+                return [{"label": "old-stale"}]
+            return [{"label": "new-fresh"}]
+
+        with mock.patch("dataset_samples.samples", side_effect=_racy_samples):
+            t_old = threading.Thread(target=lambda: raw_req("/dash/api/datasets/samples?refresh=1"))
+            t_old.start()
+            self.assertTrue(started_old.wait(timeout=3.0))
+            st_new, _, b_new = raw_req("/dash/api/datasets/samples?refresh=1")
+            self.assertEqual(st_new, 200)
+            self.assertEqual(json.loads(b_new)["items"][rid_r2], [{"label": "new-fresh"}])
+            gate_old.set()
+            t_old.join(timeout=3.0)
+        st_after, _, b_after = raw_req("/dash/api/datasets/samples")
+        self.assertEqual(st_after, 200)
+        self.assertEqual(json.loads(b_after)["items"][rid_r2], [{"label": "new-fresh"}])
+
+        # Registry write invalidation generation guard: stale concurrent read MUST NOT resurrect old registry after write
+        reg_started = threading.Event()
+        reg_release = threading.Event()
+        reg_calls = [0]
+
+        def _racy_reg_read(_self):
+            reg_calls[0] += 1
+            if reg_calls[0] == 1:
+                reg_started.set()
+                reg_release.wait(timeout=3.0)
+                return {"devices": [{"device_id": "old-dev"}]}
+            return {"devices": [{"device_id": "new-dev"}]}
+
+        self.board.invalidate_registry_cache()
+        with mock.patch("device_registry.DeviceRegistry.read", new=_racy_reg_read):
+            t_reg_old = threading.Thread(target=lambda: self.board._local_registry_cached(ttl_s=60.0))
+            t_reg_old.start()
+            self.assertTrue(reg_started.wait(timeout=3.0))
+            self.board.invalidate_registry_cache()
+            fresh_reg = self.board._local_registry_cached(ttl_s=60.0)
+            self.assertEqual(fresh_reg, {"devices": [{"device_id": "new-dev"}]})
+            reg_release.set()
+            t_reg_old.join(timeout=3.0)
+            cached_reg = self.board._local_registry_cached(ttl_s=60.0)
+            self.assertEqual(cached_reg, {"devices": [{"device_id": "new-dev"}]})
+
+        # ── 4. P1-1/P1-4: `_keep_fleet_fresh` uses memory-only timestamps (0 leases calls, 0 cleaner.run calls!) ──
+        import node_fleet
+        slow_leases = mock.MagicMock()
+        slow_leases.bins = {"phonefarm": ("/bin/true", "/tmp")}
+        slow_leases.env = {}
+        slow_leases.snapshot.side_effect = AssertionError("keep_fleet_fresh must NEVER call leases.snapshot()")
+        fs_base = Path(self.jobs.data_root)
+        fs_meta = node_fleet.FleetState(str(fs_base / "pf"), None, str(fs_base / "shots"), lease_state=slow_leases)
+        fs_meta.cleaner = mock.MagicMock()
+        fs_meta.cleaner.run.side_effect = AssertionError("keep_fleet_fresh must NEVER call cleaner.run()")
+        self.addCleanup(fs_meta.close)
         orig_mon = self.board.monitor
         try:
-            self.board.monitor = cold_mon
+            # Cold node with no known devices -> zero probes
+            self.board.monitor = fs_meta
             self.board._keep_fleet_fresh()
-            cold_mon.request.assert_not_called()
+            slow_leases.snapshot.assert_not_called()
+            # Fresh sampled node -> GET /dash MUST NOT call leases.snapshot()
+            fs_meta._sampled_at = time.time()
+            fs_meta._last_seen = {"SER1": fs_meta._sampled_at}
+            st_dash, _, _ = raw_req("/dash")
+            self.assertEqual(st_dash, 200)
+            slow_leases.snapshot.assert_not_called()
+            # Stale sampled node -> refreshes metadata ONLY, zero leases.snapshot(), zero cleaner.run()!
+            probe_ev = threading.Event()
 
-            stale_mon = mock.MagicMock()
-            stale_mon._last_seen = {"SER1": now_ts - 200}
-            stale_mon._sampled_at = now_ts - 200
-            stale_mon.snapshot.return_value = {"stale": True, "age_s": 200.0}
-            self.board.monitor = stale_mon
-            self.board._keep_fleet_fresh()
-            stale_mon.request.assert_called_once_with(wait=0, observe=False)
+            def _fake_sample(*_a, **_kw):
+                probe_ev.set()
+                return ({"devices": [{"serial": "SER1", "online": True}]}, None, None)
+
+            fs_meta._sampled_at = time.time() - 200.0
+            with mock.patch.object(fs_meta, "_sample", side_effect=_fake_sample):
+                self.board._keep_fleet_fresh()
+                self.assertTrue(probe_ev.wait(timeout=3.0))
+            slow_leases.snapshot.assert_not_called()
+            fs_meta.cleaner.run.assert_not_called()
         finally:
             self.board.monitor = orig_mon
 
@@ -2856,22 +3027,30 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertTrue(pub_old["retired"])
         self.assertFalse(pub_fresh["retired"])
 
-        # ── 7. P1-7: `storage.disks` deduplicates targets sharing the same 10T filesystem ──
+        # ── 7. P1-7/P2-4: `storage.disks` merges same `disk_group`/same `ssh.destination`, NEVER merges distinct groups/hosts/unknown ──
         deduped = dash.Dash._dedup_storage_disks([
             ({"id": "server-10t", "name": "10T 共享盘（冷存储）", "role": "cold",
               "ok": True, "pending": False, "total_bytes": 10_995_116_277_760, "free_bytes": 10_059_423_494_144,
-              "used_pct": 8.5, "below_floor": False}, None, "share-host"),
+              "used_pct": 8.5, "below_floor": False}, None, "user@host-a", "grp-10t"),
             ({"id": "server-10t-delivery", "name": "10T 共享盘（交付目录）", "role": "delivery",
               "ok": True, "pending": False, "total_bytes": 10_995_116_277_760, "free_bytes": 10_059_423_494_144,
-              "used_pct": 8.5, "below_floor": False}, None, "share-host"),
-            ({"id": "other-disk", "name": "独立备份盘", "role": "replica",
+              "used_pct": 8.5, "below_floor": False}, None, "user@host-a", "grp-10t"),
+            ({"id": "server-10t-other-host", "name": "另一台主机 10T 盘", "role": "replica",
+              "ok": True, "pending": False, "total_bytes": 10_995_116_277_760, "free_bytes": 10_059_423_494_144,
+              "used_pct": 8.5, "below_floor": False}, None, "user@host-b", "grp-other"),
+            ({"id": "unknown-disk-1", "name": "未知标识盘 A", "role": "cold",
               "ok": True, "pending": False, "total_bytes": 2_000_000_000_000, "free_bytes": 1_500_000_000_000,
-              "used_pct": 25.0, "below_floor": False}, None, "other-host"),
+              "used_pct": 25.0, "below_floor": False}, None, "", None),
+            ({"id": "unknown-disk-2", "name": "未知标识盘 B", "role": "replica",
+              "ok": True, "pending": False, "total_bytes": 2_000_000_000_000, "free_bytes": 1_500_000_000_000,
+              "used_pct": 25.0, "below_floor": False}, None, "", None),
         ])
-        self.assertEqual(len(deduped), 2)
+        self.assertEqual(len(deduped), 4)
         self.assertEqual(deduped[0]["name"], "10T 共享盘（冷存储 / 交付目录）")
         self.assertEqual(deduped[0]["merged_ids"], ["server-10t", "server-10t-delivery"])
-        self.assertEqual(deduped[1]["id"], "other-disk")
+        self.assertEqual(deduped[1]["id"], "server-10t-other-host")
+        self.assertEqual(deduped[2]["id"], "unknown-disk-1")
+        self.assertEqual(deduped[3]["id"], "unknown-disk-2")
 
         # ── 8. P2-4: `fleet_health` human-readable Chinese durations in alerts ──
         self.assertEqual(fleet_health.format_duration_zh(45), "45 秒")

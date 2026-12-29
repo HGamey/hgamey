@@ -427,6 +427,8 @@ class Dash:
         self._remote_dev_closed = False
         self._reg_cache_lock = threading.Lock()
         self._reg_cache = None
+        self._reg_cache_gen = 0
+        self._samples_gen = 0
         self._samples_bg_lock = threading.Lock()
         self._samples_bg_inflight = False
         self._samples_bg_threads = set()
@@ -472,10 +474,16 @@ class Dash:
                         if isinstance(val, dict):
                             with lock:
                                 if not self._remote_dev_closed:
+                                    prior = self._remote_dev_cache
+                                    had_prior = prior is not None
+                                    changed = (not had_prior) or (prior[1] != val)
                                     self._remote_dev_cache = (time.monotonic(), val)
                                     sc = getattr(self, "_summary_cache", None)
-                                    if sc is not None:
-                                        sc.invalidate(trigger_async=True)
+                                    if sc is not None and changed:
+                                        if not had_prior:
+                                            sc.clear()
+                                        else:
+                                            sc.invalidate(trigger_async=True)
                     except Exception:  # noqa: BLE001
                         pass
                     finally:
@@ -490,13 +498,16 @@ class Dash:
 
     def invalidate_registry_cache(self):
         lock = getattr(self, "_reg_cache_lock", None)
-        if lock is None:
-            return
-        with lock:
-            self._reg_cache = None
+        if lock is not None:
+            with lock:
+                self._reg_cache_gen = getattr(self, "_reg_cache_gen", 0) + 1
+                self._reg_cache = None
+        sc = getattr(self, "_summary_cache", None)
+        if sc is not None:
+            sc.clear()
 
     def _local_registry_cached(self, ttl_s=15.0):
-        """Read local DeviceRegistry with a short TTL cache to avoid spawning phonefarm on every /home & /summary."""
+        """Read local DeviceRegistry with a short TTL + generation guard so stale concurrent reads never overwrite writes."""
         js = self.job_service
         if js is None:
             return {"devices": []}
@@ -508,28 +519,35 @@ class Dash:
         now_m = time.monotonic()
         with lock:
             cached = getattr(self, "_reg_cache", None)
+            start_gen = getattr(self, "_reg_cache_gen", 0)
             if cached is not None and cached[0] == impl_sig and (now_m - cached[1]) < ttl_s:
                 return cached[2]
         val = DeviceRegistry(js, js.node_id).read()
         if isinstance(val, dict):
             with lock:
-                self._reg_cache = (impl_sig, time.monotonic(), val)
+                if getattr(self, "_reg_cache_gen", 0) == start_gen:
+                    self._reg_cache = (impl_sig, time.monotonic(), val)
             return val
         return {"devices": []}
 
     def _keep_fleet_fresh(self):
-        """Gently keep local FleetState metadata fresh during active dashboard visits without enabling USB screenshots."""
+        """Gently keep local FleetState metadata fresh during active dashboard visits using pure in-memory
+        timestamp checks and single-flight metadata-only probe (zero leases.snapshot, zero screenshots, zero cleaner)."""
         mon = getattr(self, "monitor", None)
-        if mon is None or not hasattr(mon, "request") or not hasattr(mon, "snapshot"):
+        if mon is None:
             return
         if not (getattr(mon, "_last_seen", None) or getattr(mon, "_sampled_at", None)):
             return
-        try:
-            snap = mon.snapshot()
-        except Exception:  # noqa: BLE001
+        meta_refresh = getattr(mon, "refresh_metadata_async", None)
+        if callable(meta_refresh):
+            try:
+                meta_refresh(min_age_s=45.0)
+            except Exception:  # noqa: BLE001
+                pass
             return
-        age = snap.get("age_s") if isinstance(snap, dict) else None
-        if isinstance(snap, dict) and (snap.get("stale") or (isinstance(age, (int, float)) and age >= 45.0)):
+        sampled_at = getattr(mon, "_sampled_at", None)
+        age = max(0.0, _now() - float(sampled_at)) if isinstance(sampled_at, (int, float)) else None
+        if (age is None or age >= 45.0) and hasattr(mon, "request"):
             try:
                 mon.request(wait=0, observe=False)
             except Exception:  # noqa: BLE001
@@ -974,6 +992,9 @@ class Dash:
     def _compute_dataset_samples(self, results, *, force_recompute=False, stamps_by_rid=None):
         lock, cache, _ = self._samples_state()
         now_m = time.monotonic()
+        with lock:
+            self._samples_gen = getattr(self, "_samples_gen", 0) + 1
+            start_gen = self._samples_gen
         if stamps_by_rid is None:
             stamps_by_rid = {}
             if hasattr(results, "dataset_version_stamps"):
@@ -990,7 +1011,9 @@ class Dash:
                 break
             query = {**query, "cursor": [page["next_cursor"]]}
         out = {}
+        updates = {}
         current_ids = set()
+        has_errors = False
         for item in items_meta:
             rid = item["result_id"]
             current_ids.add(rid)
@@ -1004,25 +1027,35 @@ class Dash:
             if not force_recompute:
                 with lock:
                     entry = cache.get(rid)
-                    if entry is not None and entry[0] == ver_key:
+                    entry_ok = (entry[3] if len(entry) >= 4 else True) if entry is not None else False
+                    if (
+                        entry is not None
+                        and entry[0] == ver_key
+                        and entry_ok
+                        and (now_m - entry[1]) < SAMPLES_CACHE_TTL_S
+                    ):
                         hit = entry[2]
             if hit is not None:
                 out[rid] = hit
                 continue
+            ok_flag = True
             try:
                 computed = dataset_samples.samples(self.job_service, rid)
             except (OSError, ValueError, KeyError):
                 computed = []
+                ok_flag = False
+                has_errors = True
             out[rid] = computed
-            with lock:
-                cache[rid] = (ver_key, now_m, computed)
+            updates[rid] = (ver_key, now_m, computed, ok_flag)
         stamps_sig = tuple(sorted((rid, stamps_by_rid.get(rid)) for rid in current_ids))
         with lock:
-            for stale_rid in list(cache):
-                if stale_rid not in current_ids:
-                    cache.pop(stale_rid, None)
-            snap = (stamps_sig, time.monotonic(), out)
-            self._samples_snapshot = snap
+            if getattr(self, "_samples_gen", 0) == start_gen:
+                cache.update(updates)
+                for stale_rid in list(cache):
+                    if stale_rid not in current_ids:
+                        cache.pop(stale_rid, None)
+                snap = (stamps_sig, time.monotonic(), out, has_errors)
+                self._samples_snapshot = snap
         return out
 
     def _dataset_samples(self, h, *, refresh=False):
@@ -1047,15 +1080,17 @@ class Dash:
             with lock:
                 snap = getattr(self, "_samples_snapshot", None)
             if snap is not None and snap[0] == stamps_sig:
+                snap_has_err = snap[3] if len(snap) >= 4 else False
+                snap_expired = (now_m - snap[1]) >= SAMPLES_CACHE_TTL_S
                 out = snap[2]
-                if (now_m - snap[1]) >= SAMPLES_CACHE_TTL_S:
+                if snap_expired or snap_has_err:
                     with bglock:
                         if not self._samples_bg_inflight and not self._samples_closed:
                             self._samples_bg_inflight = True
 
                             def _bg_refresh():
                                 try:
-                                    self._compute_dataset_samples(results, force_recompute=False)
+                                    self._compute_dataset_samples(results, force_recompute=snap_expired)
                                 except Exception:  # noqa: BLE001
                                     pass
                                 finally:
@@ -1971,7 +2006,10 @@ class Dash:
                     used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
                     st_dev = None
                     tpath = t.get("path")
-                    if isinstance(tpath, str) and tpath and not t.get("host"):
+                    ssh_cfg = t.get("ssh") if isinstance(t.get("ssh"), dict) else {}
+                    ssh_dest = str(ssh_cfg.get("destination") or "").strip()
+                    disk_group = str(t.get("disk_group") or "").strip() or None
+                    if isinstance(tpath, str) and tpath and t.get("kind", "directory") == "directory" and not ssh_dest:
                         try:
                             st_dev = os.stat(tpath).st_dev
                         except OSError:
@@ -1984,7 +2022,8 @@ class Dash:
                             "below_floor": bool(sp.get("below_floor")),
                         },
                         st_dev,
-                        t.get("ssh_target") or t.get("host") or "",
+                        ssh_dest,
+                        disk_group,
                     ))
                 disks.extend(self._dedup_storage_disks(target_disks))
             except Exception:  # noqa: BLE001
@@ -2061,7 +2100,8 @@ class Dash:
 
     @staticmethod
     def _dedup_storage_disks(entries):
-        """Merge storage targets backed by the exact same underlying filesystem (e.g. cold & delivery shares on one 10T disk)."""
+        """Merge storage targets that explicitly share a `disk_group`, local `st_dev`, or identical `ssh.destination` FS.
+        Never merges targets with distinct `disk_group`, distinct `ssh.destination`, or unknown backing identity."""
         def _split_name(name):
             s = str(name or "").strip()
             for o, c in (("（", "）"), ("(", ")")):
@@ -2071,20 +2111,36 @@ class Dash:
             return s, ""
 
         merged = []
-        key_to_idx = {}
-        for disk, st_dev, host in entries:
+        group_to_idx = {}
+        dev_to_idx = {}
+        ssh_candidates = {}
+        for entry in entries:
+            if len(entry) == 4:
+                disk, st_dev, ssh_dest, disk_group = entry
+            else:
+                disk, st_dev, ssh_dest = entry
+                disk_group = None
             tot, free = disk.get("total_bytes"), disk.get("free_bytes")
-            dedup_key = None
-            if st_dev is not None:
-                dedup_key = ("dev", st_dev)
-            elif disk.get("ok") and isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float)):
-                # On the same non-empty remote host, identical exact total_bytes (within 0.5% free drift) is the same FS.
-                if host:
-                    dedup_key = ("ssh_fs", str(host), int(tot))
-                else:
-                    dedup_key = ("fs", int(tot), int(free))
-            if dedup_key is not None and dedup_key in key_to_idx:
-                base = merged[key_to_idx[dedup_key]]
+            match_idx = None
+            if disk_group:
+                match_idx = group_to_idx.get(disk_group)
+            elif st_dev is not None:
+                match_idx = dev_to_idx.get(st_dev)
+            elif (
+                ssh_dest
+                and disk.get("ok")
+                and isinstance(tot, (int, float))
+                and tot > 0
+                and isinstance(free, (int, float))
+            ):
+                drift_limit = max(int(tot * 0.005), 1 << 28)
+                for idx in ssh_candidates.get((str(ssh_dest), int(tot)), ()):
+                    base_free = merged[idx].get("free_bytes")
+                    if isinstance(base_free, (int, float)) and abs(int(base_free) - int(free)) <= drift_limit:
+                        match_idx = idx
+                        break
+            if match_idx is not None:
+                base = merged[match_idx]
                 base_ids = base.setdefault("merged_ids", [base["id"]])
                 if disk.get("id") and disk["id"] not in base_ids:
                     base_ids.append(disk["id"])
@@ -2092,7 +2148,10 @@ class Dash:
                 if disk.get("role") and disk["role"] not in base_roles:
                     base_roles.append(disk["role"])
                 base["below_floor"] = bool(base.get("below_floor") or disk.get("below_floor"))
-                # Combine names cleanly: e.g. `10T 共享盘（冷存储）` + `10T 共享盘（交付目录）` -> `10T 共享盘（冷存储 / 交付目录）`
+                if isinstance(base.get("free_bytes"), (int, float)) and isinstance(free, (int, float)):
+                    base["free_bytes"] = min(base["free_bytes"], free)
+                if isinstance(base.get("used_pct"), (int, float)) and isinstance(disk.get("used_pct"), (int, float)):
+                    base["used_pct"] = max(base["used_pct"], disk["used_pct"])
                 p1, s1 = _split_name(base.get("name"))
                 p2, s2 = _split_name(disk.get("name"))
                 if p1 and p1 == p2 and s1 and s2:
@@ -2104,9 +2163,20 @@ class Dash:
                     base["name"] = f"{base.get('name') or ''} / {disk['name']}".strip(" /")
             else:
                 copy_d = dict(disk)
-                if dedup_key is not None:
-                    key_to_idx[dedup_key] = len(merged)
+                new_idx = len(merged)
                 merged.append(copy_d)
+                if disk_group:
+                    group_to_idx[disk_group] = new_idx
+                elif st_dev is not None:
+                    dev_to_idx[st_dev] = new_idx
+                elif (
+                    ssh_dest
+                    and disk.get("ok")
+                    and isinstance(tot, (int, float))
+                    and tot > 0
+                    and isinstance(free, (int, float))
+                ):
+                    ssh_candidates.setdefault((str(ssh_dest), int(tot)), []).append(new_idx)
         return merged
 
     def summary(self, *, refresh=False, include_archived=False, include_retired=False):

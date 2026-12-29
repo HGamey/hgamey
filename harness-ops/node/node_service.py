@@ -2677,9 +2677,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                             )
                         blob.seek(0)
                 img_mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(os.path.splitext(rel_path)[1])
-                if (img_mime and info.get("kind") == "file"
-                        and not (set(q) & {"meta", "offset", "etag"})
-                        and not (self.headers.get("Range") or "").strip()):
+                if img_mime and info.get("kind") == "file" and not (set(q) & {"meta", "offset", "etag"}):
                     return self._stream_out(
                         blob, info, q, media_type=img_mime,
                         cache_control="private, max-age=300", allow_304=True,

@@ -189,7 +189,7 @@ def _is_valid_missing_reason(reason):
     return True
 
 
-def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
+def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames, *, invalid_missing_ch=None):
     """Strictly evaluate core channel compliance vs `#144` optional-channel note completeness (zero fabrication).
 
     Returns `{"met": True | False | None, "required": [...], "profile_zh": "...", "missing_notes_complete": True | False | None}`.
@@ -218,9 +218,13 @@ def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
 
     req_set = set(required)
     missing_map = missing_ch if isinstance(missing_ch, dict) else {}
-    notes_complete = True
+    # Validate EVERY explicitly declared `missing_channels` entry first — regardless of whether the channel
+    # is present, required, or optional — so explicit empty/placeholder/defect claims always fail `met`.
+    has_invalid_explicit_note = bool(invalid_missing_ch) or any(
+        not _is_valid_missing_reason(v) for v in missing_map.values()
+    )
+    notes_complete = not has_invalid_explicit_note
     has_partial_optional = False
-    has_invalid_explicit_note = False
     for ch in STANDARD_8_CHANNELS:
         if ch in req_set:
             continue
@@ -231,11 +235,7 @@ def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
             has_partial_optional = True
             notes_complete = False
             continue
-        if ch in missing_map:
-            if not _is_valid_missing_reason(missing_map.get(ch)):
-                has_invalid_explicit_note = True
-                notes_complete = False
-        else:
+        if ch not in missing_map or not _is_valid_missing_reason(missing_map.get(ch)):
             notes_complete = False
 
     if int(frames or 0) <= 0:
@@ -693,10 +693,13 @@ def build_dataset_tree(
             "extra_channels": [],
         }
         missing_ch = specs.get("missing_channels") or {}
+        invalid_missing_ch = specs.get("invalid_missing_channels") or []
         qa = specs.get("quality_annotations") or {"available": False, "flagged_frames": 0}
 
         hw_leaf = fleet_health.describe_device_model(dev_label)
-        channel_contract = _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames)
+        channel_contract = _evaluate_channel_contract(
+            game_key, std_ch, std_cov, missing_ch, frames, invalid_missing_ch=invalid_missing_ch
+        )
         leaf = {
             "result_id": rid,
             "name": ds.get("name") or rid,

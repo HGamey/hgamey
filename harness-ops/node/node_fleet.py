@@ -68,6 +68,7 @@ class FleetState:
         self._attempted_at = None
         self._error = self._deferred = None
         self._refreshing = False
+        self._meta_refreshing = False
         self._history = collections.deque(maxlen=720)
         self._device_history = {}
         # When each phone was last online in a sample (serial: epoch seconds), kept across restarts in seen_log.
@@ -107,6 +108,55 @@ class FleetState:
             if fleet is not None:
                 self._fleet, self._sampled_at = fleet, time.time()
                 self._attempted_at = self._sampled_at
+                self._record(fleet)
+                self._saw(fleet)
+            elif error is not None or deferred is not None:
+                self._attempted_at = time.time()
+                self._error, self._deferred = error, deferred
+            self._attempt += 1
+            self._condition.notify_all()
+
+    def metadata_age_s(self):
+        """Return cached sample age in seconds from memory only (never calls leases.snapshot)."""
+        with self._condition:
+            if self._sampled_at is None:
+                return None
+            return max(0.0, time.time() - self._sampled_at)
+
+    def refresh_metadata_async(self, *, min_age_s=45.0):
+        """Single-flight non-blocking metadata-only probe when cached sample is missing or >= min_age_s old.
+        Never calls leases.snapshot(), never captures screenshots, and never runs phone_cleanup."""
+        with self._condition:
+            if self._closed or self._refreshing or getattr(self, "_meta_refreshing", False):
+                return False
+            if self._sampled_at is not None and (time.time() - self._sampled_at) < float(min_age_s):
+                return False
+            self._meta_refreshing = True
+            t = threading.Thread(target=self._run_meta_refresh, daemon=True, name="node-fleet-meta")
+            t.start()
+            return True
+
+    def _run_meta_refresh(self):
+        fleet, error, deferred = None, None, None
+        try:
+            executable, cwd = (self.leases.bins["phonefarm"] if self.leases else
+                               (os.path.join(self.root, "phonefarm"), self.root))
+            configured = self.leases.env if self.leases and self.leases.env is not None else os.environ
+            env = {k: v for k, v in configured.items() if k not in {"DEVLOCK_LABEL", "DEVLOCK_INSTANCE_ID"}}
+            command = [executable, "fleet", "--json"]
+            if self.leases is None:
+                command += ["--lock-dir", self.lock_dir]
+            fleet, error, deferred = self._sample(command, cwd, env)
+        except (KeyError, subprocess.SubprocessError, OSError, ValueError) as e:
+            error = f"fleet 采样失败: {type(e).__name__} {str(e)[:200]}"
+        with self._condition:
+            self._meta_refreshing = False
+            if self._closed:
+                return
+            if fleet is not None:
+                self._fleet, self._sampled_at = fleet, time.time()
+                self._attempted_at = self._sampled_at
+                self._error, self._deferred = None, None
                 self._record(fleet)
                 self._saw(fleet)
             elif error is not None or deferred is not None:

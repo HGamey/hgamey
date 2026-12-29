@@ -11,6 +11,7 @@ _SORT_STARTED_EXPR = (
     "THEN json_extract(value, '$.submitted_at') ELSE 0 END, "
     "0)"
 )
+_OBS_STATE_EXPR = "COALESCE(json_extract(value, '$.observation.queue.state'), '')"
 
 
 def _target_search_text(job_id, value):
@@ -46,7 +47,7 @@ class JobTargets:
             db.execute(f'CREATE INDEX IF NOT EXISTS job_targets_sort_started ON job_targets({_SORT_STARTED_EXPR} DESC, job_id DESC)')
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_job_targets_obs_state "
-                f"ON job_targets(json_extract(value, '$.observation.queue.state'), {_SORT_STARTED_EXPR} DESC, job_id DESC)"
+                f"ON job_targets({_OBS_STATE_EXPR}, {_SORT_STARTED_EXPR} DESC, job_id DESC)"
             )
 
     @staticmethod
@@ -82,16 +83,14 @@ class JobTargets:
         """SQL-paginated remote job targets ordered newest-first by effective started time."""
         clauses, params = [], []
         if states is not None:
-            states = tuple(states)
-            if not states:
+            state_vals = list(dict.fromkeys(str(s) for s in states))
+            if not state_vals:
                 return []
-            slots = ",".join("?" for _ in states)
-            state_parts = [f"json_extract(value, '$.observation.queue.state') IN ({slots})"]
-            params.extend(states)
-            if any(s != "done" for s in states):
-                state_parts.append("json_extract(value, '$.observation') IS NULL")
-                state_parts.append("json_extract(value, '$.observation.queue.state') IS NULL")
-            clauses.append(f"({' OR '.join(state_parts)})")
+            if any(s != "done" for s in state_vals) and "" not in state_vals:
+                state_vals.append("")
+            slots = ",".join("?" for _ in state_vals)
+            clauses.append(f"{_OBS_STATE_EXPR} IN ({slots})")
+            params.extend(state_vals)
         if research:
             clauses.append("json_extract(value, '$.request.spec.research_id') = ?")
             params.append(research)

@@ -323,7 +323,7 @@ class NodeRead:
             target_sql_states = ("preparing", "queued", "claimed", "blocked", "unknown")
         elif state == "finished":
             sql_states = ("done",)
-            target_sql_states = ("done",)
+            target_sql_states = None
 
         # 1. Evaluate any disk-only unindexed job dirs (typically empty in production; preserves synthetic test fixtures).
         for jid in self._disk_only_job_ids(queue, targets_store):

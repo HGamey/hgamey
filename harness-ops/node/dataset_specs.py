@@ -22,7 +22,7 @@ MANIFEST_SOURCE = "dataset-manifest"
 QC_SOURCE = "release-qc"
 MANIFEST_LIMIT = 64 << 20
 QC_LIMIT = 32 << 20
-CACHE_VERSION = 8
+CACHE_VERSION = 9
 DEFAULT_SEGMENT_MAX_GAP_S = 0.5
 
 STANDARD_8_CHANNELS = (
@@ -804,11 +804,17 @@ def compute_specs(manifest_doc, qc_doc=None):
     missing_std = [ch for ch in STANDARD_8_CHANNELS if not standard_channels[ch]["present"]]
     partial_std = [ch for ch in STANDARD_8_CHANNELS if standard_channels[ch]["coverage_state"] == "partial"]
     raw_missing = manifest_doc.get("missing_channels")
-    missing_channels = (
-        {k.strip(): v.strip() for k, v in raw_missing.items()
-         if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()}
-        if isinstance(raw_missing, dict) else {}
-    )
+    missing_channels = {}
+    invalid_missing_channels = []
+    if isinstance(raw_missing, dict):
+        for k, v in raw_missing.items():
+            if not isinstance(k, str) or not k.strip():
+                continue
+            key_clean = k.strip()
+            if isinstance(v, str) and v.strip():
+                missing_channels[key_clean] = v.strip()
+            else:
+                invalid_missing_channels.append(key_clean)
     # Keep `missing_channels` strictly faithful to explicit manifest declarations (zero backend fabrication).
     # Expose purely observational hints separately so UI copy never impersonates a manifest-declared reason.
     missing_channel_hints = {}
@@ -854,6 +860,7 @@ def compute_specs(manifest_doc, qc_doc=None):
         "standard_channels": standard_channels,
         "standard_coverage": standard_coverage,
         "missing_channels": missing_channels,
+        "invalid_missing_channels": invalid_missing_channels,
         "missing_channel_hints": missing_channel_hints,
         "frame_annotations": frame_annotations,
         "quality_annotations": quality_annotations,
