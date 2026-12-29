@@ -284,7 +284,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertIn("UE4 Forward", roco_leaf["missing_channels"]["motion_vectors"])
 
             # 3. True lossless 1440p & 540p inline image serving + exact dimensions + #264 per-frame png + fail-closed 415
-            self.assertEqual(dataset_specs.CACHE_VERSION, 5)
+            self.assertEqual(dataset_specs.CACHE_VERSION, 6)
             self.assertEqual(dataset_specs.CHANNEL_NOTES_ZH["motion_vectors"], "屏幕空间运动矢量，异环B=1标动体")
             # Legacy composited `ui` must NOT count as independent transparent `ui_layer`!
             legacy_ui_specs = dataset_specs.compute_specs({
@@ -995,6 +995,38 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
                         self.assertEqual(qa_ord["flags_counts"], {"blur": 1})
                         self.assertEqual(len(sp_ord["frame_annotations"]), 1)
                         self.assertEqual(sp_ord["frame_annotations"][0]["frame"], "frame-0001")
+
+            # R4 P1: collision-free shared output keys when unnamed row's positional/bare key collides with explicit `name`
+            row_a = {"name": "frame-0001", "frame": 7, "tiers": {}}
+            row_b = {"frame": 7, "quality_pass": False, "quality_flags": ["wall_clip"], "tiers": {}}
+            for order_name, pair in (("forward", [row_a, row_b]), ("reversed", [row_b, row_a])):
+                with self.subTest(collision_case="frame-0001", order=order_name):
+                    sp_col = dataset_specs.compute_specs({
+                        "frame_annotations": {"frame-0001": {"flags": ["blur"]}},
+                        "frames": pair,
+                    })
+                    fa_keys = [e["frame"] for e in sp_col["frame_annotations"]]
+                    sample_keys = [e["frame"] for e in sp_col["quality_annotations"]["flagged_frames_sample"]]
+                    self.assertEqual(len(fa_keys), 2)
+                    self.assertEqual(len(set(fa_keys)), 2, fa_keys)
+                    self.assertEqual(fa_keys, sample_keys)
+                    self.assertIn("frame-0001", fa_keys)
+
+            # Explicit name="7" vs unnamed bare frame=7 claiming "7" and "f7" (both orders!)
+            row_n7 = {"name": "7", "frame": 1, "tiers": {}}
+            row_b7 = {"frame": 7, "tiers": {}}
+            for order_name, pair in (("forward", [row_n7, row_b7]), ("reversed", [row_b7, row_n7])):
+                with self.subTest(collision_case="bare-7", order=order_name):
+                    sp_7 = dataset_specs.compute_specs({
+                        "frame_annotations": {"7": {"flags": ["blur"]}, "f7": {"flags": ["wall_clip"]}},
+                        "frames": pair,
+                    })
+                    fa_keys = [e["frame"] for e in sp_7["frame_annotations"]]
+                    sample_keys = [e["frame"] for e in sp_7["quality_annotations"]["flagged_frames_sample"]]
+                    self.assertEqual(len(fa_keys), 2)
+                    self.assertEqual(len(set(fa_keys)), 2, fa_keys)
+                    self.assertEqual(fa_keys, sample_keys)
+                    self.assertIn("7", fa_keys)
 
             # R2 P2-3: dataset-level passed=False with explicit flagged_frames=0 must NOT fabricate per-frame flags
             sp_ds_fail = dataset_specs.compute_specs({

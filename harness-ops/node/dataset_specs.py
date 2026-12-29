@@ -22,7 +22,7 @@ MANIFEST_SOURCE = "dataset-manifest"
 QC_SOURCE = "release-qc"
 MANIFEST_LIMIT = 64 << 20
 QC_LIMIT = 32 << 20
-CACHE_VERSION = 5
+CACHE_VERSION = 6
 DEFAULT_SEGMENT_MAX_GAP_S = 0.5
 
 STANDARD_8_CHANNELS = (
@@ -199,6 +199,68 @@ def _resolve_top_level_frame_notes(extra, frames, keys):
     return matched
 
 
+def _assign_frame_output_keys(frames, keys):
+    """Assign globally collision-free per-row frame output identifiers shared by `frame_annotations`
+    and `quality_annotations.flagged_frames_sample`.
+
+    1. Explicit `name` values are reserved first across all rows (preserving exact download/manifest
+       keys; duplicate explicit names get deterministic `#row<n>` suffixes).
+    2. Unnamed rows receive their natural key (`<job>:<frame>` on multi-job collisions, `frame-XXXX`
+       on duplicate jobless frame numbers, or bare `<frame>` otherwise), with a deterministic
+       `#row<n>` disambiguator if that key collides with an already-reserved key.
+    """
+    n = len(frames)
+    counts = Counter(keys)
+    names = [
+        f.get("name") if (isinstance(f.get("name"), str) and f.get("name")) else None
+        for f in frames
+    ]
+    name_counts = Counter(nm for nm in names if nm)
+
+    out = [None] * n
+    used = set()
+
+    # Pass 1a: reserve unique explicit names verbatim
+    for i, nm in enumerate(names):
+        if nm and name_counts[nm] == 1 and nm not in used:
+            out[i] = nm
+            used.add(nm)
+
+    # Pass 1b: disambiguate duplicate explicit names deterministically
+    for i, nm in enumerate(names):
+        if nm and out[i] is None:
+            cand = f"{nm}#row{i + 1}"
+            suffix = 2
+            while cand in used:
+                cand = f"{nm}#row{i + 1}-{suffix}"
+                suffix += 1
+            out[i] = cand
+            used.add(cand)
+
+    # Pass 2: assign natural keys to unnamed rows without colliding with any reserved key
+    for i, (frame, key) in enumerate(zip(frames, keys)):
+        if out[i] is not None:
+            continue
+        job = frame.get("job")
+        if isinstance(job, str) and job and counts[key] > 1:
+            base = f"{job}:{key}"
+        elif counts[key] > 1:
+            base = f"frame-{i + 1:04d}"
+        else:
+            base = key
+        cand = base
+        if cand in used:
+            cand = f"{base}#row{i + 1}"
+            suffix = 2
+            while cand in used:
+                cand = f"{base}#row{i + 1}-{suffix}"
+                suffix += 1
+        out[i] = cand
+        used.add(cand)
+
+    return out
+
+
 def _extract_quality_annotations(manifest_doc, frames):
     """Extract structured `hgamey/quality-annotations@1` dataset & per-frame summary.
 
@@ -214,6 +276,7 @@ def _extract_quality_annotations(manifest_doc, frames):
 
     keys = [str(frame.get("frame", i + 1)) for i, frame in enumerate(frames)]
     resolved_notes = _resolve_top_level_frame_notes(extra, frames, keys)
+    output_keys = _assign_frame_output_keys(frames, keys)
 
     annotated_frames = 0
     passed_frames = 0
@@ -222,7 +285,7 @@ def _extract_quality_annotations(manifest_doc, frames):
     failed_gates_counts = Counter()
     flagged_sample = []
 
-    for idx, (entry, note) in enumerate(zip(frames, resolved_notes)):
+    for entry, note, out_key in zip(frames, resolved_notes, output_keys):
         q_pass = entry.get("quality_pass")
         q_flags = _norm_str_list(entry.get("quality_flags"))
         q_gates = _norm_str_list(entry.get("quality_failed_gates"))
@@ -264,17 +327,8 @@ def _extract_quality_annotations(manifest_doc, frames):
             for gt in merged_gates:
                 failed_gates_counts[gt] += 1
             if len(flagged_sample) < 20:
-                raw_name = entry.get("name")
-                job = entry.get("job")
-                frame_val = entry.get("frame")
-                if isinstance(raw_name, str) and raw_name:
-                    fname = raw_name
-                elif isinstance(job, str) and frame_val is not None:
-                    fname = f"{job[:8]}-{frame_val}"
-                else:
-                    fname = f"frame-{idx + 1:04d}"
                 flagged_sample.append({
-                    "frame": fname,
+                    "frame": out_key,
                     "flags": merged_flags[:8],
                     "failed_gates": merged_gates[:8],
                     "reason_zh": merged_reason[:120],
@@ -596,12 +650,8 @@ def _annotations(doc, frames):
     flags = []
     extra = doc.get("frame_annotations") or doc.get("quality_flags") or {}
     keys = [str(frame.get("frame", i + 1)) for i, frame in enumerate(frames)]
-    counts = Counter(keys)
-    name_counts = Counter(
-        frame.get("name") for frame in frames
-        if isinstance(frame.get("name"), str) and frame.get("name")
-    )
     resolved_notes = _resolve_top_level_frame_notes(extra, frames, keys)
+    output_keys = _assign_frame_output_keys(frames, keys)
 
     def labels(*values):
         result = {}
@@ -611,24 +661,13 @@ def _annotations(doc, frames):
                     result[word.strip()] = None
         return list(result)
 
-    for i, (frame, key, note) in enumerate(zip(frames, keys, resolved_notes)):
-        job = frame.get("job")
-        scoped = f"{job}:{key}" if isinstance(job, str) and job else None
-        raw_name = frame.get("name")
+    for frame, note, out_key in zip(frames, resolved_notes, output_keys):
         data = note if isinstance(note, dict) else {"quality_flags": note}
         tags = labels(frame.get("quality_flags"), data.get("quality_flags"), data.get("flags"))
         gates = labels(frame.get("quality_failed_gates"), data.get("quality_failed_gates"), data.get("failed_gates"))
         reason = labels(frame.get("quality_reason_zh"), data.get("quality_reason_zh"), data.get("reason_zh"))
         if tags or gates or reason or frame.get("quality_pass") is False or data.get("quality_pass") is False:
-            if isinstance(raw_name, str) and raw_name and name_counts[raw_name] == 1:
-                frame_id = raw_name
-            elif scoped and counts[key] > 1:
-                frame_id = scoped
-            elif counts[key] > 1:
-                frame_id = f"frame-{i + 1:04d}"
-            else:
-                frame_id = key
-            flags.append({"frame": frame_id,
+            flags.append({"frame": out_key,
                           "flags": tags, "gates": gates, "reason": "、".join(reason)})
     return flags
 
