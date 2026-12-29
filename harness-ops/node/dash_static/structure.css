@@ -109,15 +109,14 @@
 .st-zone-choices legend { margin-bottom: 6px; padding: 0; font-size: var(--fs-sm); color: var(--muted); }
 .st-zone-choice { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: var(--fs-sm); cursor: pointer; }
 .st-zone-choice input[type="text"] { flex: 1; min-width: 0; }
-.st-zone-unlock { margin: 0 0 var(--sp-3); font-size: var(--fs-sm); }
-.st-zone-unlock-row { display: flex; gap: 8px; margin-top: 4px; }
-.st-zone-unlock-row input { flex: 1; min-width: 0; }
 .st-zone-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: var(--sp-3); }
 .st-heading-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .st-stage:not(.st-editable) .st-zone-btn { display: none; }
-.st-edit-unlock { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin: -4px 0 12px; }
-.st-edit-unlock .note { flex-basis: 100%; text-align: right; margin: 0; }
-.st-edit-unlock .note:empty { display: none; }
+#edit-unlock .unlock-form, #zone-reauth .unlock-form { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:0 0 12px; }
+#edit-unlock .unlock-form { justify-content:flex-end; }
+#zone-reauth .unlock-form { margin:12px 0 0; }
+.unlock-form input { min-width:0; max-width:100%; }
+.unlock-form .note:empty { display:none; }
 
 /* Fleet uses the same snapshot for the map and the flat view. */
 .all-phones .section-heading { margin-bottom:14px; justify-content:flex-start; gap:8px 12px; }

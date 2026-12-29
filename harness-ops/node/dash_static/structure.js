@@ -604,7 +604,6 @@
     access = value;
     stage.classList.toggle('st-editable', !!access?.steer);
     $('zone-edit').hidden = !!access?.steer || !access?.steer_configured;
-    if (access?.steer) $('edit-unlock').hidden = true;
     if (editing) renderZone();
   }
   function openZone(id) {
@@ -630,7 +629,7 @@
     $('zone-dialog').showModal();
     readAccess();
   }
-  function closeZone() { if (writing) return; editing = null; $('zone-steer').value = ''; $('zone-dialog').close(); }
+  function closeZone() { if (writing) return; editing = null; $('zone-dialog').close(); }
   async function saveZone(event) {
     event.preventDefault();
     if ($('zone-save').disabled) return;
@@ -658,30 +657,12 @@
       }
     }
   }
-  async function unlockZone() {
-    const pw = $('zone-steer').value;
-    $('zone-steer').value = '';
-    if (!pw) return;
-    try { await post(API + '/steer/unlock', {pw}); document.dispatchEvent(new Event('fleet-unlocked')); }
-    catch (error) { renderZone(`解锁失败：${error.message}`, true); }
-  }
   $('world').addEventListener('click', event => { const button = event.target.closest('.st-zone-btn'); if (button) openZone(button.dataset.edit); });
   $('zone-form').addEventListener('change', () => renderZone());
   $('zone-form').addEventListener('input', () => renderZone());
   $('zone-form').addEventListener('submit', saveZone);
   $('zone-cancel').addEventListener('click', closeZone);
   $('zone-dialog').addEventListener('cancel', event => { event.preventDefault(); closeZone(); });
-  $('zone-unlock-submit').addEventListener('click', unlockZone);
-  $('zone-steer').addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); unlockZone(); } });
-  $('zone-edit').addEventListener('click', () => { $('edit-unlock').hidden = false; $('edit-message').textContent = ''; $('edit-steer').focus(); });
-  $('edit-unlock').addEventListener('submit', async event => {
-    event.preventDefault();
-    const pw = $('edit-steer').value;
-    $('edit-steer').value = '';
-    if (!pw) return;
-    try { await post(API + '/steer/unlock', {pw}); document.dispatchEvent(new Event('fleet-unlocked')); }
-    catch (error) { $('edit-message').textContent = `解锁失败：${error.message}`; }
-  });
   let showArchived = false;
   $('archived-agents').addEventListener('click', () => { showArchived = !showArchived; refresh(); });
   for (const btn of view.querySelectorAll('[data-layout-choice]')) btn.onclick = () => {

@@ -129,12 +129,37 @@ class StructureZoneTests(unittest.TestCase):
             # and sets its cookie as on plain LAN HTTP; Dash.__init__ is skipped here.)
             self.board.fails, self.board._lan_plain = collections.defaultdict(list), True
             page.click("#zone-edit")
-            page.fill("#edit-steer", core.STEER)
+            self.assertEqual(page.locator('input[type="password"]').count(), 1)
+            page.fill("#edit-unlock #steer-password", core.STEER)
             page.click("#edit-unlock button[type=submit]")
             page.wait_for_selector(f'.st-card[data-id="{office}"] .st-zone-btn', state="visible")
             self.assertTrue(page.is_hidden("#zone-edit"))
             self.choose(page, office, "成都公网")
             self.assertTrue(page.is_hidden("#zone-unlock"))
+            page.click("#zone-save")
+            page.wait_for_selector("#zone-dialog", state="hidden")
+            self.assertEqual(self.tags("office"), ["zone:成都公网"])
+
+    def test_expired_permission_reuses_the_directory_unlock_form_in_the_dialog(self):
+        self.fixture()
+        self.board.fails, self.board._lan_plain = collections.defaultdict(list), True
+        with self._browser_page() as page:
+            self.steered(page)
+            self.open(page, 1280)
+            office = "n:" + BLUE
+            page.wait_for_selector(f'.st-card[data-id="{office}"] .st-zone-btn')
+            # Permission expired after rendering the map. Keep the selection while unlocking.
+            page.context.clear_cookies(name=self.steer_cookie.split("=", 1)[0])
+            self.choose(page, office, "成都公网")
+            page.wait_for_selector("#zone-unlock:visible")
+            self.assertTrue(page.is_disabled("#zone-save"))
+            page.click("#zone-unlock")
+            self.assertEqual(page.locator('input[type="password"]').count(), 1)
+            page.fill("#zone-dialog #steer-password", core.STEER)
+            page.click("#unlock-submit")
+            page.wait_for_selector("#zone-save:enabled")
+            self.assertEqual(page.input_value("#steer-password"), "")
+            self.assertTrue(page.is_hidden("#unlock-form"))
             page.click("#zone-save")
             page.wait_for_selector("#zone-dialog", state="hidden")
             self.assertEqual(self.tags("office"), ["zone:成都公网"])

@@ -38,7 +38,7 @@
         <button type="button" data-layout-choice="tree" aria-pressed="true">结构图</button>
         <button type="button" data-layout-choice="list" aria-pressed="false">平铺列表</button>
       </div></div>
-    <form id="edit-unlock" class="st-edit-unlock" hidden><input id="edit-steer" type="password" autocomplete="current-password" placeholder="向管理员要操作口令" aria-label="操作口令"><button class="ghost" type="submit">解锁</button><span id="edit-message" class="note" role="status"></span></form>
+    <div id="edit-unlock"></div>
     <p id="all-phones-message" class="note" role="status">正在读取…</p>
     <div class="phone-row phone-head" aria-hidden="true"><span>手机</span><span>节点</span><span>状态</span><span>在做</span><span>系统</span><span>root</span><span>远程能做</span><span></span></div>
     <div id="all-phones-list">
@@ -54,13 +54,10 @@
     <form id="zone-form" method="dialog">
       <h2 id="zone-heading">修改区域</h2>
       <fieldset id="zone-choices" class="st-zone-choices"><legend>区域</legend></fieldset>
-      <div id="zone-unlock" class="st-zone-unlock" hidden>
-        <label for="zone-steer">操作口令</label>
-        <div class="st-zone-unlock-row"><input id="zone-steer" type="password" placeholder="向管理员要" autocomplete="current-password"><button id="zone-unlock-submit" class="ghost" type="button">解锁</button></div>
-      </div>
       <p id="zone-message" class="note" role="status"></p>
-      <div class="st-zone-actions"><button id="zone-cancel" class="ghost" type="button">取消</button><button id="zone-save" class="ghost primary" type="submit">保存</button></div>
+      <div class="st-zone-actions"><button id="zone-unlock" class="ghost" type="button" hidden>重新解锁</button><button id="zone-cancel" class="ghost" type="button">取消</button><button id="zone-save" class="ghost primary" type="submit">保存</button></div>
     </form>
+    <div id="zone-reauth"></div>
   </dialog>
   <details id="host-tools"><summary>节点管理与设备诊断</summary>
   <section id="phone-tethering" class="directory-panel phone-tethering" aria-labelledby="tethering-heading" hidden>
