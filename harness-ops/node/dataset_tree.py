@@ -272,51 +272,74 @@ def _strip_group_prefix(snippets):
     return trimmed if all(len(t) >= 2 for t in trimmed) else snippets
 
 
+_BATCH_SUFFIX_RE = re.compile(
+    r"(?:[\s·_#-]+(?:batch|run|part|set|pass|trial|wave|iter|round|v)\s*\d+|[\s·_#-]+\d+)\Z",
+    re.I,
+)
+
+
+def _names_differ_only_by_batch(snippets):
+    """True when distinct snippets collapse to the same base label once batch/version numbers are stripped."""
+    if len(snippets) < 2:
+        return True
+    bases = {(_BATCH_SUFFIX_RE.sub("", sn).strip(" ·-—:：_") or sn).lower() for sn in snippets}
+    return len(bases) <= 1
+
+
 def _build_variants_summary(leaves, game_name=""):
     """Build a purely factual summary explaining what differs across multiple sets in one modality."""
     total = len(leaves)
     if total == 0:
         return None
     approved = [lf for lf in leaves if lf.get("status_bucket") == "approved"]
-    primary = approved or leaves
+    # Always compute counts and ranges over the full modality cohort (never mix total_sets with a 1-set subset);
+    # order approved sets first so representative examples highlight approved deliveries first.
+    ordered = approved + [lf for lf in leaves if lf.get("status_bucket") != "approved"]
     raw_snips = []
     seen_snips = set()
-    for lf in primary:
+    for lf in ordered:
         sn = _extract_scene_snippet(lf.get("name"), game_name)
         if sn and sn not in seen_snips:
             seen_snips.add(sn)
             raw_snips.append(sn)
     snips = _strip_group_prefix(raw_snips)
-    frames_vals = [int(lf.get("frames") or 0) for lf in primary if int(lf.get("frames") or 0) > 0]
+    frames_vals = [int(lf.get("frames") or 0) for lf in ordered if int(lf.get("frames") or 0) > 0]
     fmin = min(frames_vals) if frames_vals else 0
     fmax = max(frames_vals) if frames_vals else 0
-    devices = sorted({str(lf.get("device") or "").strip() for lf in primary if str(lf.get("device") or "").strip()})
+    devices = sorted({str(lf.get("device") or "").strip() for lf in ordered if str(lf.get("device") or "").strip()})
     ch_counts = sorted({
         int((lf.get("standard_coverage") or {}).get("present") or 0)
-        for lf in primary
+        for lf in ordered
         if lf.get("standard_coverage") is not None
     })
 
     diff_zh = None
     if total >= 2:
         parts = []
-        if len(snips) >= 2:
+        distinct_topics = len(snips) >= 2 and not _names_differ_only_by_batch(snips)
+        if distinct_topics:
+            sample_txt = "、".join(snips[:3])
+            more = " 等" if len(snips) > 3 else ""
+            if len(ch_counts) > 1 or len(devices) > 1:
+                parts.append(f"含 {sample_txt}{more}，涵盖不同条目与配置")
+            else:
+                parts.append(f"含 {sample_txt}{more}（共 {total} 套）")
+        elif len(snips) >= 2:
             sample_txt = "、".join(snips[:3])
             suffix = " 等" if len(snips) > 3 else ""
-            if len(ch_counts) > 1 or len(devices) > 1:
-                parts.append(f"按不同场景与配置分集（含 {sample_txt}{suffix}）")
-            else:
-                parts.append(f"按不同场景分集（含 {sample_txt}{suffix}）")
+            parts.append(f"共 {total} 个批次（{sample_txt}{suffix}）")
         elif len(ch_counts) > 1:
-            parts.append(f"按通道配置分集（{'/'.join(str(c) for c in ch_counts)} 通道）")
+            parts.append(f"共 {total} 套，通道数涵盖 {'/'.join(str(c) for c in ch_counts)} 通道")
         elif len(devices) > 1:
-            parts.append(f"按采集机型分集（{len(devices)} 类机型）")
+            parts.append(f"共 {total} 套，覆盖 {len(devices)} 类机型")
         else:
-            parts.append(f"共 {len(primary)} 个独立批次")
+            parts.append(f"共 {total} 个独立批次")
         if fmin and fmax:
             parts.append(f"单套 {fmin}–{fmax} 帧" if fmin != fmax else f"单套 {fmin} 帧")
-        if len(devices) > 1 and len(snips) >= 2:
+        if len(devices) > 1 and (distinct_topics or len(snips) >= 2):
             parts.append(f"覆盖 {len(devices)} 类机型")
+        if 0 < len(approved) < total:
+            parts.append(f"其中已三签 {len(approved)}/{total} 套")
         diff_zh = " · ".join(parts)
 
     return {

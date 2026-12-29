@@ -182,7 +182,8 @@
       for (const game of os.games) {
         if (game.missing_reason_zh) gapIndex.set(osName + '/' + game.game_name, game.missing_reason_zh);
         for (const type of game.modalities) {
-          if (type.difference_summary_zh) modDiffIndex.set(osName + '/' + game.game_name + '/' + type.modality_label, type.difference_summary_zh);
+          const modLabel = type.modality_key === 'general' ? '通用场景' : type.modality_label;
+          if (type.difference_summary_zh) modDiffIndex.set(osName + '/' + game.game_name + '/' + modLabel, type.difference_summary_zh);
           for (const leaf of type.datasets) leafIndex.set(leaf.result_id, leaf);
         }
       }

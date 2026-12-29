@@ -30,7 +30,7 @@
   POST /dash/api/run/human|stop            改 human.md / 停止（掌舵密码）
   POST /dash/api/goal/draft|confirm        新目标起草 / 确认并开跑（掌舵密码）
 """
-import collections, glob, gzip, hashlib, hmac, json, os, re, shutil, stat, threading, time
+import collections, glob, gzip, hashlib, hmac, json, math, os, re, shutil, stat, threading, time
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from device_scope import scope as device_scope
 from device_registry import DeviceRegistry, RegistryError
@@ -98,6 +98,8 @@ def _accepts_gzip(header):
             if param.startswith("q="):
                 try:
                     q = float(param[2:])
+                    if not math.isfinite(q) or q < 0.0:
+                        q = 0.0
                 except ValueError:
                     q = 0.0
         if q > 0.0:
@@ -815,7 +817,8 @@ class Dash:
         extra = dict(ASSET_CACHE) if cached else {}
         hdrs = getattr(h, "headers", None)
         ae = hdrs.get("Accept-Encoding", "") if hdrs is not None else ""
-        if gz is not None and _accepts_gzip(ae):
+        has_range = bool((hdrs.get("Range", "") if hdrs is not None else "").strip())
+        if gz is not None and not has_range and _accepts_gzip(ae):
             extra["Content-Encoding"] = "gzip"
             extra["Vary"] = "Accept-Encoding"
             return self._send(h, 200, gz, STATIC_TYPES[ext], extra)

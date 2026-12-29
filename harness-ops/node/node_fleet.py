@@ -59,6 +59,7 @@ class FleetState:
         self.cleaner = Cleaner(adb, cleanup_log, self.leases.env) if adb else None
         self._condition = threading.Condition()
         self._thread = None
+        self._warmup_started = False
         self._closed = False
         self._active_until = self._shots_until = self._next_at = 0.0
         self._attempt = 0
@@ -76,6 +77,43 @@ class FleetState:
                 self._last_seen = {serial: at for serial, at in json.load(f).items() if isinstance(at, (int, float))}
         except (TypeError, OSError, ValueError, AttributeError):
             self._last_seen = {}
+
+    def warmup_once(self):
+        """One-shot non-blocking metadata-only startup probe (never blocks on leases, never screenshots/cleans)."""
+        with self._condition:
+            if self._closed or self._sampled_at is not None or self._warmup_started:
+                return False
+            self._warmup_started = True
+            t = threading.Thread(target=self._run_warmup_once, daemon=True, name="node-fleet-warmup")
+            t.start()
+            return True
+
+    def _run_warmup_once(self):
+        fleet, error, deferred = None, None, None
+        try:
+            executable, cwd = (self.leases.bins["phonefarm"] if self.leases else
+                               (os.path.join(self.root, "phonefarm"), self.root))
+            configured = self.leases.env if self.leases and self.leases.env is not None else os.environ
+            env = {k: v for k, v in configured.items() if k not in {"DEVLOCK_LABEL", "DEVLOCK_INSTANCE_ID"}}
+            command = [executable, "fleet", "--json"]
+            if self.leases is None:
+                command += ["--lock-dir", self.lock_dir]
+            fleet, error, deferred = self._sample(command, cwd, env)
+        except (KeyError, subprocess.SubprocessError, OSError, ValueError) as e:
+            error = f"fleet 预热失败: {type(e).__name__} {str(e)[:200]}"
+        with self._condition:
+            if self._closed or self._sampled_at is not None:
+                return
+            if fleet is not None:
+                self._fleet, self._sampled_at = fleet, time.time()
+                self._attempted_at = self._sampled_at
+                self._record(fleet)
+                self._saw(fleet)
+            elif error is not None or deferred is not None:
+                self._attempted_at = time.time()
+                self._error, self._deferred = error, deferred
+            self._attempt += 1
+            self._condition.notify_all()
 
     def request(self, wait=0, *, observe=False):
         """Activate bounded sampling. Metadata requests never enable screenshots."""

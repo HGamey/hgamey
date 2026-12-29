@@ -15,6 +15,7 @@ import json
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import zlib
@@ -1380,7 +1381,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertEqual(hdr_js2.get("content-encoding"), "gzip")
         self.assertEqual(body_js2, body_js)
 
-        # 8. mark.svg supports ?v=<hash> ASSET_CACHE + ETag + 304 Not Modified
+        # 8. mark.svg supports ?v=<hash> ASSET_CACHE + ETag + 304 Not Modified (RFC 9110 §8.6 omits Content-Length on 304)
         st_m, hdr_m, body_m = raw_req("GET", f"/dash/static/mark.svg?v={dash_mod.MARK_VERSION}")
         self.assertEqual(st_m, 200)
         self.assertEqual(hdr_m.get("cache-control"), "private, max-age=31536000, immutable")
@@ -1390,7 +1391,27 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             "If-None-Match": hdr_m["etag"],
         })
         self.assertEqual(st_m304, 304)
+        self.assertNotIn("content-length", hdr_m304)
         self.assertEqual(body_m304, b"")
+
+        # 9. Range requests skip gzip on both dynamic JSON and pre-compressed static JS; malformed q=inf/nan rejected
+        st_rj, hdr_rj, body_rj = raw_req("GET", "/dash/api/skills-gates", {
+            "Cookie": auth_cookie, "Accept-Encoding": "gzip", "Range": "bytes=0-1023",
+        })
+        self.assertEqual(st_rj, 200)
+        self.assertNotIn("content-encoding", hdr_rj)
+        self.assertGreaterEqual(len(body_rj), 512)
+        st_rs, hdr_rs, body_rs = raw_req("GET", f"/dash/static/datasets.js?v={js_ver}", {
+            "Cookie": auth_cookie, "Accept-Encoding": "gzip", "Range": "bytes=0-1023",
+        })
+        self.assertEqual(st_rs, 200)
+        self.assertNotIn("content-encoding", hdr_rs)
+        self.assertIn("HGCatalog", body_rs.decode("utf-8"))
+        st_inf, hdr_inf, _ = raw_req("GET", "/dash/api/skills-gates", {
+            "Cookie": auth_cookie, "Accept-Encoding": "gzip;q=inf",
+        })
+        self.assertEqual(st_inf, 200)
+        self.assertNotIn("content-encoding", hdr_inf)
 
     def test_sample_thumbnails_etag_304_cache_and_lossless_inline_untouched(self):
         """Sample URLs carry thumb=1, ?thumb=1 sends 480px JPEG + ETag + 304 + max-age=300, while ?inline=1 stays lossless."""
@@ -1472,12 +1493,36 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertTrue(hdrs.get("etag"))
         self.assertEqual(Image.open(io.BytesIO(body)).size, (480, 270))
 
-        # 3. If-None-Match -> 304 Not Modified with empty body
+        # 3. If-None-Match -> 304 Not Modified (no Content-Length per RFC 9110 §8.6), taking precedence over Range (§14.2)
         st304, hdrs304, body304 = raw_req(job_sample_url, {"If-None-Match": hdrs["etag"]})
         self.assertEqual(st304, 304)
+        self.assertNotIn("content-length", hdrs304)
         self.assertEqual(body304, b"")
         self.assertEqual(hdrs304.get("etag"), hdrs["etag"])
         self.assertEqual(hdrs304.get("cache-control"), "private, max-age=300")
+        for rng in ("bytes=2-15", "bytes=999999-1000010"):
+            st_rng304, hdrs_rng304, body_rng304 = raw_req(job_sample_url, {
+                "If-None-Match": hdrs["etag"], "Range": rng,
+            })
+            self.assertEqual(st_rng304, 304, rng)
+            self.assertNotIn("content-length", hdrs_rng304, rng)
+            self.assertEqual(body_rng304, b"", rng)
+
+        # 3b. Small WebP (<=480px, no resize needed) still gets image/webp + max-age=300 + ETag + 304
+        buf_webp = io.BytesIO()
+        Image.new("RGB", (60, 25), (10, 180, 90)).save(buf_webp, "WEBP")
+        small_webp = buf_webp.getvalue()
+        (out / "tiny.webp").write_bytes(small_webp)
+        webp_url = f"/dash/api/jobs/{jid}/out?path=tiny.webp&thumb=1"
+        st_w, hdrs_w, body_w = raw_req(webp_url)
+        self.assertEqual(st_w, 200)
+        self.assertEqual(hdrs_w.get("content-type"), "image/webp")
+        self.assertEqual(hdrs_w.get("cache-control"), "private, max-age=300")
+        self.assertEqual(body_w, small_webp)
+        st_w304, hdrs_w304, body_w304 = raw_req(webp_url, {"If-None-Match": hdrs_w["etag"]})
+        self.assertEqual(st_w304, 304)
+        self.assertNotIn("content-length", hdrs_w304)
+        self.assertEqual(body_w304, b"")
 
         # 4. Translucent RGBA PNG stays PNG (preserves transparency) with max-age=300
         st_a, hdrs_a, body_a = raw_req(f"/dash/api/jobs/{jid}/out?path=ui_alpha.png&thumb=1")
@@ -1504,19 +1549,69 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertEqual(body_orig, opaque_rgba_png)
 
     def test_startup_fleet_warmup_nonblocking_and_modality_difference_summary(self):
-        """Cold-start async fleet warmup calls request(wait=0, observe=False); modality tree gives factual diff summary."""
+        """Cold-start async fleet warmup is non-blocking, skips clean nodes & slow leases; modality summary is consistent."""
+        import node_fleet
         import node_service
 
-        # 1. Cold-start warmup invokes fleet.request(wait=0, observe=False) non-blockingly and swallows errors safely
-        calls = []
-        fake_fleet = type("F", (), {"request": lambda self, wait=0, observe=False: calls.append((wait, observe))})()
-        self.assertTrue(node_service._warmup_fleet_async(fake_fleet))
-        self.assertEqual(calls, [(0, False)])
+        # 1a. Clean node with zero known local devices does NOT invoke warmup_once at startup (preserves node_launch contract)
+        warm_calls = []
+        clean_fleet = type("F", (), {
+            "_last_seen": {},
+            "warmup_once": lambda self: (warm_calls.append("clean") or True),
+        })()
+        self.assertFalse(node_service._warmup_fleet_async(clean_fleet))
+        self.assertEqual(warm_calls, [])
+
+        # 1b. Node with previously seen devices invokes warmup_once; errors are swallowed safely
+        known_fleet = type("F", (), {
+            "_last_seen": {"DEV1": 1700000000.0},
+            "warmup_once": lambda self: (warm_calls.append("known") or True),
+        })()
+        self.assertTrue(node_service._warmup_fleet_async(known_fleet))
+        self.assertEqual(warm_calls, ["known"])
         self.assertFalse(node_service._warmup_fleet_async(None))
         logs = []
-        broken = type("B", (), {"request": lambda self, **kw: (_ for _ in ()).throw(RuntimeError("boom"))})()
+        broken = type("B", (), {
+            "_last_seen": {"DEV1": 1700000000.0},
+            "warmup_once": lambda self: (_ for _ in ()).throw(RuntimeError("boom")),
+        })()
         self.assertFalse(node_service._warmup_fleet_async(broken, log_fn=logs.append))
         self.assertTrue(any("boom" in msg for msg in logs))
+
+        # 1c. Real FleetState.warmup_once() returns immediately even with slow lease reader & never calls cleaner
+        slow_leases = mock.Mock()
+        slow_leases.bins = {"phonefarm": ("/bin/true", str(self.tmp))}
+        slow_leases.env = {}
+        slow_leases.snapshot.side_effect = AssertionError("warmup_once must not call leases.snapshot synchronously or in warmup")
+        fs = node_fleet.FleetState(str(self.tmp), None, str(self.tmp / "shots"), lease_state=slow_leases)
+        fs.cleaner = mock.Mock()
+        fs.cleaner.run.side_effect = AssertionError("warmup_once must not invoke cleaner")
+        done_ev = threading.Event()
+        sample_payload = {"schema": "phonefarm/fleet@1", "observation": "sampled",
+                          "devices": [{"serial": "DEV1", "online": True, "state": "device"}], "notes": []}
+
+        def fake_sample(command, cwd, env):
+            self.assertNotIn("--screenshot-dir", command)
+            done_ev.set()
+            return sample_payload, None, None
+
+        try:
+            with mock.patch.object(node_fleet.FleetState, "_sample", staticmethod(fake_sample)):
+                t0 = time.monotonic()
+                self.assertTrue(fs.warmup_once())
+                self.assertLess(time.monotonic() - t0, 0.2)
+                self.assertTrue(done_ev.wait(timeout=3.0))
+                deadline = time.monotonic() + 3.0
+                while fs._sampled_at is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIsNotNone(fs._sampled_at)
+                self.assertEqual(fs._fleet["devices"][0]["serial"], "DEV1")
+                # Second call is a no-op once warmed
+                self.assertFalse(fs.warmup_once())
+            slow_leases.snapshot.assert_not_called()
+            fs.cleaner.run.assert_not_called()
+        finally:
+            fs.close()
 
         # 2. Multi-set modality builds a 100% factual difference summary from real dataset names, frames, and devices
         tree_multi = dataset_tree.build_dataset_tree(
@@ -1549,7 +1644,44 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         # Single-set modality has no multi-set difference summary (None)
         self.assertIsNone(mods["stereo"]["difference_summary_zh"])
 
-        # 3. Identical-name sets never fabricate fake scene labels (falls back to factual batch & frame stats)
+        # 3. Mixed 1 approved + 1 pending stays consistent with total_sets=2 (never says "共 1 个独立批次")
+        tree_mixed = dataset_tree.build_dataset_tree(
+            [
+                {"result_id": "gi-rm-burst-1-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神蒙德广场连拍", "frames": 12}},
+                {"result_id": "gi-rm-burst-2-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神稻妻海岸连拍", "frames": 39}},
+            ],
+            {},
+            {"gi-rm-burst-1-compact": {"audit_status": "approved", "manifest_matches": True}},
+        )
+        mixed_mod = tree_mixed["tree"][0]["games"][0]["modalities"][0]
+        self.assertEqual(mixed_mod["variants_summary"]["total_sets"], 2)
+        self.assertEqual(mixed_mod["variants_summary"]["frames_min"], 12)
+        self.assertEqual(mixed_mod["variants_summary"]["frames_max"], 39)
+        self.assertNotIn("共 1 个", mixed_mod["difference_summary_zh"])
+        self.assertIn("12–39 帧", mixed_mod["difference_summary_zh"])
+        self.assertIn("其中已三签 1/2 套", mixed_mod["difference_summary_zh"])
+
+        # 4. Batch-only names never falsely assert distinct scenes; identical names fall back to factual stats
+        tree_batch = dataset_tree.build_dataset_tree(
+            [
+                {"result_id": "ds-gen-1-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神蒙德 batch 0", "frames": 10}},
+                {"result_id": "ds-gen-2-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神蒙德 batch 1", "frames": 20}},
+            ],
+            {}, {},
+        )
+        batch_mod = tree_batch["tree"][0]["games"][0]["modalities"][0]
+        self.assertEqual(batch_mod["modality_key"], "general")
+        self.assertIn("共 2 个批次", batch_mod["difference_summary_zh"])
+        self.assertNotIn("不同场景", batch_mod["difference_summary_zh"])
+        self.assertIn("10–20 帧", batch_mod["difference_summary_zh"])
+        # Verify datasets.js aligns `general` modality key ("通用场景集" -> "通用场景")
+        datasets_js = (Path(__file__).resolve().parents[1] / "dash_static" / "datasets.js").read_text(encoding="utf-8")
+        self.assertIn("type.modality_key === 'general' ? '通用场景' : type.modality_label", datasets_js)
+
         tree_same = dataset_tree.build_dataset_tree(
             [
                 {"result_id": "ds-burst-1-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
