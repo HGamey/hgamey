@@ -114,7 +114,11 @@
   const postJson = async (path, data) => (await read(path, {
     method: 'POST', headers: {'Content-Type': 'application/json', 'X-HG': '1'}, body: JSON.stringify(data || {})
   })).json();
-  async function all() {
+  async function readCatalog() {
+    const snapshot = await json('/datasets/tree?include_raw=1&include_superseded=1&include_catalog=1').catch(() => null);
+    indexBranches(snapshot?.tree);
+    if (Array.isArray(snapshot?.catalog)) return snapshot.catalog;
+    // Older nodes and nodes without a local tree still have the cursor API.
     const items = [];
     for (let cursor = null; ;) {
       const query = new URLSearchParams({datasets: '1', limit: '100'});
@@ -1106,8 +1110,7 @@
     try {
       const node = await HGTarget.ready();
       if (!node.capabilities?.includes('results.index-v1')) return showMessage('这个节点读不了数据集。');
-      const [items] = await Promise.all([all(),
-        json('/datasets/tree?include_raw=1&include_superseded=1').then(value => indexBranches(value.tree), () => indexBranches([])),
+      const [items] = await Promise.all([readCatalog(),
         json('/nodes').then(value => { computers = new Map((value.items || []).map(item => [item.node_id, item.name])); }, () => {}),
         json('/phones').then(value => {
           models = new Map();

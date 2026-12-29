@@ -192,18 +192,23 @@ function contractSummary(assets) {
     if (typeof rule?.met !== 'boolean') continue;
     evaluated++;
     if (rule.met) met++;
-    if (rule.profile_zh) byProfile.set(rule.profile_zh,(byProfile.get(rule.profile_zh) || 0) + 1);
+    if (rule.profile_zh) {
+      const counts = byProfile.get(rule.profile_zh) || {met:0,total:0};
+      counts.total++;
+      if (rule.met) counts.met++;
+      byProfile.set(rule.profile_zh,counts);
+    }
   }
   const unknown = assets.length - evaluated;
   if (!evaluated) return {
     title:assets.length + ' 套通道清单',
     lead:'按管线核对通道。前向渲染和纯三维采集的输出可能不同。',
   };
-  const parts = [...byProfile].map(([profile,n]) => profile + ' ' + n + ' 套');
+  const parts = [...byProfile].map(([profile,n]) => profile + ' ' + n.met + '/' + n.total + ' 套达标');
   if (unknown) parts.push('另有 ' + unknown + ' 套待核');
   return {
     title:met + ' / ' + evaluated + ' 套达标',
-    lead:'按对应管线的必需通道逐帧核对。' + parts.join(' · '),
+    lead:parts.join('\n') || '按对应管线的必需通道逐帧核对。',
   };
 }
 function chapter(i,d) {

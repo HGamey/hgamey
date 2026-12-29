@@ -63,6 +63,8 @@ class DashSlimPR2Tests(unittest.TestCase):
         summary = {"redteam": {"approved": 0, "vetoed": 9, "vetoed_active": 2, "vetoed_superseded": 7},
                    "fleet_health": {"online_devices": 1, "total_devices": 1, "busy_devices": 1,
                                     "busy_device_refs": ["node/one"],
+                                    "busy_device_entries": [{"node_id": "node", "ref": "node/one", "serial": "serial",
+                                                             "job_id": "dca123abdf12", "label": "核验深度与动体"}],
                                     "alerts": [{"detail": "需要检查设备供电和采样记录" * 6 + "尾部信息"}]},
                    "storage": {"disks": [{"name": "中心", "id": "center", "free_bytes": 1024}]}}
         home = {"tasks": [], "now": 123, "slots": [], "agents": [], "questions": [], "reviews": [],
@@ -87,6 +89,7 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertIn("VETO 2", page.inner_text("#kpi-redteam-sub"))
             self.assertIn("19 条主线 · 35 份报告", page.inner_text("#reports-count"))
             self.assertIn("使用中", page.inner_text(".phone-card"))
+            self.assertIn("核验深度与动体", page.inner_text(".phone-card"))
             page.click("#kpi-fleet-sub summary")
             self.assertIn("尾部信息", page.inner_text("#kpi-fleet-sub"))
             page.click("#disk-open")
@@ -132,7 +135,8 @@ class DashSlimPR2Tests(unittest.TestCase):
             for status in ("approved", "vetoed", "archived", "pending"):
                 page.click(f'[data-filter-status="{status}"]')
             page.wait_for_selector(".ds-sample img", state="attached")
-            for name in ("samples", "specs", "storage"):
+            self.assertFalse(any("/api/results?" in u for u in urls))
+            for name in ("tree", "samples", "specs", "storage"):
                 self.assertEqual(sum("/api/datasets/" + name in u for u in urls), 1, name)
             page.click('.coverage-cell[aria-label^="纯血鸿蒙 7.1 原神"]')
             page.wait_for_selector(".ds-sample img[src]")
@@ -298,6 +302,16 @@ class DashSlimPR2Tests(unittest.TestCase):
             code, data = self.web("GET", "/datasets?datasets=0", steer=False)
         self.assertEqual(code, 200)
         self.assertEqual(data["items"], rlist["items"])
+        path = "/datasets/tree?include_raw=1&include_superseded=1&include_catalog=1"
+        self.assertEqual(self.request("GET", "/dash/api" + path)[0], 401)
+        self.assertNotIn("catalog", self.web("GET", "/datasets/tree", steer=False)[1])
+        with mock.patch.object(self.jobs.redteam_signoff, "status_summary_map",
+                               wraps=self.jobs.redteam_signoff.status_summary_map) as batch:
+            code, snapshot = self.web("GET", path, steer=False)
+        self.assertEqual(code, 200)
+        self.assertEqual(batch.call_count, 1)
+        self.assertEqual(snapshot["catalog"], [{k: v for k, v in row.items() if k != "provenance"}
+                                               for row in rlist["items"]])
 
         base = "http://%s:%d" % self.address
         errors = []

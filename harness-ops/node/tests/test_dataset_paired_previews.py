@@ -93,7 +93,7 @@ class DatasetPairedPreviewTests(unittest.TestCase):
             self.assertIn("清单示意", page.inner_text("#channel-note"))
             page.keyboard.press("3")
             self.assertIn("1 / 1 套达标", page.inner_text("#title"))
-            self.assertIn("前向渲染", page.inner_text("#lead"))
+            self.assertIn("前向渲染 1/1 套达标", page.inner_text("#lead"))
             # Named pictures use registered result URLs. Convert only available sources
             # to the thumbnail API, and never fetch a full image into the display stack.
             leaf["result_id"] = "ds-named"

@@ -2013,17 +2013,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         ds_rids = [it["result_id"] for it in payload.get("items") or [] if it.get("dataset")]
                         if ds_rids:
                             smap = redteam_signoff_svc.status_summary_map(ds_rids)
-                            for it in payload["items"]:
-                                if not it.get("dataset"):
-                                    continue
-                                info = smap.get(it["result_id"]) or {}
-                                it["audit_status"] = info.get("audit_status") or "pending_redteam"
-                                it["verdict"] = info.get("verdict")
-                                it["signer_actor"] = info.get("signer_actor")
-                                it["manifest_matches"] = info.get("manifest_matches")
-                                it["signoff_note"] = info.get("note")
-                                it.update(dataset_catalog.rejection_fields(info))
-                                it["signed_at"] = info.get("signed_at")
+                            dataset_catalog.apply_signoffs(payload["items"], smap)
                     return self._send(200, payload)
                 if len(parts) == 2 and parts[0] == "results":
                     return self._send(200, results.get(unquote(parts[1])))
@@ -2091,6 +2081,12 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         include_superseded=q.get("include_superseded") == ["1"],
                         include_raw=q.get("include_raw") == ["1"],
                     )
+                    # The catalogue also needs version and signoff data. Reuse this exact snapshot
+                    # instead of re-reading every page and its evidence in a second browser round trip.
+                    if dashboard and all(q.get(k) == ["1"] for k in ("include_catalog", "include_raw", "include_superseded")):
+                        if redteam_signoff_svc is not None:
+                            dataset_catalog.apply_signoffs(all_ds_items, smap)
+                        tree["catalog"] = [{k: v for k, v in item.items() if k != "provenance"} for item in all_ds_items]
                     return self._send(200, tree)
                 if parts == ["skills-gates"]:
                     if skills_gates_svc is None:

@@ -120,6 +120,18 @@ def rejection_fields(info):
     return fields
 
 
+def apply_signoffs(items, summaries):
+    """Apply the same batch of evidence to either result pages or the dashboard tree snapshot."""
+    for item in items:
+        if not item.get("dataset"):
+            continue
+        info = summaries.get(item["result_id"]) or {}
+        item.update(audit_status=info.get("audit_status") or "pending_redteam",
+                    verdict=info.get("verdict"), signer_actor=info.get("signer_actor"),
+                    manifest_matches=info.get("manifest_matches"), signoff_note=info.get("note"),
+                    signed_at=info.get("signed_at"), **rejection_fields(info))
+
+
 def history_reason(card):
     """Why a dataset is not 'current, native at every tier' (None when it is). The tiers of a native dataset are each rendered
     at their own resolution; a simulated or downsampled low tier looks the same in a file listing but is not, so the rule

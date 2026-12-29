@@ -302,6 +302,11 @@
     const state = entry.state && entry.state !== "running" ? `<span class="tag off">${esc(HGJobState.label({state: entry.state}))}</span>` : "";
     return `<div class="doing" data-kind="${kind}"><span class="doing-k">${kind}</span>${entry.actor_id ? `<span class="who">${avatar(entry.actor_id)}${esc(entry.actor_id)}</span>` : ""}${state}<span class="doing-what">${taskFor(entry)}</span></div>`;
   }
+  function summaryHolder(phone) {
+    const entry = phone.summaryEntry;
+    if (entry?.job_id) return holderLine("任务", entry);
+    return `<div class="doing"><a href="/dash/jobs">${esc(entry?.label || "核对在用作业 →")}</a></div>`;
+  }
   function phoneStatus(s, job, global) {
     if (!s.online) return `<span class="tag bad">${esc(s.state || "离线")}</span>`;
     if (job) return `<span class="tag acc">${job.reserved ? "已预留" : "使用中"}</span>`;
@@ -322,7 +327,7 @@
     return `<div class="phone-card" data-ref="${esc(p.ref)}"><div class="meta">
       <div class="phone-head"><span class="name" title="${esc(p.serial)}">${esc(model(p) || "未知型号")}</span>${status}${warned(p, there)}</div>
       <div class="stats">${stats(p, there)}</div>
-      ${!there && p.last_seen ? `<div class="doing muted">最后在线 ${when(now, p.last_seen)}</div>` : ""}${job ? holderLine("任务", job) : p.activeRef ? `<div class="doing"><a href="/dash/jobs">核对在用作业 →</a></div>` : ""}${cleanedLine(p)}</div></div>`;
+      ${!there && p.last_seen ? `<div class="doing muted">最后在线 ${when(now, p.last_seen)}</div>` : ""}${job ? holderLine("任务", job) : p.activeRef ? summaryHolder(p) : ""}${cleanedLine(p)}</div></div>`;
   }
   // A phone a person should look at (battery under 10%, a SoC at 45 °C or more), as on the 设备 page: amber tags beside
   // its state. Shown only; jobs are still sent to it.
@@ -336,14 +341,19 @@
   function renderPhones(h) {
     const health = S.summary?.fleet_health;
     const refs = new Set(health?.busy_device_refs);
+    const entries = health?.busy_device_entries || [];
+    const byRef = new Map(entries.map(e => [e.ref, e]));
+    const bySerial = new Map(entries.map(e => [e.node_id + '/' + e.serial, e]));
     const active = new Map((health?.devices || []).map(p => [p.node_id + '/' + p.serial,p]));
     const retired = new Set((health?.retired_devices || []).map(p => p.node_id + '/' + p.serial));
     const enrich = p => {
       const node = p.ref?.split('/')[0] || HGTarget.binding()?.node_id;
       const key = node + '/' + p.serial;
       const device = active.get(key);
-      const activeRef = refs.has(key) || refs.has(p.ref);
-      return {...p, display_model:device?.display_model || p.display_model, activeRef,
+      // A local slot reports its serial, but the canonical ref can use a registered alias.
+      const summaryEntry = byRef.get(p.ref) || bySerial.get(key);
+      const activeRef = !!summaryEntry || refs.has(key) || refs.has(p.ref);
+      return {...p, display_model:device?.display_model || p.display_model, activeRef, summaryEntry,
         busy:activeRef || p.busy, idle:!activeRef && p.idle, retired:p.retired || retired.has(key)};
     };
     const on = h.slots.filter(Boolean).map(enrich).filter(p => !p.retired);
@@ -356,7 +366,7 @@
       const job = s.holder?.kind === "job" ? s.holder : null, global = s.global_holder;
       const doing = (job ? holderLine(job.reserved ? "预留" : "任务", job) : "")
         + (global ? holderLine(global.reserved ? "全局预留" : "全局锁", global) : "")
-        + (s.activeRef && !job && !global && !s.holder ? `<div class="doing"><a href="/dash/jobs">核对在用作业 →</a></div>` : "")
+        + (s.activeRef && !job && !global && !s.holder ? summaryHolder(s) : "")
         + (s.holder?.kind === "external" ? `<div class="doing"><span class="doing-k">外部</span><span class="doing-what">${esc(s.holder.label)}</span></div>`
           : !job && s.goal ? `<div class="doing"><span class="doing-k">目标</span><span class="doing-what">${esc(s.goal.summary)}</span></div>`
           : !job && s.waiting_goal ? `<div class="doing"><span class="doing-k">目标记录</span><span class="doing-what">${esc(s.waiting_goal.summary)} · 设备归属未确认</span></div>`
