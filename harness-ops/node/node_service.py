@@ -1844,6 +1844,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     log(f"dash GET {u.path} 出错: {e!r}")
                     return self._send(500, {"code": "internal_error", "error": "dash 内部错误"})
             if board and not self.headers.get("Authorization"):
+                if not parts and dash.is_browser_nav_get(self, u.path):
+                    return board._redirect(self, "/dash" + ("?" + u.query if u.query else ""))
                 if board.authed(self):
                     if not parts:
                         return board._redirect(self, "/dash" + ("?" + u.query if u.query else ""))
@@ -2031,7 +2033,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         return self._send(404, {"code": "not_found", "error": "redteam signoff lives on the center"})
                     return self._send(200, redteam_signoff_svc.get(unquote(parts[1])))
                 if parts == ["datasets", "specs"]:
-                    return self._send(200, dataset_specs_svc.all_datasets())
+                    return self._send_cached_json_obj(dataset_specs_svc.all_datasets(), cache_control="private, no-cache")
                 if parts == ["datasets", "tree"]:
                     if dataset_specs_svc is None:
                         return self._send(404, {"code": "not_found", "error": "datasets tree lives on the center"})
@@ -2090,7 +2092,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         if redteam_signoff_svc is not None:
                             dataset_catalog.apply_signoffs(all_ds_items, smap)
                         tree["catalog"] = [{k: v for k, v in item.items() if k != "provenance"} for item in all_ds_items]
-                    return self._send(200, tree)
+                    return self._send_cached_json_obj(tree, cache_control="private, no-cache")
                 if parts == ["skills-gates"]:
                     if skills_gates_svc is None:
                         return self._send(404, {"code": "not_found", "error": "skills-gates lives on the center"})
@@ -2465,7 +2467,11 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             dataset = dataset_download.Dataset(results, rid)
             name = (q.get("frame") or [None])[0]
             if "list" in q:
-                return self._send(200, dataset.listing())
+                return self._send_cached_json_obj(
+                    dataset.listing(),
+                    cache_control="private, max-age=300",
+                    etag_token=f"{dataset.etag[:16]}-list-v1",
+                )
             caller = self.agent or ("dashboard" if dashboard else "admin")
             if name is not None and ("tier" in q or "channel" in q):
                 tier_val = (q.get("tier") or [""])[0]
@@ -2539,7 +2545,19 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 log(f"dataset download aborted: {rid} {name or '*'} range {start}-{end} "
                     f"{'client/transport' if client_side else 'source/other'} {type(exc).__name__}: {str(exc)[:120]}")
 
-        def _send_json_representation(self, raw_json, *, etag_token, sha256, extra_base=None, allow_gzip=True):
+        def _send_cached_json_obj(self, obj, *, cache_control="private, no-cache", etag_token=None, extra_base=None):
+            """Serialize a JSON payload and serve it with distinct identity/gzip ETags, 304, and Vary."""
+            raw_json = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            sha = hashlib.sha256(raw_json).hexdigest()
+            return self._send_json_representation(
+                raw_json,
+                etag_token=etag_token or sha[:16],
+                sha256=sha,
+                extra_base=extra_base,
+                cache_control=cache_control,
+            )
+
+        def _send_json_representation(self, raw_json, *, etag_token, sha256, extra_base=None, allow_gzip=True, cache_control="private, max-age=3600"):
             """Send an immutable JSON representation with RFC 9110 §8.8.3.3 distinct ETag per encoding
             (strong ETag for identity, weak `-gzip` ETag for gzip so cross-encoding If-Range never matches)
             and RFC 9110 §15.4.5 `Vary: Accept-Encoding` on both 200 and 304."""
@@ -2551,7 +2569,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             base = dict(extra_base or {})
             base["X-Content-SHA256"] = sha256
             base["X-Content-Type-Options"] = "nosniff"
-            base["Cache-Control"] = "private, max-age=3600" if etag_token else "no-store"
+            base["Cache-Control"] = cache_control if etag_token else "no-store"
             self._ensure_vary(base, "Accept-Encoding")
             if allow_gzip and len(raw_json) >= self._GZIP_MIN_BYTES and self._accepts_gzip(ae):
                 compressed = gzip.compress(raw_json, compresslevel=5)
@@ -2658,6 +2676,14 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                                 extra_base={"X-Total-Size": str(info["size"])},
                             )
                         blob.seek(0)
+                img_mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(os.path.splitext(rel_path)[1])
+                if (img_mime and info.get("kind") == "file"
+                        and not (set(q) & {"meta", "offset", "etag"})
+                        and not (self.headers.get("Range") or "").strip()):
+                    return self._stream_out(
+                        blob, info, q, media_type=img_mime,
+                        cache_control="private, max-age=300", allow_304=True,
+                    )
                 return self._stream_out(blob, info, q)
 
         def _device_registry_post(self, dashboard):
@@ -2675,7 +2701,10 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 body = self.rfile.read(length)
                 if len(body) != length:
                     raise RegistryError("invalid_request", "device registration body was interrupted")
-                return self._send(200, device_registry.write(body))
+                written = device_registry.write(body)
+                if board is not None and hasattr(board, "invalidate_registry_cache"):
+                    board.invalidate_registry_cache()
+                return self._send(200, written)
             except RegistryError as error:
                 return self._send(error.status, error.payload)
             except AssetUploadError:

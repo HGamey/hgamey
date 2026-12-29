@@ -74,7 +74,7 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash_stat
 ASSET_LINK = re.compile(r'(/dash/static/[a-z0-9_.-]+\.(?:js|css|svg))"')
 ES_IMPORT_LINK = re.compile(r"""((?:from|import)\s+['"])(\./command-[a-z0-9_.-]+\.js)(['"])""")
 ASSET_CACHE = {"Cache-Control": "private, max-age=31536000, immutable"}
-SAMPLES_CACHE_TTL_S = 30.0
+SAMPLES_CACHE_TTL_S = 600.0
 _asset_versions = {}
 _static_cache = {}
 _static_cache_lock = threading.Lock()
@@ -425,6 +425,12 @@ class Dash:
         self._remote_dev_inflight = False
         self._remote_dev_threads = set()
         self._remote_dev_closed = False
+        self._reg_cache_lock = threading.Lock()
+        self._reg_cache = None
+        self._samples_bg_lock = threading.Lock()
+        self._samples_bg_inflight = False
+        self._samples_bg_threads = set()
+        self._samples_closed = False
 
     def set_remote(self, remote):
         """Attach node_remote.Remote lazily (never probes devices at startup; refreshed async on /summary)."""
@@ -469,7 +475,7 @@ class Dash:
                                     self._remote_dev_cache = (time.monotonic(), val)
                                     sc = getattr(self, "_summary_cache", None)
                                     if sc is not None:
-                                        sc.clear()
+                                        sc.invalidate(trigger_async=True)
                     except Exception:  # noqa: BLE001
                         pass
                     finally:
@@ -482,12 +488,64 @@ class Dash:
                 threads.add(t)
         return cached[1] if cached is not None else None
 
+    def invalidate_registry_cache(self):
+        lock = getattr(self, "_reg_cache_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._reg_cache = None
+
+    def _local_registry_cached(self, ttl_s=15.0):
+        """Read local DeviceRegistry with a short TTL cache to avoid spawning phonefarm on every /home & /summary."""
+        js = self.job_service
+        if js is None:
+            return {"devices": []}
+        lock = getattr(self, "_reg_cache_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._reg_cache_lock = lock
+        impl_sig = (id(DeviceRegistry), id(getattr(DeviceRegistry, "read", None)), getattr(js, "node_id", None))
+        now_m = time.monotonic()
+        with lock:
+            cached = getattr(self, "_reg_cache", None)
+            if cached is not None and cached[0] == impl_sig and (now_m - cached[1]) < ttl_s:
+                return cached[2]
+        val = DeviceRegistry(js, js.node_id).read()
+        if isinstance(val, dict):
+            with lock:
+                self._reg_cache = (impl_sig, time.monotonic(), val)
+            return val
+        return {"devices": []}
+
+    def _keep_fleet_fresh(self):
+        """Gently keep local FleetState metadata fresh during active dashboard visits without enabling USB screenshots."""
+        mon = getattr(self, "monitor", None)
+        if mon is None or not hasattr(mon, "request") or not hasattr(mon, "snapshot"):
+            return
+        if not (getattr(mon, "_last_seen", None) or getattr(mon, "_sampled_at", None)):
+            return
+        try:
+            snap = mon.snapshot()
+        except Exception:  # noqa: BLE001
+            return
+        age = snap.get("age_s") if isinstance(snap, dict) else None
+        if isinstance(snap, dict) and (snap.get("stale") or (isinstance(age, (int, float)) and age >= 45.0)):
+            try:
+                mon.request(wait=0, observe=False)
+            except Exception:  # noqa: BLE001
+                pass
+
     def close(self, timeout=5.0):
-        """Stop background refresh threads cleanly (summary cache + non-blocking remote device probe)."""
+        """Stop background refresh threads cleanly (summary cache, samples SWR, remote device probe)."""
         lock, threads = self._remote_dev_state()
         with lock:
             self._remote_dev_closed = True
             active = list(threads)
+        slock = getattr(self, "_samples_bg_lock", None)
+        if slock is not None:
+            with slock:
+                self._samples_closed = True
+                active.extend(getattr(self, "_samples_bg_threads", ()))
         deadline = time.monotonic() + max(0.0, float(timeout))
         for t in active:
             if t.ident is not None:
@@ -577,9 +635,13 @@ class Dash:
         expected = query.get("expected_node_id", [])
         if len(destination) != 1 or not _login_next(destination[0]):
             return "/dash"
-        if "?" not in destination[0] and len(expected) == 1 and re.fullmatch(r"[0-9a-f]{32}", expected[0]):
-            return destination[0] + "?" + urlencode({"expected_node_id": expected[0]})   # older login links
-        return destination[0]
+        dest = destination[0]
+        parsed_dest = urlparse(dest)
+        if parsed_dest.path in ("", "/"):
+            dest = "/dash" + ("?" + parsed_dest.query if parsed_dest.query else "")
+        if "?" not in dest and len(expected) == 1 and re.fullmatch(r"[0-9a-f]{32}", expected[0]):
+            return dest + "?" + urlencode({"expected_node_id": expected[0]})   # older login links
+        return dest
 
     # ── HTTP 入口：node_service 只调这两个 ──
     def handle_get(self, h, parts, query):
@@ -620,6 +682,8 @@ class Dash:
         if sub == ["datasets"] and (set(parse_qs(query)) & {"evidence", "job_id", "compare"}):
             return self._static(h, "evidence.html")
         if sub in (["jobs"], ["fleet"], ["skills"], ["games"], ["datasets"], ["requirements"], ["research"], ["doctor"]):
+            if sub == ["fleet"]:
+                self._keep_fleet_fresh()
             return self._static(h, sub[0] + ".html")
         if sub == ["research", "report"]:
             return self._static(h, "report.html")
@@ -630,6 +694,7 @@ class Dash:
         if len(sub) == 2 and sub[0] == "static" and sub[1].startswith(("command.", "command-", "showcase.")):
             return self._static(h, sub[1], query)
         if sub in (["command"], ["showcase"], ["showcase", "command"]):
+            self._keep_fleet_fresh()
             q = parse_qs(query)
             replay = sub == ["showcase", "command"] or (sub == ["command"] and (
                 q.get("view") == ["map"] or set(q) & {"task", "t", "panel", "src", "range"}))
@@ -664,6 +729,7 @@ class Dash:
             except OSError:
                 return self._send(h, 404, {"error": "本节点没有历史展示快照"})
         if sub == ["api", "summary"]:
+            self._keep_fleet_fresh()
             q = parse_qs(query)
             return self._send(h, 200, self.summary(
                 refresh=q.get("refresh") == ["1"],
@@ -687,8 +753,10 @@ class Dash:
             self.monitor.request(observe=True)
         q = parse_qs(query)
         if not sub:
+            self._keep_fleet_fresh()
             return self._static(h, "home.html")
         if sub == ["api", "home"]:
+            self._keep_fleet_fresh()
             return self._send(h, 200, self.home(h, include_archived=q.get("include_archived") == ["1"]))
         if sub == ["api", "run"]:
             try:
@@ -882,11 +950,7 @@ class Dash:
             return self._send(h, 200, gz, STATIC_TYPES[ext], extra)
         self._send(h, 200, data, STATIC_TYPES[ext], extra or None)
 
-    def _dataset_samples(self, h, *, refresh=False):
-        """Sample pictures of every dataset, by result ID, cached per result with short TTL so tab switches are <20ms."""
-        results = getattr(self.job_service, "results", None) if self.job_service else None
-        if results is None:
-            return self._send(h, 503, {"error": "结果服务不可用"})
+    def _samples_state(self):
         lock = getattr(self, "_samples_cache_lock", None)
         if lock is None:
             lock = threading.Lock()
@@ -895,13 +959,28 @@ class Dash:
         if cache is None:
             cache = {}
             self._samples_cache = cache
+        bglock = getattr(self, "_samples_bg_lock", None)
+        if bglock is None:
+            bglock = threading.Lock()
+            self._samples_bg_lock = bglock
+        if not hasattr(self, "_samples_bg_inflight"):
+            self._samples_bg_inflight = False
+        if not hasattr(self, "_samples_bg_threads"):
+            self._samples_bg_threads = set()
+        if not hasattr(self, "_samples_closed"):
+            self._samples_closed = False
+        return lock, cache, bglock
+
+    def _compute_dataset_samples(self, results, *, force_recompute=False, stamps_by_rid=None):
+        lock, cache, _ = self._samples_state()
         now_m = time.monotonic()
-        stamps_by_rid = {}
-        if hasattr(results, "dataset_version_stamps"):
-            try:
-                stamps_by_rid = results.dataset_version_stamps() or {}
-            except (OSError, ValueError, sqlite3.Error):
-                stamps_by_rid = {}
+        if stamps_by_rid is None:
+            stamps_by_rid = {}
+            if hasattr(results, "dataset_version_stamps"):
+                try:
+                    stamps_by_rid = results.dataset_version_stamps() or {}
+                except (OSError, ValueError, sqlite3.Error):
+                    stamps_by_rid = {}
         items_meta = []
         query = {"datasets": ["1"], "limit": ["100"]}
         while True:
@@ -922,10 +1001,10 @@ class Dash:
                 item.get("superseded_by"),
             )
             hit = None
-            if not refresh:
+            if not force_recompute:
                 with lock:
                     entry = cache.get(rid)
-                    if entry is not None and entry[0] == ver_key and (now_m - entry[1]) < SAMPLES_CACHE_TTL_S:
+                    if entry is not None and entry[0] == ver_key:
                         hit = entry[2]
             if hit is not None:
                 out[rid] = hit
@@ -937,11 +1016,67 @@ class Dash:
             out[rid] = computed
             with lock:
                 cache[rid] = (ver_key, now_m, computed)
+        stamps_sig = tuple(sorted((rid, stamps_by_rid.get(rid)) for rid in current_ids))
         with lock:
             for stale_rid in list(cache):
                 if stale_rid not in current_ids:
                     cache.pop(stale_rid, None)
-        return self._send(h, 200, {"items": out})
+            snap = (stamps_sig, time.monotonic(), out)
+            self._samples_snapshot = snap
+        return out
+
+    def _dataset_samples(self, h, *, refresh=False):
+        """Sample pictures of every dataset, keyed by `dataset_version_stamps()` with incremental recompute,
+        non-blocking stale-while-revalidate background refresh, and ETag/304 conditional responses."""
+        results = getattr(self.job_service, "results", None) if self.job_service else None
+        if results is None:
+            return self._send(h, 503, {"error": "结果服务不可用"})
+        lock, _, bglock = self._samples_state()
+        now_m = time.monotonic()
+        stamps_by_rid = None
+        stamps_sig = None
+        if hasattr(results, "dataset_version_stamps"):
+            try:
+                stamps_by_rid = results.dataset_version_stamps() or {}
+                stamps_sig = tuple(sorted(stamps_by_rid.items()))
+            except (OSError, ValueError, sqlite3.Error):
+                stamps_by_rid = None
+                stamps_sig = None
+        out = None
+        if not refresh and stamps_sig is not None:
+            with lock:
+                snap = getattr(self, "_samples_snapshot", None)
+            if snap is not None and snap[0] == stamps_sig:
+                out = snap[2]
+                if (now_m - snap[1]) >= SAMPLES_CACHE_TTL_S:
+                    with bglock:
+                        if not self._samples_bg_inflight and not self._samples_closed:
+                            self._samples_bg_inflight = True
+
+                            def _bg_refresh():
+                                try:
+                                    self._compute_dataset_samples(results, force_recompute=False)
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                finally:
+                                    with bglock:
+                                        self._samples_bg_inflight = False
+                                        self._samples_bg_threads.discard(threading.current_thread())
+
+                            t = threading.Thread(target=_bg_refresh, name="dash-samples-swr", daemon=True)
+                            self._samples_bg_threads.add(t)
+                            t.start()
+        if out is None:
+            out = self._compute_dataset_samples(
+                results,
+                force_recompute=bool(refresh),
+                stamps_by_rid=stamps_by_rid,
+            )
+        payload = {"items": out}
+        if hasattr(h, "_send_cached_json_obj"):
+            sec_base = {k: v for k, v in HEADERS.items() if k.lower() != "cache-control"}
+            return h._send_cached_json_obj(payload, cache_control="private, no-cache", extra_base=sec_base)
+        return self._send(h, 200, payload)
 
     def _task_list(self, h, q):
         """Fast SQLite-backed task list ordered by latest activity (no 18k-job CommandModel scan)."""
@@ -1653,7 +1788,7 @@ class Dash:
         reg_devices = []
         if js is not None:
             try:
-                raw_reg = DeviceRegistry(js, js.node_id).read()
+                raw_reg = self._local_registry_cached()
                 if isinstance(raw_reg, dict):
                     reg_devices = raw_reg.get("devices") if isinstance(raw_reg.get("devices"), list) else (raw_reg.get("items") or [])
             except Exception:  # noqa: BLE001
@@ -1829,16 +1964,29 @@ class Dash:
         if storage_svc is not None:
             try:
                 # Always read live non-blocking space snapshot directly (<0.1ms) without waiting on heavy dedup scan
+                target_disks = []
                 for t in getattr(storage_svc, "_targets", None) or []:
                     sp = storage_svc.probe_space_nonblocking(t)
                     tot, free = sp.get("total_bytes"), sp.get("free_bytes")
                     used_pct = round(((tot - free) / tot) * 100.0, 1) if (isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float))) else None
-                    disks.append({
-                        "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
-                        "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
-                        "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
-                        "below_floor": bool(sp.get("below_floor")),
-                    })
+                    st_dev = None
+                    tpath = t.get("path")
+                    if isinstance(tpath, str) and tpath and not t.get("host"):
+                        try:
+                            st_dev = os.stat(tpath).st_dev
+                        except OSError:
+                            st_dev = None
+                    target_disks.append((
+                        {
+                            "id": t.get("id"), "name": t.get("name"), "role": t.get("role"),
+                            "ok": bool(sp.get("ok")), "pending": bool(sp.get("pending")),
+                            "free_bytes": free, "total_bytes": tot, "used_pct": used_pct,
+                            "below_floor": bool(sp.get("below_floor")),
+                        },
+                        st_dev,
+                        t.get("ssh_target") or t.get("host") or "",
+                    ))
+                disks.extend(self._dedup_storage_disks(target_disks))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1911,6 +2059,56 @@ class Dash:
             "archived_reviews_count": r_arch[0] if r_arch else 0,
         }
 
+    @staticmethod
+    def _dedup_storage_disks(entries):
+        """Merge storage targets backed by the exact same underlying filesystem (e.g. cold & delivery shares on one 10T disk)."""
+        def _split_name(name):
+            s = str(name or "").strip()
+            for o, c in (("（", "）"), ("(", ")")):
+                if o in s and s.endswith(c):
+                    head, _, tail = s.partition(o)
+                    return head.strip(), tail[:-1].strip()
+            return s, ""
+
+        merged = []
+        key_to_idx = {}
+        for disk, st_dev, host in entries:
+            tot, free = disk.get("total_bytes"), disk.get("free_bytes")
+            dedup_key = None
+            if st_dev is not None:
+                dedup_key = ("dev", st_dev)
+            elif disk.get("ok") and isinstance(tot, (int, float)) and tot > 0 and isinstance(free, (int, float)):
+                # On the same non-empty remote host, identical exact total_bytes (within 0.5% free drift) is the same FS.
+                if host:
+                    dedup_key = ("ssh_fs", str(host), int(tot))
+                else:
+                    dedup_key = ("fs", int(tot), int(free))
+            if dedup_key is not None and dedup_key in key_to_idx:
+                base = merged[key_to_idx[dedup_key]]
+                base_ids = base.setdefault("merged_ids", [base["id"]])
+                if disk.get("id") and disk["id"] not in base_ids:
+                    base_ids.append(disk["id"])
+                base_roles = base.setdefault("roles", [base["role"]] if base.get("role") else [])
+                if disk.get("role") and disk["role"] not in base_roles:
+                    base_roles.append(disk["role"])
+                base["below_floor"] = bool(base.get("below_floor") or disk.get("below_floor"))
+                # Combine names cleanly: e.g. `10T 共享盘（冷存储）` + `10T 共享盘（交付目录）` -> `10T 共享盘（冷存储 / 交付目录）`
+                p1, s1 = _split_name(base.get("name"))
+                p2, s2 = _split_name(disk.get("name"))
+                if p1 and p1 == p2 and s1 and s2:
+                    parts = [x.strip() for x in s1.split("/") if x.strip()]
+                    if s2 not in parts:
+                        parts.append(s2)
+                    base["name"] = f"{p1}（{' / '.join(parts)}）"
+                elif disk.get("name") and disk["name"] not in str(base.get("name") or ""):
+                    base["name"] = f"{base.get('name') or ''} / {disk['name']}".strip(" /")
+            else:
+                copy_d = dict(disk)
+                if dedup_key is not None:
+                    key_to_idx[dedup_key] = len(merged)
+                merged.append(copy_d)
+        return merged
+
     def summary(self, *, refresh=False, include_archived=False, include_retired=False):
         cache = getattr(self, "_summary_cache", None)
         if include_archived or include_retired or cache is None:
@@ -1931,7 +2129,7 @@ class Dash:
         registry = {"devices": []}
         if self.job_service and self.job_service.bins.get("phonefarm"):
             try:
-                registry = DeviceRegistry(self.job_service, self.job_service.node_id).read()
+                registry = self._local_registry_cached()
             except RegistryError:
                 pass
         local_scopes_devs = list((((lock.get("lease") or {}).get("device_scopes") or {}).get("devices") or []))

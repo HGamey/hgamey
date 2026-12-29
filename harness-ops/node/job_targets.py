@@ -44,6 +44,10 @@ class JobTargets:
                         updates.append((_target_search_text(mrow['job_id'], val_obj), mrow['job_id']))
                     db.executemany('UPDATE job_targets SET search_text=? WHERE job_id=?', updates)
             db.execute(f'CREATE INDEX IF NOT EXISTS job_targets_sort_started ON job_targets({_SORT_STARTED_EXPR} DESC, job_id DESC)')
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_targets_obs_state "
+                f"ON job_targets(json_extract(value, '$.observation.queue.state'), {_SORT_STARTED_EXPR} DESC, job_id DESC)"
+            )
 
     @staticmethod
     def _value(row):
@@ -74,9 +78,20 @@ class JobTargets:
         with self.queue._transaction() as db:
             return [self._value(row) for row in db.execute('SELECT value FROM job_targets')]
 
-    def list_recent(self, limit=200, offset=0, *, research=None, search=None, after=None):
+    def list_recent(self, limit=200, offset=0, *, states=None, research=None, search=None, after=None):
         """SQL-paginated remote job targets ordered newest-first by effective started time."""
         clauses, params = [], []
+        if states is not None:
+            states = tuple(states)
+            if not states:
+                return []
+            slots = ",".join("?" for _ in states)
+            state_parts = [f"json_extract(value, '$.observation.queue.state') IN ({slots})"]
+            params.extend(states)
+            if any(s != "done" for s in states):
+                state_parts.append("json_extract(value, '$.observation') IS NULL")
+                state_parts.append("json_extract(value, '$.observation.queue.state') IS NULL")
+            clauses.append(f"({' OR '.join(state_parts)})")
         if research:
             clauses.append("json_extract(value, '$.request.spec.research_id') = ?")
             params.append(research)

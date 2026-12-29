@@ -306,18 +306,24 @@ class NodeRead:
             except (OSError, ValueError, KeyError, TypeError):
                 warnings.append({"job": jid, "error": "metadata_unavailable"})
 
-        # Map requested `state` filter to local SQLite queue states for direct index pushdown.
+        # Map requested `state` filter to local SQLite queue states and remote target states for direct index pushdown.
         sql_states = None
+        target_sql_states = None
         if state == "preparing":
             sql_states = ("preparing",)
+            target_sql_states = ("preparing", "unknown")
         elif state == "queued":
             sql_states = ("queued",)
+            target_sql_states = ("queued", "unknown")
         elif state == "blocked":
             sql_states = ("blocked",)
+            target_sql_states = ("blocked", "unknown")
         elif state == "running":
             sql_states = ("preparing", "queued", "claimed", "blocked")
+            target_sql_states = ("preparing", "queued", "claimed", "blocked", "unknown")
         elif state == "finished":
             sql_states = ("done",)
+            target_sql_states = ("done",)
 
         # 1. Evaluate any disk-only unindexed job dirs (typically empty in production; preserves synthetic test fixtures).
         for jid in self._disk_only_job_ids(queue, targets_store):
@@ -376,7 +382,7 @@ class NodeRead:
                 q_done = True
 
             t_batch = [] if t_done else targets_store.list_recent(
-                batch_size, t_offset, research=research or None,
+                batch_size, t_offset, states=target_sql_states, research=research or None,
                 search=search or None, after=after,
             )
             t_offset += len(t_batch)
@@ -418,7 +424,7 @@ class NodeRead:
         # Guarded strictly by <=250 total rows so production (20k+ jobs) NEVER degrades to a full scan.
         if search and len(entries) <= limit and hasattr(queue, "count") and queue.count() <= 250:
             fb_q = queue.list_recent(250, 0, states=sql_states, research=research or None)
-            fb_t = targets_store.list_recent(250, 0, research=research or None)
+            fb_t = targets_store.list_recent(250, 0, states=target_sql_states, research=research or None)
             fb_t_map = {rec["id"]: rec for rec in fb_t}
             fb_q_map = {row["job_id"]: row for row in fb_q}
             for row in fb_q:

@@ -7,7 +7,10 @@ import threading
 import time
 
 from agent_duties import TOUR_PREFIX
+import fleet_health
 import node_agents
+
+ZOMBIE_ITEM_MAX_AGE_S = 30 * 86400.0
 
 # What a run did, read from the script it ran (argv[0] for experiment jobs); plain names for the view.
 KINDS = (("refresh_ab", "刷新率 A/B"), ("policy_snapshot", "策略快照"), ("soak30", "30 分钟长测"), ("hold120", "120Hz 保持"),
@@ -163,22 +166,68 @@ class CommandModel:
             jobs = active_jobs + recent_done
 
         snapshot = self.fleet.snapshot() if self.fleet is not None and hasattr(self.fleet, "snapshot") else {}
-        phones = [{"serial": d.get("serial"), "brand": d.get("brand"), "model": d.get("model"),
-                   "temp_c": (d.get("battery") or {}).get("temp_c"), "soc_c": (d.get("thermal") or {}).get("soc_max_c"),
-                   "state": d.get("state")} for d in (snapshot.get("devices") or [])]
+        phones = []
+        for d in (snapshot.get("devices") or []):
+            is_online = (
+                bool(d.get("online"))
+                if d.get("online") is not None
+                else (str(d.get("state") or "").lower() == "device")
+            )
+            model_raw = " ".join(x for x in (d.get("brand"), d.get("model")) if x) or None
+            hw = fleet_health.describe_device_model(model_raw)
+            phones.append({
+                "serial": d.get("serial"),
+                "brand": d.get("brand"),
+                "model": d.get("model"),
+                "display_model": hw.get("display_model") or model_raw,
+                "market_name": hw.get("market_name"),
+                "soc": hw.get("soc"),
+                "gpu": hw.get("gpu"),
+                "temp_c": (d.get("battery") or {}).get("temp_c"),
+                "soc_c": (d.get("thermal") or {}).get("soc_max_c"),
+                "state": d.get("state"),
+                "online": is_online,
+                "status": "online" if is_online else "offline",
+            })
+        agent_entries = self.jobs.agents.list()
+        disabled_agents = {a["name"] for a in agent_entries if not a.get("enabled", True)}
+        archived_questions_count = 0
+        notes_out = []
+        for n in notes:
+            raw_open = bool(n.get("question_unanswered"))
+            actor = n.get("actor_label") or n.get("actor") or ""
+            updated = n.get("updated_at")
+            is_archived = bool(
+                raw_open
+                and isinstance(updated, (int, float))
+                and (now - updated) > ZOMBIE_ITEM_MAX_AGE_S
+                and ((not actor) or (actor in disabled_agents))
+            )
+            if is_archived:
+                archived_questions_count += 1
+            notes_out.append({
+                "id": n["id"],
+                "research_id": n["research_id"],
+                "who": "human" if n.get("auth_channel") == "dashboard_steer" else (n.get("actor_label") or "admin"),
+                "decision": n.get("decision"),
+                "reply_to": n.get("reply_to"),
+                "text": (n.get("text") or "")[:140],
+                "at": n["updated_at"],
+                "ask": bool(n.get("ask")),
+                "open": bool(raw_open and not is_archived),
+                "archived": is_archived,
+            })
         return {
             "at": now, "live": True, "source": socket.gethostname(),
-            "agents": [a["name"] for a in self.jobs.agents.list() if node_agents.TOUR_TAG not in (a.get("tags") or [])],
+            "agents": [a["name"] for a in agent_entries if node_agents.TOUR_TAG not in (a.get("tags") or [])],
             "phones": phones, "phones_sampled_at": snapshot.get("sampled_at"),
             "research": [{"id": t["id"], "title": t["title"], "state": t["state"], "owner": t.get("owner"), "follows": t.get("follows"),
                           "updated_at": t["updated_at"], "created_at": self._created_at("research", t["id"])} for t in tasks],
             "directions": [{"id": d["id"], "research_id": d["research_id"], "title": d["title"], "state": d["state"],
                             "based_on": d.get("based_on"), "updated_at": d["updated_at"],
                             "created_at": self._created_at("direction", d["id"])} for d in dirs],
-            "notes": [{"id": n["id"], "research_id": n["research_id"],
-                       "who": "human" if n.get("auth_channel") == "dashboard_steer" else (n.get("actor_label") or "admin"),
-                       "decision": n.get("decision"), "reply_to": n.get("reply_to"), "text": (n.get("text") or "")[:140],
-                       "at": n["updated_at"], "ask": bool(n.get("ask")), "open": bool(n.get("question_unanswered"))} for n in notes],
+            "notes": notes_out,
+            "archived_questions_count": archived_questions_count,
             "jobs": jobs,
             "job_stats": {
                 "total_jobs": len(all_list),

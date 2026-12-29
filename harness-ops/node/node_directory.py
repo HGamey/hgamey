@@ -1,6 +1,7 @@
 """Joined execution nodes and their outbound observations; no remote URL probes."""
 from contextlib import contextmanager
 import copy
+import fleet_health
 import hashlib
 import hmac
 import json
@@ -108,10 +109,20 @@ class NodeDirectory:
         value = copy.deepcopy({key: val for key, val in entry.items() if key != 'credential'})
         last_seen = entry.get('last_seen_at')
         local = entry['node_id'] == self.local_node_id
-        connected = local or last_seen is not None and time.time() - last_seen <= 2 * REFRESH_S
+        now = time.time()
+        connected = local or last_seen is not None and now - last_seen <= 2 * REFRESH_S
         value['connection'] = {'status': 'ready' if connected else 'disconnected',
                                'last_seen_at': last_seen}
         value['stale'] = not connected or not local and value.get('snapshot') is None
+        snap = value.get('snapshot') if isinstance(value.get('snapshot'), dict) else {}
+        snap_at = snap.get('at') or last_seen
+        age_s = max(0.0, now - float(snap_at)) if isinstance(snap_at, (int, float)) else None
+        value['retired'] = bool(
+            (not local)
+            and (not connected)
+            and age_s is not None
+            and age_s > fleet_health.DEFAULT_RETIRED_NODE_AGE_S
+        )
         return value
 
     def list(self):

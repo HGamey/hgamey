@@ -97,8 +97,10 @@ class JobQueue:
                 job_id TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL,
                 at REAL NOT NULL, committed_status TEXT NOT NULL, UNIQUE(job_id,revision))""")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_state_seq ON jobs(state, sequence DESC)")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_committed_at ON jobs(status_committed_at)")
             db.execute(f"CREATE INDEX IF NOT EXISTS jobs_sort_upper ON jobs({_SORT_UPPER_EXPR} DESC, job_id DESC)")
+            db.execute(f"CREATE INDEX IF NOT EXISTS idx_jobs_state_sort ON jobs(state, {_SORT_UPPER_EXPR} DESC, job_id DESC)")
             db.execute("CREATE INDEX IF NOT EXISTS job_events_by_job ON job_events(job_id,sequence)")
             db.execute("CREATE TABLE IF NOT EXISTS host_capacity (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)")
             self._configure_capacity(db, host_capacity, default_cpu)

@@ -84,9 +84,19 @@ class BrowserLoginRedirectTests(unittest.TestCase):
         return status, headers.get("Location"), cookie
 
     def test_unauthed_browser_nav_redirects_303_to_login_with_next(self):
+        # Root `/` always redirects directly to `/dash` (avoiding infinite login loops with `Cookie Path=/dash`).
+        nid = self.jobs.node_id
+        for path, headers, expected_loc in (
+            ("/", {"Accept": BROWSER_ACCEPT}, "/dash"),
+            ("/", {}, "/dash"),
+            (f"/?expected_node_id={nid}", {"Accept": BROWSER_ACCEPT}, f"/dash?expected_node_id={nid}"),
+        ):
+            with self.subTest(root_path=path, headers=headers):
+                status, resp_headers, _ = self.req("GET", path, headers=headers)
+                self.assertEqual(status, 303)
+                self.assertEqual(resp_headers.get("Location"), expected_loc)
+
         cases = [
-            ("/", {"Accept": BROWSER_ACCEPT}, "/"),
-            ("/", {}, "/"),
             ("/dash/api/datasets/catalog.html", {"Accept": BROWSER_ACCEPT}, "/dash/api/datasets/catalog.html"),
             ("/dash/api/datasets/catalog.html", {}, "/dash/api/datasets/catalog.html"),
             ("/datasets/catalog.html", {"Accept": BROWSER_ACCEPT}, "/datasets/catalog.html"),
@@ -144,11 +154,25 @@ class BrowserLoginRedirectTests(unittest.TestCase):
                 self.assertIn("error", data)
 
     def test_login_returns_to_next_and_serves_content_without_redirect_loop(self):
-        # 1) / -> login?next=%2F -> / (with cookie) -> 303 /dash -> 200 HTML
+        # 1) Real-browser Path=/dash flow:
+        #    GET / (no cookie) -> 303 /dash -> 303 /dash/login -> POST login?next=/ -> 303 /dash -> 200 HTML.
+        #    And revisiting GET / WITHOUT sending Path=/dash cookie still redirects 303 /dash -> 200 HTML (zero loop!).
+        st0, h0, _ = self.req("GET", "/", headers={"Accept": BROWSER_ACCEPT})
+        self.assertEqual((st0, h0.get("Location")), (303, "/dash"))
+        st0b, h0b, _ = self.req("GET", "/dash", headers={"Accept": BROWSER_ACCEPT})
+        self.assertEqual((st0b, h0b.get("Location")), (303, "/dash/login"))
+
         st, loc, cookie = self._login("/")
-        self.assertEqual((st, loc), (303, "/"))
+        self.assertEqual((st, loc), (303, "/dash"))
         self.assertTrue(cookie.startswith(f"{dash.COOKIE}="))
-        st2, h2, _ = self.req("GET", "/", headers={"Cookie": cookie, "Accept": BROWSER_ACCEPT})
+        # Also normalize empty next="" and root with query `/?expected_node_id=...`
+        st_empty, loc_empty, _ = self._login("")
+        self.assertEqual((st_empty, loc_empty), (303, "/dash"))
+        st_q, loc_q, _ = self._login("/?expected_node_id=0123456789abcdef0123456789abcdef")
+        self.assertEqual((st_q, loc_q), (303, "/dash?expected_node_id=0123456789abcdef0123456789abcdef"))
+
+        # Browser hitting GET / after login does NOT attach Path=/dash cookie -> must redirect to /dash, not /dash/login!
+        st2, h2, _ = self.req("GET", "/", headers={"Accept": BROWSER_ACCEPT})
         self.assertEqual((st2, h2.get("Location")), (303, "/dash"))
         st3, h3, body3 = self.req("GET", "/dash", headers={"Cookie": cookie, "Accept": BROWSER_ACCEPT})
         self.assertEqual(st3, 200)
