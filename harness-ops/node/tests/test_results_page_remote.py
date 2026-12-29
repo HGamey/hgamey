@@ -82,7 +82,7 @@ class ResultsPageRemoteTests(unittest.TestCase):
         job = self.remote_result()
 
         def check(page, base):
-            page.goto(base + "/dash/results")
+            page.goto(base + "/dash/datasets?evidence=1")
             row = page.locator("#result-list .result-choice").filter(has_text="remote-result")
             row.wait_for()
             self.assertIn("在 worker", row.text_content())
@@ -112,7 +112,7 @@ class ResultsPageRemoteTests(unittest.TestCase):
         self.register(here)
 
         def check(page, base):
-            page.goto(base + "/dash/results#result=local-result")
+            page.goto(base + "/dash/datasets?evidence=1#result=local-result")
             page.wait_for_function("() => !document.getElementById('detail-content').hidden")
             page.fill("#filters input[name=game_id]", "fixture-game")
             page.click("#filter-submit")
@@ -136,7 +136,7 @@ class ResultsPageRemoteTests(unittest.TestCase):
     def test_the_outcome_filter_offers_every_outcome(self):
         """The 报告结论 filter lists all six outcomes a result can record, 报告有收益 included."""
         def check(page, base):
-            page.goto(base + "/dash/results")
+            page.goto(base + "/dash/datasets?evidence=1")
             values = page.eval_on_selector_all("#filters select[name=outcome] option", "e => e.map(o => o.value)")
             self.assertEqual(values, ["", "gain", "no_gain", "regression", "failed", "not_run", "unknown"])
         self.browse(check)
@@ -152,7 +152,7 @@ class ResultsPageRemoteTests(unittest.TestCase):
         def check(page, base):
             asked = []
             page.on("request", lambda request: asked.append(request.url) if "/result-cross-compare?" in request.url else None)
-            page.goto(base + "/dash/results")
+            page.goto(base + "/dash/datasets?evidence=1")
             page.click("#compare-panel summary")
             for result in ("local-result", "remote-result"):
                 item = page.locator("#result-list li").filter(has_text=result)

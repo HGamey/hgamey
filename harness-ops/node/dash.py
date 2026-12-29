@@ -96,6 +96,11 @@ def _versioned_links(html):
         version = _asset_version(m.group(1).rsplit("/", 1)[1])
         return f'{m.group(1)}?v={version}"' if version else m.group(0)
     return ASSET_LINK.sub(link, html.decode()).encode()
+# A fixed, self-contained icon is also available on the login page.
+DASH_MARK = b'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+<rect width="32" height="32" rx="7" fill="#12346b"/>
+<path fill="white" d="M6 6h5v8h10V6h5v20h-5v-8H11v8H6z"/>
+<path fill="#59e1be" d="M14 6h4v5h-4zm0 15h4v5h-4z"/></svg>'''
 STATIC_TYPES = {".json": "application/json; charset=utf-8", ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
 MEETING_TYPES = {
@@ -123,7 +128,6 @@ ACTIVE_PAGES = frozenset({
     "/dash/fleet",
     "/dash/control",
     "/dash/live",
-    "/dash/results",
     "/dash/datasets",
     "/dash/requirements",
     "/dash/research",
@@ -135,6 +139,7 @@ ACTIVE_PAGES = frozenset({
     "/dash/meeting/tuesday",
 })
 RETIRED_REDIRECTS = {
+    "/dash/results": "/dash/datasets",
     "/dash/command": "/dash",
     "/dash/showcase": "/dash",
     "/dash/showcase/command": "/dash",
@@ -486,6 +491,8 @@ class Dash:
             return self._login_page(h)
         if sub == ["speculation-rules"]:   # fetched by the browser itself, maybe before login; says nothing
             return self._send(h, 200, SPECULATION_RULES, "application/speculationrules+json")
+        if sub == ["static", "mark.svg"]:
+            return self._send(h, 200, DASH_MARK, "image/svg+xml")
         if not self.authed(h):
             if sub and sub[0] == "api" and not is_browser_nav_get(h):
                 return self._send(h, 401, {"error": "需要查看密码"}, extra={"WWW-Authenticate": 'Basic realm="HGamey dash"'})
@@ -507,7 +514,9 @@ class Dash:
                 base_dest, sep, frag = dest.partition("#")
                 dest = f"{base_dest}?{safe_q}" + (f"#{frag}" if sep else "")
             return h._send(302, b"", "text/plain", {**HEADERS, "Location": dest})
-        if sub in (["jobs"], ["fleet"], ["games"], ["results"], ["datasets"], ["requirements"], ["research"], ["doctor"]):
+        if sub == ["datasets"] and (set(parse_qs(query)) & {"evidence", "job_id", "compare"}):
+            return self._static(h, "evidence.html")
+        if sub in (["jobs"], ["fleet"], ["games"], ["datasets"], ["requirements"], ["research"], ["doctor"]):
             return self._static(h, sub[0] + ".html")
         if sub == ["research", "report"]:
             return self._static(h, "report.html")
@@ -530,7 +539,7 @@ class Dash:
             return self._send(h, 200, self._phone_work())
         if sub == ["api", "tasks", "now"]:
             return self._task_now(h, parse_qs(query))
-        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("doctor.js", "doctor.css", "target.js", "job-state.js", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "meeting-tuesday.js", "meeting-tuesday.css", "app.css"):
+        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("doctor.js", "doctor.css", "target.js", "job-state.js", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "catalog.js", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "meeting-tuesday.js", "meeting-tuesday.css", "app.css"):
             return self._static(h, sub[1], query)
         self.last_view = _now()
         self.wake.set()
@@ -1765,7 +1774,7 @@ class Dash:
 
 
 LOGIN_HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>HGamey 实时看板</title><link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>HGamey 实时看板</title><link rel="icon" href="/dash/static/mark.svg">
 <style>
 :root{--bg:#f4f3ef;--card:#fcfcfb;--ink:#0b0b0b;--sub:#52514e;--line:rgba(11,11,11,.12);--acc:#2a78d6;--btn:#2470cc;--bad:#d03b3b}
 @media (prefers-color-scheme:dark){:root{--bg:#0d0d0d;--card:#1a1a19;--ink:#f0efec;--sub:#c3c2b7;--line:rgba(255,255,255,.12);--acc:#3987e5}}

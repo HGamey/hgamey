@@ -81,7 +81,8 @@ def _indexed(jobs, source):
         for detail in (True, False):
             tiers = sorted((shot for shot in shots if shot[:3] == (frame, channel, detail)), key=lambda shot: shot[3:5])
             if len(tiers) > 1 and all(_output(jobs, shot[5], shot[6]) for shot in (tiers[0], tiers[-1])):
-                return [{"label": f"{shot[4]}p", "url": _output_url(shot[5], shot[6])} for shot in (tiers[0], tiers[-1])]
+                return [{"label": f"{shot[4]}p", "url": _output_url(shot[5], shot[6]),
+                         "original": {"frame": frame, "tier": f"{shot[3]}x{shot[4]}", "channel": channel}} for shot in (tiers[0], tiers[-1])]
     return []
 
 

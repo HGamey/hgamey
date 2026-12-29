@@ -24,7 +24,6 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     ["/dash/meeting/", "复盘汇报", "交付与研究"],
     ["/dash/requirements", "要求对照", "交付与研究"],
     ["/dash/research", "研究与报告", "交付与研究"],
-    ["/dash/results", "原始结果", "交付与研究"],
     ["/dash/live", "实时画面", "工具"],
     ["/dash/control", "远程调试", "工具"],
     ["/dash/games", "游戏与资源", "工具"],
@@ -71,7 +70,7 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     const brand = el("a", "shell-brand");
     brand.href = "/dash";
     brand.setAttribute("aria-label", "HGamey 总览");
-    brand.innerHTML = '<span class="shell-mark" aria-hidden="true">HG</span><span class="shell-name">HGamey</span>';
+    brand.innerHTML = '<img class="shell-mark" width="28" height="28" alt="" src="/dash/static/mark.svg"><span class="shell-name">HGamey</span>';
 
     const nav = el("nav", "shell-nav");
     nav.setAttribute("aria-label", "主导航");
@@ -104,17 +103,23 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     const list = el("ul");
     let group = null;
     for (const [href, label, kind] of MORE) {
-      if (kind !== group) { group = kind; const head = el("li", "shell-menu-label", kind); head.setAttribute("role", "presentation"); list.append(head); }
+      if (kind !== group) { group = kind; const head = el("li", "shell-menu-label", kind); head.setAttribute("role", "presentation"); if (kind === "工具") head.classList.add("tech"); list.append(head); }
       const li = el("li"), a = el("a", null, label);
       a.href = href;
       if (current(href)) a.setAttribute("aria-current", "page");
+      if (kind === "工具") li.classList.add("tech");
       li.append(a);
       list.append(li);
     }
     const tech = el("button", "shell-tech");
     tech.type = "button"; tech.id = "shell-tech";
+    const mode = el("button", "shell-mode", "工程师");
+    mode.type = "button";
+    mode.title = "工程师模式 · 显示技术细节和运维工具";
+    mode.onclick = () => tech.click();
     const label = () => {
       const on = document.documentElement.classList.contains("show-tech");
+      mode.setAttribute("aria-pressed", String(on));
       tech.textContent = on ? "隐藏技术细节" : "显示技术细节"; tech.setAttribute("aria-pressed", String(on));
     };
     tech.addEventListener("click", () => {
@@ -139,6 +144,7 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     });
 
     const actBox = el("div", "shell-actions");
+    actBox.append(mode);
     for (const n of actions) actBox.append(n);
 
     // 节点名按钮：圆点表示目标身份状态，点开看完整的执行目标（target.js 的 #connection-target）

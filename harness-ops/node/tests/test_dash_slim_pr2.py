@@ -59,6 +59,74 @@ class DashSlimPR2Tests(unittest.TestCase):
             if sc is not None and hasattr(sc, "close"):
                 sc.close(timeout=5.0)
 
+    def test_catalog_all_branches_annotations_and_pixel_comparison(self):
+        """Walk an empty branch and a tagged, mixed-resolution frame through the real download handler."""
+        from test_dataset_download import png
+        jid, rid = "a71100000001", "fixture-hm71-gles-burst-compact"
+        root = Path(self.jobs.path(jid, "out"))
+        root.mkdir(parents=True, exist_ok=True)
+        self.jobs._write_meta(jid, {"id": jid, "bin": "custom", "argv": ["capture"], "started": 1, "exit": 0})
+        (root / "preview.png").write_bytes(png((120, 54), (20, 30, 40)))
+        tiers = {}
+        for w, h in ((1204, 540), (3212, 1440)):
+            data = png((w, h), (10, 20, 30))
+            (root / f"{h}.png").write_bytes(data)
+            tiers[f"{w}x{h}"] = {"tonemapped": {"path": f"job:{jid}:{h}.png", "bytes": len(data), "size": [w, h]}}
+        doc = {"missing_channels": {"ui_layer": "只采三维场景"}, "frames": [
+            {"job": jid, "frame": 1816, "tiers": tiers, "quality_pass": False,
+             "quality_failed_gates": ["G-RT9"], "quality_flags": ["occlusion"], "quality_reason_zh": "前景遮挡"},
+            {"job": jid, "frame": 1817, "tiers": {}, "quality_pass": True}]}
+        (root / "dataset-manifest.json").write_text(json.dumps(doc))
+        self._reg_ds(jid, rid, frames=2)
+        base = "http://%s:%d" % self.address
+        requests = []
+        try:
+            with self._browser_page() as page:
+                page.on("request", lambda req: requests.append(req.url) if "/download?frame=" in req.url else None)
+                page.goto(base + "/dash/results")
+                self.assertEqual(page.url, base + "/dash/datasets")
+                page.wait_for_selector(".level-os")
+                self.assertTrue(page.locator('[data-filter-status=approved]').get_attribute("aria-pressed") == "true")
+                self.assertIsNone(page.evaluate("""() => HGCatalog.channel({channels:[{key:"ui"}]}, "ui_layer")"""))
+                self.assertIn("待补录", page.evaluate("""() => HGCatalog.reason({channels:[]}, "ui_layer",
+                    {os:"纯血鸿蒙 7.1",api:"GLES"})"""))
+                self.assertNotIn("B", page.evaluate("""() => HGCatalog.explain("motion_vectors",{game:"原神"})"""))
+                self.assertIn("B=1", page.evaluate("""() => HGCatalog.explain("motion_vectors",{game:"异环"})"""))
+                self.assertEqual(page.locator(".ds-version").count(), 0)
+                self.assertGreaterEqual(page.locator(".level-type").count(), 6 * 4 * 6)
+                page.click('.game-label:text-is("原神")')
+                page.click('.system-label:text-is("纯血鸿蒙 7.1")')
+                self.assertEqual(page.locator(".level-os:visible").count(), 1)
+                self.assertEqual(page.locator(".level-game:visible").count(), 1)
+                page.click('.coverage-top button')
+                self.assertGreater(page.locator(".level-os:visible").count(), 1)
+                page.click('.coverage-cell[aria-label^="纯血鸿蒙 7.1 PUBG"]')
+                self.assertIn("尚无此组合", page.locator(".branch-note:visible").first.inner_text())
+                page.click('[data-filter-status=pending]')
+                page.click('.coverage-cell[aria-label^="纯血鸿蒙 7.1 原神"]')
+                page.click("button.ds-open")
+                page.wait_for_selector(".frame-notes")
+                self.assertIn("1/2 帧带标签", page.inner_text(".frame-notes"))
+                self.assertIn("前景遮挡", page.inner_text(".frame-notes"))
+                self.assertIn("只采三维场景", page.inner_text(".channel-list"))
+                self.assertEqual(page.locator(".channel-list > div").count(), 8)
+                self.assertEqual(requests, [])
+                page.evaluate("Object.defineProperty(window,'devicePixelRatio',{get:()=>2})")
+                page.locator(".originals button").first.click()
+                page.wait_for_selector("#zoom img.ds-original")
+                self.assertIn("3212 × 1440", page.inner_text("#zoom-status"))
+                self.assertEqual(page.locator("#zoom img").evaluate("i => i.offsetWidth"), 1606)
+                page.click("#zoom-compare")
+                page.wait_for_selector(".pixel-stage > div:nth-child(2) img")
+                page.click('[data-zoom="4"]')
+                self.assertEqual(page.locator("#zoom img").evaluate_all("a=>a.map(i=>i.offsetWidth)"), [6424, 2408])
+                self.assertEqual(len(requests), 2)
+                self.assertTrue(all("thumb" not in url and "channel=tonemapped" in url for url in requests))
+                page.keyboard.press("Escape")
+                page.wait_for_selector("#zoom", state="hidden")
+        finally:
+            self._drain_caches()
+
     def test_four_tabs_overview_kpis_and_datasets_redteam_badges_and_filters(self):
         jid = "cdcdcdcdcdcd"
         out = Path(self.jobs.path(jid, "out"))
@@ -151,7 +219,9 @@ class DashSlimPR2Tests(unittest.TestCase):
             page.wait_for_url(base + "/dash/datasets*")
             page.wait_for_selector('tr.ds-version[data-result="gi-set1-compact"] .ds-rt-badge')
             self.assertIn("已三签可交付", page.text_content('tr.ds-version[data-result="gi-set1-compact"] .ds-rt-badge'))
-            self.assertIn("已拦截 VETO", page.text_content('tr.ds-version[data-result="gi-set2-compact"] .ds-rt-badge'))
+            self.assertEqual(page.locator('tr.ds-version[data-audit=vetoed]').count(), 0)
+            page.click('button[data-filter-status="all"]')
+            self.assertIn("带问题标签", page.text_content('tr.ds-version[data-result="gi-set2-compact"] .ds-rt-badge'))
             self.assertEqual("待红队签审", page.text_content('tr.ds-version[data-result="gi-set3-compact"] .ds-rt-badge'))
             reason = page.locator(".ds-reason:visible")
             self.assertEqual(reason.count(), 1)
@@ -171,7 +241,9 @@ class DashSlimPR2Tests(unittest.TestCase):
             page.keyboard.press("Escape")
             self.assertEqual(page.input_value("#ds-search"), "")
 
-            # Raw capture is folded by default when >=5 compact sets exist
+            # Raw versions stay in archive or explicit all. Engineer controls may fold them.
+            page.click('.shell-mode')
+            page.locator('.ds-filter-check:has-text("显示原始 raw") input').uncheck()
             self.assertEqual(page.locator('tr.ds-version[data-result="gi-raw-capture-1"]').count(), 0)
             # Clicking approved filter shows only approved rows
             page.click('button[data-filter-status="approved"]')
@@ -538,7 +610,9 @@ class DashSlimPR2Tests(unittest.TestCase):
         base = "http://%s:%d" % self.address
         try:
             with self._browser_page() as page:
-                page.goto(base + "/dash/datasets")
+                page.goto(base + "/dash/datasets?status=all")
+                page.wait_for_selector("#ds-search")
+                page.fill("#ds-search", "gi-batch")
                 page.wait_for_selector('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge')
                 self.assertIn("摘要漂移", page.text_content('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge'))
                 self.assertIn("不行原因（摘要漂移）", page.inner_text(".ds-reason-row"))

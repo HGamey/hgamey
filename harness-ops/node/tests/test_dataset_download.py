@@ -265,13 +265,13 @@ class DatasetDownloadTests(unittest.TestCase):
         self.register()
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1366, "height": 900})
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.click('tr[data-result="ds-get"]')
             panel = page.locator('tr[data-result="ds-get"] + tr.ds-detail td')
             panel.locator(".ds-get a:has-text('下载全部')").wait_for()
             page.wait_for_function("() => document.querySelectorAll('.ds-pair-tile figcaption a').length === 6 && document.querySelectorAll('.ds-pair-title a').length === 2")
             self.assertEqual(panel.evaluate("td => [...td.children].map(c => c.className)"),
-                             ["ds-record", "ds-get", "ds-section ds-pairs", "ds-tech"], "the downloads and previews come first")
+                             ["ds-record tech", "channel-panel", "originals", "ds-get", "ds-section ds-pairs", "ds-tech"], "the downloads and previews come first")
             self.assertFalse(panel.locator(".ds-tech").evaluate("d => d.open"))
             for technical in ("ds-get", INDEX, CAPTURE):
                 self.assertNotIn(technical, panel.evaluate("td => [...td.children].filter(c => !c.matches('.ds-tech')).map(c => c.innerText).join(' ')"),
@@ -308,7 +308,7 @@ class DatasetDownloadTests(unittest.TestCase):
         captions = "f => [...f.querySelectorAll('figcaption')].map(c => [...c.querySelectorAll('a')].map(a => [a.textContent, a.getAttribute('download')]))"
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1366, "height": 900})
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.click('tr[data-result="ds-get"]')
             page.wait_for_function("() => document.querySelectorAll('.ds-pair-tile figcaption a').length === 6")
             frames = page.locator(".ds-pair-frame")

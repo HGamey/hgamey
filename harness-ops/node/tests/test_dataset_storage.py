@@ -764,7 +764,8 @@ class DatasetStorageTests(unittest.TestCase):
                 "value": self.steer_cookie.split("=", 1)[1],
                 "url": "http://%s:%d" % self.address,
             }])
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             row = page.locator('tr.ds-version[data-result="ds-store-ui"]')
             row.wait_for(state="visible", timeout=10000)
             row.click()
@@ -983,7 +984,8 @@ class DatasetStorageTests(unittest.TestCase):
                 "value": self.steer_cookie.split("=", 1)[1],
                 "url": "http://%s:%d" % self.address,
             }])
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
 
             banner = page.locator("#ds-stale-replicas")
             banner.wait_for(state="visible", timeout=10000)
@@ -1272,7 +1274,8 @@ class DatasetStorageTests(unittest.TestCase):
                 "value": self.steer_cookie.split("=", 1)[1],
                 "url": "http://%s:%d" % self.address,
             }])
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
 
             summary = page.locator("#ds-center-summary")
             summary.wait_for(state="visible", timeout=10000)
@@ -1414,7 +1417,8 @@ class DatasetAutoSyncTests(unittest.TestCase):
 
         # Playwright UI shows auto-synced state and actor=auto in history.
         with self._browser_page() as page:
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             row = page.locator('tr.ds-version[data-result="ds-auto-1"]')
             row.wait_for(state="visible", timeout=10000)
             row.click()
@@ -1517,7 +1521,8 @@ class DatasetAutoSyncTests(unittest.TestCase):
 
         # Verify failure reason is shown directly on /dash/datasets row and expanded panel.
         with self._browser_page() as page:
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             row = page.locator('tr.ds-version[data-result="ds-auto-fail"]')
             row.wait_for(state="visible", timeout=10000)
             row.locator(".ds-autosync-tag", has_text="自动同步失败 · 自动副本").wait_for(state="visible", timeout=10000)
@@ -1896,7 +1901,8 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
 
             # Playwright UI: storage targets bar shows free & floor; waiting dataset shows「空间不足，未同步」.
             with self._browser_page() as page:
-                page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+                page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+                page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
                 tbar = page.locator("#ds-storage-targets")
                 tbar.wait_for(state="visible", timeout=10000)
                 tbar_text = tbar.inner_text()
@@ -2802,7 +2808,8 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
                 "value": self.steer_cookie.split("=", 1)[1],
                 "url": "http://%s:%d" % self.address,
             }])
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             page.locator('tr.ds-version[data-result="ui-cold-old"]').wait_for(state="visible", timeout=10000)
             # Wait for /datasets/storage to finish rendering #ds-storage-targets.
             page.locator("#ds-storage-targets").wait_for(state="visible", timeout=10000)

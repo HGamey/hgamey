@@ -53,7 +53,7 @@ class DatasetSampleTests(unittest.TestCase):
         self.assertIn("frame_00000.png", value["items"]["ds-sim"][0]["url"])
 
         with self._browser_page() as page:
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             name = lambda text: page.locator(".ds-name", has_text=text)   # noqa: E731
             page.wait_for_selector(".ds-sample img")
             page.wait_for_function("() => [...document.querySelectorAll('.ds-sample img')].every(i => i.complete && i.naturalWidth === 2)")

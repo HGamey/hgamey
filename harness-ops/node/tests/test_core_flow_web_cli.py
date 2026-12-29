@@ -2684,9 +2684,9 @@ class CoreFlowTests(unittest.TestCase):
         with self._browser_page() as page:
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("request", lambda request: reads.append(request.url.split("/sources/")[1].split("?")[0]) if "/sources/" in request.url else None)
-            self.assertEqual(page.goto(base + "/dash/datasets").status, 200)
+            self.assertEqual(page.goto(base + "/dash/datasets?status=all").status, 200)
             page.wait_for_function("() => document.getElementById('message').textContent === '还没有登记过数据集。'", timeout=20000)
-            self.assertTrue(page.is_hidden("#datasets"))
+            self.assertGreater(page.locator("#datasets .level-os").count(), 0)
             self.assertEqual(page.get_attribute('.shell-tabs [data-tab="datasets"]', "aria-current"), "page")
             self.assertEqual(page.text_content('.shell-tabs [data-tab="datasets"]'), "数据")
             self.assertEqual(self.web("POST", "/research-state/research/sr-data", self.write("create-sr-data", {"title": "采数据", "objective": "试点"}))[0], 201)
@@ -2712,9 +2712,9 @@ class CoreFlowTests(unittest.TestCase):
             rows = page.eval_on_selector_all(".ds-table tbody tr:not(.ds-detail)", "e => e.map(r => [...r.children].map(c => c.textContent))")
             self.assertEqual([row[0] for row in rows if len(row) == 1], ["genshin-sr2 个版本原神画面，真实配对", "ui-crops1 个版本原神画面，无配对"], "newest registration first; no plain result")
             versions = [row for row in rows if len(row) > 1]
-            self.assertEqual([row[:2] for row in versions], [["v10待红队签审", "真实配对"], ["v20（已替代）待红队签审", "模拟低清"], ["未写版本待红队签审", "无配对"]], "current versions first, then superseded versions")
-            self.assertEqual(versions[1], ["v20（已替代）待红队签审", "模拟低清", "原神 genshin 5.1", "HONOR", "framedump", "12,000", "16", "9,600 / 1,200 / 1,200", "41.0 GB"])
-            self.assertEqual(versions[0][4:], ["—"] * 5, "what is not known says nothing")
+            self.assertEqual([row[:2] for row in versions], [["v10待红队签审", "真实配对"], ["v20（已替代）待红队签审", "模拟低清"], ["查看样本待红队签审", "无配对"]], "current versions first, then superseded versions")
+            self.assertEqual(versions[1][:9], ["v20（已替代）待红队签审", "模拟低清", "原神 genshin 5.1", "HONOR", "framedump", "12,000", "16", "9,600 / 1,200 / 1,200", "41.0 GB"])
+            self.assertEqual(versions[0][4:9], [""] * 5, "what is not known says nothing")
             self.assertEqual(page.get_attribute('tr[data-result="ds-old"] .ds-pairing', "class"), "tag warn ds-pairing")
             self.assertEqual(reads, [], "nothing is read until a row is opened")
             panel = 'tr[data-result="ds-old"] + .ds-detail'

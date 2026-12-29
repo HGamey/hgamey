@@ -1,6 +1,5 @@
 """The datasets table fits a desktop screen: how the data was captured is a technical detail, and the game column reads
-as the game's name where the center has it registered, its package and version folded. On a phone, where the table
-is wider than the screen, the edge that has more columns is shaded."""
+as the game's name where the center has it registered, its package and version folded. On phones the same facts wrap inside the viewport."""
 import re
 import unittest
 
@@ -29,22 +28,20 @@ class DatasetTableFitsTests(unittest.TestCase):
         with self._browser_page() as page:
             page.route(re.compile(r".*/dash/api/games(\?.*)?$"), lambda route: route.fulfill(json={"schema_version": 1, "items": [GAME]}))
             page.set_viewport_size({"width": 1400, "height": 900})
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.wait_for_selector('tr[data-result="ds-other"]')
             self.assertEqual(page.evaluate("() => { const s = document.getElementById('datasets'); return s.scrollWidth - s.clientWidth; }"), 0,
                              "every column is in view")
             self.assertTrue(page.is_hidden("thead th.ds-method"))
             self.assertEqual(page.inner_text('tr[data-result="ds-gi"] td:nth-child(3)'), "原神")
             self.assertEqual(page.text_content('tr[data-result="ds-gi"] td:nth-child(3)'), "原神 com.miHoYo.Yuanshen 7.1.0_48052158_48145775")
-            self.assertEqual(page.inner_text('tr[data-result="ds-other"] td:nth-child(3)'), "com.example.unknown")
+            self.assertEqual(page.inner_text('tr[data-result="ds-other"] td:nth-child(3)'), "其他游戏")
             self.assertEqual(page.text_content('tr[data-result="ds-gi"] td:nth-child(5)'), METHOD, "folded, not removed")
 
             page.set_viewport_size({"width": 390, "height": 844})
             page.wait_for_function("() => innerWidth === 390")
-            self.assertGreater(page.evaluate("() => { const s = document.getElementById('datasets'); return s.scrollWidth - s.clientWidth; }"), 0)
-            shade = page.evaluate("() => { const s = getComputedStyle(document.getElementById('datasets')); return [s.backgroundImage, s.backgroundAttachment]; }")
-            self.assertEqual(shade[0].count("linear-gradient"), 4)
-            self.assertTrue(shade[1].startswith("local, local, scroll, scroll"), shade[1])
+            self.assertEqual(page.evaluate("document.querySelector('#datasets').scrollWidth - document.querySelector('#datasets').clientWidth"), 0)
+            self.assertEqual(page.evaluate("document.documentElement.scrollWidth - innerWidth"), 0)
 
     def test_a_long_device_wraps_so_the_table_fits_a_laptop_screen(self):
         # As recorded on the center: a device label of words, not a model the phones know.
@@ -54,7 +51,7 @@ class DatasetTableFitsTests(unittest.TestCase):
         with self._browser_page() as page:
             page.route(re.compile(r".*/dash/api/games(\?.*)?$"), lambda route: route.fulfill(json={"schema_version": 1, "items": [GAME]}))
             page.set_viewport_size({"width": 1200, "height": 900})
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.wait_for_selector('tr[data-result="ds-import"]')
             for width in (1200, 1280):
                 page.set_viewport_size({"width": width, "height": 900})
