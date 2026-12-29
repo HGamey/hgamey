@@ -13,7 +13,7 @@
     pending_vlm: ['待视觉复核', 'warn'],
     pending_redteam: ['待红队签审', 'warn'],
   };
-  const COLUMNS = [['版本'], ['配对'], ['游戏'], ['设备', 'ds-dev'], ['采集方法', 'tech ds-method'], ['帧数', 'num'], ['场景', 'num'], ['训练 / 验证 / 测试', 'num'], ['大小', 'num']];
+  const COLUMNS = [['版本'], ['配对'], ['游戏', 'tech'], ['设备', 'ds-dev tech'], ['采集方法', 'tech ds-method'], ['帧数', 'num'], ['场景', 'num'], ['训练 / 验证 / 测试', 'num'], ['大小', 'num']];
   const PREVIEW = /\.(png|jpe?g|webp|gif|avif)$/i, MIME = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif'};
   const REPORTS = ['qa_report.json', 'manifest.json', 'split.json'], FIRST_PREVIEWS = 8, TEXT_LIMIT = 1 << 20;
   const opened = new Set(), unfolded = new Set();   // result IDs and replaced dataset names open across a refresh
@@ -197,7 +197,9 @@
       btn.type = 'button';
       btn.onclick = () => {
         if (os === 'all' && game === 'all') search.value = '';
-        selectGroup(os ?? filterState.os, game ?? filterState.game);
+        const reset = btn.getAttribute('aria-pressed') === 'true';
+        selectGroup(os == null ? filterState.os : reset ? 'all' : os,
+          game == null ? filterState.game : reset ? 'all' : game);
       };
       matrixButtons.push({btn, os, game});
       return btn;
@@ -206,17 +208,10 @@
     top.append(el('h2', '游戏与系统覆盖'), el('span', '✓ 三签交付', 'is-ready'), el('span', '! 问题标签', 'is-issue'),
       choice('清除筛选', 'all', 'all', 'ghost'));
     const map = el('div', null, 'coverage-map');
-    const filters = el('div', null, 'coverage-picks');
-    for (const [field, labels, label] of [['game',dims.games,'全部游戏'],['os',dims.systems,'全部系统']]) {
-      const strip = el('div');
-      for (const value of ['all',...labels]) strip.append(choice(value === 'all' ? label : value,
-        field === 'os' ? value : null, field === 'game' ? value : null, 'filter-chip'));
-      filters.append(strip);
-    }
     grid.append(el('span', '系统 / 游戏'));
-    for (const game of dims.games) grid.append(el('strong', game));
+    for (const game of dims.games) grid.append(choice(game, null, game, 'game-label'));
     for (const os of dims.systems) {
-      grid.append(el('span', os, 'system-label'));
+      grid.append(choice(os, os, null, 'system-label'));
       for (const game of dims.games) {
         const subset = allLoadedItems.filter(it => it.catalog.os === os && it.catalog.game === game);
         const n = countByStatus(subset);
@@ -231,7 +226,7 @@
     // Wrap wide catalogs by system on narrow screens instead of losing game columns.
     grid.classList.toggle('many-games', dims.games.length > 4);
     map.append(grid);
-    coverage.replaceChildren(top, map, filters);
+    coverage.replaceChildren(top, map);
     coverage.hidden = false;
   }
   function track(items, specReady) {
@@ -337,7 +332,9 @@
       btn.lastChild.textContent = counts[key];
     }
     for (const {btn, game, os} of matrixButtons) {
-      btn.setAttribute('aria-pressed', String((!game || filterState.game === game) && (!os || filterState.os === os)));
+      if (game === 'all' && os === 'all') {
+        btn.disabled = !query && filterState.os === 'all' && filterState.game === 'all';
+      } else btn.setAttribute('aria-pressed', String((!game || filterState.game === game) && (!os || filterState.os === os)));
     }
     for (const b of branches) {
       const rows = b.rows.filter(it => matches.has(it.result_id));
@@ -1652,12 +1649,10 @@
     const latest = rs.latest || rs;
     const rtRow = el('div', null, 'ds-storage-row ds-rt-detail');
     const k = auditKey(rs);
-    const [rtLabel, rtTone] = REDTEAM_BADGE[k] || REDTEAM_BADGE.pending_redteam;
     const reason = rejectionText(rs);
     if (reason) rtRow.append(el('div', reason, 'ds-reason'));
     const note = latest.note ?? rs.signoff_note;
     if (note) rtRow.append(el('div', '签审原文：' + note, 'ds-signoff-note tech'));
-    rtRow.append(el('span', `红队签审 · ${rtLabel}`, `tag ${rtTone}`));
     const rtParts = [];
     if (latest.signer_actor) rtParts.push(`签审人 ${latest.signer_actor}`);
     if (latest.verdict) rtParts.push(`结论 ${latest.verdict}`);
