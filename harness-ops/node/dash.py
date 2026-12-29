@@ -2168,7 +2168,6 @@ class Dash:
                 for prev_i, prev_free in bucket:
                     if abs(int(prev_free) - int(free)) <= drift_limit:
                         _union(prev_i, i)
-                        break
                 bucket.append((i, free))
 
         groups = {}

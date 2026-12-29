@@ -3166,6 +3166,24 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             grp_sets = [set(d.get("merged_ids") or [d["id"]]) for d in tr]
             self.assertIn({"A", "B", "C"}, grp_sets)
             self.assertIn({"D"}, grp_sets)
+        # All 6 permutations of 3 SSH targets (500 / 504 / 508 GiB on 1000 GiB -> 0.5% drift = 5 GiB) must merge into 1 group!
+        import itertools
+        gib = 1 << 30
+        ssh_chain = [
+            ({"id": "S1", "name": "共享盘（冷）", "role": "cold", "ok": True, "pending": False,
+              "total_bytes": 1000 * gib, "free_bytes": 500 * gib, "used_pct": 50.0, "below_floor": False},
+             None, "user@host-z", None),
+            ({"id": "S2", "name": "共享盘（交）", "role": "delivery", "ok": True, "pending": False,
+              "total_bytes": 1000 * gib, "free_bytes": 504 * gib, "used_pct": 49.6, "below_floor": False},
+             None, "user@host-z", None),
+            ({"id": "S3", "name": "共享盘（备）", "role": "replica", "ok": True, "pending": False,
+              "total_bytes": 1000 * gib, "free_bytes": 508 * gib, "used_pct": 49.2, "below_floor": False},
+             None, "user@host-z", None),
+        ]
+        for perm in itertools.permutations(ssh_chain):
+            tr_p = dash.Dash._dedup_storage_disks(list(perm))
+            self.assertEqual(len(tr_p), 1, [x[0]["id"] for x in perm])
+            self.assertEqual(set(tr_p[0]["merged_ids"]), {"S1", "S2", "S3"})
 
         # ── 8. P2-4: `fleet_health` human-readable Chinese durations in alerts ──
         self.assertEqual(fleet_health.format_duration_zh(45), "45 秒")
