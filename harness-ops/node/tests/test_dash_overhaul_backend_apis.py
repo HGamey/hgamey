@@ -2701,11 +2701,25 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertTrue(cc_144_full["missing_notes_complete"])
 
         # ── 2. P0-3: SQLite indexes & `/dash/api/jobs?state=running` pushdown skips done remote targets ──
+        import job_targets as job_targets_mod
         with sqlite3.connect(self.jobs.dispatch.queue.path) as qdb:
             idx_names = {r[0] for r in qdb.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         self.assertIn("idx_jobs_state_seq", idx_names)
         self.assertIn("idx_jobs_state_sort", idx_names)
-        self.assertIn("idx_job_targets_obs_state", idx_names)
+        self.assertIn("idx_job_targets_obs_state_v2", idx_names)
+        # Upgrade path from legacy R1 non-COALESCE `idx_job_targets_obs_state` -> `idx_job_targets_obs_state_v2`
+        with sqlite3.connect(self.jobs.dispatch.queue.path) as qdb:
+            qdb.execute("DROP INDEX IF EXISTS idx_job_targets_obs_state_v2")
+            qdb.execute(
+                "CREATE INDEX idx_job_targets_obs_state "
+                "ON job_targets(json_extract(value, '$.observation.queue.state'), job_id DESC)"
+            )
+            qdb.commit()
+        job_targets_mod.JobTargets(self.jobs.dispatch.queue)
+        with sqlite3.connect(self.jobs.dispatch.queue.path) as qdb:
+            upgraded_idx = {r[0] for r in qdb.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        self.assertNotIn("idx_job_targets_obs_state", upgraded_idx)
+        self.assertIn("idx_job_targets_obs_state_v2", upgraded_idx)
 
         targets_store = self.jobs.center.targets
         done_jid = "a10000000001"
@@ -2750,7 +2764,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
                 "THEN json_extract(value, '$.submitted_at') ELSE 0 END, 0) DESC, job_id DESC LIMIT 200 OFFSET 0"
             ).fetchall()
             plan_txt = " ".join(str(r[-1]) for r in plan_rows)
-            self.assertIn("SEARCH job_targets USING INDEX idx_job_targets_obs_state", plan_txt)
+            self.assertIn("SEARCH job_targets USING INDEX idx_job_targets_obs_state_v2", plan_txt)
             self.assertNotIn("SCAN job_targets", plan_txt)
         # Remote unsent cancelled target (observation=None, sent_at=None, stop=cancel) MUST appear in ?state=finished
         canc_jid = "a10000000004"
@@ -2972,6 +2986,87 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         finally:
             self.board.monitor = orig_mon
 
+        # Concurrent FleetState race isolation: stale keep-alive MUST NEVER overwrite or prematurely wake regular request()!
+        # Subcase A: regular finishes BEFORE stale meta -> stale meta discarded (no offline regression, no history append)
+        reg_leases_a = mock.MagicMock()
+        reg_leases_a.bins = {"phonefarm": ("/bin/true", "/tmp")}
+        reg_leases_a.env = {}
+        reg_leases_a.reclaimed = None
+        reg_leases_a.snapshot.return_value = {"status": "clear", "error": None, "entries": []}
+        fs_race_a = node_fleet.FleetState(str(fs_base / "pf_a"), None, str(fs_base / "shots_a"), lease_state=reg_leases_a)
+        self.addCleanup(fs_race_a.close)
+        meta_a_started = threading.Event()
+        meta_a_release = threading.Event()
+        sample_a_n = [0]
+
+        def _sample_race_a(*_a, **_kw):
+            sample_a_n[0] += 1
+            if sample_a_n[0] == 1:
+                meta_a_started.set()
+                meta_a_release.wait(timeout=3.0)
+                return ({"devices": [{"serial": "RACE1", "online": False}]}, None, None)
+            return ({"devices": [{"serial": "RACE1", "online": True}]}, None, None)
+
+        with mock.patch.object(fs_race_a, "_sample", side_effect=_sample_race_a):
+            self.assertTrue(fs_race_a.refresh_metadata_async(min_age_s=0.0))
+            self.assertTrue(meta_a_started.wait(timeout=3.0))
+            snap_reg = fs_race_a.request(wait=3.0, observe=False)
+            self.assertEqual(snap_reg["devices"][0]["online"], True)
+            hist_before = len(fs_race_a.history())
+            ts_before = snap_reg["sampled_at"]
+            meta_a_release.set()
+            for _ in range(50):
+                if not getattr(fs_race_a, "_meta_refreshing", False):
+                    break
+                time.sleep(0.01)
+            snap_after = fs_race_a.snapshot()
+            self.assertEqual(snap_after["devices"][0]["online"], True)
+            self.assertEqual(snap_after["sampled_at"], ts_before)
+            self.assertEqual(len(fs_race_a.history()), hist_before)
+
+        # Subcase B: stale meta finishes BEFORE regular -> MUST NOT prematurely wake request(wait) with offline result!
+        fs_race_b = node_fleet.FleetState(str(fs_base / "pf_b"), None, str(fs_base / "shots_b"), lease_state=reg_leases_a)
+        self.addCleanup(fs_race_b.close)
+        meta_b_started = threading.Event()
+        meta_b_release = threading.Event()
+        reg_b_started = threading.Event()
+        reg_b_release = threading.Event()
+        sample_b_n = [0]
+
+        def _sample_race_b(*_a, **_kw):
+            sample_b_n[0] += 1
+            if sample_b_n[0] == 1:
+                meta_b_started.set()
+                meta_b_release.wait(timeout=3.0)
+                return ({"devices": [{"serial": "RACE2", "online": False}]}, None, None)
+            reg_b_started.set()
+            reg_b_release.wait(timeout=3.0)
+            return ({"devices": [{"serial": "RACE2", "online": True}]}, None, None)
+
+        req_b_done = threading.Event()
+        req_b_res = {}
+
+        def _call_req_b():
+            req_b_res["snap"] = fs_race_b.request(wait=3.0, observe=False)
+            req_b_done.set()
+
+        with mock.patch.object(fs_race_b, "_sample", side_effect=_sample_race_b):
+            self.assertTrue(fs_race_b.refresh_metadata_async(min_age_s=0.0))
+            self.assertTrue(meta_b_started.wait(timeout=3.0))
+            t_req_b = threading.Thread(target=_call_req_b, daemon=True)
+            t_req_b.start()
+            self.assertTrue(reg_b_started.wait(timeout=3.0))
+            # Let stale meta finish while regular sample is still in flight
+            meta_b_release.set()
+            for _ in range(50):
+                if not getattr(fs_race_b, "_meta_refreshing", False):
+                    break
+                time.sleep(0.01)
+            self.assertFalse(req_b_done.is_set(), "stale meta must NOT prematurely wake regular request(wait)")
+            reg_b_release.set()
+            self.assertTrue(req_b_done.wait(timeout=3.0))
+            self.assertEqual(req_b_res["snap"]["devices"][0]["online"], True)
+
         # ── 5. P1-2: `/dash/api/command` archived zombie question filter + phones[] online/status/display_model ──
         fake_agents = [
             {"name": "active-agent", "enabled": True, "tags": []},
@@ -3051,6 +3146,26 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertEqual(deduped[1]["id"], "server-10t-other-host")
         self.assertEqual(deduped[2]["id"], "unknown-disk-1")
         self.assertEqual(deduped[3]["id"], "unknown-disk-2")
+        # Transitive grouping (order-independent): A(st_dev=42, dg="g"), B(st_dev=42, dg=None), C(ssh, dg="g") -> 1 group!
+        # Same host with different explicit disk_groups ("g1" vs "g2") stays strictly separate.
+        item_a = ({"id": "A", "name": "10T 共享盘（冷存储）", "role": "cold", "ok": True, "pending": False,
+                   "total_bytes": 10_000_000_000_000, "free_bytes": 8_000_000_000_000, "used_pct": 20.0, "below_floor": False},
+                  42, "", "g")
+        item_b = ({"id": "B", "name": "10T 共享盘（本地挂载）", "role": "replica", "ok": True, "pending": False,
+                   "total_bytes": 10_000_000_000_000, "free_bytes": 7_990_000_000_000, "used_pct": 20.1, "below_floor": False},
+                  42, "", None)
+        item_c = ({"id": "C", "name": "10T 共享盘（交付目录）", "role": "delivery", "ok": True, "pending": False,
+                   "total_bytes": 10_000_000_000_000, "free_bytes": 8_000_000_000_000, "used_pct": 20.0, "below_floor": False},
+                  None, "user@host-a", "g")
+        item_d = ({"id": "D", "name": "10T 独立盘（其他分组）", "role": "replica", "ok": True, "pending": False,
+                   "total_bytes": 10_000_000_000_000, "free_bytes": 8_000_000_000_000, "used_pct": 20.0, "below_floor": False},
+                  None, "user@host-a", "g-other")
+        for order in ([item_a, item_b, item_c, item_d], [item_c, item_b, item_a, item_d], [item_b, item_c, item_a, item_d]):
+            tr = dash.Dash._dedup_storage_disks(order)
+            self.assertEqual(len(tr), 2)
+            grp_sets = [set(d.get("merged_ids") or [d["id"]]) for d in tr]
+            self.assertIn({"A", "B", "C"}, grp_sets)
+            self.assertIn({"D"}, grp_sets)
 
         # ── 8. P2-4: `fleet_health` human-readable Chinese durations in alerts ──
         self.assertEqual(fleet_health.format_duration_zh(45), "45 秒")

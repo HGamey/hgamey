@@ -45,8 +45,9 @@ class JobTargets:
                         updates.append((_target_search_text(mrow['job_id'], val_obj), mrow['job_id']))
                     db.executemany('UPDATE job_targets SET search_text=? WHERE job_id=?', updates)
             db.execute(f'CREATE INDEX IF NOT EXISTS job_targets_sort_started ON job_targets({_SORT_STARTED_EXPR} DESC, job_id DESC)')
+            db.execute("DROP INDEX IF EXISTS idx_job_targets_obs_state")
             db.execute(
-                "CREATE INDEX IF NOT EXISTS idx_job_targets_obs_state "
+                "CREATE INDEX IF NOT EXISTS idx_job_targets_obs_state_v2 "
                 f"ON job_targets({_OBS_STATE_EXPR}, {_SORT_STARTED_EXPR} DESC, job_id DESC)"
             )
 

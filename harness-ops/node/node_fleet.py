@@ -63,6 +63,7 @@ class FleetState:
         self._closed = False
         self._active_until = self._shots_until = self._next_at = 0.0
         self._attempt = 0
+        self._regular_gen = 0
         self._fleet = None
         self._sampled_at = None
         self._attempted_at = None
@@ -125,18 +126,22 @@ class FleetState:
 
     def refresh_metadata_async(self, *, min_age_s=45.0):
         """Single-flight non-blocking metadata-only probe when cached sample is missing or >= min_age_s old.
-        Never calls leases.snapshot(), never captures screenshots, and never runs phone_cleanup."""
+        Never calls leases.snapshot(), never captures screenshots, never runs phone_cleanup, and never
+        overwrites or wakes a concurrent regular `request()` sample."""
         with self._condition:
             if self._closed or self._refreshing or getattr(self, "_meta_refreshing", False):
                 return False
             if self._sampled_at is not None and (time.time() - self._sampled_at) < float(min_age_s):
                 return False
             self._meta_refreshing = True
-            t = threading.Thread(target=self._run_meta_refresh, daemon=True, name="node-fleet-meta")
+            start_gen = self._regular_gen
+            t = threading.Thread(
+                target=self._run_meta_refresh, args=(start_gen,), daemon=True, name="node-fleet-meta"
+            )
             t.start()
             return True
 
-    def _run_meta_refresh(self):
+    def _run_meta_refresh(self, start_gen):
         fleet, error, deferred = None, None, None
         try:
             executable, cwd = (self.leases.bins["phonefarm"] if self.leases else
@@ -151,7 +156,8 @@ class FleetState:
             error = f"fleet 采样失败: {type(e).__name__} {str(e)[:200]}"
         with self._condition:
             self._meta_refreshing = False
-            if self._closed:
+            # Never overwrite a newer/concurrent regular sample and never increment _attempt or wake request(wait).
+            if self._closed or self._refreshing or self._regular_gen != start_gen:
                 return
             if fleet is not None:
                 self._fleet, self._sampled_at = fleet, time.time()
@@ -162,8 +168,6 @@ class FleetState:
             elif error is not None or deferred is not None:
                 self._attempted_at = time.time()
                 self._error, self._deferred = error, deferred
-            self._attempt += 1
-            self._condition.notify_all()
 
     def request(self, wait=0, *, observe=False):
         """Activate bounded sampling. Metadata requests never enable screenshots."""
@@ -174,6 +178,8 @@ class FleetState:
             self._active_until = now + VIEW_IDLE_S
             if observe:
                 self._shots_until = now + VIEW_IDLE_S
+            if self._refreshing or now >= self._next_at:
+                self._regular_gen += 1
             attempt = self._attempt
             if self._thread is None:
                 self._thread = threading.Thread(target=self._run, daemon=True, name="node-fleet")
@@ -250,6 +256,7 @@ class FleetState:
                 if self._closed:
                     return
                 self._attempted_at = time.time()
+                self._regular_gen += 1
                 self._refreshing, self._deferred = True, None
             fleet, error, deferred, lock = None, None, None, dict(status="unknown")
             try:

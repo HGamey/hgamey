@@ -2100,8 +2100,9 @@ class Dash:
 
     @staticmethod
     def _dedup_storage_disks(entries):
-        """Merge storage targets that explicitly share a `disk_group`, local `st_dev`, or identical `ssh.destination` FS.
-        Never merges targets with distinct `disk_group`, distinct `ssh.destination`, or unknown backing identity."""
+        """Transitively merge storage targets that share a `disk_group`, local `st_dev`, or identical
+        `ssh.destination` FS (when neither declares a `disk_group` and `free_bytes` is within 0.5% drift).
+        Order-independent via Union-Find; never merges distinct `disk_group`, distinct `ssh.destination`, or unknown identity."""
         def _split_name(name):
             s = str(name or "").strip()
             for o, c in (("（", "）"), ("(", ")")):
@@ -2110,37 +2111,76 @@ class Dash:
                     return head.strip(), tail[:-1].strip()
             return s, ""
 
-        merged = []
-        group_to_idx = {}
-        dev_to_idx = {}
-        ssh_candidates = {}
+        norm = []
         for entry in entries:
             if len(entry) == 4:
                 disk, st_dev, ssh_dest, disk_group = entry
             else:
                 disk, st_dev, ssh_dest = entry
                 disk_group = None
-            tot, free = disk.get("total_bytes"), disk.get("free_bytes")
-            match_idx = None
+            norm.append((dict(disk), st_dev, str(ssh_dest or "").strip(), str(disk_group or "").strip() or None))
+        n = len(norm)
+        if n == 0:
+            return []
+
+        parent = list(range(n))
+
+        def _find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _union(a, b):
+            ra, rb = _find(a), _find(b)
+            if ra != rb:
+                if ra < rb:
+                    parent[rb] = ra
+                else:
+                    parent[ra] = rb
+
+        by_group = {}
+        by_dev = {}
+        ssh_buckets = {}
+        for i, (disk, st_dev, ssh_dest, disk_group) in enumerate(norm):
             if disk_group:
-                match_idx = group_to_idx.get(disk_group)
-            elif st_dev is not None:
-                match_idx = dev_to_idx.get(st_dev)
-            elif (
-                ssh_dest
+                if disk_group in by_group:
+                    _union(by_group[disk_group], i)
+                else:
+                    by_group[disk_group] = i
+            if st_dev is not None:
+                if st_dev in by_dev:
+                    _union(by_dev[st_dev], i)
+                else:
+                    by_dev[st_dev] = i
+            tot, free = disk.get("total_bytes"), disk.get("free_bytes")
+            if (
+                not disk_group
+                and ssh_dest
                 and disk.get("ok")
                 and isinstance(tot, (int, float))
                 and tot > 0
                 and isinstance(free, (int, float))
             ):
+                bkey = (ssh_dest, int(tot))
                 drift_limit = max(int(tot * 0.005), 1 << 28)
-                for idx in ssh_candidates.get((str(ssh_dest), int(tot)), ()):
-                    base_free = merged[idx].get("free_bytes")
-                    if isinstance(base_free, (int, float)) and abs(int(base_free) - int(free)) <= drift_limit:
-                        match_idx = idx
+                bucket = ssh_buckets.setdefault(bkey, [])
+                for prev_i, prev_free in bucket:
+                    if abs(int(prev_free) - int(free)) <= drift_limit:
+                        _union(prev_i, i)
                         break
-            if match_idx is not None:
-                base = merged[match_idx]
+                bucket.append((i, free))
+
+        groups = {}
+        for i in range(n):
+            groups.setdefault(_find(i), []).append(i)
+
+        merged = []
+        for root in sorted(groups):
+            idxs = groups[root]
+            base = dict(norm[idxs[0]][0])
+            for idx in idxs[1:]:
+                disk = norm[idx][0]
                 base_ids = base.setdefault("merged_ids", [base["id"]])
                 if disk.get("id") and disk["id"] not in base_ids:
                     base_ids.append(disk["id"])
@@ -2148,6 +2188,7 @@ class Dash:
                 if disk.get("role") and disk["role"] not in base_roles:
                     base_roles.append(disk["role"])
                 base["below_floor"] = bool(base.get("below_floor") or disk.get("below_floor"))
+                free = disk.get("free_bytes")
                 if isinstance(base.get("free_bytes"), (int, float)) and isinstance(free, (int, float)):
                     base["free_bytes"] = min(base["free_bytes"], free)
                 if isinstance(base.get("used_pct"), (int, float)) and isinstance(disk.get("used_pct"), (int, float)):
@@ -2161,22 +2202,7 @@ class Dash:
                     base["name"] = f"{p1}（{' / '.join(parts)}）"
                 elif disk.get("name") and disk["name"] not in str(base.get("name") or ""):
                     base["name"] = f"{base.get('name') or ''} / {disk['name']}".strip(" /")
-            else:
-                copy_d = dict(disk)
-                new_idx = len(merged)
-                merged.append(copy_d)
-                if disk_group:
-                    group_to_idx[disk_group] = new_idx
-                elif st_dev is not None:
-                    dev_to_idx[st_dev] = new_idx
-                elif (
-                    ssh_dest
-                    and disk.get("ok")
-                    and isinstance(tot, (int, float))
-                    and tot > 0
-                    and isinstance(free, (int, float))
-                ):
-                    ssh_candidates.setdefault((str(ssh_dest), int(tot)), []).append(new_idx)
+            merged.append(base)
         return merged
 
     def summary(self, *, refresh=False, include_archived=False, include_retired=False):
