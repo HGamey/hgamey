@@ -432,6 +432,29 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertIn("REDTEAM_SIGNOFF_HARD_LOCK", gates_by_id)
             self.assertGreaterEqual(sg["capture_modes"]["recent_job_counts"].get("human_only", 0), 1)
             self.assertEqual(len(sg["governance"]["lifecycle"]), 4)
+
+            # 5. Verify capture_recipes truth source & human_only zero-AI-input fail-closed guardrails!
+            recipes_by_id = {r["recipe_id"]: r for r in sg["capture_recipes"]}
+            self.assertEqual(set(recipes_by_id), {"gi-android-vulkan", "gi-ohos-gles-csm4", "yh-vulkan-ue5", "roco-android-gles-ue4"})
+            self.assertTrue(recipes_by_id["gi-android-vulkan"]["human_only_supported"])
+            self.assertIn("--human-play", recipes_by_id["gi-android-vulkan"]["argv_templates"]["human_only"])
+            self.assertFalse(recipes_by_id["yh-vulkan-ue5"]["human_only_supported"])
+            self.assertTrue(recipes_by_id["yh-vulkan-ue5"]["human_only_unavailable_reason_zh"])
+
+            # Direct unit check on server-side zero-AI-input enforcement
+            with self.assertRaises(ValueError):
+                skills_gates.validate_human_only_command("adb", ["shell", "input", "tap", "100", "200"])
+            with self.assertRaises(ValueError):
+                skills_gates.validate_human_only_command("phonefarm", ["swipe", "0", "0", "1", "1"])
+            with self.assertRaises(ValueError):
+                skills_gates.validate_human_only_command("experiment", ["dataset/gi_replay.py", "SER", "--burst", "30", "--burst-pan", "0.2"])
+            with self.assertRaises(ValueError):
+                skills_gates.validate_human_only_command("experiment", ["dataset/yh_replay.py", "--frames", "10"])
+            # Valid human_only experiment command passes cleanly
+            skills_gates.validate_human_only_command(
+                "experiment",
+                ["dataset/gi_replay.py", "SER", "--so", "@layer", "--human-play", "--play-seconds", "600", "--interval", "12"],
+            )
         finally:
             self._drain_caches()
 

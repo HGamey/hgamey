@@ -518,6 +518,8 @@ class Jobs:
         if capture_mode is not None:
             if not isinstance(capture_mode, str) or capture_mode not in {"auto", "human_only"}:
                 raise ValueError("capture_mode must be 'auto' or 'human_only'")
+            if capture_mode == "human_only":
+                skills_gates.validate_human_only_command(binname, argv)
         skill_tags = spec.get("skill_tags")
         if skill_tags is not None:
             if (not isinstance(skill_tags, list) or len(skill_tags) > 32

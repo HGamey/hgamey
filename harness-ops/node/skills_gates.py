@@ -16,11 +16,153 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 
 MAX_SKILL_BYTES = 128 << 10
 SKILL_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._:/-]{0,63}$")
+
+# Server-curated allowlisted capture recipes for the non-HAPI Web scheduler (PR-B).
+# Only scripts verified in `HGamey/experiments` are listed; `human_only_supported` reflects real script flags.
+CAPTURE_RECIPE_TEMPLATES = (
+    {
+        "recipe_id": "gi-android-vulkan",
+        "label_zh": "Android Vulkan 原神（8 通道标杆 / 人工游玩）",
+        "game_id": "com.miHoYo.Yuanshen",
+        "game_name": "原神",
+        "os_keys": ["android-16-redmagic", "android-16-coloros", "android-15-coloros", "android-magicos", "android-other"],
+        "api": "vulkan",
+        "bin": "experiment",
+        "script": "dataset/gi_replay.py",
+        "gray_layer_api": "vulkan",
+        "gray_layer_default_selection": "explicit",
+        "skill_tags": ["game:gi", "os:android", "api:vulkan", "engine:unity", "stage:capture"],
+        "supported_modes": ["auto", "human_only"],
+        "human_only_supported": True,
+        "human_only_unavailable_reason_zh": None,
+        "argv_templates": {
+            "auto": [
+                "dataset/gi_replay.py", "{serial}", "--so", "@layer", "--beauty", "--ui-layer",
+                "--heights", "540,720,1080,1440", "--burst", "{burst}", "--burst-pan", "0.24",
+                "--burst-read", "tone,depth,mv,albedo,normal,material", "--max-battery-c", "43",
+                "--scene", "{scene}", "--out", "@out",
+            ],
+            "human_only": [
+                "dataset/gi_replay.py", "{serial}", "--so", "@layer", "--beauty", "--ui-layer",
+                "--heights", "540,720,1080,1440", "--human-play",
+                "--play-seconds", "{play_seconds}", "--interval", "{interval}",
+                "--max-battery-c", "40", "--scene", "{scene}", "--out", "@out",
+            ],
+        },
+    },
+    {
+        "recipe_id": "gi-ohos-gles-csm4",
+        "label_zh": "纯血鸿蒙 7.1 GLES 原神（4× CSM 阴影）",
+        "game_id": "com.miHoYo.Yuanshen",
+        "game_name": "原神",
+        "os_keys": ["openharmony-7.1"],
+        "api": "gles",
+        "bin": "experiment",
+        "script": "dataset/gi_gles_replay.py",
+        "gray_layer_api": "gles",
+        "gray_layer_default_selection": "explicit",
+        "skill_tags": ["game:gi", "os:openharmony-7.1", "api:gles", "engine:unity", "stage:capture"],
+        "supported_modes": ["auto"],
+        "human_only_supported": False,
+        "human_only_unavailable_reason_zh": "dataset/gi_gles_replay.py 尚未实现零操控 --human-play 交接循环，暂仅支持全自动采集",
+        "argv_templates": {
+            "auto": [
+                "dataset/gi_gles_replay.py", "--serial", "{serial}", "--so", "@layer",
+                "--heights", "540,720,1080,1440", "--burst", "{burst}", "--motion", "roam",
+                "--max-battery-c", "43", "--scene", "{scene}",
+            ],
+        },
+    },
+    {
+        "recipe_id": "yh-vulkan-ue5",
+        "label_zh": "Android / 鸿蒙 4.3 Vulkan《异环》UE5",
+        "game_id": "com.hottagames.yh.laohu",
+        "game_name": "异环",
+        "os_keys": ["harmonyos-4.3", "android-16-redmagic", "android-16-coloros", "android-15-coloros", "android-magicos", "android-other"],
+        "api": "vulkan",
+        "bin": "experiment",
+        "script": "dataset/yh_replay.py",
+        "gray_layer_api": "vulkan",
+        "gray_layer_default_selection": "explicit",
+        "skill_tags": ["game:yh", "os:android", "os:harmonyos-4.3", "api:vulkan", "engine:ue5", "gpu:tbdr", "stage:capture"],
+        "supported_modes": ["auto"],
+        "human_only_supported": False,
+        "human_only_unavailable_reason_zh": "dataset/yh_replay.py 尚未实现零操控 --human-play 交接循环，暂仅支持全自动采集",
+        "argv_templates": {
+            "auto": [
+                "dataset/yh_replay.py", "--so", "@layer", "--scene", "{scene}",
+                "--heights", "540,720,1080,1440", "--frames", "{burst}",
+                "--burst-motion", "orbit", "--out", "@out", "{serial}",
+            ],
+        },
+    },
+    {
+        "recipe_id": "roco-android-gles-ue4",
+        "label_zh": "Android GLES《洛克王国》UE4 Forward + 75 骨掩码",
+        "game_id": "com.tencent.nrc",
+        "game_name": "洛克王国",
+        "os_keys": ["android-16-coloros", "android-15-coloros", "android-16-redmagic", "android-magicos", "android-other"],
+        "api": "gles",
+        "bin": "experiment",
+        "script": "dataset/roco_replay.py",
+        "gray_layer_api": "gles",
+        "gray_layer_default_selection": "explicit",
+        "skill_tags": ["game:roco", "os:android", "api:gles", "engine:ue4-forward", "stage:capture"],
+        "supported_modes": ["auto"],
+        "human_only_supported": False,
+        "human_only_unavailable_reason_zh": "dataset/roco_replay.py 尚未实现零操控 --human-play 交接循环，暂仅支持全自动采集",
+        "argv_templates": {
+            "auto": [
+                "dataset/roco_replay.py", "{serial}", "--so", "@layer",
+                "--heights", "540,720,1080,1440", "--burst", "{burst}",
+                "--ui-layer", "--dynamic-mask", "--force-samples", "0", "--scene", "{scene}",
+            ],
+        },
+    },
+)
+
+# Server-side fail-closed guardrails for `capture_mode == "human_only"` (Zero-AI-Input Policy).
+_HUMAN_ONLY_FORBIDDEN_ADB_TOKENS = frozenset({
+    "input", "tap", "swipe", "keyevent", "text", "motionevent", "monkey",
+})
+_HUMAN_ONLY_FORBIDDEN_PF_SUBCOMMANDS = frozenset({
+    "tap", "swipe", "text", "key", "uinput", "nav", "traverse", "vlm", "gamepad",
+})
+_HUMAN_ONLY_FORBIDDEN_EXP_FLAGS = frozenset({
+    "--burst-pan", "--burst-roam", "--burst-combat", "--burst-climb",
+    "--burst-motion", "--pre-tap", "--pre-nav", "--nav-seed",
+    "--motion", "--walk", "--enter-tap", "--auto-nav", "--tap", "--swipe", "--vlm-nav",
+})
+_REPLAY_SCRIPT_RE = re.compile(r"(?:^|/)dataset/[a-z0-9_]+_replay\.py\Z", re.I)
+
+
+def validate_human_only_command(binname, argv):
+    """Fail-closed validation ensuring `capture_mode == 'human_only'` never injects automated UI input."""
+    args = [str(a) for a in (argv or [])]
+    if binname == "adb":
+        for tok in args:
+            low = tok.strip().lower()
+            parts = low.split()
+            if low in _HUMAN_ONLY_FORBIDDEN_ADB_TOKENS or any(p in _HUMAN_ONLY_FORBIDDEN_ADB_TOKENS for p in parts):
+                raise ValueError("capture_mode=human_only 禁止 adb 自动操控或触控注入命令")
+    elif binname == "phonefarm":
+        sub = args[0].strip().lower() if args else ""
+        if sub in _HUMAN_ONLY_FORBIDDEN_PF_SUBCOMMANDS:
+            raise ValueError(f"capture_mode=human_only 禁止 phonefarm 自动操控子命令 {sub!r}")
+    elif binname == "experiment":
+        script = args[0] if args else ""
+        for tok in args[1:]:
+            flag = tok.split("=", 1)[0].strip().lower()
+            if flag in _HUMAN_ONLY_FORBIDDEN_EXP_FLAGS:
+                raise ValueError(f"capture_mode=human_only 禁止自动运镜/触控参数 {flag}")
+        if _REPLAY_SCRIPT_RE.search(script) and "--human-play" not in args[1:]:
+            raise ValueError("capture_mode=human_only 运行采集脚本时必须显式传入 --human-play，禁止自动操控")
 
 SKILL_SCAN_SUBDIRS = (
     ("harness-ops/skills", "platform"),
@@ -245,6 +387,59 @@ class SkillsGatesService:
         self.repo_root = os.path.abspath(repo_root) if repo_root else _discover_repo_root()
         self._lock = threading.Lock()
         self._skill_cache = {}  # abs_path -> (mtime_ns, size, parsed_dict)
+        self._exp_cache = None  # (monotonic_ts, mirror_path, head_sha, scripts_set)
+
+    def _experiments_snapshot(self, ttl_s=15.0):
+        """Read current `experiments` mirror HEAD SHA and existing `dataset/` scripts (non-blocking, cached)."""
+        mirror = getattr(self.jobs, "experiment_mirror", None) if self.jobs is not None else None
+        if not mirror or not os.path.isdir(mirror):
+            return None, set()
+        now_m = time.monotonic()
+        with self._lock:
+            cached = self._exp_cache
+        if cached and cached[1] == mirror and (now_m - cached[0]) < ttl_s:
+            return cached[2], set(cached[3])
+        head_sha = None
+        scripts = set()
+        try:
+            res = subprocess.run(
+                ["git", "--git-dir", mirror, "rev-parse", "--verify", "refs/experiments/heads/main"],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+            if res.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", res.stdout.strip()):
+                head_sha = res.stdout.strip()
+                ls = subprocess.run(
+                    ["git", "--git-dir", mirror, "ls-tree", "-r", "--name-only", head_sha, "dataset"],
+                    capture_output=True, text=True, timeout=3, check=False,
+                )
+                if ls.returncode == 0:
+                    scripts = {ln.strip() for ln in ls.stdout.splitlines() if ln.strip()}
+        except (OSError, subprocess.SubprocessError):
+            head_sha, scripts = None, set()
+        with self._lock:
+            self._exp_cache = (now_m, mirror, head_sha, frozenset(scripts))
+        return head_sha, scripts
+
+    def _capture_recipes(self):
+        head_sha, scripts = self._experiments_snapshot()
+        recipes = []
+        for tpl in CAPTURE_RECIPE_TEMPLATES:
+            script = tpl["script"]
+            if head_sha is None:
+                avail = False
+                reason = "中心尚未同步实验脚本镜像，暂不可通过 Web 发起实验采集"
+            elif scripts and script not in scripts:
+                avail = False
+                reason = f"当前实验镜像 {head_sha[:7]} 中未找到脚本 {script}"
+            else:
+                avail = True
+                reason = None
+            recipes.append({
+                **tpl,
+                "available": avail,
+                "unavailable_reason_zh": reason,
+            })
+        return head_sha, recipes
 
     def _scan_skills(self):
         skills = []
@@ -553,15 +748,18 @@ class SkillsGatesService:
         matched_skills, unmatched_skills, activated_gates = (
             self.match_skills(skills, sim_tags) if sim_tags else ([], [], [])
         )
+        experiments_head, capture_recipes = self._capture_recipes()
 
         return {
             "schema_version": 1,
             "generated_at": time.time(),
+            "experiments_head": experiments_head,
             "counts": {
                 "skills": len(skills),
                 "platform_capabilities": sum(1 for s in skills if s.get("asset_kind") == "platform_capability"),
                 "pluggable_skills": sum(1 for s in skills if s.get("asset_kind") == "pluggable_skill"),
                 "gates": len(gates_out),
+                "capture_recipes": len(capture_recipes),
                 "approved_datasets": rt_summary["approved"],
                 "vetoed_datasets": rt_summary["vetoed"],
                 "total_audits": rt_summary["total_audits"],
@@ -573,6 +771,7 @@ class SkillsGatesService:
                 ],
                 "recent_job_counts": mode_counts,
             },
+            "capture_recipes": capture_recipes,
             "tags_by_group": grouped_tags,
             "skills": skills,
             "gates": gates_out,
