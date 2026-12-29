@@ -259,10 +259,10 @@
     const list = el('div', null, 'channel-list');
     const extras = (s?.channels || []).map(ch => ch.key).filter(k => k.endsWith('_alpha') || k === 'dynamic_mask');
     for (const key of [...catalog.keys,...extras]) {
-      const reason = catalog.reason(s,key,c);
+      const reason = catalog.reason(s,key);
       const node = el('div', null, reason ? 'missing' : 'complete');
       node.append(el('strong', (reason ? '缺 · ' : '✓ ') + (catalog.standard[key] || (key === 'dynamic_mask' ? '动态掩码' : '灰度副图'))),
-        el('code', key), el('span', reason || catalog.explain(key,c)));
+        el('code', key), el('span', reason || catalog.explain(key,c,s)));
       list.append(node);
     }
     box.append(el('h3', '通道核对'), list);
@@ -276,7 +276,7 @@
     return box;
   }
   function drawTree(root, items, visibleItems, dims) {
-    const previous = new Map(branches.map(b => [b.key, b.node.open]));
+    const previous = new Map(branches.filter(b => b.rows.length || b.node.open).map(b => [b.key, b.node.open]));
     branches = [];
     const short = visibleItems.length <= 8 && new Set(visibleItems.map(it => it.catalog.os)).size <= 3;
     const selected = new Set(visibleItems);
@@ -2403,8 +2403,7 @@
         }
         image.decode().then(() => { if (detail) size.textContent = `${image.naturalWidth}×${image.naturalHeight}`; }, () => {});
         shot.onclick = async () => {
-          const list = await get.list;
-          const exact = originalAt(pngs(get.rid, list, frame.key, channel), tier.tier);
+          const exact = !detail && get ? originalAt(pngs(get.rid, await get.list, frame.key, channel), tier.tier) : null;
           enlarge(image.src, picture.path, detail, exact || original);
         };
       } catch (_) { shot.textContent = '没读到，点这里重试'; shot.classList.add('failed'); shot.onclick = () => tile(figure, frame, tier); }

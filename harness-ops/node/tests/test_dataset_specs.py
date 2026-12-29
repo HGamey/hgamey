@@ -43,6 +43,23 @@ def _frame_entry(frame_num, scene, tiers_spec, *, job=CAPTURE, segment="b00", pr
     return entry
 
 
+class FrameEvidenceTests(unittest.TestCase):
+    def test_same_frame_number_across_jobs_cannot_inherit_ambiguous_tags(self):
+        specs = dataset_specs.compute_specs({
+            "frames": [{"frame": 1, "job": "a", "quality_flags": []},
+                       {"frame": 1, "job": "b", "quality_flags": None},
+                       {"frame": 2, "job": "b", "quality_flags": ["blur"]}],
+            "frame_annotations": {"1": ["ambiguous"], "a:1": {"flags": ["wall"], "failed_gates": ["G-RT9"]},
+                                  "f2": {"flags": ["blur", "UI"], "reason_zh": "画面模糊"}},
+            "missing_channels": {" ": "invalid", " ui_layer ": " 仅采三维 ", "depth": 1},
+        })
+        self.assertEqual(specs["missing_channels"], {"ui_layer": "仅采三维"})
+        self.assertEqual(specs["frame_annotations"], [
+            {"frame": "a:1", "flags": ["wall"], "gates": ["G-RT9"], "reason": ""},
+            {"frame": "2", "flags": ["blur", "UI"], "gates": [], "reason": "画面模糊"},
+        ])
+
+
 class DatasetSpecsUnitTests(unittest.TestCase):
     def test_sequence_with_gap_all_6_channels_timing_and_release_qc(self):
         all_ch = [

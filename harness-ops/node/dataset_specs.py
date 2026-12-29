@@ -300,26 +300,34 @@ def _annotations(doc, frames):
     """Keep frame order and only surface labelled frames. Old manifests can omit all these fields."""
     flags = []
     extra = doc.get("frame_annotations") or doc.get("quality_flags") or {}
-    for i, frame in enumerate(frames):
-        key = str(frame.get("frame", i + 1))
+    keys = [str(frame.get("frame", i + 1)) for i, frame in enumerate(frames)]
+    counts = Counter(keys)
+
+    def labels(*values):
+        result = {}
+        for value in values:
+            for word in value if isinstance(value, list) else [value]:
+                if isinstance(word, str) and word.strip():
+                    result[word.strip()] = None
+        return list(result)
+
+    for i, (frame, key) in enumerate(zip(frames, keys)):
+        job = frame.get("job")
+        scoped = f"{job}:{key}" if job else None
         if isinstance(extra, dict):
-            note = extra.get(key, extra.get("f" + key))
+            note = extra.get(scoped)
+            # A bare frame number cannot identify a job in a combined capture.
+            if note is None and counts[key] == 1:
+                note = extra.get(key, extra.get("f" + key))
         else:
             note = extra[i] if isinstance(extra, list) and i < len(extra) else None
         data = note if isinstance(note, dict) else {"quality_flags": note}
-        def field(name):
-            return frame.get(name, data.get(name))
-
-        def labels(value):
-            if isinstance(value, str):
-                return [value] if value.strip() else []
-            return [v for v in value if isinstance(v, str) and v] if isinstance(value, list) else []
-
-        tags = labels(field("quality_flags") or data.get("flags"))
-        gates = labels(field("quality_failed_gates"))
-        reason = labels(field("quality_reason_zh") or data.get("reason_zh"))
-        if tags or gates or reason or field("quality_pass") is False:
-            flags.append({"frame": key, "flags": tags, "gates": gates, "reason": "、".join(reason)})
+        tags = labels(frame.get("quality_flags"), data.get("quality_flags"), data.get("flags"))
+        gates = labels(frame.get("quality_failed_gates"), data.get("quality_failed_gates"), data.get("failed_gates"))
+        reason = labels(frame.get("quality_reason_zh"), data.get("quality_reason_zh"), data.get("reason_zh"))
+        if tags or gates or reason or frame.get("quality_pass") is False or data.get("quality_pass") is False:
+            flags.append({"frame": scoped if scoped and counts[key] > 1 else key,
+                          "flags": tags, "gates": gates, "reason": "、".join(reason)})
     return flags
 
 
@@ -412,8 +420,8 @@ def compute_specs(manifest_doc, qc_doc=None):
         "frames": len(frames),
         "tiers": tiers_out,
         "channels": channels_out,
-        "missing_channels": {k: v for k, v in manifest_doc["missing_channels"].items()
-                             if isinstance(v, str) and v.strip()} if isinstance(manifest_doc.get("missing_channels"), dict) else {},
+        "missing_channels": {k.strip(): v.strip() for k, v in manifest_doc["missing_channels"].items()
+                             if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()} if isinstance(manifest_doc.get("missing_channels"), dict) else {},
         "frame_annotations": _annotations(manifest_doc, frames),
         "scenes": {"count": len(scene_counts), "counts": dict(scene_counts.most_common(32))},
         "segments": _compute_segments(frames),

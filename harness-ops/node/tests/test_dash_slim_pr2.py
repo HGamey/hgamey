@@ -87,6 +87,11 @@ class DashSlimPR2Tests(unittest.TestCase):
                 self.assertEqual(page.url, base + "/dash/datasets")
                 page.wait_for_selector(".level-os")
                 self.assertTrue(page.locator('[data-filter-status=approved]').get_attribute("aria-pressed") == "true")
+                self.assertIsNone(page.evaluate("""() => HGCatalog.channel({channels:[{key:"ui"}]}, "ui_layer")"""))
+                self.assertIn("待补录", page.evaluate("""() => HGCatalog.reason({channels:[]}, "ui_layer",
+                    {os:"纯血鸿蒙 7.1",api:"GLES"})"""))
+                self.assertNotIn("B", page.evaluate("""() => HGCatalog.explain("motion_vectors",{game:"原神"})"""))
+                self.assertIn("B=1", page.evaluate("""() => HGCatalog.explain("motion_vectors",{game:"异环"})"""))
                 self.assertEqual(page.locator(".ds-version").count(), 0)
                 self.assertGreaterEqual(page.locator(".level-type").count(), 6 * 4 * 6)
                 page.click('.coverage-cell[aria-label^="纯血鸿蒙 7.1 PUBG"]')

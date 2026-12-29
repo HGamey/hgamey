@@ -48,26 +48,30 @@ window.HGCatalog = (() => {
       game === 'PUBG' ? '对照远近目标和快速转向画面' : types[type][1];
     return {os, game, api, type, hint, training, proof: types[type][1]};
   }
-  function explain(key, c) {
+  function explain(key, c, spec) {
+    if (key === 'motion_vectors' && c.game === '原神') {
+      const formats = spec?.channels?.find(ch => ch.key === key)?.formats || [];
+      return formats.length && formats.every(fmt => /\bR\s*G\s*B(?:A|\b)/i.test(fmt)) ?
+        'RG全屏位移，B保留原始分量' : 'RG记录全屏像素位移';
+    }
     if (key.endsWith('_alpha')) return '灰度另存着色编号，避免看图发黑';
     return {
       tonemapped:'纯三维成片，检查原生画面边缘', lit_hdr:'映射前的线性光照，保留亮部细节',
       depth:c.os === systems[0] && c.api === 'GLES' ? '已无损翻转为反向深度，近亮远暗' : c.api === 'Vulkan' ? '原生反向深度，1近0远' : '记录相机到画面的远近关系',
-      motion_vectors:c.game === '异环' ? 'RG为动体位移，B=1标动体' : c.game === '原神' ? 'RG为全屏位移，B=1标动体' : '记录画面像素在相邻帧间的位移',
+      motion_vectors:c.game === '异环' ? 'RG为动体位移，B=1标动体' : '记录画面像素在相邻帧间的位移',
       albedo:'去光照本色，RGB分存防黑块', normal:'表面朝向，RGB分存防黑块',
       material:'材质分区，第四通道另存灰度', ui_layer:'黑白双底还原独立透明界面', dynamic_mask:'从渲染层提取动态角色前景',
     }[key] || '扩展通道，按采集清单存储';
   }
   function channel(spec, key) {
-    return spec?.channels?.find(ch => ch.key === key || (key === 'ui_layer' && ch.key === 'ui'));
+    return spec?.channels?.find(ch => ch.key === key);
   }
-  function reason(spec, key, c) {
+  function reason(spec, key) {
     if (!spec) return '未取得通道清单，需核对原件';
     const ch = channel(spec, key);
     if (ch) return ch.frames < spec.frames ? '仅 ' + ch.frames + '/' + spec.frames + ' 帧包含此通道' : '';
     const note = spec.missing_channels?.[key];
     if (clean(note)) return note;
-    if (key === 'ui_layer' && c.os === systems[0] && c.api === 'GLES') return '仅采集三维画面，未分离界面';
     return '采集清单未列此通道，原因待补录';
   }
   function dimensions(items) {
