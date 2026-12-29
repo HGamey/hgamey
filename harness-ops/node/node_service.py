@@ -1709,11 +1709,14 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                                         "steer_configured": bool(board._steer_pass())})
             # Dashboard and token clients share contracts. Only explicit /fleet reads
             # activate device metadata sampling; node/jobs reads stay host-only.
-            if board and parts[:2] == ["dash", "api"] and dash.is_dash_read_parts(parts[2:]):
+            dataset_list = parts == ["dash", "api", "datasets"]
+            if board and parts[:2] == ["dash", "api"] and (dataset_list or dash.is_dash_read_parts(parts[2:])):
                 if not board.authed(self):
                     if dash.is_browser_nav_get(self, u.path):
                         return board._login_redirect(self)
                     return self._send(401, {"code": "unauthorized", "error": "需要查看密码"})
+                if dataset_list:
+                    return self._read_get(["results"], {**parse_qs(u.query), "datasets": ["1"]}, dashboard=True)
                 return self._read_get(parts[2:], parse_qs(u.query), dashboard=True)
             if board and parts == ["dash", "api", "job-steer"]:
                 if not board.authed(self):
@@ -1924,6 +1927,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                                 it["signer_actor"] = info.get("signer_actor")
                                 it["manifest_matches"] = info.get("manifest_matches")
                                 it["signoff_note"] = info.get("note")
+                                it.update(dataset_catalog.rejection_fields(info))
                                 it["signed_at"] = info.get("signed_at")
                     return self._send(200, payload)
                 if len(parts) == 2 and parts[0] == "results":
@@ -1993,7 +1997,11 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if len(parts) == 4 and parts[0] == "results" and parts[2:] == ["storage", "verify-read"]:
                     return self._send(200, dataset_offload.verify_readable(dataset_storage_svc, unquote(parts[1])))
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "storage":
-                    return self._send(200, dataset_storage_svc.status(unquote(parts[1]), refresh=q.get("refresh") == ["1"]))
+                    storage = dataset_storage_svc.status(unquote(parts[1]), refresh=q.get("refresh") == ["1"])
+                    signoff = storage.get("redteam_signoff")
+                    if signoff:
+                        signoff.update(dataset_catalog.rejection_fields(signoff))
+                    return self._send(200, storage)
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "purge-raw":
                     compact_rid = (q.get("compact_result_id") or [None])[0]
                     plan, _ = dataset_compact_svc.purge_plan(unquote(parts[1]), compact_result_id=compact_rid)

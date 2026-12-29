@@ -97,7 +97,7 @@ class DashSlimPR2Tests(unittest.TestCase):
                 "verdict": "VETO",
                 "manifest_sha256": redteam_signoff.compute_manifest_sha256(self.jobs.results, "gi-set2-compact"),
                 "audit_git_commit": "2fa5cb4",
-                "gate_verdicts": {"G-RT9": "FAIL"},
+                "gate_verdicts": {"G-RT1": "PASS", "G-RT4": "FAIL", "G-RT7": "SKIP", "G-RT9": "FAIL"},
                 "note": "wall clip",
             },
             signer_actor="redteam-1",
@@ -116,6 +116,18 @@ class DashSlimPR2Tests(unittest.TestCase):
         self.assertEqual(by_id["gi-set1-compact"]["audit_status"], "approved")
         self.assertEqual(by_id["gi-set2-compact"]["audit_status"], "vetoed")
         self.assertEqual(by_id["gi-set3-compact"]["audit_status"], "pending_redteam")
+        veto = by_id["gi-set2-compact"]
+        self.assertEqual(veto["failed_gates"], ["G-RT4", "G-RT9"])
+        self.assertEqual(veto["signoff_note"], "wall clip")
+        self.assertIn("贴墙", veto["reject_reason"])
+        for rid in ("gi-set1-compact", "gi-set3-compact"):
+            self.assertEqual(by_id[rid]["failed_gates"], [])
+            self.assertNotIn("reject_reason", by_id[rid])
+        self.assertEqual(self.request("GET", "/dash/api/datasets")[0], 401)
+        with mock.patch.object(self.jobs.redteam_signoff, "get", side_effect=AssertionError("per-row signoff read")):
+            code, data = self.web("GET", "/datasets?datasets=0", steer=False)
+        self.assertEqual(code, 200)
+        self.assertEqual(data["items"], rlist["items"])
 
         base = "http://%s:%d" % self.address
         errors = []
@@ -140,13 +152,22 @@ class DashSlimPR2Tests(unittest.TestCase):
             page.wait_for_selector('tr.ds-version[data-result="gi-set1-compact"] .ds-rt-badge')
             self.assertIn("已三签可交付", page.text_content('tr.ds-version[data-result="gi-set1-compact"] .ds-rt-badge'))
             self.assertIn("已拦截 VETO", page.text_content('tr.ds-version[data-result="gi-set2-compact"] .ds-rt-badge'))
-            self.assertIn("待红队签审", page.text_content('tr.ds-version[data-result="gi-set3-compact"] .ds-rt-badge'))
+            self.assertEqual("待红队签审", page.text_content('tr.ds-version[data-result="gi-set3-compact"] .ds-rt-badge'))
+            reason = page.locator(".ds-reason:visible")
+            self.assertEqual(reason.count(), 1)
+            self.assertEqual(reason.inner_text(), "不行原因（G-RT4 · G-RT9）：" + veto["reject_reason"])
+            self.assertFalse(page.is_visible(".ds-detail"))
 
             self.assertIn("SHA-256 一致", page.inner_text('tr[data-result="gi-set1-compact"]'))
             page.keyboard.press("/")
             self.assertTrue(page.evaluate("document.activeElement.id === 'ds-search'"))
             page.keyboard.type("gi-set1")
             self.assertEqual(page.inner_text("#ds-count"), "显示 1 项")
+            self.assertEqual(reason.count(), 0)
+            page.fill("#ds-search", "贴墙")
+            self.assertEqual(page.inner_text("#ds-count"), "显示 1 项")
+            self.assertTrue(page.is_visible('tr.ds-version[data-result="gi-set2-compact"]'))
+            self.assertEqual(reason.count(), 1)
             page.keyboard.press("Escape")
             self.assertEqual(page.input_value("#ds-search"), "")
 
@@ -170,6 +191,15 @@ class DashSlimPR2Tests(unittest.TestCase):
             detail = page.locator('tr.ds-version[data-result="gi-set2-compact"] + tr.ds-detail .ds-rt-detail')
             detail.wait_for(state="visible", timeout=10000)
             self.assertIn("wall clip", detail.text_content())
+            self.assertEqual(reason.count(), 1)
+            self.assertIn(veto["reject_reason"], detail.locator(".ds-reason").inner_text())
+            self.assertIn("签审人 redteam-1", detail.inner_text())
+            self.assertIn("manifest_sha256 一致", detail.inner_text())
+            detail.get_by_text("门禁版本", exact=False).wait_for()
+            self.assertEqual(detail.locator(".ds-reason").inner_text(), "不行原因（G-RT4 · G-RT9）：" + veto["reject_reason"])
+            page.fill("#ds-search", "gi-set1")
+            self.assertFalse(detail.is_visible())
+            self.assertEqual(reason.count(), 0)
             page.goto(base + "/dash/datasets?status=vetoed")
             page.wait_for_selector('button[data-filter-status="vetoed"][aria-pressed="true"]')
             self.assertEqual(page.locator("tr.ds-version").count(), 1)
@@ -511,6 +541,8 @@ class DashSlimPR2Tests(unittest.TestCase):
                 page.goto(base + "/dash/datasets")
                 page.wait_for_selector('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge')
                 self.assertIn("摘要漂移", page.text_content('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge'))
+                self.assertIn("不行原因（摘要漂移）", page.inner_text(".ds-reason-row"))
+                self.assertIn("SHA-256", page.inner_text(".ds-reason-row"))
                 self.assertIn("已三签可交付", page.text_content('tr.ds-version[data-result="gi-batch-01-compact"] .ds-rt-badge'))
                 page.wait_for_load_state("networkidle")
         finally:

@@ -64,6 +64,62 @@ def read_example(rid, win_dir=None):
     return code
 
 
+# Presentation only. A failed gate identifies the check, not necessarily a specific defect.
+_GATE_REASONS = {
+    "G-RT1": "画面的透明通道或黑块检查未通过",
+    "G-RT2": "深度数据的取值或远近方向不符合规范",
+    "G-RT3": "渲染记录或采集文件存在异常，无法确认画面可靠",
+    "G-RT4": "局部阴影或画面边缘的清晰度不足",
+    "G-RT5": "画面连续静止、视差过低或重复帧过多",
+    "G-RT6": "与已有交付集的场景高度重合，存在跨集重复采集",
+    "G-RT7": "画面内容或训练与样本分类未通过复核",
+    "G-RT8": "左右眼画面或深度数据未通过立体视差检查",
+    "G-RT9": "画面构图、遮挡、清晰度或曝光检查未通过",
+    "G-RT10": "采集片段不连续或画面时间顺序异常",
+}
+_NOTE_REASONS = (
+    (r"checker[ _-]?board|dithertemporalaa|screen[ _-]?door|棋盘格", "近距画面出现棋盘格状的淡出重影"),
+    (r"diamond|texel[ _-]?blocking|块状阴影", "远坡或岩壁的阴影出现明显的块状伪影"),
+    (r"label[ _-]?mismatch|标实不符", "画面实际内容与标注的场景或用途不符"),
+    (r"baked|lv\.|npc|ui[ _-]?icon|名牌", "画面混入游戏内文字、名牌或界面图标"),
+    (r"swimming|游泳", "采集时角色进入游泳状态，画面不符合采集要求"),
+    (r"wall|boulder|cliff|clipped[ _-]in[ _-]rock|occlusion|贴墙|贴岩|穿模", "镜头贴墙、贴岩或穿模，部分画面被遮挡"),
+    (r"recapture|3d[ _-]?pose|cross[ _-]?set[ _-]?dup|跨集重拍", _GATE_REASONS["G-RT6"]),
+    (r"low[ _-]?parallax|near[ _-]?dup|stalled", _GATE_REASONS["G-RT5"]),
+    (r"blur|模糊", "画面明显模糊，无法辨认场景细节"),
+)
+
+
+def rejection_fields(info):
+    """Describe the existing signoff without fetching evidence or changing its verdict."""
+    failed = [gate for gate, verdict in (info.get("gate_verdicts") or {}).items() if verdict == "FAIL"]
+    fields = {"failed_gates": failed}
+    status = info.get("audit_status")
+    if status == "stale" or (status == "approved" and not info.get("manifest_matches")):
+        fields["reject_reason"] = "当前文件清单与签审时的 SHA-256 摘要不一致，已禁止交付"
+    elif status in ("vetoed", "quarantined"):
+        note = (info.get("note") or "").strip()
+        replaced = re.search(r"(?<!not )\b(?:superseded|replaced by|in favor of)\b", note, re.I)
+        suffix = "（已由洁净新版替代）" if replaced else ""
+        first = re.split(r"[。！？；;\n]", note[:replaced.start()] if replaced else note, maxsplit=1)[0]
+        first = re.sub(r"^(?:不行原因|拒收原因|原因|VETO|G-RT\d+)[:：\s]+", "", first, flags=re.I).strip(" ，,、.")
+        # Keep concise Chinese explanations; leave technical logs in the evidence panel.
+        if re.match(r"[\u4e00-\u9fff]", first) and len(first) <= 48 and not re.search(r"[a-zA-Z_]{8,}|[<>=]", first):
+            reason = first
+        else:
+            reason = next((text for pattern, text in _NOTE_REASONS if re.search(pattern, note, re.I)), None)
+            if not reason:
+                reason = next((_GATE_REASONS[g] for g in failed if g in _GATE_REASONS),
+                              "该版本未通过质量复核，签审记录未注明具体缺陷")
+        if len(reason + suffix) < 15:
+            reason += "，该版本不能交付" if len(reason) >= 7 else "，该版本未通过交付前的质量检查"
+        limit = 38 - len(suffix)
+        if len(reason) > limit:
+            reason = reason[:limit - 1].rstrip("，、 ") + "…"
+        fields["reject_reason"] = reason + suffix
+    return fields
+
+
 def history_reason(card):
     """Why a dataset is not 'current, native at every tier' (None when it is). The tiers of a native dataset are each rendered
     at their own resolution; a simulated or downsampled low tier looks the same in a file listing but is not, so the rule

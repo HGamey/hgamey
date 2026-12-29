@@ -11,7 +11,7 @@
     vetoed: ['已拦截 VETO', 'bad'],
     quarantined: ['已拦截 VETO', 'bad'],
     pending_vlm: ['待视觉复核', 'warn'],
-    pending_redteam: ['🟡 待红队签审', 'warn'],
+    pending_redteam: ['待红队签审', 'warn'],
   };
   const COLUMNS = [['版本'], ['配对'], ['游戏'], ['设备', 'ds-dev'], ['采集方法', 'tech ds-method'], ['帧数', 'num'], ['场景', 'num'], ['训练 / 验证 / 测试', 'num'], ['大小', 'num']];
   const PREVIEW = /\.(png|jpe?g|webp|gif|avif)$/i, MIME = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif'};
@@ -136,6 +136,11 @@
     if (raw === 'quarantined') return 'vetoed';
     return raw;
   }
+  function rejectionText(item) {
+    if (!item.reject_reason) return '';
+    const gates = auditKey(item) === 'stale' ? '摘要漂移' : item.failed_gates?.join(' · ');
+    return `不行原因${gates ? '（' + gates + '）' : ''}：${item.reject_reason}`;
+  }
   function isCompactItem(item) {
     const rid = String(item.result_id || '');
     const ver = String(item.dataset?.version || '');
@@ -173,7 +178,7 @@
     for (const item of allLoadedItems) {
       const labels = item.labels || {};
       if (query && ![nameOf(item), item.result_id, item.dataset.version, labels.game_id,
-        gameName(labels.game_id), labels.device, models.get(labels.device)].join(' ').toLowerCase().includes(query)) continue;
+        gameName(labels.game_id), labels.device, models.get(labels.device), rejectionText(item)].join(' ').toLowerCase().includes(query)) continue;
       matches.add(item.result_id);
       if (!inScope(item)) continue;
       counts.all++;
@@ -317,7 +322,17 @@
     };
     tr.addEventListener('click', toggle);
     if (opened.has(item.result_id)) { opened.delete(item.result_id); toggle(); }
-    return [tr, panel];
+    const reason = rejectionText(item);
+    if (!reason) return [tr, panel];
+    // Keep the detail panel adjacent to its version. When collapsed it takes no space.
+    const summary = el('tr', null, 'ds-reason-row'), td = el('td');
+    td.colSpan = COLUMNS.length;
+    const line = el('div', reason, 'ds-reason');
+    line.id = 'ds-reason-' + item.result_id;
+    open.setAttribute('aria-describedby', line.id);
+    td.append(line);
+    summary.append(td);
+    return [tr, panel, summary];
   }
   function render(items, forceRefresh = false) {
     renderFilterBar(items);
@@ -1436,13 +1451,39 @@
 
   // ── An opened row
   function section(title) { const box = el('section', null, 'ds-section'); box.append(el('h3', title)); return box; }
+  function signoffRow(rs) {
+    const latest = rs.latest || rs;
+    const rtRow = el('div', null, 'ds-storage-row ds-rt-detail');
+    const k = auditKey(rs);
+    const [rtLabel, rtTone] = REDTEAM_BADGE[k] || REDTEAM_BADGE.pending_redteam;
+    const reason = rejectionText(rs);
+    if (reason) rtRow.append(el('div', reason, 'ds-reason'));
+    const note = latest.note ?? rs.signoff_note;
+    if (note) rtRow.append(el('div', '签审原文：' + note, 'ds-signoff-note'));
+    rtRow.append(el('span', `红队签审 · ${rtLabel}`, `tag ${rtTone}`));
+    const rtParts = [];
+    if (latest.signer_actor) rtParts.push(`签审人 ${latest.signer_actor}`);
+    if (latest.verdict) rtParts.push(`结论 ${latest.verdict}`);
+    if (rs.manifest_matches === true) rtParts.push('manifest_sha256 一致');
+    else if (latest.manifest_sha256 || latest.verdict || k === 'stale') rtParts.push('manifest_sha256 未通过校验');
+    else rtParts.push('暂无签审摘要');
+    if (k !== 'approved') rtParts.push('#258 硬锁 · 禁止同步交付机');
+    if (latest.audit_git_commit) rtParts.push(`门禁版本 ${latest.audit_git_commit.slice(0, 7)}`);
+    if (rtParts.length) rtRow.append(el('span', rtParts.join(' · '), 'ds-compact-summary'));
+    return rtRow;
+  }
+
   async function detail(cell, item) {
-    cell.replaceChildren(el('p', '正在读取…', 'note'));
+    // Keep the evidence in view even while the manifest or storage is unavailable.
+    const evidence = item.reject_reason ? el('div') : null;
+    if (evidence) evidence.append(signoffRow(item));
+    const show = (...nodes) => cell.replaceChildren(...(evidence ? [evidence] : []), ...nodes);
+    show(el('p', '正在读取…', 'note'));
     let value;
     try { value = await json(`/results/${encodeURIComponent(item.result_id)}`); }
     catch (error) {
       const line = el('p', `没读出来：${error.message} `, 'task-error'), again = el('button', '重试', 'ghost');
-      again.type = 'button'; again.onclick = () => detail(cell, item); line.append(again); cell.replaceChildren(line); return;
+      again.type = 'button'; again.onclick = () => detail(cell, item); line.append(again); show(line); return;
     }
     const m = value.manifest, sources = m.sources || [], current = new Map((value.current?.sources || []).map(s => [s.name, s]));
     const pictures = sources.filter(s => PREVIEW.test(fileName(s))), reports = REPORTS.map(file => [file, sources.find(s => fileName(s) === file)]);
@@ -1455,8 +1496,8 @@
       ? json(`/results/${encodeURIComponent(item.result_id)}/download?list=1`).then(found => ({...found, names: new Set(found.frames.map(f => f.name))}), () => null)
       : Promise.resolve(null)};
     const getBar = getting(get, current.get(MANIFEST));
-    getBar.append(specsPanel(item.result_id), compactPanel(item.result_id, current), storagePanel(item.result_id));
-    cell.replaceChildren(head, getBar);
+    getBar.append(specsPanel(item.result_id), compactPanel(item.result_id, current), storagePanel(item.result_id, evidence));
+    show(head, getBar);
     const named = shots(pictures.map(source => ({path: source.path || source.filename || source.name, url: current.get(source.name)?.url})));
     if (index) cell.append(indexed(index, current.get(index.name), pictures, current, get));
     else if (named) cell.append(pairs(named, get));
@@ -1742,7 +1783,7 @@
   }
 
   // ── Extra storage locations (LAN replica, cold storage): per-version presence, file/byte verification, sync & move jobs ──
-  function storagePanel(rid) {
+  function storagePanel(rid, evidence) {
     const slot = el('div', null, 'ds-storage');
     let poll = null, unlockedAction = null;
     const stopPoll = () => { if (poll) { clearTimeout(poll); poll = null; } };
@@ -1786,6 +1827,7 @@
       catch (_) { return; }
       if (!slot.isConnected) return;
       slot.replaceChildren();
+      if (evidence && info.redteam_signoff) evidence.replaceChildren(signoffRow(info.redteam_signoff));
       if (!info.has_manifest) return;
       const targets = info.targets || [];
       if (!targets.length && info.center?.status === 'present') return;
@@ -1794,24 +1836,7 @@
       msg.hidden = true;
       const setMsg = (text, isErr = false) => { msg.textContent = text || ''; msg.hidden = !text; msg.classList.toggle('task-error', isErr); };
 
-      if (info.redteam_signoff) {
-        const rs = info.redteam_signoff, latest = rs.latest || rs;
-        const rtRow = el('div', null, 'ds-storage-row ds-rt-detail');
-        const k = auditKey(rs);
-        const [rtLabel, rtTone] = REDTEAM_BADGE[k] || REDTEAM_BADGE.pending_redteam;
-        rtRow.append(el('span', `红队签审 · ${rtLabel}`, `tag ${rtTone}`));
-        const rtParts = [];
-        if (latest.signer_actor) rtParts.push(`签审人 ${latest.signer_actor}`);
-        if (latest.verdict) rtParts.push(`结论 ${latest.verdict}`);
-        if (rs.manifest_matches === true) rtParts.push('manifest_sha256 一致');
-        else if (latest.manifest_sha256 || k === 'stale') rtParts.push('manifest_sha256 未通过校验');
-        else rtParts.push('暂无签审摘要');
-        if (k !== 'approved') rtParts.push('#258 硬锁 · 禁止同步交付机');
-        if (latest.audit_git_commit) rtParts.push(`门禁版本 ${latest.audit_git_commit.slice(0, 7)}`);
-        if (latest.note) rtParts.push(latest.note);
-        if (rtParts.length) rtRow.append(el('span', rtParts.join(' · '), 'ds-compact-summary'));
-        list.append(rtRow);
-      }
+      if (info.redteam_signoff && !evidence) list.append(signoffRow(info.redteam_signoff));
 
       if (info.center) {
         const c = info.center, row = el('div', null, 'ds-storage-row');
