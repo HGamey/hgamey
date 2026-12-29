@@ -16,6 +16,26 @@ class SkillPageTests(unittest.TestCase):
     cli = fleet.AllPhonesTests.cli
     web = core.CoreFlowTests.web
 
+    def test_skill_and_gate_use_the_same_server_percentage_at_rounding_boundary(self):
+        self.fixture()
+        data = self.web("GET", "/skills-gates", steer=False)[1]
+        for skill in data["skills"]:
+            skill["telemetry"] = {"gate_pass": 1, "gate_fail": 15,
+                                  "gate_pass_rate": 0.0625, "gate_pass_pct": 6.2}
+        data["gates"][0]["stats"] = {"pass": 1, "fail": 15, "skip": 0, "evaluated": 16,
+                                     "pass_rate": 0.0625, "pass_pct": 6.2}
+        with self._browser_page() as page:
+            page.route("**/api/skills-gates?*", lambda route: route.fulfill(json=data))
+            page.goto("http://%s:%d/dash/skills" % self.address)
+            page.wait_for_selector("#matched .skill-branch")
+            self.assertIn("关联门禁通过率 6.2%", page.text_content("#matched"))
+            self.assertIn("6.2% 通过 · 1/16", page.text_content("#gate-list"))
+            for skill in data["skills"]:
+                skill["telemetry"] = {"gate_pass": 1, "gate_fail": 3, "gate_pass_rate": 0.25}
+            page.reload()
+            page.wait_for_selector("#matched .skill-branch")
+            self.assertIn("关联门禁通过率 25.0%", page.text_content("#matched"))
+
     def test_simulation_and_human_only_recipe_with_receipt(self):
         self.fixture()
         report = fleet.snapshot("office", "Linux", "95f55e5c72ae", "RM1", "REDMAGIC", "NX809J", "Android 16")

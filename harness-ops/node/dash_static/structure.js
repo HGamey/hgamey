@@ -155,7 +155,7 @@
     const line = el('div','st-phone-info');
     line.append(facts,task);
     card.replaceChildren(name, host, state, line, use);
-    card.setAttribute('aria-label', [phone.title, state.textContent, phone.os, task.textContent, use.textContent].filter(Boolean).join('，'));
+    card.setAttribute('aria-label', [item.display_model || phone.title, state.textContent, phone.os, task.textContent, use.textContent].filter(Boolean).join('，'));
   }
   function agentCard(agent, card) {
     card.className = `st-card st-agent${agent.enabled ? '' : ' is-off'}${agent.jobs ? ' is-running' : ''}`;

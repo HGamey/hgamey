@@ -93,13 +93,14 @@ window.HGSkills = (() => {
       row.append(points);
     } else if (meta.description) row.append(el('p',meta.description));
     const t = meta.telemetry;
-    if (t && t.gate_pass_rate != null) row.append(el('p','关联门禁通过率 ' + rate(t.gate_pass_rate) +
-      ' · 通过 ' + t.gate_pass + ' · 异常 ' + t.gate_fail));
+    if (t?.gate_pass_pct != null || t?.gate_pass_rate != null) {
+      const pct = t.gate_pass_pct ?? 100 * t.gate_pass_rate;
+      row.append(el('p',`关联门禁通过率 ${pct.toFixed(1)}% · 通过 ${t.gate_pass} · 异常 ${t.gate_fail}`));
+    }
     if (t?.recent_job_hits) row.append(el('p','近期作业标签命中 ' + t.recent_job_hits + ' 次，失败 ' + t.recent_job_failures + ' 次。需复核具体版本和原因。'));
     if (meta.gates.length) row.append(el('small',meta.gates.map(gateLabel).join(' · ')));
     return row;
   }
-  const rate = x => (100 * x).toFixed(1) + '%';
   function gate(item, active) {
     const row = el('article', null, active ? 'is-active' : '');
     const id = gateLabel(item.id);

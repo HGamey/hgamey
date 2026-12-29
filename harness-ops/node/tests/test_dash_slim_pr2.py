@@ -62,6 +62,8 @@ class DashSlimPR2Tests(unittest.TestCase):
     def test_blitz_home_discloses_alerts_storage_and_active_counts_and_retries_reads_only(self):
         summary = {"redteam": {"approved": 0, "vetoed": 9, "vetoed_active": 2, "vetoed_superseded": 7},
                    "fleet_health": {"online_devices": 1, "total_devices": 1, "busy_devices": 1,
+                                    "devices": [{"node_id": "node", "serial": "one", "market_name": "Alpha",
+                                                 "display_model": "Alpha (Phone · GPU A)", "gpu": "GPU A"}],
                                     "busy_device_refs": ["node/one"],
                                     "busy_device_entries": [{"node_id": "node", "ref": "node/one", "serial": "serial",
                                                              "job_id": "dca123abdf12", "label": "核验深度与动体"}],
@@ -90,6 +92,8 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertIn("19 条主线 · 35 份报告", page.inner_text("#reports-count"))
             self.assertIn("使用中", page.inner_text(".phone-card"))
             self.assertIn("核验深度与动体", page.inner_text(".phone-card"))
+            self.assertEqual(page.inner_text(".phone-card .name"), "Phone")
+            self.assertEqual(page.inner_text(".phone-card .hardware"), "Alpha · GPU A")
             page.click("#kpi-fleet-sub summary")
             self.assertIn("尾部信息", page.inner_text("#kpi-fleet-sub"))
             page.click("#disk-open")

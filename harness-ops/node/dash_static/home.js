@@ -39,7 +39,7 @@
   const initial = name => esc((Array.from(String(name || "?").replace(/^[^\p{L}\p{N}]+/u, ""))[0] || "?").toUpperCase());
   const avatar = (name, human = false) => `<span class="av${human ? " human" : ""}" aria-hidden="true">${human ? "人" : initial(name)}</span>`;
   const speaker = note => note.auth_channel === "dashboard_steer" ? "人工" : note.auth_channel === "admin_token" ? "管理员" : note.actor_label || "agent";
-  const model = s => s ? (s.display_model || s.model || s.device_id || s.serial) : "";   // an offline phone has no model reading: its registered name
+  const model = s => s ? (s.model || s.display_model || s.device_id || s.serial) : "";   // an offline phone has no model reading: its registered name
   // A polled list is touched only where what it shows changed: rows are matched by their data-* key (data-task,
   // data-report, ...), inside a row nodes by position, and only the attributes and text that differ are written. A relative time ticking
   // from 3 to 4 分钟前 therefore changes one text node, and a focused link, hover or text selection elsewhere survives.
@@ -302,6 +302,10 @@
     const state = entry.state && entry.state !== "running" ? `<span class="tag off">${esc(HGJobState.label({state: entry.state}))}</span>` : "";
     return `<div class="doing" data-kind="${kind}"><span class="doing-k">${kind}</span>${entry.actor_id ? `<span class="who">${avatar(entry.actor_id)}${esc(entry.actor_id)}</span>` : ""}${state}<span class="doing-what">${taskFor(entry)}</span></div>`;
   }
+  function hardwareLine(phone) {
+    const detail = [phone.market_name, phone.gpu].filter(Boolean).join(' · ') || phone.display_model;
+    return detail && detail !== model(phone) ? `<div class="muted hardware">${esc(detail)}</div>` : "";
+  }
   function summaryHolder(phone) {
     const entry = phone.summaryEntry;
     if (entry?.job_id) return holderLine("任务", entry);
@@ -326,7 +330,7 @@
       : p.registered === false ? `<span class="tag" title="不在那台电脑的设备登记里，作业不会排到它">未登记</span>` : `<span class="tag warn">不空闲</span>`;
     return `<div class="phone-card" data-ref="${esc(p.ref)}"><div class="meta">
       <div class="phone-head"><span class="name" title="${esc(p.serial)}">${esc(model(p) || "未知型号")}</span>${status}${warned(p, there)}</div>
-      <div class="stats">${stats(p, there)}</div>
+      ${hardwareLine(p)}<div class="stats">${stats(p, there)}</div>
       ${!there && p.last_seen ? `<div class="doing muted">最后在线 ${when(now, p.last_seen)}</div>` : ""}${job ? holderLine("任务", job) : p.activeRef ? summaryHolder(p) : ""}${cleanedLine(p)}</div></div>`;
   }
   // A phone a person should look at (battery under 10%, a SoC at 45 °C or more), as on the 设备 page: amber tags beside
@@ -354,6 +358,7 @@
       const summaryEntry = byRef.get(p.ref) || bySerial.get(key);
       const activeRef = !!summaryEntry || refs.has(key) || refs.has(p.ref);
       return {...p, display_model:device?.display_model || p.display_model, activeRef, summaryEntry,
+        market_name:device?.market_name || p.market_name, gpu:device?.gpu || p.gpu,
         busy:activeRef || p.busy, idle:!activeRef && p.idle, retired:p.retired || retired.has(key)};
     };
     const on = h.slots.filter(Boolean).map(enrich).filter(p => !p.retired);
@@ -373,7 +378,7 @@
           : !job && !global && s.busy && !s.activeRef ? `<div class="doing muted">已占用，未记录占用者</div>` : "");
       return `<div class="phone-card"><div class="meta">
         <div class="phone-head"><span class="name" title="${esc(s.serial)}">${esc(model(s) || "未知型号")}</span>${phoneStatus(s, job, global)}${warned(s, s.online)}</div>
-        <div class="stats">${stats(s, s.online !== false)}</div>
+        ${hardwareLine(s)}<div class="stats">${stats(s, s.online !== false)}</div>
         ${doing}${cleanedLine(s, h.now)}
         <div class="phone-detail">${s.screen_on === false ? '<span class="asleep">息屏</span>' : ''}
         <a href="${esc(HGTarget.url('/dash/live?serial=' + encodeURIComponent(s.serial)))}">查看画面</a></div></div></div>`;
@@ -383,8 +388,9 @@
     polled("phones").innerHTML = !elsewhere.length ? local || empty
       : `<div class="phone-group" data-computer="local"><h3 class="phone-computer">本机</h3>${local || empty}</div>` + elsewhere.map(c =>
         `<div class="phone-group" data-computer="${esc(c.name)}"><h3 class="phone-computer">${esc(c.name)}<span>${c.connected ? "" : "已断开 · "}${c.sampled_at ? `采样于 ${when(h.now, c.sampled_at)}` : "还没有读数"}</span></h3>${c.phones.map(p => remotePhone(c, p, h.now)).join("")}</div>`).join("");
-    $("phones-more").textContent = health?.busy_device_refs ?
-      `${health.online_devices} / ${health.total_devices} 在线 · ${health.busy_devices} 台在用` : total ? [`${total} 台`, offline && `${offline} 台离线`, total > offline && (idle ? `${idle} 台空闲` : "都在用")]
+    $("phones-more").textContent = health?.busy_device_refs && health.total_devices === total ?
+      [`${health.online_devices} / ${health.total_devices} 在线`, offline && `${offline} 台离线`, `${health.busy_devices} 台在用`].filter(Boolean).join(" · ")
+      : total ? [`${total} 台`, offline && `${offline} 台离线`, total > offline && (idle ? `${idle} 台空闲` : "都在用")]
       .filter(Boolean).join(" · ") : "";
   }
   function renderQuestions(h) {
