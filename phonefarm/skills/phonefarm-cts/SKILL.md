@@ -1,5 +1,10 @@
 ---
 name: phonefarm-cts
+version: "2.0"
+layer: platform
+summary_20zh: "Android与鸿蒙无人值守兼容性批测"
+tags: [stage:cts, os:android, os:openharmony-7.1]
+gates: []
 description: Drive the phonefarm conformance-test harness (CTS / XTS) on Android and OpenHarmony devices. Use when running instrumentation test batches via `phonefarm test-batch` — starting/stopping batches, querying status, exporting JUnit/summary reports, resuming interrupted batches, interpreting the PASS / ASSERTION_FAIL / ENV_BLOCKED / TIMEOUT / NOT_RUN verdicts — or when pulling and scanning results another tool already left on a device via `phonefarm cts-fetch`. Covers both wire protocols (Android `am instrument` / INSTRUMENTATION_*, OpenHarmony `aa test` / OHOS_REPORT_*), the A2OH bridge environment, and the same environment.json / per-API profile files as the A2OH team's CTS_FAST_TESTING.md flow.
 license: MIT
 metadata:

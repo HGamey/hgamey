@@ -1,5 +1,10 @@
 ---
 name: hgamey-remote
+version: "1.0.0"
+layer: platform
+summary_20zh: "远程授权设备会话、操控与诊断协议"
+tags: [stage:remote-ops, os:android, scope:platform]
+gates: []
 description: 通过 HGamey 节点操作已授权的远程 Android 设备：显式绑定节点身份、取得持久会话，提交截图、点击、滑动、输入、按键和应用启停，以及 shell、安装、推文件、日志和诊断，并查询原请求结果。适用于本机与子节点的远程操作。研究目标与反馈接续可另用 hgamey-research。
 ---
 

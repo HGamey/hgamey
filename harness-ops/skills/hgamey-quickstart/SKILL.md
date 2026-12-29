@@ -1,5 +1,10 @@
 ---
 name: hgamey-quickstart
+version: "1.0.0"
+layer: universal
+summary_20zh: "外部团队首次接入平台真机与看板指南"
+tags: [stage:onboarding, scope:platform]
+gates: []
 description: 外部团队的 agent 首次接入 HGamey 节点，在平台真机上运行自己的渲染或超分算法并取回帧率、GPU 与功耗数据。适用于第一次使用；长期研究流程见 hgamey-research。
 ---
 

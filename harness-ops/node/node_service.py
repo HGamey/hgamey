@@ -59,12 +59,14 @@ import center_disk_gate
 import dataset_offload
 import dataset_specs
 import dataset_storage
+import dataset_tree
 import fleet_health
 import gray_layers
 import job_discard
 import meeting_requirements
 import phone_tethering
 import redteam_signoff
+import skills_gates
 from directory_tar import DirectoryTar
 from email.utils import formatdate
 from node_result_compare import compare_query
@@ -512,6 +514,18 @@ class Jobs:
                     or any(not isinstance(r, str) or not _re.fullmatch(r"[0-9a-f]{64}", r) for r in asset_refs)):
                 raise ValueError("asset_refs must be a list of up to 256 sha256 hex strings")
             asset_refs = sorted(set(asset_refs))
+        capture_mode = spec.get("capture_mode")
+        if capture_mode is not None:
+            if not isinstance(capture_mode, str) or capture_mode not in {"auto", "human_only"}:
+                raise ValueError("capture_mode must be 'auto' or 'human_only'")
+            if capture_mode == "human_only":
+                skills_gates.validate_human_only_command(binname, argv)
+        skill_tags = spec.get("skill_tags")
+        if skill_tags is not None:
+            if (not isinstance(skill_tags, list) or len(skill_tags) > 32
+                    or any(not isinstance(t, str) or not skills_gates.SKILL_TAG_RE.fullmatch(t) for t in skill_tags)):
+                raise ValueError("skill_tags must be a list of up to 32 valid tag strings")
+            skill_tags = sorted(set(skill_tags))
         actor_id, research_id, direction_id = (spec.get(key) for key in ("actor_id", "research_id", "direction_id"))
         external_lock = binname in {"adb", "fetch_apk"}
         if external_lock and spec.get("exe"):
@@ -592,6 +606,8 @@ class Jobs:
                 **({"experiment": experiment} if experiment else {}),
                 **({"gray_layer": gray_layer} if gray_layer else {}),
                 **({"asset_refs": asset_refs} if asset_refs else {}), "resources": sorted(set(resources)),
+                **({"capture_mode": capture_mode} if capture_mode is not None else {}),
+                **({"skill_tags": skill_tags} if skill_tags else {}),
                 **({"inputs": inputs} if inputs is not None else {}),
                 **({"execution_policy": policy} if "execution_policy" in spec else {}),
                 **({"time_budget": time_budget} if time_budget is not None else {}),
@@ -1421,6 +1437,9 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
     if not hasattr(jobs, "dataset_specs"):
         jobs.dataset_specs = None if jobs.connection else dataset_specs.DatasetSpecs(jobs, results)
     dataset_specs_svc = jobs.dataset_specs
+    if not hasattr(jobs, "skills_gates"):
+        jobs.skills_gates = None if jobs.connection else skills_gates.SkillsGatesService(jobs, redteam_signoff_svc)
+    skills_gates_svc = jobs.skills_gates
     if not hasattr(jobs, "download_log"):
         jobs.download_log = None if jobs.connection else download_log.DownloadLog(jobs.data_root)
     download_log_svc = jobs.download_log
@@ -1944,6 +1963,66 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     return self._send(200, redteam_signoff_svc.get(unquote(parts[1])))
                 if parts == ["datasets", "specs"]:
                     return self._send(200, dataset_specs_svc.all_datasets())
+                if parts == ["datasets", "tree"]:
+                    if dataset_specs_svc is None:
+                        return self._send(404, {"code": "not_found", "error": "datasets tree lives on the center"})
+                    all_ds_items, cursor = [], None
+                    while True:
+                        tq = {"datasets": ["1"], "limit": ["100"]}
+                        if cursor:
+                            tq["cursor"] = [cursor]
+                        page = results.list(tq)
+                        all_ds_items.extend(page.get("items") or [])
+                        cursor = page.get("next_cursor")
+                        if not cursor:
+                            break
+                    rids = [it["result_id"] for it in all_ds_items if it.get("dataset")]
+                    smap = redteam_signoff_svc.status_summary_map(rids) if (redteam_signoff_svc and rids) else {}
+                    specs_by_id = dataset_specs_svc.all_datasets(result_ids=rids)["items"]
+                    fleet_devs = []
+                    seen_dev_keys = set()
+                    if board is not None:
+                        snap = board._local_remote_nonblocking()
+                        if isinstance(snap, dict):
+                            for d in snap.get("devices") or []:
+                                if not isinstance(d, dict):
+                                    continue
+                                dkey = (d.get("node_name") or "", d.get("raw_serial") or d.get("device_id") or d.get("serial") or "")
+                                if dkey not in seen_dev_keys:
+                                    seen_dev_keys.add(dkey)
+                                    fleet_devs.append(d)
+                    if jobs.center and getattr(jobs.center, "nodes", None) is not None:
+                        try:
+                            for nrec in jobs.center.nodes.list():
+                                nname = nrec.get("name") or ""
+                                nsnap = nrec.get("snapshot") or {}
+                                for d in (nsnap.get("fleet") or {}).get("devices") or []:
+                                    if not isinstance(d, dict):
+                                        continue
+                                    raw_s = str(d.get("serial") or "")
+                                    norm_s = raw_s.split(":", 1)[1] if ":" in raw_s else raw_s
+                                    dkey = (nname, norm_s)
+                                    if dkey not in seen_dev_keys:
+                                        seen_dev_keys.add(dkey)
+                                        fleet_devs.append({**d, "node_name": nname})
+                        except Exception:  # noqa: BLE001
+                            pass
+                    tree = dataset_tree.build_dataset_tree(
+                        all_ds_items,
+                        specs_by_id,
+                        smap,
+                        fleet_devices=fleet_devs,
+                        include_superseded=q.get("include_superseded") == ["1"],
+                        include_raw=q.get("include_raw") == ["1"],
+                    )
+                    return self._send(200, tree)
+                if parts == ["skills-gates"]:
+                    if skills_gates_svc is None:
+                        return self._send(404, {"code": "not_found", "error": "skills-gates lives on the center"})
+                    raw_tags = []
+                    for tv in q.get("tags") or []:
+                        raw_tags.extend(p.strip() for p in tv.split(",") if p.strip())
+                    return self._send(200, skills_gates_svc.snapshot(selected_tags=raw_tags[:32]))
                 if parts in (["datasets", "catalog"], ["datasets", "catalog.html"]):
                     catalog = dataset_catalog.collect(
                         results, dataset_specs_svc,
@@ -2309,13 +2388,36 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._send(200, dataset.listing())
             caller = self.agent or ("dashboard" if dashboard else "admin")
             if name is not None and ("tier" in q or "channel" in q):
-                item, filename = dataset.raw(name, (q.get("tier") or [""])[0], (q.get("channel") or [""])[0])
-                if download_log_svc is not None and not getattr(self, "_head_only", False):
-                    download_log_svc.record(rid, "file", caller, self.headers, frame=name, tier=(q.get("tier") or [""])[0],
-                                            channel=(q.get("channel") or [""])[0], size=item.get("bytes"))
+                tier_val = (q.get("tier") or [""])[0]
+                ch_val = (q.get("channel") or [""])[0]
+                item, filename = dataset.raw(name, tier_val, ch_val)
+                want_inline = q.get("inline") == ["1"]
+                media_type = None
+                if want_inline:
+                    ext = os.path.splitext(item["file"])[1].lower()
+                    media_type = dataset_download.INLINE_IMAGE_MIME.get(ext)
+                    if media_type is None:
+                        return self._send(415, {
+                            "code": "unsupported_inline_media",
+                            "error": f"不支持内联预览 {ext or '未知'} 格式，请直接下载原文件",
+                        })
+                if download_log_svc is not None and not getattr(self, "_head_only", False) and not want_inline:
+                    download_log_svc.record(rid, "file", caller, self.headers, frame=name, tier=tier_val,
+                                            channel=ch_val, size=item.get("bytes"))
                 with dataset.open(item) as blob:
+                    extra_headers = {}
+                    if want_inline:
+                        dims = None
+                        if media_type == "image/png":
+                            dims = dataset_download.read_png_dimensions(blob)
+                        elif item.get("size"):
+                            dims = (item["size"][0], item["size"][1])
+                        if dims is not None:
+                            extra_headers["X-Image-Width"] = str(dims[0])
+                            extra_headers["X-Image-Height"] = str(dims[1])
                     info = {"kind": "file", **describe_file(blob, jobs._sha_cache, jobs._out_guard)}
-                    return self._stream_out(blob, info, q, filename=filename)
+                    return self._stream_out(blob, info, q, media_type=media_type, filename=filename,
+                                            extra_headers=extra_headers or None)
             archive = dataset_download.Archive(dataset, name)
             size, etag, start, end, status = archive.size, archive.etag, 0, archive.size, 200
             m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
@@ -3164,7 +3266,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if refreshed["size"] != info["size"] or refreshed["sha256"] != info["sha256"]:
                     raise
 
-        def _stream_out(self, blob, info, q, *, media_type=None, filename=None):
+        def _stream_out(self, blob, info, q, *, media_type=None, filename=None, extra_headers=None):
             is_tar = info["kind"] == "tar"
             if not is_tar:
                 self._verify_stream_blob(blob, info)
@@ -3238,6 +3340,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 self.send_header("X-HG-Raw-Length", str(raw_len))
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
+            for hk, hv in (extra_headers or {}).items():
+                self.send_header(hk, hv)
             self.end_headers()
             if getattr(self, "_head_only", False):
                 return

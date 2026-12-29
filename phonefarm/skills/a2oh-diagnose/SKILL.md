@@ -1,5 +1,10 @@
 ---
 name: a2oh-diagnose
+version: "1.0"
+layer: engine-api
+summary_20zh: "A2OH桥接崩溃包与系统调用缺口定位"
+tags: [stage:diagnose, os:openharmony-7.1]
+gates: []
 description: Analyze A2OH (Android-on-OpenHarmony bridge) Crash Bundles produced by `phonefarm test-batch` and propose root-cause hypotheses and fixes. Use when a CTS case came back ASSERTION_FAIL / ENV_BLOCKED / TIMEOUT and you need to read the bundle (stdout.log + hilog_slice.log + telemetry.json), correlate the Java exception stack with OpenHarmony hilog evidence, and identify missing bridge stubs — unimplemented Linux syscalls, bionic libc symbols, SQLite locking semantics, ContentProvider/PackageManager gaps — with concrete repair suggestions for the adapter runtime.
 license: MIT
 metadata:

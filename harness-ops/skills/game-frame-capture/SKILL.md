@@ -1,5 +1,10 @@
 ---
 name: game-frame-capture
+version: "1.0.0"
+layer: platform
+summary_20zh: "真机同帧多分辨率原生配对采集主流程"
+tags: [stage:capture, scope:all-games, baseline:8ch]
+gates: [G-RT1, G-RT2, G-RT3, G-RT4, G-RT10]
 description: 在 HGamey 的真机上采同帧多分辨率原生配对数据：同一帧在 540/720/1080/1440 等档各重画一次，读回成品、光照、本色、深度、运动矢量、带界面的成品；分批量（每段一帧）和连拍（连续帧）两种，逐帧质检后用 release.py 发布登记。目前支持原神（红魔）和 Megacity（荣耀）。另附备选做法：游戏按某个分辨率真实运行时的原生序列帧。
 ---
 

@@ -1,0 +1,1147 @@
+"""Tests for Frontend Overhaul Backend Atomic APIs:
+1. 4-level Complete Tree (`GET /dash/api/datasets/tree`) + granular OS taxonomy + 8-channel baseline
+   + `experiments#144` `missing_channels` & `quality_annotations` summary (zero N+1);
+2. True lossless native 1440p/540p inline image serving (`GET/HEAD /dash/api/results/<rid>/download?...&inline=1`)
+   with exact PNG IHDR dimensions headers and fail-closed 415 on non-image files;
+3. Independent Skills & Gates endpoint (`GET /dash/api/skills-gates`) with SKILL.md YAML frontmatter discovery,
+   selective tag-based injection simulation (`?tags=...`), live SQLite gate telemetry, and governance model;
+4. Backward-compatible `capture_mode` (`auto` | `human_only`) and `skill_tags` on job submission (`POST /dash/api/jobs`
+   and `POST /jobs`) persisted in spec/meta and exported to `PF_CAPTURE_MODE` / `PF_SKILL_TAGS`.
+"""
+import http.client
+import json
+import struct
+import subprocess
+import tempfile
+import time
+import unittest
+import zlib
+from pathlib import Path
+from unittest import mock
+
+import test_core_flow_web_cli as core  # puts harness-ops/node on sys.path
+
+import dataset_download  # noqa: E402
+import dataset_specs  # noqa: E402
+import dataset_tree  # noqa: E402
+import redteam_signoff  # noqa: E402
+import skills_gates  # noqa: E402
+
+
+def _make_png(width, height, rgb=(30, 120, 200)):
+    """Build a tiny valid lossless PNG with arbitrary IHDR `width x height` (1-row solid compressed)."""
+    def _chunk(ctype, payload):
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    # Build compressed scanlines (filter byte 0 + RGB*width per row) using fast zlib streaming
+    comp = zlib.compressobj(level=1)
+    row = b"\x00" + bytes(rgb) * width
+    chunks = [comp.compress(row) for _ in range(height)]
+    chunks.append(comp.flush())
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", b"".join(chunks)) + _chunk(b"IEND", b"")
+
+
+class DashOverhaulBackendAPIsTests(unittest.TestCase):
+    setUp = core.CoreFlowTests.setUp
+    request = core.CoreFlowTests.request
+    web = core.CoreFlowTests.web
+    cli = core.CoreFlowTests.cli
+
+    def _drain_caches(self):
+        ds = getattr(self.jobs, "dataset_storage", None)
+        if ds is not None:
+            ds.close(timeout=5.0)
+        if hasattr(self.board, "close"):
+            self.board.close(timeout=5.0)
+
+    def _register_dataset(
+        self,
+        jid,
+        rid,
+        *,
+        game_id="com.miHoYo.Yuanshen",
+        device="REDMAGIC NX809J",
+        manifest_doc=None,
+        png_files=None,
+        extra_files=None,
+    ):
+        out = Path(self.jobs.path(jid, "out"))
+        out.mkdir(parents=True, exist_ok=True)
+        for rel, data in (png_files or {}).items():
+            p = out / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        for rel, data in (extra_files or {}).items():
+            p = out / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        (out / "dataset-manifest.json").write_text(json.dumps(manifest_doc, ensure_ascii=False), encoding="utf-8")
+        body = {
+            "schema": "phonefarm/result@1",
+            "result_id": rid,
+            "title": rid,
+            "job_id": jid,
+            "labels": {"game_id": game_id, "device": device},
+            "origin": {"evidence_origin": "synthetic"},
+            "limitations": ["fixture"],
+            "sources": [
+                {"name": "dataset-manifest", "kind": "job_output", "job_id": jid, "path": "dataset-manifest.json"},
+            ],
+            "dataset": {
+                "name": rid,
+                "version": "compact",
+                "pairing": "real",
+                "frames": len(manifest_doc.get("frames") or []),
+            },
+        }
+        code, res = self.cli("POST", "/results", body)
+        self.assertEqual(code, 201, res)
+
+    def test_os_taxonomy_granularity(self):
+        cases = [
+            ("HUAWEI Mate 70 Pro (OpenHarmony 7.1)", {}, "openharmony-7.1"),
+            ("HUAWEI LMR-AL10", {"transport": "hdc"}, "openharmony-7.1"),
+            ("HUAWEI LMR-AL00", {"os_str": "Android 12 (SDK 31)", "brand": "HUAWEI"}, "harmonyos-4.3"),
+            ("REDMAGIC NX809J", {"os_str": "Android 16 (SDK 36)", "brand": "REDMAGIC"}, "android-16-redmagic"),
+            ("ONEPLUS PLC110", {"os_str": "Android 15 (SDK 35)", "brand": "OnePlus"}, "android-15-coloros"),
+            ("OnePlus PKG110", {"os_str": "Android 16 (SDK 36)", "brand": "OnePlus"}, "android-16-coloros"),
+            ("HONOR AAP-AN00", {}, "android-magicos"),
+        ]
+        for label, kw, expected in cases:
+            with self.subTest(label=label):
+                self.assertEqual(dataset_tree.classify_os(label, **kw)["os_key"], expected)
+
+    def test_dataset_tree_eight_channels_annotations_and_true_1440p_inline(self):
+        try:
+            png_1440 = _make_png(3184, 1440)
+            png_540 = _make_png(1194, 540)
+            exr_dummy = b"\x76\x2f\x31\x01" + b"\x00" * 64
+
+            jid1 = "a1a1a1a1a1a1"
+            manifest1 = {
+                "missing_channels": {
+                    "ui_layer": "本批纯 3D 拍照态采集，无独立叠加界面",
+                },
+                "quality_annotations": {
+                    "schema": "hgamey/quality-annotations@1",
+                    "policy": "annotate_no_drop",
+                    "dataset": {
+                        "passed": True,
+                        "verdict": "PASS_WITH_FLAGS",
+                        "summary_zh": "第 2 帧右下角轻微草叶掠镜，已打标保留连续性",
+                    },
+                },
+                "frames": [
+                    {
+                        "job": jid1,
+                        "frame": "0001",
+                        "quality_pass": True,
+                        "quality_flags": [],
+                        "tiers": {
+                            "1194x540": {
+                                "tonemapped": {"path": f"job:{jid1}:f1_540_tone.png", "bytes": len(png_540), "size": [1194, 540]},
+                                "depth": {"path": f"job:{jid1}:f1_540_depth.exr", "bytes": len(exr_dummy), "size": [1194, 540]},
+                            },
+                            "3184x1440": {
+                                "tonemapped": {"path": f"job:{jid1}:f1_1440_tone.png", "bytes": len(png_1440), "size": [3184, 1440]},
+                                "lit_hdr": {"path": f"job:{jid1}:f1_1440_lit.exr", "bytes": len(exr_dummy), "size": [3184, 1440]},
+                                "depth": {"path": f"job:{jid1}:f1_1440_depth.exr", "bytes": len(exr_dummy), "size": [3184, 1440]},
+                                "motion_vectors": {"path": f"job:{jid1}:f1_1440_mv.exr", "bytes": len(exr_dummy), "size": [3184, 1440]},
+                                "albedo": {"path": f"job:{jid1}:f1_1440_albedo.png", "bytes": len(png_540), "size": [3184, 1440]},
+                                "albedo_alpha": {"path": f"job:{jid1}:f1_1440_albedo_alpha.png", "bytes": len(png_540), "size": [3184, 1440]},
+                                "normal": {"path": f"job:{jid1}:f1_1440_normal.png", "bytes": len(png_540), "size": [3184, 1440]},
+                                "material": {"path": f"job:{jid1}:f1_1440_mat.png", "bytes": len(png_540), "size": [3184, 1440]},
+                            },
+                        },
+                    },
+                    {
+                        "job": jid1,
+                        "frame": "0002",
+                        "quality_pass": False,
+                        "quality_flags": ["translucent_occluder"],
+                        "quality_failed_gates": ["G-RT9"],
+                        "quality_reason_zh": "单帧右下角灌木短暂掠过，主体清晰",
+                        "tiers": {
+                            "3184x1440": {
+                                "tonemapped": {"path": f"job:{jid1}:f1_1440_tone.png", "bytes": len(png_1440), "size": [3184, 1440]},
+                            },
+                        },
+                    },
+                ],
+            }
+            self._register_dataset(
+                jid1,
+                "gi-hm71-gles-burst-demo-compact",
+                game_id="com.miHoYo.Yuanshen",
+                device="HUAWEI Mate 70 Pro (OpenHarmony 7.1)",
+                manifest_doc=manifest1,
+                png_files={
+                    "f1_540_tone.png": png_540,
+                    "f1_1440_tone.png": png_1440,
+                    "f1_1440_albedo.png": png_540,
+                    "f1_1440_albedo_alpha.png": png_540,
+                    "f1_1440_normal.png": png_540,
+                    "f1_1440_mat.png": png_540,
+                },
+                extra_files={
+                    "f1_540_depth.exr": exr_dummy,
+                    "f1_1440_lit.exr": exr_dummy,
+                    "f1_1440_depth.exr": exr_dummy,
+                    "f1_1440_mv.exr": exr_dummy,
+                },
+            )
+            self.jobs.redteam_signoff.signoff(
+                "gi-hm71-gles-burst-demo-compact",
+                {
+                    "verdict": "PASS",
+                    "manifest_sha256": redteam_signoff.compute_manifest_sha256(self.jobs.results, "gi-hm71-gles-burst-demo-compact"),
+                    "audit_git_commit": "f7345de",
+                    "gate_verdicts": {"G-RT1": "PASS", "G-RT2": "PASS", "G-RT4": "PASS"},
+                    "note": "clean hm71",
+                },
+                signer_actor="redteam-1",
+            )
+
+            jid2 = "b2b2b2b2b2b2"
+            manifest2 = {
+                "missing_channels": {
+                    "albedo": "UE4 Forward 管线无 G-Buffer",
+                    "normal": "UE4 Forward 管线无 G-Buffer",
+                    "material": "UE4 Forward 管线无 G-Buffer",
+                    "motion_vectors": "UE4 Forward 管线无速度缓冲，改配 75 骨 dynamic_mask",
+                },
+                "frames": [
+                    {
+                        "job": jid2,
+                        "frame": "0001",
+                        "tiers": {
+                            "3168x1440": {
+                                "tonemapped": {"path": f"job:{jid2}:r_tone.png", "bytes": len(png_540), "size": [3168, 1440]},
+                                "lit_hdr": {"path": f"job:{jid2}:r_lit.exr", "bytes": len(exr_dummy)},
+                                "depth": {"path": f"job:{jid2}:r_depth.exr", "bytes": len(exr_dummy)},
+                                "ui_layer": {"path": f"job:{jid2}:r_ui.png", "bytes": len(png_540)},
+                                "dynamic_mask": {"path": f"job:{jid2}:r_mask.png", "bytes": len(png_540)},
+                            },
+                        },
+                    },
+                ],
+            }
+            self._register_dataset(
+                jid2,
+                "roco-gles-burst-demo-compact",
+                game_id="com.tencent.nrc",
+                device="ONEPLUS PLC110",
+                manifest_doc=manifest2,
+                png_files={"r_tone.png": png_540, "r_ui.png": png_540, "r_mask.png": png_540},
+                extra_files={"r_lit.exr": exr_dummy, "r_depth.exr": exr_dummy},
+            )
+
+            # 1. Auth gate on /dash/api/datasets/tree
+            self.assertEqual(self.request("GET", "/dash/api/datasets/tree")[0], 401)
+
+            # 2. Zero N+1 on redteam_signoff.get() while fetching complete tree
+            with mock.patch.object(self.jobs.redteam_signoff, "get", side_effect=AssertionError("N+1 signoff.get")):
+                code, tree = self.web("GET", "/datasets/tree", steer=False)
+            self.assertEqual(code, 200, tree)
+            self.assertEqual(len(tree["standard_channels"]), 8)
+            os_map = {n["os_key"]: n for n in tree["tree"]}
+            self.assertIn("openharmony-7.1", os_map)
+            self.assertIn("android-15-coloros", os_map)
+
+            # OpenHarmony 7.1 -> 原神 has 1 dataset (7/8 channels + explained missing ui_layer + flagged frame 2)
+            oh_games = {g["game_key"]: g for g in os_map["openharmony-7.1"]["games"]}
+            self.assertIn("genshin", oh_games)
+            gi_leaf = oh_games["genshin"]["modalities"][0]["datasets"][0]
+            self.assertEqual(gi_leaf["os_family"], "openharmony")
+            self.assertIn("OpenHarmony 7.1", gi_leaf["os_detail"])
+            self.assertEqual(gi_leaf["standard_coverage"]["present"], 7)
+            # Frame 2 only has tonemapped, so tonemapped is full while albedo is partial (partial != full!).
+            self.assertEqual(gi_leaf["standard_channels"]["tonemapped"]["coverage_state"], "full")
+            self.assertEqual(gi_leaf["standard_channels"]["albedo"]["coverage_state"], "partial")
+            self.assertEqual(gi_leaf["standard_channels"]["ui_layer"]["coverage_state"], "missing")
+            self.assertEqual(gi_leaf["standard_coverage"]["full"], 1)
+            self.assertIn("albedo", gi_leaf["standard_coverage"]["partial"])
+            self.assertEqual(gi_leaf["standard_coverage"]["missing"], ["ui_layer"])
+            self.assertTrue(gi_leaf["standard_coverage"]["has_rgb_sidecar"])
+            self.assertEqual(gi_leaf["missing_channels"]["ui_layer"], "本批纯 3D 拍照态采集，无独立叠加界面")
+            self.assertTrue(gi_leaf["quality_annotations"]["available"])
+            self.assertEqual(gi_leaf["quality_annotations"]["flagged_frames"], 1)
+            self.assertEqual(gi_leaf["quality_annotations"]["flagged_frames_sample"][0]["failed_gates"], ["G-RT9"])
+
+            # Complete tree: OpenHarmony 7.1 -> 洛克王国 empty branch has factual empty_reason_code & missing_reason_zh!
+            self.assertIn("roco", oh_games)
+            self.assertEqual(oh_games["roco"]["rollup"]["status_summary"], "empty")
+            self.assertEqual(oh_games["roco"]["empty_reason_code"], "no_registered_dataset")
+            self.assertTrue(oh_games["roco"]["missing_reason_zh"])
+
+            # ColorOS 15 -> 洛克王国 shows 4/8 + dynamic_mask + explained missing channels
+            cos_games = {g["game_key"]: g for g in os_map["android-15-coloros"]["games"]}
+            roco_leaf = cos_games["roco"]["modalities"][0]["datasets"][0]
+            self.assertEqual(roco_leaf["standard_coverage"]["present"], 4)
+            self.assertIn("dynamic_mask", roco_leaf["standard_coverage"]["extra_channels"])
+            self.assertIn("UE4 Forward", roco_leaf["missing_channels"]["motion_vectors"])
+
+            # 3. True lossless 1440p & 540p inline image serving + exact dimensions + #264 per-frame png + fail-closed 415
+            self.assertEqual(dataset_specs.CACHE_VERSION, 6)
+            self.assertEqual(dataset_specs.CHANNEL_NOTES_ZH["motion_vectors"], "屏幕空间运动矢量，异环B=1标动体")
+            # Legacy composited `ui` must NOT count as independent transparent `ui_layer`!
+            legacy_ui_specs = dataset_specs.compute_specs({
+                "frames": [{"frame": "1", "tiers": {"64x64": {"tonemapped": {"path": "job:aaaaaaaaaaaa:t.png", "bytes": 10}, "ui": {"path": "job:aaaaaaaaaaaa:u.png", "bytes": 10}}}}]
+            })
+            self.assertFalse(legacy_ui_specs["standard_channels"]["ui_layer"]["present"])
+            self.assertIn("ui", legacy_ui_specs["standard_coverage"]["extra_channels"])
+            self.assertIn("frame_annotations", legacy_ui_specs)
+
+            code, listing = self.web("GET", "/results/gi-hm71-gles-burst-demo-compact/download?list=1", steer=False)
+            self.assertEqual(code, 200, listing)
+            self.assertIn("png", listing)
+            self.assertEqual(listing["tier_sizes"]["3184x1440"], {"width": 3184, "height": 1440})
+            self.assertEqual(listing["tier_sizes"]["1194x540"], {"width": 1194, "height": 540})
+            self.assertIn("tonemapped", listing["inline_channels"]["3184x1440"])
+            self.assertNotIn("depth", listing["inline_channels"]["3184x1440"])
+
+            frame_name = listing["frames"][0]["name"]
+            conn = http.client.HTTPConnection(*self.address, timeout=10)
+            try:
+                auth_cookie = self._dash_view_cookie()
+                url_1440 = f"/dash/api/results/gi-hm71-gles-burst-demo-compact/download?frame={frame_name}&tier=3184x1440&channel=tonemapped&inline=1"
+                conn.request("GET", url_1440, headers={"Cookie": auth_cookie})
+                resp = conn.getresponse()
+                body = resp.read()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("Content-Type"), "image/png")
+                self.assertEqual(resp.getheader("Content-Disposition"), "inline")
+                self.assertEqual(resp.getheader("X-Image-Width"), "3184")
+                self.assertEqual(resp.getheader("X-Image-Height"), "1440")
+                self.assertIn("sandbox", resp.getheader("Content-Security-Policy") or "")
+                self.assertEqual(body, png_1440)
+
+                # HEAD on inline PNG also returns exact dimensions without body
+                conn.request("HEAD", url_1440, headers={"Cookie": auth_cookie})
+                hresp = conn.getresponse()
+                hbody = hresp.read()
+                self.assertEqual(hresp.status, 200)
+                self.assertEqual(hbody, b"")
+                self.assertEqual(hresp.getheader("X-Image-Width"), "3184")
+                self.assertEqual(hresp.getheader("X-Image-Height"), "1440")
+
+                # Fail closed 415 on non-raster EXR channel with inline=1
+                url_exr = f"/dash/api/results/gi-hm71-gles-burst-demo-compact/download?frame={frame_name}&tier=3184x1440&channel=depth&inline=1"
+                conn.request("GET", url_exr, headers={"Cookie": auth_cookie})
+                eresp = conn.getresponse()
+                ebody = json.loads(eresp.read())
+                self.assertEqual(eresp.status, 415)
+                self.assertEqual(ebody["code"], "unsupported_inline_media")
+            finally:
+                conn.close()
+        finally:
+            self._drain_caches()
+
+    def _dash_view_cookie(self):
+        return f"hg_dash={self.board._cookie_val(self.board._pass())}"
+
+    def test_skills_gates_discovery_simulation_and_job_capture_mode(self):
+        try:
+            # 1. Auth gate on /dash/api/skills-gates
+            self.assertEqual(self.request("GET", "/dash/api/skills-gates")[0], 401)
+
+            # 2. Record one VETO + one PASS signoff so SQLite gate telemetry is non-zero
+            jid = "c3c3c3c3c3c3"
+            png_small = _make_png(64, 64)
+            manifest = {"frames": [{"job": jid, "frame": "1", "tiers": {"64x64": {"tonemapped": {"path": f"job:{jid}:t.png", "bytes": len(png_small)}}}}]}
+            self._register_dataset(jid, "gi-gate-telemetry-compact", manifest_doc=manifest, png_files={"t.png": png_small})
+            self.jobs.redteam_signoff.signoff(
+                "gi-gate-telemetry-compact",
+                {
+                    "verdict": "VETO",
+                    "manifest_sha256": redteam_signoff.compute_manifest_sha256(self.jobs.results, "gi-gate-telemetry-compact"),
+                    "audit_git_commit": "f7345de",
+                    "gate_verdicts": {"G-RT1": "PASS", "G-RT9": "FAIL"},
+                    "note": "wall clip",
+                },
+                signer_actor="redteam-1",
+            )
+
+            # 3. Submit a human_only job with skill_tags via /dash/api/jobs (native Web scheduler!)
+            code, bad_cm = self.web("POST", "/jobs", {
+                "bin": "fixture", "argv": ["ok"], "capture_mode": "telepathy",
+            })
+            self.assertEqual(code, 400, bad_cm)
+
+            code, bad_tags = self.web("POST", "/jobs", {
+                "bin": "fixture", "argv": ["ok"], "skill_tags": ["INVALID TAG!"],
+            })
+            self.assertEqual(code, 400, bad_tags)
+
+            code, started = self.web("POST", "/jobs", {
+                "bin": "fixture",
+                "argv": ["ok"],
+                "label": "human-mode-smoke",
+                "capture_mode": "human_only",
+                "skill_tags": ["mode:human-only", "game:gi", "mode:human-only"],
+            })
+            self.assertEqual(code, 200, started)
+            new_jid = started["id"]
+            self.assertEqual(started["capture_mode"], "human_only")
+            self.assertEqual(started["skill_tags"], ["game:gi", "mode:human-only"])
+
+            # Wait briefly for job to complete and verify persisted meta + launch.json shared_env
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                _, st = self.cli("GET", f"/jobs/{new_jid}")
+                if st.get("state") == "finished":
+                    break
+                time.sleep(0.05)
+            _, st = self.cli("GET", f"/jobs/{new_jid}")
+            self.assertEqual(st.get("capture_mode"), "human_only")
+            self.assertEqual(st.get("skill_tags"), ["game:gi", "mode:human-only"])
+            launch_path = Path(self.jobs.path(new_jid)) / "launch.json"
+            if launch_path.exists():
+                launch_doc = json.loads(launch_path.read_text(encoding="utf-8"))
+                self.assertEqual((launch_doc.get("shared_env") or {}).get("PF_CAPTURE_MODE"), "human_only")
+                self.assertEqual((launch_doc.get("shared_env") or {}).get("PF_SKILL_TAGS"), "game:gi,mode:human-only")
+
+            # 4. Query /dash/api/skills-gates with selective tag simulation
+            code, sg = self.web("GET", "/skills-gates?tags=game:gi,os:openharmony-7.1,api:gles", steer=False)
+            self.assertEqual(code, 200, sg)
+            skill_names = {s["name"] for s in sg["skills"]}
+            self.assertEqual(len(sg["skills"]), 14)
+            self.assertEqual(sg["counts"]["platform_capabilities"] + sg["counts"]["pluggable_skills"], 14)
+            for s in sg["skills"]:
+                self.assertIn(s["asset_kind"], ("platform_capability", "pluggable_skill"))
+                self.assertTrue(s["summary_20zh"], s["name"])
+                self.assertTrue(s["tags"], s["name"])
+            for expected_skill in (
+                "dataset-annotate-no-drop-audit",
+                "gi-android-vulkan-capture",
+                "gi-ohos-gles-csm4-capture",
+                "human-driven-capture",
+                "roco-android-gles-ue4-capture",
+                "yh-vulkan-ue5-capture",
+                "game-frame-capture",
+                "phonefarm",
+                "game_opt_loop",
+            ):
+                self.assertIn(expected_skill, skill_names)
+
+            # Verify selective injection matches HM7.1 GI + universal audit, and explains unmatched skills!
+            matched_names = {s["name"] for s in sg["simulation"]["matched_skills"]}
+            unmatched_by_name = {s["name"]: s for s in sg["simulation"]["unmatched_skills"]}
+            self.assertIn("gi-ohos-gles-csm4-capture", matched_names)
+            self.assertIn("dataset-annotate-no-drop-audit", matched_names)
+            self.assertNotIn("yh-vulkan-ue5-capture", matched_names)
+            self.assertNotIn("roco-android-gles-ue4-capture", matched_names)
+            self.assertNotIn("gi-android-vulkan-capture", matched_names)
+            self.assertIn("yh-vulkan-ue5-capture", unmatched_by_name)
+            self.assertIn("game", unmatched_by_name["yh-vulkan-ue5-capture"]["skip_reason_zh"])
+            self.assertIn("G-RT1", sg["simulation"]["activated_gates"])
+
+            # Verify live SQLite gate telemetry (un-evaluated gates return pass_rate=None, never fake 0/1!)
+            gates_by_id = {g["id"]: g for g in sg["gates"]}
+            self.assertEqual(gates_by_id["G-RT1"]["stats"]["pass"], 1)
+            self.assertEqual(gates_by_id["G-RT9"]["stats"]["fail"], 1)
+            self.assertIsNone(gates_by_id["G-RT8"]["stats"]["pass_rate"])
+            self.assertIn("REDTEAM_SIGNOFF_HARD_LOCK", gates_by_id)
+            self.assertGreaterEqual(sg["capture_modes"]["recent_job_counts"].get("human_only", 0), 1)
+            self.assertEqual(len(sg["governance"]["lifecycle"]), 4)
+
+            # 5. Verify capture_recipes truth source & dynamic `--manual-entry` mirror inspection + human_only guardrails!
+            recipes_by_id = {r["recipe_id"]: r for r in sg["capture_recipes"]}
+            self.assertEqual(set(recipes_by_id), {"gi-android-vulkan", "gi-ohos-gles-csm4", "yh-vulkan-ue5", "roco-android-gles-ue4"})
+            # Without a synced experiments mirror, human_only_supported MUST be False (never fake available!).
+            self.assertFalse(recipes_by_id["gi-android-vulkan"]["human_only_supported"])
+            self.assertNotIn("human_only", recipes_by_id["gi-android-vulkan"]["argv_templates"])
+            self.assertFalse(recipes_by_id["yh-vulkan-ue5"]["human_only_supported"])
+            self.assertTrue(recipes_by_id["yh-vulkan-ue5"]["human_only_unavailable_reason_zh"])
+
+            # Test real bare mirror toggle: old gi_replay.py (no --manual-entry) -> False; upgraded -> True!
+            with tempfile.TemporaryDirectory() as td:
+                work = Path(td) / "work"
+                mirror = Path(td) / "experiments.git"
+                work.mkdir()
+                (work / "dataset").mkdir()
+                subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, check=True)
+                subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=work, check=True)
+                subprocess.run(["git", "config", "user.name", "CI"], cwd=work, check=True)
+                (work / "dataset" / "gi_replay.py").write_text("# old version with --human-play only\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=work, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "old"], cwd=work, check=True)
+                subprocess.run(["git", "init", "--bare", "-q", str(mirror)], check=True)
+                subprocess.run(["git", "--git-dir", str(mirror), "fetch", "-q", str(work), "refs/heads/main:refs/experiments/heads/main"], check=True)
+
+                svc_probe = skills_gates.SkillsGatesService(
+                    jobs=type("J", (), {"experiment_mirror": str(mirror), "dispatch": None})(),
+                    redteam_signoff=None,
+                )
+                snap_old = svc_probe.snapshot()
+                gi_old = {r["recipe_id"]: r for r in snap_old["capture_recipes"]}["gi-android-vulkan"]
+                self.assertTrue(gi_old["available"])
+                self.assertFalse(gi_old["human_only_supported"])
+                self.assertIn("--manual-entry", gi_old["human_only_unavailable_reason_zh"])
+                self.assertNotIn("human_only", gi_old["argv_templates"])
+
+                # Upgrade mirror commit to declare --human-play and --manual-entry in code (not comments!)
+                (work / "dataset" / "gi_replay.py").write_text(
+                    "import argparse\np = argparse.ArgumentParser()\n"
+                    "p.add_argument('--human-play', action='store_true')\n"
+                    "p.add_argument('--manual-entry', action='store_true')\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(["git", "add", "."], cwd=work, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "manual-entry"], cwd=work, check=True)
+                subprocess.run(["git", "--git-dir", str(mirror), "fetch", "-q", str(work), "refs/heads/main:refs/experiments/heads/main"], check=True)
+                svc_probe._exp_cache = None
+                snap_new = svc_probe.snapshot()
+                gi_new = {r["recipe_id"]: r for r in snap_new["capture_recipes"]}["gi-android-vulkan"]
+                self.assertTrue(gi_new["human_only_supported"])
+                self.assertIn("--manual-entry", gi_new["argv_templates"]["human_only"])
+                self.assertIn("--human-play", gi_new["argv_templates"]["human_only"])
+
+            # Direct unit check on server-side zero-AI-input enforcement (requires BOTH --human-play AND --manual-entry!)
+            with self.assertRaises(ValueError):
+                skills_gates.validate_human_only_command("adb", ["shell", "input", "tap", "100", "200"])
+            with self.assertRaises(ValueError):
+                skills_gates.validate_human_only_command("phonefarm", ["swipe", "0", "0", "1", "1"])
+            with self.assertRaises(ValueError):
+                skills_gates.validate_human_only_command("experiment", ["dataset/gi_replay.py", "SER", "--burst", "30", "--burst-pan", "0.2"])
+            with self.assertRaises(ValueError):
+                skills_gates.validate_human_only_command("experiment", ["dataset/yh_replay.py", "--frames", "10"])
+            with self.assertRaises(ValueError):
+                skills_gates.validate_human_only_command("experiment", ["dataset/gi_replay.py", "SER", "--so", "@layer", "--human-play"])
+            # Valid human_only experiment command with BOTH --human-play AND --manual-entry passes cleanly
+            skills_gates.validate_human_only_command(
+                "experiment",
+                ["dataset/gi_replay.py", "SER", "--so", "@layer", "--human-play", "--manual-entry", "--play-seconds", "600", "--interval", "12"],
+            )
+        finally:
+            self._drain_caches()
+
+    def test_r1_p1_superseded_partial_channels_alias_union_malformed_and_legacy_annotations(self):
+        """Regression tests for R1 P1-1, P1-2, P1-3 and P2-5/P2-6."""
+        try:
+            png_ok = _make_png(64, 64)
+            exr_dummy = b"\x76\x2f\x31\x01" + b"\x00" * 32
+
+            # P1-2: mv + motion_vectors across different frames must union to 2/2 (full),
+            # while albedo only on frame 1 must stay partial at leaf, modality, and game levels.
+            jid_a = "d1d1d1d1d1d1"
+            manifest_a = {
+                "missing_channels": {
+                    "albedo": "第 2 帧 albedo 丢失",
+                },
+                "frames": [
+                    {
+                        "job": jid_a, "frame": "1",
+                        "tiers": {
+                            "64x64": {
+                                "tonemapped": {"path": f"job:{jid_a}:t.png", "bytes": len(png_ok)},
+                                "mv": {"path": f"job:{jid_a}:mv.exr", "bytes": len(exr_dummy)},
+                                "albedo": {"path": f"job:{jid_a}:a.png", "bytes": len(png_ok)},
+                            }
+                        },
+                    },
+                    {
+                        "job": jid_a, "frame": "2",
+                        "tiers": {
+                            "64x64": {
+                                "tonemapped": {"path": f"job:{jid_a}:t.png", "bytes": len(png_ok)},
+                                "motion_vectors": {"path": f"job:{jid_a}:mv.exr", "bytes": len(exr_dummy)},
+                            }
+                        },
+                    },
+                ],
+            }
+            self._register_dataset(
+                jid_a, "gi-v1-compact",
+                game_id="com.miHoYo.Yuanshen", device="REDMAGIC NX809J",
+                manifest_doc=manifest_a,
+                png_files={"t.png": png_ok, "a.png": png_ok},
+                extra_files={"mv.exr": exr_dummy},
+            )
+
+            # Register v2 that supersedes v1 (P1-1: default tree must exclude v1!).
+            jid_b = "d2d2d2d2d2d2"
+            manifest_b = {
+                "missing_channels": {"albedo": "第 2 帧 albedo 丢失"},
+                "frame_annotations": {
+                    "1": {"flags": ["wall_clip"], "failed_gates": ["G-RT9"], "reason_zh": "贴墙"},
+                },
+                "frames": [
+                    {
+                        "job": jid_b, "frame": "1",
+                        "tiers": {
+                            "64x64": {
+                                "tonemapped": {"path": f"job:{jid_b}:t.png", "bytes": len(png_ok)},
+                                "mv": {"path": f"job:{jid_b}:mv.exr", "bytes": len(exr_dummy)},
+                                "albedo": {"path": f"job:{jid_b}:a.png", "bytes": len(png_ok)},
+                            }
+                        },
+                    },
+                    {
+                        "job": jid_b, "frame": "2",
+                        "tiers": {
+                            "64x64": {
+                                "tonemapped": {"path": f"job:{jid_b}:t.png", "bytes": len(png_ok)},
+                                "motion_vectors": {"path": f"job:{jid_b}:mv.exr", "bytes": len(exr_dummy)},
+                            }
+                        },
+                    },
+                ],
+            }
+            self._register_dataset(
+                jid_b, "gi-v2-compact",
+                game_id="com.miHoYo.Yuanshen", device="REDMAGIC NX809J",
+                manifest_doc=manifest_b,
+                png_files={"t.png": png_ok, "a.png": png_ok},
+                extra_files={"mv.exr": exr_dummy},
+            )
+            code, sup = self.cli("POST", "/results/gi-v2-compact/supersedes", {"supersedes": ["gi-v1-compact"]})
+            self.assertEqual(code, 200, sup)
+
+            # P1-3: Register a dataset with malformed boolean quality_flags alongside healthy datasets.
+            jid_bad = "d3d3d3d3d3d3"
+            manifest_bad = {
+                "frames": [
+                    {
+                        "job": jid_bad, "frame": "1",
+                        "quality_pass": False,
+                        "quality_flags": True,
+                        "quality_failed_gates": 12345,
+                        "quality_reason_zh": {"bad": 1},
+                        "tiers": {
+                            "64x64": {"tonemapped": {"path": f"job:{jid_bad}:t.png", "bytes": len(png_ok)}},
+                        },
+                    },
+                ],
+            }
+            self._register_dataset(
+                jid_bad, "gi-malformed-flags-compact",
+                game_id="com.miHoYo.Yuanshen", device="ONEPLUS PLC110",
+                manifest_doc=manifest_bad,
+                png_files={"t.png": png_ok},
+            )
+
+            # P2-6: Pending raw dataset for 原神 on OpenHarmony 7.1 while compact exists on another OS.
+            jid_raw = "d4d4d4d4d4d4"
+            manifest_raw = {
+                "frames": [
+                    {
+                        "job": jid_raw, "frame": "1",
+                        "tiers": {
+                            "64x64": {"tonemapped": {"path": f"job:{jid_raw}:t.png", "bytes": len(png_ok)}},
+                        },
+                    },
+                ],
+            }
+            self._register_dataset(
+                jid_raw, "gi-hm71-raw-pending",
+                game_id="com.miHoYo.Yuanshen", device="HUAWEI Mate 70 Pro (OpenHarmony 7.1)",
+                manifest_doc=manifest_raw,
+                png_files={"t.png": png_ok},
+            )
+            # Also register a compact roco dataset on HM 7.1 so HM 7.1 branch is present in default tree.
+            jid_rc = "d5d5d5d5d5d5"
+            self._register_dataset(
+                jid_rc, "roco-hm71-compact",
+                game_id="com.tencent.nrc", device="HUAWEI Mate 70 Pro (OpenHarmony 7.1)",
+                manifest_doc={
+                    "frames": [{"job": jid_rc, "frame": "1", "tiers": {"64x64": {"tonemapped": {"path": f"job:{jid_rc}:t.png", "bytes": len(png_ok)}}}}]
+                },
+                png_files={"t.png": png_ok},
+            )
+
+            # Both /datasets/specs and /datasets/tree MUST return 200 without crashing on malformed flags!
+            code, all_sp = self.cli("GET", "/datasets/specs")
+            self.assertEqual(code, 200, all_sp)
+            self.assertIn("gi-malformed-flags-compact", all_sp["items"])
+            self.assertEqual(all_sp["items"]["gi-malformed-flags-compact"]["quality_annotations"]["flagged_frames"], 1)
+            # Alias union check: mv + motion_vectors = 2/2 full!
+            mv_ch = all_sp["items"]["gi-v2-compact"]["standard_channels"]["motion_vectors"]
+            self.assertEqual(mv_ch["frames"], 2)
+            self.assertTrue(mv_ch["all_frames"])
+            self.assertEqual(mv_ch["coverage_state"], "full")
+            # Legacy #264 top-level frame_annotations reflected in quality_annotations!
+            v2_qa = all_sp["items"]["gi-v2-compact"]["quality_annotations"]
+            self.assertTrue(v2_qa["available"])
+            self.assertEqual(v2_qa["flagged_frames"], 1)
+            self.assertEqual(v2_qa["failed_gates_counts"], {"G-RT9": 1})
+
+            # Warm tree check (P1-1, P1-2, P1-3, P2-6)
+            code, tree_def = self.web("GET", "/datasets/tree", steer=False)
+            self.assertEqual(code, 200, tree_def)
+            os_map = {n["os_key"]: n for n in tree_def["tree"]}
+            rm_games = {g["game_key"]: g for g in os_map["android-16-redmagic"]["games"]}
+            rm_gi = rm_games["genshin"]
+            # P1-1: v1 is superseded_by v2 -> default tree must only have v2 (total_sets=1, frames=2)
+            rm_rids = [ds["result_id"] for m in rm_gi["modalities"] for ds in m["datasets"]]
+            self.assertEqual(rm_rids, ["gi-v2-compact"])
+            self.assertEqual(rm_gi["rollup"]["total_sets"], 1)
+            self.assertEqual(rm_gi["rollup"]["total_frames"], 2)
+            # P1-3: legacy frame_annotations counted in flagged_sets
+            self.assertEqual(rm_gi["rollup"]["flagged_sets"], 1)
+            # P1-2: albedo is partial (not complete!) at both modality and game level, and preserves missing reason
+            game_albedo = {c["channel"]: c for c in rm_gi["channels"]}["albedo"]
+            mod_albedo = {c["channel"]: c for c in rm_gi["modalities"][0]["channels"]}["albedo"]
+            self.assertEqual(game_albedo["status"], "partial")
+            self.assertEqual(mod_albedo["status"], "partial")
+            self.assertIn("第 2 帧 albedo 丢失", game_albedo["missing_reasons"])
+            self.assertIn("第 2 帧 albedo 丢失", mod_albedo["missing_reasons"])
+            # Meanwhile motion_vectors (mv + motion_vectors union) is complete!
+            game_mv = {c["channel"]: c for c in rm_gi["channels"]}["motion_vectors"]
+            self.assertEqual(game_mv["status"], "complete")
+
+            # include_superseded=1 brings v1 back!
+            code, tree_sup = self.web("GET", "/datasets/tree?include_superseded=1", steer=False)
+            self.assertEqual(code, 200, tree_sup)
+            rm_gi_sup = {g["game_key"]: g for g in {n["os_key"]: n for n in tree_sup["tree"]}["android-16-redmagic"]["games"]}["genshin"]
+            rm_rids_sup = sorted(ds["result_id"] for m in rm_gi_sup["modalities"] for ds in m["datasets"])
+            self.assertEqual(rm_rids_sup, ["gi-v1-compact", "gi-v2-compact"])
+            self.assertEqual(rm_gi_sup["rollup"]["total_sets"], 2)
+
+            # P2-6: HM 7.1 -> genshin has pending raw filtered out, MUST report filtered_raw_only (not no_registered_dataset!)
+            hm_games = {g["game_key"]: g for g in os_map["openharmony-7.1"]["games"]}
+            self.assertEqual(hm_games["genshin"]["empty_reason_code"], "filtered_raw_only")
+            self.assertIn("include_raw=1", hm_games["genshin"]["missing_reason_zh"])
+            # Unknown device state must report device_state_unknown (not device_offline!)
+            unknown_tree = dataset_tree.build_dataset_tree(
+                [],
+                {},
+                {},
+                fleet_devices=[{"model": "HONOR AAP-AN00", "state": "mystery"}],
+            )
+            self.assertIsNone(unknown_tree["tree"][0]["devices"][0]["online"])
+            code_u, reason_u = dataset_tree._empty_branch_reason(unknown_tree["tree"][0], "原神")
+            self.assertEqual(code_u, "device_state_unknown")
+            self.assertIn("未知", reason_u)
+
+            # P2-5: Hot cache GET /datasets/tree must do ZERO per-dataset _row / source / _open_source and only 1 results.list!
+            orig_list = self.jobs.results.list
+            orig_row = self.jobs.results._row
+            orig_source = self.jobs.results.source
+            orig_open = self.jobs.results._open_source
+            counts = {"list": 0, "row": 0, "source": 0, "open": 0}
+
+            def _c_list(*a, **kw):
+                counts["list"] += 1
+                return orig_list(*a, **kw)
+
+            def _c_row(*a, **kw):
+                counts["row"] += 1
+                return orig_row(*a, **kw)
+
+            def _c_source(*a, **kw):
+                counts["source"] += 1
+                return orig_source(*a, **kw)
+
+            def _c_open(*a, **kw):
+                counts["open"] += 1
+                return orig_open(*a, **kw)
+
+            with (
+                mock.patch.object(self.jobs.results, "list", side_effect=_c_list),
+                mock.patch.object(self.jobs.results, "_row", side_effect=_c_row),
+                mock.patch.object(self.jobs.results, "source", side_effect=_c_source),
+                mock.patch.object(self.jobs.results, "_open_source", side_effect=_c_open),
+            ):
+                code, warm_tree = self.web("GET", "/datasets/tree", steer=False)
+            self.assertEqual(code, 200, warm_tree)
+            self.assertEqual(counts["list"], 1, counts)
+            self.assertEqual(counts["row"], 0, counts)
+            self.assertEqual(counts["source"], 0, counts)
+            self.assertEqual(counts["open"], 0, counts)
+        finally:
+            self._drain_caches()
+
+    def test_r1_p1_human_only_hardening_and_p2_mirror_png_quote(self):
+        """Regression tests for R1 P1-4, P2-7, P2-8, P2-9, P2-10."""
+        try:
+            # P1-4: adb anti-bypass & read-only query allowlist
+            blocked_adb = [
+                ["shell", "/system/bin/monkey -p com.example 1"],
+                ["shell", "/system/bin/input tap 1 2"],
+                ["shell", "sendevent /dev/input/event0 1 2 3"],
+                ["shell", "/vendor/bin/sendevent /dev/input/event0 1 2 3"],
+                ["shell", "uinput /tmp/foo"],
+                ["shell", "dd if=/tmp/ev of=/dev/input/event0"],
+                ["shell", "cat /tmp/ev > /dev/uinput"],
+                ["shell", "dumpsys battery; /system/bin/input tap 1 2"],
+                ["shell", "sh -c 'input tap 1 2'"],
+                ["-s", "SER", "shell", "monkey -p pkg 1"],
+            ]
+            for argv in blocked_adb:
+                with self.subTest(blocked_adb=argv):
+                    with self.assertRaises(ValueError):
+                        skills_gates.validate_human_only_command("adb", argv)
+
+            # Read-only adb queries MUST pass (no false positive on `dumpsys input`!)
+            for argv in (
+                ["shell", "dumpsys input"],
+                ["shell", "dumpsys", "input"],
+                ["-s", "SER", "shell", "dumpsys", "input"],
+                ["shell", "sh -c 'dumpsys input'"],
+                ["shell", "getprop", "ro.build.version.release"],
+            ):
+                with self.subTest(allowed_adb=argv):
+                    skills_gates.validate_human_only_command("adb", argv)
+
+            # P1-4: phonefarm leading global options cannot bypass subcommand check
+            for argv in (
+                ["--serial", "SER", "tap", "1", "2"],
+                ["-s", "SER", "swipe", "1", "2", "3", "4"],
+                ["--timeout", "30", "--serial=SER", "key", "HOME"],
+                ["--serial", "SER", "shell", "/system/bin/input tap 1 2"],
+            ):
+                with self.subTest(blocked_pf=argv):
+                    with self.assertRaises(ValueError):
+                        skills_gates.validate_human_only_command("phonefarm", argv)
+            skills_gates.validate_human_only_command("phonefarm", ["--serial", "SER", "status"])
+
+            # P1-4: experiment forbidden flags, backslash normalization, unsupported recipes & auto-nav scripts
+            blocked_exp = [
+                ["dataset/gi_replay.py", "SER", "--human-play", "--manual-entry", "--zoom-in", "1"],
+                ["dataset/gi_replay.py", "SER", "--human-play", "--manual-entry", "--roam"],
+                ["dataset/gi_replay.py", "SER", "--human-play", "--manual-entry", "--roam-far"],
+                ["dataset/gi_replay.py", "SER", "--human-play", "--manual-entry", "--revive"],
+                ["dataset/gi_replay.py", "SER", "--human-play", "--manual-entry", "--move", "run"],
+                ["dataset/gi_replay.py", "SER", "--human-play", "--manual-entry", "--move=orbit"],
+                ["dataset/gi_replay.py", "SER", "--human-play", "--manual-entry", "--burst-battle"],
+                ["dataset/gi_replay.py", "SER", "--human-play", "--manual-entry", "--burst", "10"],
+                ["dataset\\gi_replay.py", "SER", "--human-play"],
+                ["dataset/yh_replay.py", "SER", "--human-play", "--manual-entry"],
+                ["dataset/roco_replay.py", "SER", "--human-play", "--manual-entry"],
+                ["dataset/gi_gles_replay.py", "SER", "--human-play", "--manual-entry"],
+                ["dataset/gi_enter.py", "SER"],
+                ["dataset/gi_nav.py", "SER"],
+            ]
+            for argv in blocked_exp:
+                with self.subTest(blocked_exp=argv):
+                    with self.assertRaises(ValueError):
+                        skills_gates.validate_human_only_command("experiment", argv)
+
+            # Allowed experiment commands (including `--move none` / `--move=static` and backslash path with both flags)
+            for argv in (
+                ["dataset/gi_replay.py", "SER", "--human-play", "--manual-entry", "--move", "none"],
+                ["dataset/gi_replay.py", "SER", "--human-play", "--manual-entry", "--move=static"],
+                ["dataset\\gi_replay.py", "SER", "--human-play", "--manual-entry"],
+            ):
+                with self.subTest(allowed_exp=argv):
+                    skills_gates.validate_human_only_command("experiment", argv)
+
+            # P2-7: bare mirror edge cases (empty dataset/, comment-only flags, invalid UTF-8 bytes)
+            with tempfile.TemporaryDirectory() as td:
+                work = Path(td) / "work"
+                mirror = Path(td) / "experiments.git"
+                work.mkdir()
+                subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, check=True)
+                subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=work, check=True)
+                subprocess.run(["git", "config", "user.name", "CI"], cwd=work, check=True)
+                (work / "README.md").write_text("empty dataset dir\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=work, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "no-dataset"], cwd=work, check=True)
+                subprocess.run(["git", "init", "--bare", "-q", str(mirror)], check=True)
+                subprocess.run(["git", "--git-dir", str(mirror), "fetch", "-q", str(work), "refs/heads/main:refs/experiments/heads/main"], check=True)
+
+                svc = skills_gates.SkillsGatesService(
+                    jobs=type("J", (), {"experiment_mirror": str(mirror), "dispatch": None})(),
+                    redteam_signoff=None,
+                )
+                snap_empty = svc.snapshot()
+                for rec in snap_empty["capture_recipes"]:
+                    self.assertFalse(rec["available"], rec["recipe_id"])
+                    self.assertFalse(rec["human_only_supported"], rec["recipe_id"])
+
+                # Comment-only mention of --human-play and --manual-entry MUST NOT enable human_only!
+                (work / "dataset").mkdir()
+                (work / "dataset" / "gi_replay.py").write_text(
+                    "# TODO: add --human-play and --manual-entry later\nprint('ok')\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(["git", "add", "."], cwd=work, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "comment-only"], cwd=work, check=True)
+                subprocess.run(["git", "--git-dir", str(mirror), "fetch", "-q", str(work), "refs/heads/main:refs/experiments/heads/main"], check=True)
+                svc._exp_cache = None
+                gi_comment = {r["recipe_id"]: r for r in svc.snapshot()["capture_recipes"]}["gi-android-vulkan"]
+                self.assertTrue(gi_comment["available"])
+                self.assertFalse(gi_comment["human_only_supported"])
+
+                # Non-UTF-8 bytes in gi_replay.py must not raise UnicodeDecodeError and fail-closed to False.
+                (work / "dataset" / "gi_replay.py").write_bytes(b"\xff\xfe\x80 # --human-play --manual-entry\n")
+                subprocess.run(["git", "add", "."], cwd=work, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "bad-utf8"], cwd=work, check=True)
+                subprocess.run(["git", "--git-dir", str(mirror), "fetch", "-q", str(work), "refs/heads/main:refs/experiments/heads/main"], check=True)
+                svc._exp_cache = None
+                gi_badutf8 = {r["recipe_id"]: r for r in svc.snapshot()["capture_recipes"]}["gi-android-vulkan"]
+                self.assertTrue(gi_badutf8["available"])
+                self.assertFalse(gi_badutf8["human_only_supported"])
+
+            # P2-8: strict 33-byte PNG IHDR validation & no fake manifest size fallback on broken PNG
+            import io
+            self.assertIsNone(dataset_download.read_png_dimensions(io.BytesIO(b"broken")))
+            # Truncated 24-byte header (missing IHDR fields + CRC)
+            self.assertIsNone(dataset_download.read_png_dimensions(io.BytesIO(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x01\x00\x00\x00\x01\x00")))
+            # Length-0 IHDR chunk
+            self.assertIsNone(dataset_download.read_png_dimensions(io.BytesIO(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00IHDR" + b"\x00" * 17)))
+            # Valid PNG returns exact (w, h)
+            self.assertEqual(dataset_download.read_png_dimensions(io.BytesIO(_make_png(320, 240))), (320, 240))
+
+            # Broken PNG served via ?inline=1 must omit X-Image-Width/X-Image-Height even if manifest declares [999, 888]!
+            jid_brk = "e1e1e1e1e1e1"
+            broken_bytes = b"broken"
+            self._register_dataset(
+                jid_brk, "gi-broken-png-compact",
+                manifest_doc={
+                    "frames": [{
+                        "job": jid_brk, "frame": "1",
+                        "tiers": {"64x64": {"tonemapped": {"path": f"job:{jid_brk}:b.png", "bytes": len(broken_bytes), "size": [999, 888]}}},
+                    }]
+                },
+                png_files={"b.png": broken_bytes},
+            )
+            code, lst = self.web("GET", "/results/gi-broken-png-compact/download?list=1", steer=False)
+            self.assertEqual(code, 200, lst)
+            # P2-9: native_preview_url_template quotes result_id
+            self.assertIn("/dash/api/results/gi-broken-png-compact/download?", lst["native_preview_url_template"])
+            fname = lst["frames"][0]["name"]
+            conn = http.client.HTTPConnection(*self.address, timeout=10)
+            try:
+                conn.request(
+                    "GET",
+                    f"/dash/api/results/gi-broken-png-compact/download?frame={fname}&tier=64x64&channel=tonemapped&inline=1",
+                    headers={"Cookie": self._dash_view_cookie()},
+                )
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), broken_bytes)
+                self.assertIsNone(resp.getheader("X-Image-Width"))
+                self.assertIsNone(resp.getheader("X-Image-Height"))
+            finally:
+                conn.close()
+
+            # P2-10: human-driven-capture SKILL.md example includes --manual-entry
+            skill_md = (Path(__file__).resolve().parents[2] / "skills" / "human-driven-capture" / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("--human-play --manual-entry", skill_md)
+        finally:
+            self._drain_caches()
+
+    def test_r2_p1_cmd_input_eval_jobless_dup_frames_and_p2_strict_ast_combined_filter(self):
+        """Regression tests for R2 P1-1, P1-2 and P2-3, P2-4, P2-5, P2-6."""
+        try:
+            # R2 P1-1: cmd input / eval / newline separation blocked; cmd power sleep & dumpsys input allowed
+            for binname, argv in (
+                ("adb", ["shell", "cmd", "input", "tap", "1", "2"]),
+                ("adb", ["shell", "/system/bin/cmd", "input", "keyevent", "26"]),
+                ("adb", ["shell", "dumpsys battery\ncmd input tap 1 2"]),
+                ("adb", ["shell", "eval 'input tap 1 2'"]),
+                ("adb", ["shell", "eval 'cmd input tap 1 2'"]),
+                ("phonefarm", ["--serial", "TEST", "shell", "cmd input tap 1 2"]),
+                ("phonefarm", ["--serial", "TEST", "shell", "dumpsys battery\neval 'input tap 1 2'"]),
+            ):
+                with self.subTest(blocked=(binname, argv)):
+                    with self.assertRaises(ValueError):
+                        skills_gates.validate_human_only_command(binname, argv)
+
+            for binname, argv in (
+                ("adb", ["shell", "cmd", "power", "sleep"]),
+                ("adb", ["shell", "dumpsys", "input"]),
+                ("adb", ["shell", "eval 'dumpsys input'"]),
+                ("phonefarm", ["--serial", "TEST", "shell", "cmd power sleep"]),
+            ):
+                with self.subTest(allowed=(binname, argv)):
+                    skills_gates.validate_human_only_command(binname, argv)
+
+            # R2 P1-2: two jobless frames with same frame number (both row orders) must NOT cross-contaminate
+            f_fail = {"frame": 7, "quality_pass": False, "quality_flags": ["wall_clip"], "tiers": {}}
+            f_pass = {"frame": 7, "quality_pass": True, "tiers": {}}
+            for order_name, pair in (("fail_first", [f_fail, f_pass]), ("pass_first", [f_pass, f_fail])):
+                with self.subTest(order=order_name):
+                    sp = dataset_specs.compute_specs({"frames": pair})
+                    qa = sp["quality_annotations"]
+                    self.assertEqual(qa["annotated_frames"], 2)
+                    self.assertEqual(qa["passed_frames"], 1)
+                    self.assertEqual(qa["flagged_frames"], 1)
+                    self.assertEqual(qa["flags_counts"], {"wall_clip": 1})
+
+            # Exact `name` matches while ambiguous bare `"7"` is ignored on jobless duplicate frame numbers
+            sp_named = dataset_specs.compute_specs({
+                "frame_annotations": {
+                    "seg1/0007": {"flags": ["blur"]},
+                    "7": {"flags": ["ambiguous_must_ignore"]},
+                },
+                "frames": [
+                    {"name": "seg1/0007", "frame": 7, "tiers": {}},
+                    {"name": "seg2/0007", "frame": 7, "quality_pass": True, "tiers": {}},
+                ],
+            })
+            self.assertEqual(sp_named["quality_annotations"]["flagged_frames"], 1)
+            self.assertEqual(sp_named["quality_annotations"]["passed_frames"], 1)
+            self.assertEqual(sp_named["quality_annotations"]["flags_counts"], {"blur": 1})
+
+            # R3 P1: order-invariant two-pass exclusive claiming for explicit `frame-0001`/`frame-0002` names
+            # under BOTH `frame_annotations` and `quality_flags` top-level keys, forward and reversed order!
+            f_n1 = {"name": "frame-0001", "frame": 7, "tiers": {}}
+            f_n2 = {"name": "frame-0002", "frame": 7, "quality_pass": True, "tiers": {}}
+            for top_key in ("frame_annotations", "quality_flags"):
+                for order_name, pair in (("forward", [f_n1, f_n2]), ("reversed", [f_n2, f_n1])):
+                    with self.subTest(top_key=top_key, order=order_name):
+                        sp_ord = dataset_specs.compute_specs({
+                            top_key: {"frame-0001": {"flags": ["blur"]}},
+                            "frames": pair,
+                        })
+                        qa_ord = sp_ord["quality_annotations"]
+                        self.assertEqual(qa_ord["passed_frames"], 1)
+                        self.assertEqual(qa_ord["flagged_frames"], 1)
+                        self.assertEqual(qa_ord["flags_counts"], {"blur": 1})
+                        self.assertEqual(len(sp_ord["frame_annotations"]), 1)
+                        self.assertEqual(sp_ord["frame_annotations"][0]["frame"], "frame-0001")
+
+            # R4 P1: collision-free shared output keys when unnamed row's positional/bare key collides with explicit `name`
+            row_a = {"name": "frame-0001", "frame": 7, "tiers": {}}
+            row_b = {"frame": 7, "quality_pass": False, "quality_flags": ["wall_clip"], "tiers": {}}
+            for order_name, pair in (("forward", [row_a, row_b]), ("reversed", [row_b, row_a])):
+                with self.subTest(collision_case="frame-0001", order=order_name):
+                    sp_col = dataset_specs.compute_specs({
+                        "frame_annotations": {"frame-0001": {"flags": ["blur"]}},
+                        "frames": pair,
+                    })
+                    fa_keys = [e["frame"] for e in sp_col["frame_annotations"]]
+                    sample_keys = [e["frame"] for e in sp_col["quality_annotations"]["flagged_frames_sample"]]
+                    self.assertEqual(len(fa_keys), 2)
+                    self.assertEqual(len(set(fa_keys)), 2, fa_keys)
+                    self.assertEqual(fa_keys, sample_keys)
+                    self.assertIn("frame-0001", fa_keys)
+
+            # Explicit name="7" vs unnamed bare frame=7 claiming "7" and "f7" (both orders!)
+            row_n7 = {"name": "7", "frame": 1, "tiers": {}}
+            row_b7 = {"frame": 7, "tiers": {}}
+            for order_name, pair in (("forward", [row_n7, row_b7]), ("reversed", [row_b7, row_n7])):
+                with self.subTest(collision_case="bare-7", order=order_name):
+                    sp_7 = dataset_specs.compute_specs({
+                        "frame_annotations": {"7": {"flags": ["blur"]}, "f7": {"flags": ["wall_clip"]}},
+                        "frames": pair,
+                    })
+                    fa_keys = [e["frame"] for e in sp_7["frame_annotations"]]
+                    sample_keys = [e["frame"] for e in sp_7["quality_annotations"]["flagged_frames_sample"]]
+                    self.assertEqual(len(fa_keys), 2)
+                    self.assertEqual(len(set(fa_keys)), 2, fa_keys)
+                    self.assertEqual(fa_keys, sample_keys)
+                    self.assertIn("7", fa_keys)
+
+            # R2 P2-3: dataset-level passed=False with explicit flagged_frames=0 must NOT fabricate per-frame flags
+            sp_ds_fail = dataset_specs.compute_specs({
+                "quality_annotations": {
+                    "dataset": {
+                        "passed": False,
+                        "failed_gates": ["G-RT6"],
+                        "passed_frames": 2,
+                        "flagged_frames": 0,
+                    }
+                },
+                "frames": [{"frame": 1, "tiers": {}}, {"frame": 2, "tiers": {}}],
+            })
+            qa_ds = sp_ds_fail["quality_annotations"]
+            self.assertFalse(qa_ds["passed"])
+            self.assertEqual(qa_ds["passed_frames"], 2)
+            self.assertEqual(qa_ds["flagged_frames"], 0)
+            self.assertEqual(qa_ds["failed_gates_counts"], {"G-RT6": 1})
+            # Tree rollup still flags the dataset (flagged_sets=1) without fabricating per-frame defects
+            t_ds_fail = dataset_tree.build_dataset_tree(
+                [{"result_id": "gi-ds-fail-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"}, "dataset": {"name": "ds", "frames": 2}}],
+                {"gi-ds-fail-compact": sp_ds_fail},
+                {"gi-ds-fail-compact": {"audit_status": "approved", "manifest_matches": True}},
+            )
+            self.assertEqual(t_ds_fail["summary"]["flagged_sets"], 1)
+
+            # R2 P2-4: strict UTF-8 & ast.parse fail-closed on invalid UTF-8 bytes or SyntaxError
+            with tempfile.TemporaryDirectory() as td:
+                work = Path(td) / "work"
+                mirror = Path(td) / "experiments.git"
+                (work / "dataset").mkdir(parents=True)
+                subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, check=True)
+                subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=work, check=True)
+                subprocess.run(["git", "config", "user.name", "CI"], cwd=work, check=True)
+                subprocess.run(["git", "init", "--bare", "-q", str(mirror)], check=True)
+                svc = skills_gates.SkillsGatesService(
+                    jobs=type("J", (), {"experiment_mirror": str(mirror), "dispatch": None})(),
+                    redteam_signoff=None,
+                )
+
+                # Case A: real add_argument calls preceded by invalid UTF-8 byte in comment -> fail closed!
+                (work / "dataset" / "gi_replay.py").write_bytes(
+                    b"# \xff invalid utf8 comment\n"
+                    b"import argparse\np = argparse.ArgumentParser()\n"
+                    b"p.add_argument('--human-play', action='store_true')\n"
+                    b"p.add_argument('--manual-entry', action='store_true')\n"
+                )
+                subprocess.run(["git", "add", "."], cwd=work, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "bad-utf8-with-args"], cwd=work, check=True)
+                subprocess.run(["git", "--git-dir", str(mirror), "fetch", "-q", str(work), "refs/heads/main:refs/experiments/heads/main"], check=True)
+                gi_u = {r["recipe_id"]: r for r in svc.snapshot()["capture_recipes"]}["gi-android-vulkan"]
+                self.assertTrue(gi_u["available"])
+                self.assertFalse(gi_u["human_only_supported"])
+
+                # Case B: real add_argument calls + SyntaxError (unclosed paren) -> fail closed!
+                (work / "dataset" / "gi_replay.py").write_text(
+                    "import argparse\np = argparse.ArgumentParser()\n"
+                    "p.add_argument('--human-play', action='store_true')\n"
+                    "p.add_argument('--manual-entry', action='store_true')\n"
+                    "broken(\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(["git", "add", "."], cwd=work, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "syntax-error"], cwd=work, check=True)
+                subprocess.run(["git", "--git-dir", str(mirror), "fetch", "-q", str(work), "refs/heads/main:refs/experiments/heads/main"], check=True)
+                svc._exp_cache = None
+                gi_s = {r["recipe_id"]: r for r in svc.snapshot()["capture_recipes"]}["gi-android-vulkan"]
+                self.assertTrue(gi_s["available"])
+                self.assertFalse(gi_s["human_only_supported"])
+
+            # R2 P2-5: empty branch filtered by BOTH superseded AND raw mentions both query flags
+            t_combo = dataset_tree.build_dataset_tree(
+                [
+                    {"result_id": "gi-rm-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"}, "dataset": {"name": "a", "frames": 1}},
+                    {"result_id": "gi-hm-raw-old", "superseded_by": "gi-hm-raw-new", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "HUAWEI Mate 70 Pro (OpenHarmony 7.1)"}, "dataset": {"name": "b", "frames": 1}},
+                ],
+                {},
+                {},
+                fleet_devices=[{"model": "HUAWEI LMR-AL10", "transport": "hdc", "online": True}],
+            )
+            hm_node = {n["os_key"]: n for n in t_combo["tree"]}["openharmony-7.1"]
+            hm_gi = {g["game_key"]: g for g in hm_node["games"]}["genshin"]
+            self.assertEqual(hm_gi["empty_reason_code"], "filtered_superseded_and_raw")
+            self.assertIn("include_superseded=1", hm_gi["missing_reason_zh"])
+            self.assertIn("include_raw=1", hm_gi["missing_reason_zh"])
+
+            # R2 P2-6: stale v4 SQLite cache row is bypassed by CACHE_VERSION=5 and recomputed cleanly
+            jid_v5 = "f1f1f1f1f1f1"
+            png_ok = _make_png(64, 64)
+            exr_dummy = b"\x76\x2f\x31\x01" + b"\x00" * 16
+            self._register_dataset(
+                jid_v5, "gi-v4-stale-compact",
+                manifest_doc={
+                    "frames": [
+                        {"job": jid_v5, "frame": "1", "tiers": {"64x64": {"tonemapped": {"path": f"job:{jid_v5}:t.png", "bytes": len(png_ok)}, "mv": {"path": f"job:{jid_v5}:mv.exr", "bytes": len(exr_dummy)}}}},
+                        {"job": jid_v5, "frame": "2", "tiers": {"64x64": {"tonemapped": {"path": f"job:{jid_v5}:t.png", "bytes": len(png_ok)}, "motion_vectors": {"path": f"job:{jid_v5}:mv.exr", "bytes": len(exr_dummy)}}}},
+                    ]
+                },
+                png_files={"t.png": png_ok},
+                extra_files={"mv.exr": exr_dummy},
+            )
+            # Inject a stale v4 row with wrong mv frame count=1 into SQLite, clear mem cache, and verify recompute!
+            with self.jobs.dataset_specs._db(True) as db:
+                db.execute(
+                    "INSERT OR REPLACE INTO dataset_specs_cache (result_id, cache_version, manifest_sha256, qc_sha256, specs_json, computed_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    ("gi-v4-stale-compact", 4, "stale-sha", None, json.dumps({"frames": 2, "standard_channels": {"motion_vectors": {"frames": 1}}}), time.time()),
+                )
+            with self.jobs.dataset_specs._guard:
+                self.jobs.dataset_specs._mem.clear()
+                self.jobs.dataset_specs._mem_by_rid.clear()
+            reloaded = self.jobs.dataset_specs.all_datasets(result_ids=["gi-v4-stale-compact"])["items"]["gi-v4-stale-compact"]
+            self.assertEqual(reloaded["standard_channels"]["motion_vectors"]["frames"], 2)
+        finally:
+            self._drain_caches()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,10 @@
 ---
 name: phonefarm
+version: "1.0.0"
+layer: platform
+summary_20zh: "手机集群锁、真机测量与灰层执行底座"
+tags: [stage:capture, os:android, os:openharmony-7.1, scope:platform]
+gates: [G-RT3]
 description: Use phonefarm for device automation, bounded experiments, measurement and result inspection — deterministic scripts, CTS batches, screenshots, frame capture, typed eval requests, optional VLM UI traversal, local CLI/MCP tools, and Rust implementation work. Android, OpenHarmony and iOS support varies by command and device. External agents, people and optional game_opt_loop clients can use this foundation; game optimization does not require routing through GOL.
 license: MIT
 metadata:

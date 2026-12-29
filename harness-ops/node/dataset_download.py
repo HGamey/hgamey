@@ -17,7 +17,10 @@ import hashlib
 import json
 import os
 import re
+import struct
 import tarfile
+from urllib.parse import quote
+import zlib
 
 from artifact_io import relative_path
 from node_results import ResultError
@@ -26,6 +29,56 @@ from range_tar import RangeTar
 SOURCE, MANIFEST_LIMIT = "dataset-manifest", 64 << 20
 REF, NAME = re.compile(r"(?:job:([0-9a-f]{12})|archive):(.+)\Z"), re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,8}\Z")
+TIER_DIM_RE = re.compile(r"(\d+)x(\d+)\Z")
+INLINE_IMAGE_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+_PNG_VALID_DEPTHS = {
+    0: (1, 2, 4, 8, 16),
+    2: (8, 16),
+    3: (1, 2, 4, 8),
+    4: (8, 16),
+    6: (8, 16),
+}
+
+
+def read_png_dimensions(stream):
+    """Read `(width, height)` from a strictly validated 33-byte PNG signature + IHDR chunk (length,
+    type, fields, and CRC-32) without disturbing stream position."""
+    pos = stream.tell()
+    try:
+        stream.seek(0)
+        head = stream.read(33)
+        if len(head) != 33 or head[:8] != b"\x89PNG\r\n\x1a\n":
+            return None
+        ihdr_len = struct.unpack(">I", head[8:12])[0]
+        if ihdr_len != 13 or head[12:16] != b"IHDR":
+            return None
+        w, h, bit_depth, color_type, compression, flt, interlace = struct.unpack(">IIBBBBB", head[16:29])
+        expected_crc = struct.unpack(">I", head[29:33])[0]
+        actual_crc = zlib.crc32(head[12:29]) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            return None
+        if not (1 <= w <= 0x7FFFFFFF and 1 <= h <= 0x7FFFFFFF):
+            return None
+        if color_type not in _PNG_VALID_DEPTHS or bit_depth not in _PNG_VALID_DEPTHS[color_type]:
+            return None
+        if compression != 0 or flt != 0 or interlace not in (0, 1):
+            return None
+        return w, h
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.seek(pos)
+        except OSError:
+            pass
+    return None
 
 
 def invalid(message):
@@ -73,8 +126,12 @@ class Dataset:
                 if not NAME.match(channel) or ref is None or type(size) is not int or size < 0:
                     raise invalid(f"frame {name}: {tier}/{channel} needs a job: or archive: path and its bytes")
                 extension = os.path.splitext(ref.group(2))[1]
+                sz = item.get("size")
+                dims = (list(sz) if isinstance(sz, list) and len(sz) == 2
+                        and all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in sz) else None)
                 files.append({"tier": tier, "channel": channel, "job": ref.group(1), "path": relative_path(ref.group(2)),
-                              "bytes": size, "file": f"{tier}/{channel}{extension if EXTENSION.match(extension) else ''}"})
+                              "bytes": size, "file": f"{tier}/{channel}{extension if EXTENSION.match(extension) else ''}",
+                              **({"size": dims} if dims else {})})
         return files
 
     def frame(self, name):
@@ -90,22 +147,38 @@ class Dataset:
         return item, f"{name}_{tier}_{channel}{os.path.splitext(item['file'])[1]}"
 
     def listing(self):
-        """What there is: frames with their sizes, tiers with their channels, and each <tier>/<channel>'s file
-        extension (.raw, .png, .exr, …) where every frame has the same one."""
+        """What there is: frames with their sizes, tiers with their channels, native dimensions per tier,
+        inline-viewable lossless raster channels, and each <tier>/<channel>'s file extension."""
         archive = Archive(self, None)
-        tiers, found = {}, {}
+        tiers, found, tier_sizes, inline_channels = {}, {}, {}, {}
         for _, files in self.frames.values():
             for f in files:
-                tiers.setdefault(f["tier"], [])
-                if f["channel"] not in tiers[f["tier"]]:
-                    tiers[f["tier"]].append(f["channel"])
-                found.setdefault(f"{f['tier']}/{f['channel']}", set()).add(os.path.splitext(f["file"])[1])
-        # Only offer the viewer exact per-frame PNGs, even for mixed raw/compact archives.
+                t = f["tier"]
+                ch = f["channel"]
+                tiers.setdefault(t, [])
+                if ch not in tiers[t]:
+                    tiers[t].append(ch)
+                ext = os.path.splitext(f["file"])[1].lower()
+                found.setdefault(f"{t}/{ch}", set()).add(os.path.splitext(f["file"])[1])
+                if ext in INLINE_IMAGE_MIME:
+                    ic = inline_channels.setdefault(t, [])
+                    if ch not in ic:
+                        ic.append(ch)
+                if t not in tier_sizes:
+                    if f.get("size"):
+                        tier_sizes[t] = {"width": f["size"][0], "height": f["size"][1]}
+                    else:
+                        m = TIER_DIM_RE.fullmatch(t)
+                        if m:
+                            tier_sizes[t] = {"width": int(m.group(1)), "height": int(m.group(2))}
+        # Preserve exact per-frame PNG listing (including mixed raw/compact archives).
         png = {name: [f"{f['tier']}/{f['channel']}" for f in files if f["file"].lower().endswith(".png")]
                for name, (_, files) in self.frames.items()}
         return {"result_id": self.rid, "png": png, "frames": [{"name": name, "bytes": sum(f["bytes"] for f in files)}
                                                   for name, (_, files) in self.frames.items()],
-                "tiers": tiers, "extensions": {key: kinds.pop() for key, kinds in found.items() if len(kinds) == 1},
+                "tiers": tiers, "tier_sizes": tier_sizes, "inline_channels": inline_channels,
+                "native_preview_url_template": f"/dash/api/results/{quote(self.rid, safe='')}/download?frame={{frame}}&tier={{tier}}&channel={{channel}}&inline=1",
+                "extensions": {key: kinds.pop() for key, kinds in found.items() if len(kinds) == 1},
                 "files": sum(len(files) for _, files in self.frames.values()),
                 "bytes": sum(f["bytes"] for _, files in self.frames.values() for f in files),
                 "archive_bytes": archive.size, "filename": archive.filename}
