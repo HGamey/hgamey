@@ -13,7 +13,7 @@
     pending_vlm: ['待视觉复核', 'warn'],
     pending_redteam: ['待红队签审', 'warn'],
   };
-  const COLUMNS = [['版本'], ['配对'], ['游戏', 'tech'], ['设备', 'ds-dev tech'], ['采集方法', 'tech ds-method'], ['帧数', 'num'], ['场景', 'num'], ['训练 / 验证 / 测试', 'num'], ['大小', 'num']];
+  const COLUMNS = [['版本'], ['配对'], ['游戏'], ['设备', 'ds-dev'], ['采集方法', 'tech ds-method'], ['帧数', 'num'], ['场景', 'num'], ['训练 / 验证 / 测试', 'num'], ['大小', 'num']];
   const PREVIEW = /\.(png|jpe?g|webp|gif|avif)$/i, MIME = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif'};
   const REPORTS = ['qa_report.json', 'manifest.json', 'split.json'], FIRST_PREVIEWS = 8, TEXT_LIMIT = 1 << 20;
   const opened = new Set(), unfolded = new Set();   // result IDs and replaced dataset names open across a refresh
@@ -485,7 +485,11 @@
     trackCell.append(track([item], specsReady));
     tr.append(trackCell);
     const proof = el('td', null, 'version-proof');
-    proof.append(el('span', [c.game, c.os, c.api].filter(Boolean).join(' · ')), el('span', c.training ? '核心训练集' : '功能样本集'), el('span', c.proof));
+    const deviceText = String(item.labels?.device || '');
+    const context = [tr.children[2].textContent ? '' : c.game, deviceText ? '' : c.os,
+      deviceText.toLowerCase().includes(c.api?.toLowerCase()) ? '' : c.api].filter(Boolean);
+    if (context.length) proof.append(el('span', context.join(' · ')));
+    proof.append(el('span', c.training ? '核心训练集' : '功能样本集'), el('span', c.proof));
     tr.append(proof);
     let built = false;
     const toggle = () => {
