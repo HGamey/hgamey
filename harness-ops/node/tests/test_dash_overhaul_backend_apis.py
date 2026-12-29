@@ -1503,6 +1503,66 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertEqual(hdrs_orig.get("cache-control"), "no-store")
         self.assertEqual(body_orig, opaque_rgba_png)
 
+    def test_startup_fleet_warmup_nonblocking_and_modality_difference_summary(self):
+        """Cold-start async fleet warmup calls request(wait=0, observe=False); modality tree gives factual diff summary."""
+        import node_service
+
+        # 1. Cold-start warmup invokes fleet.request(wait=0, observe=False) non-blockingly and swallows errors safely
+        calls = []
+        fake_fleet = type("F", (), {"request": lambda self, wait=0, observe=False: calls.append((wait, observe))})()
+        self.assertTrue(node_service._warmup_fleet_async(fake_fleet))
+        self.assertEqual(calls, [(0, False)])
+        self.assertFalse(node_service._warmup_fleet_async(None))
+        logs = []
+        broken = type("B", (), {"request": lambda self, **kw: (_ for _ in ()).throw(RuntimeError("boom"))})()
+        self.assertFalse(node_service._warmup_fleet_async(broken, log_fn=logs.append))
+        self.assertTrue(any("boom" in msg for msg in logs))
+
+        # 2. Multi-set modality builds a 100% factual difference summary from real dataset names, frames, and devices
+        tree_multi = dataset_tree.build_dataset_tree(
+            [
+                {"result_id": "gi-hm71-burst-a-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "HUAWEI Mate 70 Pro (OpenHarmony 7.1)"},
+                 "dataset": {"name": "纯血鸿蒙 7.1 GLES 原神璃月层岩巨渊地表 CSM 4096² 精简集", "frames": 19}},
+                {"result_id": "gi-hm71-burst-b-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "HUAWEI Mate 70 Pro (OpenHarmony 7.1)"},
+                 "dataset": {"name": "纯血鸿蒙 7.1 GLES 原神稻妻镇守之森 CSM 4096² 精简集", "frames": 23}},
+                {"result_id": "gi-hm71-burst-c-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "HUAWEI Mate 70 Pro (OpenHarmony 7.1)"},
+                 "dataset": {"name": "纯血鸿蒙 7.1 GLES 原神龙脊雪山 CSM 4096² 精简集", "frames": 15}},
+                {"result_id": "gi-hm71-stereo-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "HUAWEI Mate 70 Pro (OpenHarmony 7.1)"},
+                 "dataset": {"name": "纯血鸿蒙 7.1 GLES 原神立体双目示例", "frames": 10}},
+            ],
+            {},
+            {
+                "gi-hm71-burst-a-compact": {"audit_status": "approved", "manifest_matches": True},
+                "gi-hm71-burst-b-compact": {"audit_status": "approved", "manifest_matches": True},
+                "gi-hm71-burst-c-compact": {"audit_status": "approved", "manifest_matches": True},
+            },
+        )
+        oh_games = {g["game_key"]: g for g in tree_multi["tree"][0]["games"]}
+        mods = {m["modality_key"]: m for m in oh_games["genshin"]["modalities"]}
+        burst_mod = mods["burst"]
+        self.assertEqual(burst_mod["variants_summary"]["total_sets"], 3)
+        self.assertEqual(burst_mod["variants_summary"]["frames_min"], 15)
+        self.assertEqual(burst_mod["variants_summary"]["frames_max"], 23)
+        self.assertIn("璃月层岩巨渊地表", burst_mod["difference_summary_zh"])
+        self.assertIn("稻妻镇守之森", burst_mod["difference_summary_zh"])
+        self.assertIn("15–23 帧", burst_mod["difference_summary_zh"])
+        # Single-set modality has no multi-set difference summary (None)
+        self.assertIsNone(mods["stereo"]["difference_summary_zh"])
+
+        # 3. Identical-name sets never fabricate fake scene labels (falls back to factual batch & frame stats)
+        tree_same = dataset_tree.build_dataset_tree(
+            [
+                {"result_id": "ds-burst-1-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神测试集", "frames": 10}},
+                {"result_id": "ds-burst-2-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神测试集", "frames": 20}},
+            ],
+            {}, {},
+        )
+        same_mod = tree_same["tree"][0]["games"][0]["modalities"][0]
+        self.assertIn("10–20 帧", same_mod["difference_summary_zh"])
+        self.assertNotIn("含 ", same_mod["difference_summary_zh"])
+
 
 if __name__ == "__main__":
     unittest.main()

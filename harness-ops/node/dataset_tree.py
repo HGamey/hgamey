@@ -11,6 +11,7 @@ no private dataset IDs, serial numbers, or credentials are hardcoded here.
 """
 from __future__ import annotations
 
+import os
 import re
 
 import dataset_catalog
@@ -218,6 +219,115 @@ def _finalize_rollup(rollup):
         "standard_channels_full": full_ch,
         "standard_channels_total": len(STANDARD_8_CHANNELS),
         "status_summary": state,
+    }
+
+
+_PAREN_RE = re.compile(r"[（(][^）)]*[）)]")
+_LEAD_OS_API_RE = re.compile(
+    r"^(?:纯血鸿蒙\s*7\.1|OpenHarmony\s*7\.1|鸿蒙\s*4\.3|HarmonyOS\s*4\.3|Android\s*\d*|GLES(?:\s*3\.2)?|Vulkan|VK)[\s·:：/-]*",
+    re.I,
+)
+_TRAIL_BOILERPLATE_RE = re.compile(
+    r"\s*(?:CSM\s*4096.*|\d+\s*帧.*|\d+\s*通道.*|四档.*|4\s*档.*|连续.*|摇镜.*|自由跑动.*|无缝.*|高多样性.*|精简集.*|配对集.*|v\d+\b.*)$",
+    re.I,
+)
+
+
+def _extract_scene_snippet(name, game_name=""):
+    """Extract a concise factual scene phrase directly from a dataset's registered `name`."""
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    s = _PAREN_RE.sub("", s).strip()
+    for _ in range(3):
+        prev = s
+        s = _LEAD_OS_API_RE.sub("", s).strip()
+        if game_name:
+            s = re.sub(r"^" + re.escape(game_name) + r"(?:：世界|[:：\s·/-]*)", "", s).strip()
+        if s == prev:
+            break
+    s = _TRAIL_BOILERPLATE_RE.sub("", s).strip(" ·-—:：、，,")
+    if len(s) > 14:
+        for sep in ("与", "、", "，"):
+            head = s.split(sep, 1)[0].strip()
+            if 4 <= len(head) <= 14:
+                s = head
+                break
+    if len(s) > 16:
+        s = s[:15] + "…"
+    return s
+
+
+def _strip_group_prefix(snippets):
+    """Strip a shared leading prefix common to >=3 distinct snippets (e.g. a shared city/zone prefix)."""
+    if len(snippets) < 3:
+        return snippets
+    prefix = os.path.commonprefix(snippets).strip()
+    if len(prefix) < 2 or any(len(sn) - len(prefix) < 3 for sn in snippets):
+        return snippets
+    # Only strip when prefix ends cleanly (non-ASCII char or space/separator) so English words aren't sliced mid-word.
+    if prefix[-1].isascii() and prefix[-1].isalnum():
+        return snippets
+    trimmed = [sn[len(prefix):].lstrip(" ·-—:：") for sn in snippets]
+    return trimmed if all(len(t) >= 2 for t in trimmed) else snippets
+
+
+def _build_variants_summary(leaves, game_name=""):
+    """Build a purely factual summary explaining what differs across multiple sets in one modality."""
+    total = len(leaves)
+    if total == 0:
+        return None
+    approved = [lf for lf in leaves if lf.get("status_bucket") == "approved"]
+    primary = approved or leaves
+    raw_snips = []
+    seen_snips = set()
+    for lf in primary:
+        sn = _extract_scene_snippet(lf.get("name"), game_name)
+        if sn and sn not in seen_snips:
+            seen_snips.add(sn)
+            raw_snips.append(sn)
+    snips = _strip_group_prefix(raw_snips)
+    frames_vals = [int(lf.get("frames") or 0) for lf in primary if int(lf.get("frames") or 0) > 0]
+    fmin = min(frames_vals) if frames_vals else 0
+    fmax = max(frames_vals) if frames_vals else 0
+    devices = sorted({str(lf.get("device") or "").strip() for lf in primary if str(lf.get("device") or "").strip()})
+    ch_counts = sorted({
+        int((lf.get("standard_coverage") or {}).get("present") or 0)
+        for lf in primary
+        if lf.get("standard_coverage") is not None
+    })
+
+    diff_zh = None
+    if total >= 2:
+        parts = []
+        if len(snips) >= 2:
+            sample_txt = "、".join(snips[:3])
+            suffix = " 等" if len(snips) > 3 else ""
+            if len(ch_counts) > 1 or len(devices) > 1:
+                parts.append(f"按不同场景与配置分集（含 {sample_txt}{suffix}）")
+            else:
+                parts.append(f"按不同场景分集（含 {sample_txt}{suffix}）")
+        elif len(ch_counts) > 1:
+            parts.append(f"按通道配置分集（{'/'.join(str(c) for c in ch_counts)} 通道）")
+        elif len(devices) > 1:
+            parts.append(f"按采集机型分集（{len(devices)} 类机型）")
+        else:
+            parts.append(f"共 {len(primary)} 个独立批次")
+        if fmin and fmax:
+            parts.append(f"单套 {fmin}–{fmax} 帧" if fmin != fmax else f"单套 {fmin} 帧")
+        if len(devices) > 1 and len(snips) >= 2:
+            parts.append(f"覆盖 {len(devices)} 类机型")
+        diff_zh = " · ".join(parts)
+
+    return {
+        "total_sets": total,
+        "approved_sets": len(approved),
+        "distinct_scenes_sample": snips[:5],
+        "frames_min": fmin,
+        "frames_max": fmax,
+        "distinct_devices": devices,
+        "channel_counts": ch_counts,
+        "difference_summary_zh": diff_zh,
     }
 
 
@@ -530,10 +640,13 @@ def build_dataset_tree(
                     _add_leaf_to_rollup(os_rollup, lf)
                 game_leaves.extend(m_leaves)
                 mlabel, mnote = MODALITY_META[mk]
+                vsum = _build_variants_summary(m_leaves, gcat["game_name"])
                 mod_nodes.append({
                     "modality_key": mk,
                     "modality_label": mlabel,
                     "note_zh": mnote,
+                    "difference_summary_zh": (vsum or {}).get("difference_summary_zh"),
+                    "variants_summary": vsum,
                     "rollup": _finalize_rollup(mod_rollup),
                     "channels": _channel_nodes_from_leaves(m_leaves),
                     "datasets": m_leaves,

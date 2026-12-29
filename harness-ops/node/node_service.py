@@ -4278,6 +4278,19 @@ def argument_parser():
     return ap
 
 
+def _warmup_fleet_async(fleet, log_fn=None):
+    """Trigger a non-blocking cold-start fleet probe so restarts never leave /dash/fleet showing 0 online."""
+    if fleet is None or not hasattr(fleet, "request"):
+        return False
+    try:
+        fleet.request(wait=0, observe=False)
+        return True
+    except Exception as e:  # noqa: BLE001 - optional startup warmup must never block or fail startup
+        if log_fn is not None:
+            log_fn(f"冷启动 fleet 预热跳过: {type(e).__name__}: {e}")
+        return False
+
+
 def main():
     ap = argument_parser()
     a = ap.parse_args()
@@ -4374,6 +4387,7 @@ def main():
         connector = NodeConnector(jobs.connection, LocalHTTP(f"http://127.0.0.1:{srv.server_port}", token, jobs.node_id,
                                                              sample=just_joined(jobs.data_root)))
         connector.start()
+    _warmup_fleet_async(fleet, log_fn=log)
     log(f"节点服务 {a.host}:{srv.server_port}  /mcp({len(MCP_ALLOW)} 工具)  /jobs({', '.join(sorted(bins))})"
         f"  entry={os.path.abspath(__file__)}  phonefarm={root}"
         f"  data_root={jobs.data_root}  jobs_root={jobs.dir}  node_id={jobs.node_id}")
