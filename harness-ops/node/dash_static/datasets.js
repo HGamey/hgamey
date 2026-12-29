@@ -2578,7 +2578,11 @@
   }
   async function sampleZoom(image, sample, rid) {
     const source = sample.original;
-    if (!source) return enlarge(HGTarget.url(sample.url), sample.label);
+    if (!source) {
+      const full = new URL(HGTarget.url(sample.url), location.origin);
+      full.searchParams.delete('thumb');
+      return enlarge(full.href, sample.label);
+    }
     const list = await json('/results/' + encodeURIComponent(rid) + '/download?list=1').catch(() => null);
     const shots = pngs(rid, list, source.frame, source.channel);
     return enlarge(image.src, sample.label, false, originalAt(shots, source.tier));

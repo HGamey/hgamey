@@ -41,19 +41,15 @@ MODALITY_META = {
 OS_NOTES_ZH = {
     "openharmony-7.1": "纯血鸿蒙 GLES 3.2，深度已统一 Reverse-Z",
     "harmonyos-4.3": "鸿蒙 4.3 显式延迟，支持 Vulkan 多通道",
-    "android-16-redmagic": "红魔 Android 16，支持主动散热与 Vulkan 8 通道",
-    "android-16-coloros": "一加/OPPO ColorOS 16，16KB 页对齐采集",
-    "android-15-coloros": "一加/OPPO ColorOS 15，支持 GLES/Vulkan",
-    "android-magicos": "荣耀 MagicOS Android 采集设备",
+    "android": "Android 通用采集管线（Vulkan / GLES 多通道，机型与版本见明细）",
     "desktop-linux": "桌面 Linux GPU 参照验证环境",
-    "android-other": "Android 通用采集设备",
 }
 
 _ANDROID_VER_RE = re.compile(r"android\s*(\d+)", re.I)
 
 
 def classify_os(device_label="", *, os_str=None, brand=None, model=None, platform=None, transport=None):
-    """Classify a device or dataset's `labels.device` into a granular OS bucket."""
+    """Classify a device or dataset's `labels.device` into pipeline-distinct OS buckets."""
     dev = str(device_label or "").strip()
     os_text = str(os_str or "").strip()
     brand_text = str(brand or "").strip()
@@ -64,37 +60,21 @@ def classify_os(device_label="", *, os_str=None, brand=None, model=None, platfor
     low = blob.lower()
 
     if trans == "hdc" or "openharmony" in low or "hm71" in low or "hm 7.1" in low or "lmr-al10" in low or "mate 70" in low:
-        key, label, family = "openharmony-7.1", "纯血鸿蒙 7.1 (OpenHarmony 7.1)", "openharmony"
+        key, label, detail, family = "openharmony-7.1", "纯血鸿蒙 7.1 (OpenHarmony 7.1)", "纯血鸿蒙 7.1 (OpenHarmony 7.1)", "openharmony"
     elif "harmonyos 4.3" in low or "hm43" in low or "hm 4.3" in low or "lmr-al00" in low or "lmr_al00" in low or ("huawei" in low and "android 12" in low):
-        key, label, family = "harmonyos-4.3", "鸿蒙 4.3 (HarmonyOS 4.3)", "harmonyos"
+        key, label, detail, family = "harmonyos-4.3", "鸿蒙 4.3 (HarmonyOS 4.3)", "鸿蒙 4.3 (HarmonyOS 4.3)", "harmonyos"
     elif "rtx " in low or "nvidia" in low or "linux" in low:
-        key, label, family = "desktop-linux", "Linux 桌面 GPU", "desktop"
+        key, label, detail, family = "desktop-linux", "Linux 桌面 GPU", "Linux 桌面 GPU", "desktop"
     else:
         m_ver = _ANDROID_VER_RE.search(blob)
         ver = m_ver.group(1) if m_ver else ""
-        if "redmagic" in low or "nx809j" in low or "nubia" in low:
-            key = "android-16-redmagic"
-            label = f"Android {ver or '16'} · REDMAGIC OS"
-            family = "android"
-        elif "oneplus" in low or "oppo" in low or "coloros" in low or any(tok in low for tok in ("plc110", "pkg110", "phk110")):
-            if ver == "16" or ("pkg110" in low and not ver):
-                key, label = "android-16-coloros", "Android 16 · ColorOS 16"
-            else:
-                key, label = "android-15-coloros", f"Android {ver or '15'} · ColorOS {ver or '15'}"
-            family = "android"
-        elif "honor" in low or "magicos" in low or "aap-an00" in low:
-            key = "android-magicos"
-            label = f"Android {ver} · MagicOS".replace("  ", " ").strip() if ver else "Android · MagicOS"
-            family = "android"
-        else:
-            key = "android-other"
-            label = f"Android {ver} · 其他".replace("  ", " ") if ver else "Android · 其他"
-            family = "android"
+        key, label, family = "android", "Android", "android"
+        detail = os_text or (f"Android {ver}" if ver else "Android")
 
     return {
         "os_key": key,
         "os_label": label,
-        "os_detail": label,
+        "os_detail": detail,
         "os_family": family,
         "note_zh": OS_NOTES_ZH.get(key, "真机多档采集平台"),
     }
@@ -356,7 +336,7 @@ def build_dataset_tree(
             platform=dev.get("platform") or obs.get("platform"),
             transport=dev.get("transport") or obs.get("transport"),
         )
-        bucket = os_registry.setdefault(info["os_key"], {**info, "devices": []})
+        bucket = os_registry.setdefault(info["os_key"], {**info, "os_detail": info["os_label"], "devices": []})
         raw_online = dev.get("online")
         raw_state = str(dev.get("state") or "").strip().lower()
         if raw_online is not None:
@@ -431,7 +411,7 @@ def build_dataset_tree(
                 fc["superseded_only"] += 1
             continue
 
-        os_registry.setdefault(os_info["os_key"], {**os_info, "devices": []})
+        os_registry.setdefault(os_info["os_key"], {**os_info, "os_detail": os_info["os_label"], "devices": []})
 
         gcat = games_catalog.setdefault(game_key, {
             "game_key": game_key, "game_name": game_name, "note_zh": game_note, "total_sets": 0,
@@ -510,16 +490,12 @@ def build_dataset_tree(
     for leaf in all_leaves:
         _add_leaf_to_rollup(global_rollup, leaf)
 
-    # Order OS buckets: OpenHarmony 7.1 -> HarmonyOS 4.3 -> Android flavors -> Desktop/Other.
+    # Order OS buckets by distinct capture pipelines: OpenHarmony 7.1 -> HarmonyOS 4.3 -> Android -> Desktop.
     os_order = {
         "openharmony-7.1": 0,
         "harmonyos-4.3": 1,
-        "android-16-redmagic": 2,
-        "android-16-coloros": 3,
-        "android-15-coloros": 4,
-        "android-magicos": 5,
-        "android-other": 6,
-        "desktop-linux": 7,
+        "android": 2,
+        "desktop-linux": 3,
     }
     for os_key in sorted(os_registry, key=lambda k: (os_order.get(k, 99), k)):
         os_entry = os_registry[os_key]
@@ -578,6 +554,10 @@ def build_dataset_tree(
                 "channels": _channel_nodes_from_leaves(game_leaves),
                 "modalities": mod_nodes,
             })
+
+        # Only keep desktop-linux branch when real desktop datasets are present.
+        if os_key == "desktop-linux" and os_rollup["total_sets"] == 0:
+            continue
 
         os_nodes.append({
             "os_key": os_entry["os_key"],

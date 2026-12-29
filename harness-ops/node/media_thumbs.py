@@ -13,7 +13,7 @@ FOLDER = "_thumbs"
 KINDS = ((".jpg", "image/jpeg"), (".png", "image/png"))
 
 
-def small(data_root, blob, info):
+def small(data_root, blob, info, sha_cache=None, cache_lock=None):
     """Open the small copy of `blob` (described by `info`), making it on first use, as (file, info, mime).
 
     None means show the original: Pillow is not installed, the bytes are not a PNG, JPEG or WebP picture,
@@ -27,7 +27,7 @@ def small(data_root, blob, info):
         base = f"{FOLDER}/{info['sha256']}-{SIDE}"
         for extension, mime in KINDS:
             try:
-                return _opened(root, base + extension, mime)
+                return _opened(root, base + extension, mime, sha_cache=sha_cache, cache_lock=cache_lock)
             except FileNotFoundError:
                 pass
         made = _shrink(Image, blob)
@@ -44,18 +44,29 @@ def small(data_root, blob, info):
             root.replace(temporary, base + extension)
         except OSError:
             return None
-        return _opened(root, base + extension, mime)
+        return _opened(root, base + extension, mime, sha_cache=sha_cache, cache_lock=cache_lock)
     finally:
         root.close()
 
 
-def _opened(root, rel, mime):
+def _opened(root, rel, mime, sha_cache=None, cache_lock=None):
     stream = root.open_file(rel)
     try:
-        return stream, {"kind": "file", "path": rel.rsplit("/", 1)[-1], **describe_file(stream)}, mime
+        meta = describe_file(stream, sha_cache, cache_lock) if (sha_cache is not None and cache_lock is not None) else describe_file(stream)
+        return stream, {"kind": "file", "path": rel.rsplit("/", 1)[-1], **meta}, mime
     except BaseException:
         stream.close()
         raise
+
+
+def _has_transparency(picture):
+    if picture.mode in ("RGBA", "LA"):
+        lo, _hi = picture.getchannel("A").getextrema()
+        return lo < 255
+    if picture.mode == "PA" or "transparency" in picture.info:
+        lo, _hi = picture.convert("RGBA").getchannel("A").getextrema()
+        return lo < 255
+    return False
 
 
 def _shrink(Image, blob):
@@ -65,7 +76,7 @@ def _shrink(Image, blob):
             if picture.format not in ("PNG", "JPEG", "WEBP") or max(picture.size) <= SIDE:
                 return None
             picture.thumbnail((SIDE, SIDE))
-            clear = picture.mode in ("RGBA", "LA", "PA") or "transparency" in picture.info
+            clear = _has_transparency(picture)
             out = io.BytesIO()
             if clear:
                 picture.convert("RGBA").save(out, "PNG", optimize=True)

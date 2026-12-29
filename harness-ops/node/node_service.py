@@ -32,7 +32,7 @@ phonefarm/adb/devlock 在 phonefarm 根目录下执行，game_opt_loop 在它自
 import sqlite3
 import shutil
 import node_doctor
-import argparse, errno, hashlib, hmac, io, ipaddress, itertools, json, os, re, signal, subprocess, sys, tarfile, tempfile, threading, time, uuid, zlib
+import argparse, errno, gzip, hashlib, hmac, io, ipaddress, itertools, json, os, re, signal, subprocess, sys, tarfile, tempfile, threading, time, uuid, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote, quote, urlencode
 from node_read import NodeRead, artifact_page, image_inventory
@@ -1580,23 +1580,92 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
         def _restart(self):
             restart_later()
 
+        _COMPRESSIBLE_MIMES = frozenset({
+            "application/json",
+            "text/html",
+            "text/css",
+            "text/javascript",
+            "application/javascript",
+            "image/svg+xml",
+            "text/plain",
+            "text/markdown",
+            "text/csv",
+            "application/speculationrules+json",
+        })
+        _GZIP_MIN_BYTES = 512
+
+        @staticmethod
+        def _accepts_gzip(header):
+            if not header:
+                return False
+            for item in header.split(","):
+                parts = [p.strip().lower() for p in item.split(";") if p.strip()]
+                if not parts or parts[0] not in ("gzip", "x-gzip"):
+                    continue
+                q = 1.0
+                for param in parts[1:]:
+                    if param.startswith("q="):
+                        try:
+                            q = float(param[2:])
+                        except ValueError:
+                            q = 0.0
+                if q > 0.0:
+                    return True
+            return False
+
+        @staticmethod
+        def _ensure_vary(headers_dict, token):
+            key = next((k for k in headers_dict if k.lower() == "vary"), None)
+            if key is None:
+                headers_dict["Vary"] = token
+                return
+            val = headers_dict[key]
+            existing = val if isinstance(val, list) else [val]
+            tokens = [t.strip().lower() for v in existing for t in str(v).split(",") if t.strip()]
+            if token.lower() in tokens:
+                return
+            if isinstance(val, list):
+                headers_dict[key] = [*val, token]
+            else:
+                headers_dict[key] = f"{val}, {token}" if str(val).strip() else token
+
+        @staticmethod
+        def _etag_matches(inm, quoted_etag):
+            if not inm:
+                return False
+            weak = f"W/{quoted_etag}"
+            return any(tok.strip() in (quoted_etag, weak, "*") for tok in inm.split(","))
+
         def _send(self, code, data=b"", ctype="application/json", extra=None):
             if isinstance(data, (dict, list)):
                 data = json.dumps(data, ensure_ascii=False).encode()
+            extra = dict(extra) if extra else {}
+            mime = (ctype or "").split(";", 1)[0].strip().lower()
+            has_ce = any(k.lower() == "content-encoding" for k in extra)
+            if (code not in (204, 304) and not (100 <= code < 200)
+                    and not has_ce and mime in self._COMPRESSIBLE_MIMES
+                    and len(data) >= self._GZIP_MIN_BYTES):
+                self._ensure_vary(extra, "Accept-Encoding")
+                hdrs = getattr(self, "headers", None)
+                ae = hdrs.get("Accept-Encoding", "") if hdrs is not None else ""
+                if self._accepts_gzip(ae):
+                    compressed = gzip.compress(data, compresslevel=5)
+                    if len(compressed) < len(data):
+                        data = compressed
+                        extra["Content-Encoding"] = "gzip"
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
-            extra = extra or {}
             # Defaults unless the caller set its own (the dashboard lets versioned CSS/JS be cached).
-            if "Cache-Control" not in extra:
+            if not any(k.lower() == "cache-control" for k in extra):
                 self.send_header("Cache-Control", "no-store")
-            if "X-Content-Type-Options" not in extra:
+            if not any(k.lower() == "x-content-type-options" for k in extra):
                 self.send_header("X-Content-Type-Options", "nosniff")
             for k, v in extra.items():
                 for one in (v if isinstance(v, list) else [v]):
                     self.send_header(k, one)
             self.end_headers()
-            if not getattr(self, "_head_only", False):
+            if not getattr(self, "_head_only", False) and code not in (204, 304) and not (100 <= code < 200):
                 self.wfile.write(data)
 
         def _authed(self, allow_ro=False):
@@ -2371,13 +2440,18 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 return self._file_out(blob, info, q, media_type)
 
         def _file_out(self, blob, info, q, media_type):
-            """With thumb=1 a picture comes as its small copy (media_thumbs); the original is sent otherwise."""
-            small = media_thumbs.small(jobs.data_root, blob, info) if "thumb" in q else None
+            """With thumb=1 a picture comes as its small copy (media_thumbs) with private cache + 304; the original is sent otherwise."""
+            want_thumb = "thumb" in q and q.get("thumb") != ["0"]
+            small = media_thumbs.small(jobs.data_root, blob, info, sha_cache=jobs._sha_cache, cache_lock=jobs._out_guard) if want_thumb else None
             if small is None:
-                return self._stream_out(blob, info, q, media_type=media_type)
+                cache_thumb = want_thumb and bool(media_type and media_type.startswith("image/"))
+                return self._stream_out(blob, info, q, media_type=media_type,
+                                        cache_control="private, max-age=300" if cache_thumb else "no-store",
+                                        allow_304=cache_thumb)
             stream, small_info, mime = small
             with stream:
-                return self._stream_out(stream, small_info, q, media_type=mime)
+                return self._stream_out(stream, small_info, q, media_type=mime,
+                                        cache_control="private, max-age=300", allow_304=True)
 
         # A dataset version's raw files (dataset_download): list=1 says what there is; frame=<name>&tier=…&channel=…
         # sends one raw file; frame=<name> that frame, and nothing the whole version, each as a tar that resumes.
@@ -3266,7 +3340,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if refreshed["size"] != info["size"] or refreshed["sha256"] != info["sha256"]:
                     raise
 
-        def _stream_out(self, blob, info, q, *, media_type=None, filename=None, extra_headers=None):
+        def _stream_out(self, blob, info, q, *, media_type=None, filename=None, extra_headers=None,
+                        cache_control="no-store", allow_304=False):
             is_tar = info["kind"] == "tar"
             if not is_tar:
                 self._verify_stream_blob(blob, info)
@@ -3296,6 +3371,17 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     if start >= size or end <= start:
                         return self._send(416, b"", extra={"Content-Range": f"bytes */{size}"})
                     status = 206
+            if (allow_304 and status == 200 and not is_tar and "offset" not in q
+                    and not self.headers.get("Range")):
+                quoted_etag = f'"{etag}"'
+                if self._etag_matches(self.headers.get("If-None-Match", ""), quoted_etag):
+                    self.send_response(304)
+                    self.send_header("ETag", quoted_etag)
+                    self.send_header("Cache-Control", cache_control)
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
             if not is_tar:
                 self._verify_stream_blob(blob, info)
             buffered_payload = None
@@ -3325,7 +3411,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             mime = {"tar": "application/x-tar", "tar.gz": "application/gzip"}.get(info["kind"], "application/octet-stream")
             self.send_header("Content-Type", media_type or mime)
             self.send_header("Content-Length", str(wire_len))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Disposition", "inline" if media_type else f'attachment; filename="{filename}"' if filename else "attachment")
             if media_type:

@@ -30,7 +30,7 @@ def _output(jobs, jid, rel):
 
 
 def _output_url(jid, rel):
-    return f"/dash/api/jobs/{quote(jid)}/out?" + urlencode({"path": rel})
+    return f"/dash/api/jobs/{quote(jid)}/out?" + urlencode({"path": rel, "thumb": "1"})
 
 
 def _first_picture(folder):
@@ -47,7 +47,7 @@ def _registered(jobs, source):
         return (source["path"], _output_url(source["job_id"], source["path"])) if _output(jobs, source["job_id"], source["path"]) else None
     if source["kind"] == "attachment" and PICTURE.match(source.get("filename") or source["name"]):
         held = os.path.isfile(os.path.join(jobs.data_root, "_research", "attachments", source["attachment_id"]))
-        return (source.get("filename") or source["name"], "/dash/api/research-attachments/" + quote(source["attachment_id"])) if held else None
+        return (source.get("filename") or source["name"], "/dash/api/research-attachments/" + quote(source["attachment_id"]) + "?thumb=1") if held else None
     return None
 
 
