@@ -156,13 +156,31 @@ def _leaf_channel_state(ch_info):
     return "missing"
 
 
-_PLACEHOLDER_PUNCT_RE = re.compile(r"^[\s—–\-_./\\?？]+$")
+_NON_WORD_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_PLACEHOLDER_EXACT_RE = re.compile(
+    r"^(?:[\s\W_]+|无|暂无|待定|未知|未提供|未记录|未说明|待补充|待补录|原因待补录|n/?a|none|null|unknown|todo|tbd)$",
+    re.I | re.UNICODE,
+)
 _DEFECT_MISSING_RE = re.compile(
-    r"(?:原因待补录|待补录|待补充|待核|未知|暂无|无说明|丢失|缺失|损坏|丢帧|黑屏|失败|错误|异常|截断|崩溃|漏导"
+    r"(?:原因待补录|待补录|待补充|待定|待核|未提供|未记录|未说明|未知|暂无|无说明|丢失|缺失|损坏|丢帧|黑屏|失败|错误|异常|截断|崩溃|漏导"
     r"|\bn/?a\b|\bnone\b|\bnull\b|\bunknown\b|\btodo\b|\btbd\b|\bmissing\b|\blost\b|\bdrop(?:ped)?\b"
     r"|defect|corrupt|broken|error|failed)",
     re.I,
 )
+
+
+def _is_valid_missing_reason(reason):
+    """True only when a manifest-declared missing-channel reason is substantive (not placeholder/punctuation/defect)."""
+    txt = str(reason or "").strip()
+    if not txt:
+        return False
+    if _PLACEHOLDER_EXACT_RE.match(txt):
+        return False
+    if len(_NON_WORD_RE.sub("", txt)) < 2:
+        return False
+    if _DEFECT_MISSING_RE.search(txt):
+        return False
+    return True
 
 
 def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
@@ -205,8 +223,7 @@ def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
             continue
         if st == "partial":
             return {"met": False, "required": required, "profile_zh": profile_zh}
-        reason = str(missing_map.get(ch) or "").strip()
-        if not reason or _PLACEHOLDER_PUNCT_RE.match(reason) or _DEFECT_MISSING_RE.search(reason):
+        if not _is_valid_missing_reason(missing_map.get(ch)):
             return {"met": False, "required": required, "profile_zh": profile_zh}
 
     return {"met": True, "required": required, "profile_zh": profile_zh}

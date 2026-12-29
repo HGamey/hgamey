@@ -48,12 +48,9 @@ def phones(node_id, name, snapshot, connected):
             na = fleet_health.normalize_serial(alias)
             if na in norm_last_seen:
                 seen_candidates.append(norm_last_seen[na])
-        seen_at = max(seen_candidates, default=None)
+        seen_at = fleet_health.latest_seen_at(*seen_candidates)
         hw = fleet_health.describe_device_model(phone.get('model') or device_id)
-        is_retired = (
-            fleet_health.is_device_retired(online=present, seen_at=seen_at, now=now)
-            or (not present and not in_fleet and seen_at is None and not fleet.get('stale', True) and connected)
-        )
+        is_retired = fleet_health.is_device_retired(online=present, seen_at=seen_at, now=now)
         result.setdefault(reference, {'ref': reference, 'node_id': node_id, 'node_name': name,
             'device_id': device_id, 'serial': serial, 'aliases': aliases,
             'model': phone.get('model'),

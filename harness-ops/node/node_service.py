@@ -2543,7 +2543,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 log(f"dataset download aborted: {rid} {name or '*'} range {start}-{end} "
                     f"{'client/transport' if client_side else 'source/other'} {type(exc).__name__}: {str(exc)[:120]}")
 
-        def _send_json_representation(self, raw_json, *, etag_token, sha256, extra_base=None):
+        def _send_json_representation(self, raw_json, *, etag_token, sha256, extra_base=None, allow_gzip=True):
             """Send an immutable JSON representation with RFC 9110 §8.8.3.3 distinct ETag per encoding
             (strong ETag for identity, weak `-gzip` ETag for gzip so cross-encoding If-Range never matches)
             and RFC 9110 §15.4.5 `Vary: Accept-Encoding` on both 200 and 304."""
@@ -2557,7 +2557,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
             base["X-Content-Type-Options"] = "nosniff"
             base["Cache-Control"] = "private, max-age=3600" if etag_token else "no-store"
             self._ensure_vary(base, "Accept-Encoding")
-            if len(raw_json) >= self._GZIP_MIN_BYTES and self._accepts_gzip(ae):
+            if allow_gzip and len(raw_json) >= self._GZIP_MIN_BYTES and self._accepts_gzip(ae):
                 compressed = gzip.compress(raw_json, compresslevel=5)
                 if len(compressed) < len(raw_json):
                     gz_hdr = {**base, "Content-Encoding": "gzip"}
@@ -2608,7 +2608,8 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         and isinstance(info.get("size"), int) and info["size"] <= (4 << 20)
                         and not (set(q) & {"meta", "offset", "etag"})):
                     self._verify_stream_blob(blob, info)
-                    has_range = bool((self.headers.get("Range") or "").strip())
+                    raw_range = (self.headers.get("Range") or "").strip()
+                    has_range = bool(raw_range)
                     inm = self.headers.get("If-None-Match", "")
                     ae = self.headers.get("Accept-Encoding", "")
                     raw_etag = f'"{info["etag"]}"'
@@ -2623,6 +2624,28 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                     if has_range:
                         if self._etag_matches(inm, raw_etag):
                             return self._send(304, b"", "application/json; charset=utf-8", {**base_hdr, "ETag": raw_etag})
+                        m_rng = re.fullmatch(r"bytes=(\d*)-(\d*)", raw_range)
+                        ifr = (self.headers.get("If-Range") or "").strip()
+                        # Per RFC 9110 §13.1.5, If-Range requires strong ETag comparison; weak/gzip tags fall back to 200.
+                        ifr_ok = (not ifr) or (ifr == raw_etag)
+                        if not m_rng or m_rng.group(0) == "bytes=-" or not ifr_ok:
+                            blob.seek(0)
+                            raw_json = blob.read(info["size"] + 1)
+                            if len(raw_json) == info["size"]:
+                                return self._send_json_representation(
+                                    raw_json,
+                                    etag_token=info["etag"],
+                                    sha256=info["sha256"],
+                                    extra_base={"X-Total-Size": str(info["size"])},
+                                    allow_gzip=False,
+                                )
+                            blob.seek(0)
+                        return self._stream_out(
+                            blob, info, q,
+                            media_type="application/json; charset=utf-8",
+                            extra_headers={"Vary": "Accept-Encoding"},
+                            cache_control="private, max-age=3600",
+                        )
                     else:
                         wants_gz = info["size"] >= self._GZIP_MIN_BYTES and self._accepts_gzip(ae)
                         if wants_gz and self._etag_matches(inm, gz_etag):

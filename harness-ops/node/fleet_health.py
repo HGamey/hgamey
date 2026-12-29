@@ -39,6 +39,12 @@ _MODEL_CODE_PATTERNS = tuple(
 )
 
 
+def latest_seen_at(*candidates):
+    """Return the newest numeric timestamp among candidates (ignoring bool/None)."""
+    nums = [float(x) for x in candidates if isinstance(x, (int, float)) and not isinstance(x, bool)]
+    return max(nums) if nums else None
+
+
 def is_device_retired(*, online, seen_at, now, retired_device_age_s=DEFAULT_RETIRED_DEVICE_AGE_S):
     """Canonical device retirement predicate shared by `fleet_health` and `job_selection`."""
     return (
@@ -262,10 +268,11 @@ def evaluate(
         for norm_s in list(local_devs):
             rec = local_devs[norm_s]
             if not rec["online"]:
-                seen_at = rec.get("last_seen_at")
-                if seen_at is None and norm_s in local_last_seen_norm:
-                    seen_at = local_last_seen_norm[norm_s][1]
-                if isinstance(seen_at, (int, float)) and (now - seen_at) > retired_device_age_s:
+                seen_at = latest_seen_at(
+                    rec.get("last_seen_at"),
+                    local_last_seen_norm[norm_s][1] if norm_s in local_last_seen_norm else None,
+                )
+                if is_device_retired(online=False, seen_at=seen_at, now=now, retired_device_age_s=retired_device_age_s):
                     _record_retired_device(local_node_id, local_node_name, rec["serial"], norm_s, seen_at)
                     del local_devs[norm_s]
     local_stale = bool((local_fleet or {}).get("stale")) if isinstance(local_fleet, dict) else False
@@ -366,10 +373,11 @@ def evaluate(
             for norm_s in list(devs):
                 rec = devs[norm_s]
                 if not rec["online"]:
-                    seen_at = rec.get("last_seen_at")
-                    if seen_at is None and norm_s in last_seen:
-                        seen_at = last_seen[norm_s][1]
-                    if isinstance(seen_at, (int, float)) and (now - seen_at) > retired_device_age_s:
+                    seen_at = latest_seen_at(
+                        rec.get("last_seen_at"),
+                        last_seen[norm_s][1] if norm_s in last_seen else None,
+                    )
+                    if is_device_retired(online=False, seen_at=seen_at, now=now, retired_device_age_s=retired_device_age_s):
                         _record_retired_device(nid, name, rec["serial"], norm_s, seen_at)
                         del devs[norm_s]
             node_entry["device_count"] = len(devs)

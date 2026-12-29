@@ -1681,21 +1681,6 @@ class Dash:
                 local_queue_snap = js.dispatch.snapshot() or {}
             except (OSError, ValueError, sqlite3.Error):
                 local_queue_snap = {}
-        if not ((local_queue_snap.get("lease") or {}).get("device_scopes") or {}).get("devices") and reg_devices:
-            reg_scopes = []
-            for rd in reg_devices:
-                if not isinstance(rd, dict):
-                    continue
-                did = rd.get("device_id") or rd.get("id")
-                aliases = [a for a in [rd.get("serial"), *(rd.get("aliases") or [])] if a]
-                if did and aliases:
-                    reg_scopes.append({"device_id": str(did), "aliases": aliases, "status": "clear"})
-            if reg_scopes:
-                local_queue_snap = {
-                    **local_queue_snap,
-                    "lease": {**(local_queue_snap.get("lease") or {}),
-                              "device_scopes": {"registry_revision": 0, "global": {"status": "clear"}, "devices": reg_scopes}},
-                }
         local_fleet_for_phones = local_fleet_snap
         if not (local_fleet_for_phones or {}).get("devices"):
             # Keep consistency when `fleet_health.evaluate` was mocked or supplied synthetic online local devices.

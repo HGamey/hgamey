@@ -184,11 +184,14 @@ class HomeApiPerfTests(unittest.TestCase):
         self.assertEqual([d["target"] for d in d1["duties"] if d["kind"] == "restore_device"], [self.recovery_jid])
 
     def test_remote_holders_and_tasks_do_not_full_scan_done_rows(self):
-        with patch.object(self.jobs.center.targets, "rows", side_effect=AssertionError("must use active_rows")), \
+        from types import SimpleNamespace
+        remote_node = "e" * 32
+        ready_dir = [{"node_id": remote_node, "name": "remote-e", "connection": {"status": "ready"}}]
+        with patch.object(self.jobs, "directory", SimpleNamespace(list=lambda: ready_dir), create=True), \
+             patch.object(self.jobs.center.targets, "rows", side_effect=AssertionError("must use active_rows")), \
              patch.object(self.jobs.center, "task_rows", side_effect=AssertionError("must use active_task_rows")):
             held = self.board._remote_holders()
             tasks = self.board._tasks()
-        remote_node = "e" * 32
         self.assertIn(f"{remote_node}/PHONE1", held)
         self.assertEqual(held[f"{remote_node}/PHONE1"]["job_id"], self.remote_active_jid)
         self.assertIsInstance(tasks, list)

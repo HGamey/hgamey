@@ -1842,12 +1842,25 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertIn("accept-encoding", (h_id.get("vary") or "").lower())
         self.assertTrue((h_id.get("etag") or "").startswith('"'))
         self.assertNotEqual(h_gz["etag"], h_id["etag"])
-        # Cross-encoding If-Range with gzip ETag + identity Range MUST return full 200 raw bytes, NEVER 206!
-        st_xr, _, b_xr = raw_req(src_url, {
-            "Accept-Encoding": "identity", "If-Range": h_gz["etag"], "Range": "bytes=1-18",
-        })
-        self.assertEqual(st_xr, 200)
-        self.assertEqual(b_xr, b_id)
+        # Cross-encoding If-Range with gzip ETag + identity Range MUST return full 200 raw JSON with JSON headers & Vary (GET + HEAD)!
+        for method in ("GET", "HEAD"):
+            conn = http.client.HTTPConnection(*self.address, timeout=10)
+            try:
+                conn.request(method, src_url, headers={
+                    "Cookie": auth_cookie, "X-Expected-Node-ID": self.node_id,
+                    "Accept-Encoding": "identity", "If-Range": h_gz["etag"], "Range": "bytes=1-18",
+                })
+                resp = conn.getresponse()
+                b_xr = resp.read()
+                h_xr = {k.lower(): v for k, v in resp.getheaders()}
+                self.assertEqual(resp.status, 200, method)
+                self.assertIn("application/json", h_xr.get("content-type") or "", method)
+                self.assertIn("accept-encoding", (h_xr.get("vary") or "").lower(), method)
+                self.assertEqual(h_xr.get("cache-control"), "private, max-age=3600", method)
+                self.assertEqual(h_xr.get("etag"), h_id["etag"], method)
+                self.assertEqual(b_xr, b"" if method == "HEAD" else b_id, method)
+            finally:
+                conn.close()
         # Same-encoding gzip 304 retains Vary: Accept-Encoding and omits Content-Length
         st_gz304, h_gz304, b_gz304 = raw_req(src_url, {"Accept-Encoding": "gzip", "If-None-Match": h_gz["etag"]})
         self.assertEqual(st_gz304, 304)
@@ -1919,9 +1932,13 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
                         {"serial": "ONLINE1", "model": "NX809J", "online": True},
                         {"serial": "hdc:simA", "model": "LMR-AL10", "online": False},
                         {"serial": "OWNSEEN1", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400},
+                        {"serial": "MERGED1", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400},
                         {"serial": "OBS_NOTS", "model": None, "online": False},
                     ],
-                    "last_seen": {"ONLINE1": now_ts - 5, "OLD1": now_ts - 10 * 86400, "simA": now_ts - 4 * 86400},
+                    "last_seen": {
+                        "ONLINE1": now_ts - 5, "OLD1": now_ts - 10 * 86400,
+                        "simA": now_ts - 4 * 86400, "MERGED1": now_ts - 60,
+                    },
                 },
                 "queue": {
                     "items": [],
@@ -1943,11 +1960,38 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         by_s = {p["serial"]: p for p in ph_rows}
         self.assertFalse(by_s["ONLINE1"]["retired"])
         self.assertEqual(by_s["ONLINE1"]["market_name"], "REDMAGIC 11 Pro")
-        self.assertTrue(by_s["NEVER1"]["retired"])
+        # Registered device with NO historical last_seen cannot be proven >3d offline -> retired=False
+        self.assertFalse(by_s["NEVER1"]["retired"])
         self.assertTrue(by_s["OLD1"]["retired"])
         self.assertTrue(by_s["hdc:simA"]["retired"])
         self.assertTrue(by_s["OWNSEEN1"]["retired"])
+        self.assertFalse(by_s["MERGED1"]["retired"])
         self.assertFalse(by_s["OBS_NOTS"]["retired"])
+        # fleet_health agrees 100% with job_selection.phones on MERGED1 (last_seen_at=4d vs fleet.last_seen=60s)
+        fh_merged = fleet_health.evaluate(
+            local_node_id="node-local",
+            local_node_name="local",
+            local_fleet={
+                "stale": False,
+                "devices": [{"serial": "MERGED1", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400}],
+                "last_seen": {"MERGED1": now_ts - 60},
+            },
+            remote_nodes=[{
+                "node_id": "node-remote-1", "name": "remote-host",
+                "connection": {"status": "ready", "last_seen_at": now_ts},
+                "snapshot": {
+                    "at": now_ts,
+                    "fleet": {
+                        "stale": False,
+                        "devices": [{"serial": "MERGED1", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400}],
+                        "last_seen": {"MERGED1": now_ts - 60},
+                    },
+                },
+            }],
+            now=now_ts,
+        )
+        self.assertEqual(fh_merged["retired_devices"], [])
+        self.assertEqual(len(fh_merged["devices"]), 2)
 
         # 4. G-RT6 no double-rounding (52/55 -> pass_pct == 94.5, NOT 94.6!) & Chinese skip_reason_zh
         svc = skills_gates.SkillsGatesService(jobs=self.jobs)
@@ -2061,7 +2105,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         )
         self.assertFalse(cc_gi_missing_req["met"])
         # Unexplained or placeholder/defect non-required missing channel yields met=False on BOTH leaf & summary
-        for bad_reason in ("", "—", "N/A", "unknown", "待补充", "原因待补录", "丢失"):
+        for bad_reason in ("", "—", "。", "a", "无", "未提供", "未记录", "待定", "未说明", "N/A", "unknown", "待补充", "原因待补录", "丢失"):
             spec_ph = dataset_specs.compute_specs({
                 "missing_channels": {
                     "lit_hdr": "本管线精简采集未导出线性光照",
@@ -2176,8 +2220,16 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
                 "remote-node-1/old-device": {"job_id": "555555555555", "label": "stale-device"},
             },
         }
+        fake_local_queue = {
+            "items": [],
+            "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                {"device_id": "RM11Pro", "aliases": ["LOCALSER1", "LOCALALIAS2"], "status": "clear"},
+                {"device_id": "HMReg", "aliases": ["simA"], "status": "clear"},
+            ]}},
+        }
         with mock.patch("dash.fleet_health.evaluate", return_value=fake_fh), \
                 mock.patch.object(self.board, "_phone_work", return_value=fake_pw), \
+                mock.patch.object(self.jobs.dispatch, "snapshot", return_value=fake_local_queue), \
                 mock.patch.object(self.jobs.directory, "list", return_value=fake_remote_nodes), \
                 mock.patch("device_registry.DeviceRegistry.read", return_value=fake_reg):
             code_sb, sum_busy = self.web("GET", "/summary?refresh=1", steer=False)
@@ -2195,6 +2247,21 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertEqual(entries_by_ref[expected_remote_ref]["device_id"], "HM71-Pura80Ultra")
         self.assertEqual(entries_by_ref[expected_remote_ref]["serial"], "REMSER1")
         self.assertFalse(entries_by_ref[expected_remote_ref]["local"])
+        # When lease is unknown (no device_scopes), summary busy_device_refs matches `/phones` fallback `/simA` (NOT `/sim-A`)
+        fake_fh_unk = {
+            "ok": True,
+            "nodes": [{"node_id": self.node_id, "name": "local", "local": True, "status": "ready"}],
+            "devices": [{"node_id": self.node_id, "serial": "simA", "online": True}],
+            "retired_nodes": [], "retired_devices": [], "alerts": [],
+        }
+        fake_pw_unk = {"now": now_ts, "local": {"simA": {"job_id": "666666666666", "label": "unknown-lease"}}, "remote": {}}
+        with mock.patch("dash.fleet_health.evaluate", return_value=fake_fh_unk), \
+                mock.patch.object(self.board, "_phone_work", return_value=fake_pw_unk), \
+                mock.patch.object(self.jobs.dispatch, "snapshot", return_value={"items": [], "lease": {"status": "unknown"}}), \
+                mock.patch("device_registry.DeviceRegistry.read", return_value={"devices": [{"device_id": "sim-A", "aliases": ["simA"]}]}):
+            code_su, sum_unk = self.web("GET", "/summary?refresh=1", steer=False)
+        self.assertEqual(code_su, 200, sum_unk)
+        self.assertEqual(sum_unk["fleet_health"]["busy_device_refs"], [f"{self.node_id}/simA"])
         # Fail-closed when directory.list() raises OSError
         with mock.patch.object(self.jobs.directory, "list", side_effect=OSError("dir unavailable")), \
                 mock.patch.object(self.jobs.center.targets, "active_rows", return_value=[fake_ghost]):
