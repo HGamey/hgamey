@@ -1,7 +1,9 @@
 """Choose a phone once from observations; the selected node owns admission and locks."""
 from urllib.parse import quote, unquote
+import time
 
 from device_scope import conflicts, device_access, serial_from_argv
+import fleet_health
 
 
 def phones(node_id, name, snapshot, connected):
@@ -28,10 +30,23 @@ def phones(node_id, name, snapshot, connected):
         present = connected and bool(phone.get('online'))
         free = (present and not fleet.get('stale', True) and not queued and registered is not None
                 and registered.get('status') == 'clear' and (scopes.get('global') or {}).get('status') == 'clear')
+        seen_at = max((last_seen[alias] for alias in {serial, *aliases} if alias in last_seen), default=None)
+        hw = fleet_health.describe_device_model(phone.get('model') or device_id)
+        now = time.time()
+        is_retired = (
+            not present
+            and (
+                (seen_at is None and phone.get('model') is None and not fleet.get('stale', True) and connected)
+                or (isinstance(seen_at, (int, float)) and (now - seen_at) > fleet_health.DEFAULT_RETIRED_DEVICE_AGE_S)
+            )
+        )
         result.setdefault(reference, {'ref': reference, 'node_id': node_id, 'node_name': name,
             'device_id': device_id, 'serial': serial, 'aliases': aliases,
-            'model': phone.get('model'), 'connected': present, 'idle': free,
-            'last_seen': max((last_seen[alias] for alias in {serial, *aliases} if alias in last_seen), default=None),
+            'model': phone.get('model'),
+            **({'market_name': hw['market_name'], 'soc': hw['soc'], 'gpu': hw['gpu'],
+                'display_model': hw['display_model']} if hw else {}),
+            'connected': present, 'idle': free, 'retired': is_retired,
+            'last_seen': seen_at,
             'device_binding': ({'schema': 'phonefarm/device-binding@1', 'registry_revision': scopes['registry_revision'],
                                 'device_id': device_id, 'serial': serial}
                                if registered else None),

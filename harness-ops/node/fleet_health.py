@@ -19,6 +19,36 @@ DEFAULT_DEVICE_MISSING_WINDOW_S = 7 * 86400  # recently seen within 7 days
 DEFAULT_RETIRED_NODE_AGE_S = 3 * 86400.0
 DEFAULT_RETIRED_DEVICE_AGE_S = 3 * 86400.0
 
+# Public smartphone model-code catalog (generic hardware facts only; zero serials/PII).
+PUBLIC_DEVICE_MODELS = {
+    "LMR-AL10": {"market_name": "HUAWEI Pura 80 Ultra", "soc": "Kirin 9020", "gpu": "Maleoon 920"},
+    "LMR-AL00": {"market_name": "HUAWEI Pura 80 Pro", "soc": "Kirin 9020", "gpu": "Maleoon 920"},
+    "NX809J": {"market_name": "REDMAGIC 11 Pro", "soc": "Snapdragon 8 Elite Gen 5", "gpu": "Adreno 840"},
+    "PLC110": {"market_name": "OnePlus Ace 5 Ultra", "soc": "Dimensity 9400+", "gpu": "Immortalis-G925"},
+    "PKG110": {"market_name": "OnePlus Ace 5", "soc": "Snapdragon 8 Gen 3", "gpu": "Adreno 750"},
+    "PHK110": {"market_name": "OnePlus Ace 2", "soc": "Snapdragon 8+ Gen 1", "gpu": "Adreno 730"},
+    "PHP110": {"market_name": "OnePlus Ace 2V", "soc": "Dimensity 9000", "gpu": "Mali-G710"},
+    "AAP-AN00": {"market_name": "HONOR Win", "soc": "Snapdragon 8 Elite Gen 5", "gpu": "Adreno 840"},
+}
+
+
+def describe_device_model(model_text):
+    """Return public market name / SoC / GPU metadata when a known hardware model code is present."""
+    raw = str(model_text or "").strip()
+    if not raw:
+        return {}
+    upper = raw.upper()
+    for code, meta in PUBLIC_DEVICE_MODELS.items():
+        if code in upper:
+            return {
+                "model_code": code,
+                "market_name": meta["market_name"],
+                "soc": meta["soc"],
+                "gpu": meta["gpu"],
+                "display_model": f"{meta['market_name']} ({code} · {meta['gpu']})",
+            }
+    return {}
+
 
 def normalize_serial(serial):
     """Strip transport prefixes (`hdc:`, `adb:`) so HM 7.1 devices reported with and without `hdc:` merge as one."""
@@ -119,12 +149,16 @@ def _extract_device_record(dev, *, node_id, node_name, source):
     last_seen_at = dev.get("last_seen_at") if isinstance(dev.get("last_seen_at"), (int, float)) else (
         dev.get("last_seen") if isinstance(dev.get("last_seen"), (int, float)) else None
     )
+    model = dev.get("model")
+    hw = describe_device_model(model)
     return {
         "node_id": node_id,
         "node_name": node_name,
         "serial": serial,
         "transport": dev.get("transport"),
-        "model": dev.get("model"),
+        "model": model,
+        **({"market_name": hw["market_name"], "soc": hw["soc"], "gpu": hw["gpu"],
+            "display_model": hw["display_model"]} if hw else {}),
         "online": bool(online),
         "battery_pct": level,
         "charging": charging,

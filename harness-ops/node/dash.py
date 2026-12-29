@@ -72,7 +72,9 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash_stat
 # Pages link their CSS/JS/SVG with ?v=<content hash>; such a request may stay in the browser cache, so switching
 # pages does not fetch every file again. Pages and unversioned requests stay no-store.
 ASSET_LINK = re.compile(r'(/dash/static/[a-z0-9_.-]+\.(?:js|css|svg))"')
+ES_IMPORT_LINK = re.compile(r"""((?:from|import)\s+['"])(\./command-[a-z0-9_.-]+\.js)(['"])""")
 ASSET_CACHE = {"Cache-Control": "private, max-age=31536000, immutable"}
+SAMPLES_CACHE_TTL_S = 30.0
 _asset_versions = {}
 _static_cache = {}
 _static_cache_lock = threading.Lock()
@@ -107,34 +109,63 @@ def _accepts_gzip(header):
     return False
 
 
-def _asset_version(name):
+def _asset_version(name, _seen=None):
     if name == "mark.svg":
         return MARK_VERSION
     path = os.path.join(STATIC_DIR, name)
+    rewrite_es = name.endswith(".js") and (name == "command.js" or name.startswith("command-"))
     try:
         st = os.stat(path)
-        known = _asset_versions.get(name)
-        if known and known[0] == (st.st_mtime_ns, st.st_size):
-            return known[1]
+        if not rewrite_es:
+            stamp = (st.st_mtime_ns, st.st_size)
+            known = _asset_versions.get(name)
+            if known and known[0] == stamp:
+                return known[1]
+            with open(path, "rb") as f:
+                version = hashlib.sha256(f.read()).hexdigest()[:12]
+            _asset_versions[name] = (stamp, version)
+            return version
+        seen = set() if _seen is None else set(_seen)
+        if name in seen:
+            with open(path, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()[:12]
+        seen.add(name)
         with open(path, "rb") as f:
-            version = hashlib.sha256(f.read()).hexdigest()[:12]
+            raw = f.read()
+        rewritten = _versioned_es_imports(raw, _seen=seen)
+        version = hashlib.sha256(rewritten).hexdigest()[:12]
+        _asset_versions[name] = ((st.st_mtime_ns, st.st_size, version), version)
+        return version
     except OSError:
         return None
-    _asset_versions[name] = ((st.st_mtime_ns, st.st_size), version)
-    return version
+
+
+def _versioned_es_imports(js_bytes, _seen=None):
+    """Rewrite relative `./command-*.js` ES imports to carry `?v=<hash>` so browser caches them immutably."""
+    def repl(m):
+        target = m.group(2)[2:]
+        ver = _asset_version(target, _seen=_seen)
+        return f"{m.group(1)}{m.group(2)}?v={ver}{m.group(3)}" if ver else m.group(0)
+    return ES_IMPORT_LINK.sub(repl, js_bytes.decode("utf-8")).encode("utf-8")
 
 
 def _static_asset_cached(name):
     """Read a non-HTML static asset and cache both raw and gzipped bytes by (mtime_ns, size)."""
     path = os.path.join(STATIC_DIR, name)
     st = os.stat(path)
-    stamp = (st.st_mtime_ns, st.st_size)
+    rewrite_es = name.endswith(".js") and (name == "command.js" or name.startswith("command-"))
+    if rewrite_es:
+        stamp = (st.st_mtime_ns, st.st_size, _asset_version(name))
+    else:
+        stamp = (st.st_mtime_ns, st.st_size)
     with _static_cache_lock:
         hit = _static_cache.get(name)
         if hit and hit[0] == stamp:
             return hit[1], hit[2]
     with open(path, "rb") as f:
         raw = f.read()
+    if rewrite_es:
+        raw = _versioned_es_imports(raw)
     gz = None
     if len(raw) >= _GZIP_MIN_BYTES:
         comp = gzip.compress(raw, compresslevel=5)
@@ -590,13 +621,21 @@ class Dash:
                 q.get("view") == ["map"] or set(q) & {"task", "t", "panel", "src", "range"}))
             return self._static(h, "command.html" if replay else "showcase.html")
         if sub == ["api", "command"]:
-            # Heavy history is read only for the explicit task map.
+            # Heavy history is read only for the explicit task map (defaults to 7-day window; ?all=1 for full history).
             import dash_command
             model = getattr(self, "_command_model", None)
             if model is None:
                 self._command_model = model = dash_command.CommandModel(self.job_service, getattr(self, "monitor", None))
+            q = parse_qs(query)
+            all_jobs = q.get("all") == ["1"]
+            days = None
+            if "days" in q and q["days"]:
+                try:
+                    days = max(1, min(365, int(q["days"][0])))
+                except ValueError:
+                    return self._send(h, 400, {"error": "days must be an integer between 1 and 365"})
             try:
-                return self._send(h, 200, model.get())
+                return self._send(h, 200, model.get(all_jobs=all_jobs, days=days))
             except (OSError, ValueError, KeyError, AttributeError, sqlite3.Error):
                 return self._send(h, 503, {"error": "暂时读不到本节点任务记录"})
         if sub == ["api", "showcase"]:
@@ -615,12 +654,12 @@ class Dash:
         if sub == ["api", "tasks"]:
             return self._task_list(h, parse_qs(query))
         if sub == ["api", "datasets", "samples"]:
-            return self._dataset_samples(h)
+            return self._dataset_samples(h, refresh=parse_qs(query).get("refresh") == ["1"])
         if sub == ["api", "phone-work"]:
             return self._send(h, 200, self._phone_work())
         if sub == ["api", "tasks", "now"]:
             return self._task_now(h, parse_qs(query))
-        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("doctor.js", "doctor.css", "target.js", "job-state.js", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "catalog.js", "skills.js", "skills.css", "schedule.js", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "structure.css", "structure.js", "fleet-phones.js", "phone-state.js", "game-names.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "meeting-tuesday.js", "meeting-tuesday.css", "app.css"):
+        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("mark.svg", "doctor.js", "doctor.css", "target.js", "job-state.js", "shell.js", "shell.css", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "catalog.js", "skills.js", "skills.css", "schedule.js", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "structure.css", "structure.js", "fleet-phones.js", "phone-state.js", "game-names.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "meeting-tuesday.js", "meeting-tuesday.css", "app.css"):
             return self._static(h, sub[1], query)
         self.last_view = _now()
         self.wake.set()
@@ -824,22 +863,55 @@ class Dash:
             return self._send(h, 200, gz, STATIC_TYPES[ext], extra)
         self._send(h, 200, data, STATIC_TYPES[ext], extra or None)
 
-    def _dataset_samples(self, h):
-        """Sample pictures of every dataset, by result ID, from files this center holds (dataset_samples)."""
+    def _dataset_samples(self, h, *, refresh=False):
+        """Sample pictures of every dataset, by result ID, cached per result with short TTL so tab switches are <20ms."""
         results = getattr(self.job_service, "results", None) if self.job_service else None
         if results is None:
             return self._send(h, 503, {"error": "结果服务不可用"})
-        out, query = {}, {"datasets": ["1"], "limit": ["100"]}
+        lock = getattr(self, "_samples_cache_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._samples_cache_lock = lock
+        cache = getattr(self, "_samples_cache", None)
+        if cache is None:
+            cache = {}
+            self._samples_cache = cache
+        now_m = time.monotonic()
+        items_meta = []
+        query = {"datasets": ["1"], "limit": ["100"]}
         while True:
             page = results.list(query)
-            for item in page["items"]:
-                try:
-                    out[item["result_id"]] = dataset_samples.samples(self.job_service, item["result_id"])
-                except (OSError, ValueError, KeyError):
-                    out[item["result_id"]] = []
+            items_meta.extend(page["items"])
             if not page.get("next_cursor"):
-                return self._send(h, 200, {"items": out})
+                break
             query = {**query, "cursor": [page["next_cursor"]]}
+        out = {}
+        current_ids = set()
+        for item in items_meta:
+            rid = item["result_id"]
+            current_ids.add(rid)
+            ver_key = (item.get("registered_at"), item.get("manifest_sha256"), item.get("superseded_by"))
+            hit = None
+            if not refresh:
+                with lock:
+                    entry = cache.get(rid)
+                    if entry is not None and entry[0] == ver_key and (now_m - entry[1]) < SAMPLES_CACHE_TTL_S:
+                        hit = entry[2]
+            if hit is not None:
+                out[rid] = hit
+                continue
+            try:
+                computed = dataset_samples.samples(self.job_service, rid)
+            except (OSError, ValueError, KeyError):
+                computed = []
+            out[rid] = computed
+            with lock:
+                cache[rid] = (ver_key, now_m, computed)
+        with lock:
+            for stale_rid in list(cache):
+                if stale_rid not in current_ids:
+                    cache.pop(stale_rid, None)
+        return self._send(h, 200, {"items": out})
 
     def _task_list(self, h, q):
         """Fast SQLite-backed task list ordered by latest activity (no 18k-job CommandModel scan)."""
@@ -1570,10 +1642,28 @@ class Dash:
             include_retired=include_retired,
         )
         pw = self._phone_work()
-        busy_count = len(pw.get("local") or {}) + len(pw.get("remote") or {})
+        # Only count busy devices that belong to currently active/online nodes (ignore historical ghost target rows).
+        active_local_serials = {
+            fleet_health.normalize_serial(d.get("serial"))
+            for d in fh["devices"]
+            if d.get("node_id") == local_node_id and d.get("online")
+        }
+        active_remote_nodes = {n["node_id"] for n in fh["nodes"] if not n.get("local") and n.get("status") == "ready"}
+        active_local_busy = [
+            f"{local_node_id}/{s}"
+            for s in (pw.get("local") or {})
+            if fleet_health.normalize_serial(s) in active_local_serials
+        ]
+        active_remote_busy = [
+            ref for ref in (pw.get("remote") or {})
+            if isinstance(ref, str) and ref.partition("/")[0] in active_remote_nodes
+        ]
+        busy_device_refs = active_local_busy + active_remote_busy
+        busy_count = len(busy_device_refs)
 
         redteam = {
-            "approved": 0, "vetoed": 0, "pending_redteam": 0, "pending_vlm": 0,
+            "approved": 0, "vetoed": 0, "vetoed_active": 0, "vetoed_superseded": 0,
+            "pending_redteam": 0, "pending_vlm": 0, "superseded_count": 0,
             "total_current": 0, "approved_frames": 0, "pending_compact": 0, "pending_raw": 0,
         }
         results_svc = getattr(js, "results", None) if js else None
@@ -1595,10 +1685,16 @@ class Dash:
                     rid = it["result_id"]
                     ds = it.get("dataset") or {}
                     st = (smap.get(rid) or {}).get("audit_status") or "pending_redteam"
+                    is_sup = bool(it.get("superseded_by"))
                     if st in ("vetoed", "quarantined"):
                         redteam["vetoed"] += 1
+                        if is_sup:
+                            redteam["vetoed_superseded"] += 1
+                        else:
+                            redteam["vetoed_active"] += 1
                         continue
-                    if it.get("superseded_by"):
+                    if is_sup:
+                        redteam["superseded_count"] += 1
                         continue
                     redteam["total_current"] += 1
                     if st in redteam:
@@ -1680,6 +1776,7 @@ class Dash:
         q_arch, r_arch = [], []
         questions = self._questions(include_archived=include_archived, archived_counter=q_arch)
         reviews = self._reviews(include_archived=include_archived, archived_counter=r_arch)
+        task_counts = self._task_counts()
 
         return {
             "schema_version": 1,
@@ -1694,10 +1791,12 @@ class Dash:
                 "online_devices": sum(1 for d in fh["devices"] if d.get("online")),
                 "total_devices": len(fh["devices"]),
                 "busy_devices": busy_count,
+                "busy_device_refs": busy_device_refs,
                 "retired_nodes_count": len(fh.get("retired_nodes") or []),
                 "retired_devices_count": len(fh.get("retired_devices") or []),
             },
             "redteam": redteam,
+            "task_counts": task_counts,
             "storage": {"disks": disks},
             "recent_jobs": recent_jobs,
             "meeting": meeting,
@@ -1760,7 +1859,11 @@ class Dash:
         while len(slots) < SLOTS_MIN:
             slots.append(None)
         q_arch, r_arch = [], []
-        return {"now": _now(), "slots": slots, "elsewhere": self._elsewhere(), "tasks": self._tasks(),
+        tasks_list = self._tasks()
+        t_counts = self._task_counts()
+        t_counts["shown_delivered_chains"] = sum(1 for t in tasks_list if t.get("state") == "delivered")
+        return {"now": _now(), "slots": slots, "elsewhere": self._elsewhere(), "tasks": tasks_list,
+                "task_counts": t_counts,
                 "questions": self._questions(include_archived=include_archived, archived_counter=q_arch),
                 "reviews": self._reviews(include_archived=include_archived, archived_counter=r_arch),
                 "archived_questions_count": q_arch[0] if q_arch else 0,
@@ -1831,10 +1934,54 @@ class Dash:
             remote[ref] = {**holder, "started": started}
         return {"now": _now(), "local": local, "remote": remote}
 
+    def _task_counts(self):
+        """True chain-level and task-level counts (untruncated by the home display quota)."""
+        research = getattr(self.job_service, "research", None) if self.job_service else None
+        empty = {"active_chains": 0, "delivered_chains": 0, "closed_chains": 0,
+                 "total_chains": 0, "delivered_tasks": 0, "total_tasks": 0}
+        if research is None:
+            return empty
+        try:
+            items = self._every_task(research)[0]
+        except (OSError, ValueError, sqlite3.Error):
+            return empty
+        tasks = {item["id"]: item for item in items}
+        chains = collections.defaultdict(list)
+        for rid, root in self._chains(tasks, {})[0].items():
+            chains[root].append(tasks[rid])
+        active_c = delivered_c = closed_c = 0
+        for members in chains.values():
+            st = next((s for s in ("active", "delivered", "closed") if any(t["state"] == s for t in members)), None)
+            if st == "active":
+                active_c += 1
+            elif st == "delivered":
+                delivered_c += 1
+            elif st == "closed":
+                closed_c += 1
+        return {
+            "active_chains": active_c,
+            "delivered_chains": delivered_c,
+            "closed_chains": closed_c,
+            "total_chains": len(chains),
+            "delivered_tasks": sum(1 for t in items if t.get("state") == "delivered"),
+            "total_tasks": len(items),
+        }
+
     def _remote_holders(self):
         """The job working on each phone of another computer, by the phone's ref: the center's own record of the jobs
-        it sent there (the phone it chose, the state last reported), so nothing is asked of those computers."""
+        it sent there (the phone it chose, the state last reported), excluding stale rows on disconnected/unknown nodes."""
         center = getattr(self.job_service, "center", None) if self.job_service else None
+        directory = getattr(self.job_service, "directory", None) if self.job_service else None
+        active_remote_nodes = None
+        if directory is not None:
+            try:
+                active_remote_nodes = {
+                    entry.get("node_id")
+                    for entry in directory.list()
+                    if isinstance(entry, dict) and (entry.get("connection") or {}).get("status") == "ready"
+                }
+            except (OSError, ValueError, sqlite3.Error):
+                active_remote_nodes = None
         try:
             if center is not None:
                 records = (center.targets.active_rows(("claimed", "blocked"))
@@ -1846,12 +1993,16 @@ class Dash:
         held = {}
         for record in records:
             phone, seen = record.get("device_selection") or {}, record.get("observation") or {}
-            if not phone.get("ref") or (seen.get("queue") or {}).get("state") not in ("claimed", "blocked"):
+            ref = phone.get("ref")
+            if not ref or (seen.get("queue") or {}).get("state") not in ("claimed", "blocked"):
+                continue
+            target_nid = record.get("execution_node_id") or (ref.partition("/")[0] if "/" in ref else None)
+            if active_remote_nodes is not None and target_nid not in active_remote_nodes:
                 continue
             spec = record["request"]["spec"]
-            held[phone["ref"]] = {"kind": "job", "job_id": record["id"], "label": seen.get("label") or spec.get("label"),
-                                  "actor_id": seen.get("actor_id") or spec.get("actor_id"), "research_id": spec.get("research_id"),
-                                  "research_title": self._research_title(spec.get("research_id")), "state": seen.get("state")}
+            held[ref] = {"kind": "job", "job_id": record["id"], "label": seen.get("label") or spec.get("label"),
+                         "actor_id": seen.get("actor_id") or spec.get("actor_id"), "research_id": spec.get("research_id"),
+                         "research_title": self._research_title(spec.get("research_id")), "state": seen.get("state")}
         return held
 
     def state(self):

@@ -621,7 +621,7 @@ class NodeResults:
         receipt = json.loads(row["receipt"])
         return (row["content"], {"size": receipt["size"], "sha256": receipt["sha256"], "kind": "json"}) if source else receipt
 
-    def source(self, rid, name, *, media_kind=None):
+    def source(self, rid, name, *, media_kind=None, include_source_path=False):
         row = self._row(rid)
         sources, observations = json.loads(row["manifest"])["sources"], json.loads(row["observations"])
         pair = next(((s, o) for s, o in zip(sources, observations) if s["name"] == name), None)
@@ -648,7 +648,15 @@ class NodeResults:
                 raise ResultError(409, "result_source_changed", "source changed before the download snapshot was prepared")
             if observation.get("sha256") and info["sha256"] != observation["sha256"]:
                 raise ResultError(409, "result_source_changed", "source bytes no longer match the registered JSON")
-            return stream, {"kind": "file", **info, **({"media": media} if media is not None else {})}
+            extra_meta = {}
+            if media is not None:
+                extra_meta["media"] = media
+            if include_source_path:
+                src_path = source.get("path") if source.get("kind") == "job_output" else (
+                    source.get("filename") or source.get("name") or ""
+                )
+                extra_meta["_source_path"] = str(src_path or "")
+            return stream, {"kind": "file", **info, **extra_meta}
         except BaseException:
             stream.close()
             raise

@@ -908,8 +908,21 @@ class DatasetCompact:
         """Compact jobs whose source or target result is `rid`, newest first."""
         out = []
         queue = self.jobs.dispatch.queue
+        escaped_rid = rid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        json_rid = json.dumps(rid)[1:-1]
+        escaped_json_rid = json_rid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         with queue._transaction() as db:
-            rows = db.execute("SELECT * FROM jobs ORDER BY sequence DESC").fetchall()
+            if escaped_json_rid == escaped_rid:
+                rows = db.execute(
+                    "SELECT * FROM jobs WHERE spec LIKE '%\"dataset_compact\"%' AND spec LIKE ? ESCAPE '\\' ORDER BY sequence DESC",
+                    (f"%{escaped_rid}%",),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM jobs WHERE spec LIKE '%\"dataset_compact\"%' "
+                    "AND (spec LIKE ? ESCAPE '\\' OR spec LIKE ? ESCAPE '\\') ORDER BY sequence DESC",
+                    (f"%{escaped_rid}%", f"%{escaped_json_rid}%"),
+                ).fetchall()
         for raw_row in rows:
             row = queue._row(raw_row)
             spec = row["spec"]

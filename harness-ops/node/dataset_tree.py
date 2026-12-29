@@ -16,6 +16,7 @@ import re
 
 import dataset_catalog
 import dataset_specs
+import fleet_health
 
 STANDARD_8_CHANNELS = dataset_specs.STANDARD_8_CHANNELS
 CHANNEL_LABELS = dataset_specs.CHANNEL_LABELS
@@ -480,8 +481,12 @@ def build_dataset_tree(
             online_flag = False
         else:
             online_flag = None
+        mdl_str = dev.get("model") or obs.get("model") or "未知机型"
+        hw = fleet_health.describe_device_model(mdl_str)
         bucket["devices"].append({
-            "model": dev.get("model") or obs.get("model") or "未知机型",
+            "model": mdl_str,
+            **({"market_name": hw["market_name"], "soc": hw["soc"], "gpu": hw["gpu"],
+                "display_model": hw["display_model"]} if hw else {}),
             "brand": obs.get("brand"),
             "os": dev.get("os") or obs.get("os") or info["os_label"],
             "transport": dev.get("transport") or obs.get("transport") or "adb",
@@ -580,12 +585,15 @@ def build_dataset_tree(
         missing_ch = specs.get("missing_channels") or {}
         qa = specs.get("quality_annotations") or {"available": False, "flagged_frames": 0}
 
+        hw_leaf = fleet_health.describe_device_model(dev_label)
         leaf = {
             "result_id": rid,
             "name": ds.get("name") or rid,
             "version": ds.get("version"),
             "purpose": ds.get("purpose"),
             "device": dev_label or None,
+            **({"market_name": hw_leaf["market_name"], "soc": hw_leaf["soc"], "gpu": hw_leaf["gpu"],
+                "display_model": hw_leaf["display_model"]} if hw_leaf else {}),
             "os_key": os_info["os_key"],
             "os_label": os_info["os_label"],
             "os_detail": os_info["os_detail"],

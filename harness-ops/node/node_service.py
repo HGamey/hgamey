@@ -2028,7 +2028,9 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 if len(parts) == 2 and parts[0] == "results":
                     return self._send(200, results.get(unquote(parts[1])))
                 if len(parts) == 4 and parts[0] == "results" and parts[2] == "sources":
-                    return self._result_source(results.source(unquote(parts[1]), unquote(parts[3])), q)
+                    return self._result_source(
+                        results.source(unquote(parts[1]), unquote(parts[3]), include_source_path=True), q
+                    )
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "download":
                     return self._dataset_download(unquote(parts[1]), q, dashboard)
                 if len(parts) == 3 and parts[0] == "results" and parts[2] == "compact":
@@ -2497,8 +2499,12 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                             extra_headers["X-Image-Width"] = str(dims[0])
                             extra_headers["X-Image-Height"] = str(dims[1])
                     info = {"kind": "file", **describe_file(blob, jobs._sha_cache, jobs._out_guard)}
-                    return self._stream_out(blob, info, q, media_type=media_type, filename=filename,
-                                            extra_headers=extra_headers or None)
+                    return self._stream_out(
+                        blob, info, q, media_type=media_type, filename=filename,
+                        extra_headers=extra_headers or None,
+                        cache_control="private, max-age=86400" if want_inline else "no-store",
+                        allow_304=want_inline,
+                    )
             archive = dataset_download.Archive(dataset, name)
             size, etag, start, end, status = archive.size, archive.etag, 0, archive.size, 200
             m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
@@ -2538,15 +2544,46 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
 
         def _result_source(self, source, q):
             blob, info = source
+            if isinstance(info, dict) and "_source_path" in info:
+                info = dict(info)
+                rel_path = str(info.pop("_source_path") or "").lower()
+            else:
+                rel_path = str((info or {}).get("path") or "").lower()
             if isinstance(blob, bytes):
                 # Imported JSON is already bounded, immutable and hashed once
                 # in the transaction. It needs no temporary file or rehash.
                 if "meta" in q:
                     return self._send(200, info)
-                return self._send(200, blob, "application/json; charset=utf-8", {
+                etag = f'"{info["sha256"]}"' if info.get("sha256") else None
+                hdr = {
                     "Content-Disposition": "attachment", "X-Content-SHA256": info["sha256"],
-                    "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "private, max-age=3600" if etag else "no-store",
+                }
+                if etag:
+                    hdr["ETag"] = etag
+                    if self._etag_matches(self.headers.get("If-None-Match", ""), etag):
+                        return self._send(304, b"", "application/json; charset=utf-8", hdr)
+                return self._send(200, blob, "application/json; charset=utf-8", hdr)
             with blob:
+                # Immutable small JSON sources (e.g. previews.json, dataset-manifest.json) benefit from gzip +
+                # ETag/304 + private cache when served as a full GET/HEAD without chunked/meta params.
+                if (rel_path.endswith(".json") and info.get("kind") == "file"
+                        and isinstance(info.get("size"), int) and info["size"] <= (4 << 20)
+                        and not (set(q) & {"meta", "offset", "etag"})):
+                    self._verify_stream_blob(blob, info)
+                    etag = f'"{info["etag"]}"'
+                    cache_hdr = {"Cache-Control": "private, max-age=3600", "ETag": etag,
+                                 "X-Content-SHA256": info["sha256"], "X-Total-Size": str(info["size"])}
+                    # Per RFC 9110 §14.2, evaluate If-None-Match before Range processing.
+                    if self._etag_matches(self.headers.get("If-None-Match", ""), etag):
+                        return self._send(304, b"", "application/json; charset=utf-8", cache_hdr)
+                    if not (self.headers.get("Range") or "").strip():
+                        blob.seek(0)
+                        raw_json = blob.read(info["size"] + 1)
+                        if len(raw_json) == info["size"]:
+                            return self._send(200, raw_json, "application/json; charset=utf-8", cache_hdr)
+                        blob.seek(0)
                 return self._stream_out(blob, info, q)
 
         def _device_registry_post(self, dashboard):

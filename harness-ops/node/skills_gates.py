@@ -25,6 +25,52 @@ import time
 MAX_SKILL_BYTES = 128 << 10
 SKILL_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._:/-]{0,63}$")
 
+# Human-readable Chinese label dictionaries for `skip_reason_zh` (matching the `/dash/skills` UI checkboxes).
+_TAG_NS_ZH = {
+    "game": "游戏",
+    "os": "系统",
+    "api": "图形接口",
+    "engine": "引擎",
+    "mode": "操控模式",
+    "stage": "阶段",
+    "gpu": "GPU 架构",
+    "policy": "策略",
+    "scope": "适用范围",
+    "baseline": "通道基线",
+}
+_TAG_VALUE_ZH = {
+    "gi": "原神",
+    "roco": "洛克王国",
+    "yh": "异环",
+    "android": "Android",
+    "openharmony-7.1": "纯血鸿蒙 7.1",
+    "harmonyos-4.3": "鸿蒙 4.3",
+    "vulkan": "Vulkan",
+    "gles": "GLES",
+    "unity": "Unity",
+    "ue4-forward": "UE4 前向",
+    "ue5": "UE5",
+    "tbdr": "TBDR",
+    "capture": "采集",
+    "audit": "质检审计",
+    "cts": "兼容验证",
+    "onboarding": "节点接入",
+    "tune": "性能调优",
+    "ops": "平台运维",
+    "deploy": "部署发布",
+    "diagnosis": "故障诊断",
+    "human-only": "人工游玩",
+    "auto": "全自动",
+    "all-games": "全游戏通用",
+    "annotate-no-drop": "标注保留不丢帧",
+    "zero-ai-input": "零 AI 操控",
+    "8ch": "8 通道标准",
+}
+
+
+def _zh_tag_values(values):
+    return " / ".join(_TAG_VALUE_ZH.get(v, v) for v in sorted(values))
+
 # Server-curated allowlisted capture recipes for the non-HAPI Web scheduler (PR-B).
 # Only scripts verified in `HGamey/experiments` are listed; `human_only_supported` reflects real script flags.
 CAPTURE_RECIPE_TEMPLATES = (
@@ -969,9 +1015,10 @@ class SkillsGatesService:
                 if ns == "stage" and universal:
                     continue
                 if ns in wanted_by_ns and ns in sk_by_ns and not (wanted_by_ns[ns] & sk_by_ns[ns]):
-                    w_str = "/".join(sorted(wanted_by_ns[ns]))
-                    s_str = "/".join(sorted(sk_by_ns[ns]))
-                    conflict_reason = f"{ns} 不匹配（已选 {w_str}，该项限定 {s_str}）"
+                    ns_zh = _TAG_NS_ZH.get(ns, ns)
+                    w_str = _zh_tag_values(wanted_by_ns[ns])
+                    s_str = _zh_tag_values(sk_by_ns[ns])
+                    conflict_reason = f"{ns_zh}不匹配（已选 {w_str}，该项限定 {s_str}）"
                     break
             if conflict_reason:
                 unmatched.append({
@@ -1015,7 +1062,8 @@ class SkillsGatesService:
         for g in GATES_REGISTRY:
             st = per_gate.get(g["id"]) or {"pass": 0, "fail": 0, "skip": 0, "other": 0}
             evaluated = st["pass"] + st["fail"]
-            pass_rate = round(st["pass"] / evaluated, 4) if evaluated > 0 else None
+            pass_rate = round(st["pass"] / evaluated, 6) if evaluated > 0 else None
+            pass_pct = round((st["pass"] * 100.0) / evaluated, 1) if evaluated > 0 else None
             gates_out.append({
                 **g,
                 "stats": {
@@ -1024,6 +1072,7 @@ class SkillsGatesService:
                     "skip": st["skip"],
                     "evaluated": evaluated,
                     "pass_rate": pass_rate,
+                    "pass_pct": pass_pct,
                 },
             })
 
@@ -1042,7 +1091,8 @@ class SkillsGatesService:
             sk["telemetry"] = {
                 "gate_pass": g_pass,
                 "gate_fail": g_fail,
-                "gate_pass_rate": round(g_pass / g_eval, 4) if g_eval > 0 else None,
+                "gate_pass_rate": round(g_pass / g_eval, 6) if g_eval > 0 else None,
+                "gate_pass_pct": round((g_pass * 100.0) / g_eval, 1) if g_eval > 0 else None,
                 "recent_job_hits": job_hits,
                 "recent_job_failures": job_fail,
             }

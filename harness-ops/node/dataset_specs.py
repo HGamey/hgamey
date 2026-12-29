@@ -22,7 +22,7 @@ MANIFEST_SOURCE = "dataset-manifest"
 QC_SOURCE = "release-qc"
 MANIFEST_LIMIT = 64 << 20
 QC_LIMIT = 32 << 20
-CACHE_VERSION = 6
+CACHE_VERSION = 7
 DEFAULT_SEGMENT_MAX_GAP_S = 0.5
 
 STANDARD_8_CHANNELS = (
@@ -809,6 +809,23 @@ def compute_specs(manifest_doc, qc_doc=None):
          if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()}
         if isinstance(raw_missing, dict) else {}
     )
+    # Honest, strictly provable pipeline-level default explanations for missing channels when a manifest
+    # omits an explicit reason (never overwrites explicit manifest reasons; never fires on minimal fixtures).
+    has_gbuffer = all(standard_channels[c]["present"] for c in ("albedo", "normal", "material"))
+    has_dyn_mask = "dynamic_mask" in channel_info
+    has_legacy_ui = "ui" in channel_info
+    if has_dyn_mask and not has_gbuffer:
+        for ch in ("motion_vectors", "albedo", "normal", "material"):
+            if not standard_channels[ch]["present"] and ch not in missing_channels:
+                missing_channels[ch] = "前向渲染管线无 G-Buffer，改配 75 骨动体掩码"
+    if standard_channels["tonemapped"]["present"] and standard_channels["depth"]["present"] and has_gbuffer:
+        if not standard_channels["lit_hdr"]["present"] and "lit_hdr" not in missing_channels:
+            missing_channels["lit_hdr"] = "本管线当前精简采集未导出线性光照（lit_hdr）通道"
+    if (standard_channels["tonemapped"]["present"] and standard_channels["depth"]["present"]
+            and (has_gbuffer or has_dyn_mask)
+            and not standard_channels["ui_layer"]["present"] and not has_legacy_ui
+            and "ui_layer" not in missing_channels):
+        missing_channels["ui_layer"] = "本批纯 3D 无 HUD 场景采集，未含独立透明界面层"
 
     standard_coverage = {
         "present": len(STANDARD_8_CHANNELS) - len(missing_std),

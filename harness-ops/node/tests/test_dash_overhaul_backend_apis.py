@@ -327,7 +327,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertIn("UE4 Forward", roco_leaf["missing_channels"]["motion_vectors"])
 
             # 3. True lossless 1440p & 540p inline image serving + exact dimensions + #264 per-frame png + fail-closed 415
-            self.assertEqual(dataset_specs.CACHE_VERSION, 6)
+            self.assertEqual(dataset_specs.CACHE_VERSION, 7)
             self.assertEqual(dataset_specs.CHANNEL_NOTES_ZH["motion_vectors"], "屏幕空间运动矢量，异环B=1标动体")
             # Legacy composited `ui` must NOT count as independent transparent `ui_layer`!
             legacy_ui_specs = dataset_specs.compute_specs({
@@ -478,7 +478,8 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertNotIn("roco-android-gles-ue4-capture", matched_names)
             self.assertNotIn("gi-android-vulkan-capture", matched_names)
             self.assertIn("yh-vulkan-ue5-capture", unmatched_by_name)
-            self.assertIn("game", unmatched_by_name["yh-vulkan-ue5-capture"]["skip_reason_zh"])
+            self.assertIn("游戏", unmatched_by_name["yh-vulkan-ue5-capture"]["skip_reason_zh"])
+            self.assertIn("异环", unmatched_by_name["yh-vulkan-ue5-capture"]["skip_reason_zh"])
             self.assertIn("G-RT1", sg["simulation"]["activated_gates"])
 
             # Verify live SQLite gate telemetry (un-evaluated gates return pass_rate=None, never fake 0/1!)
@@ -1694,6 +1695,248 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         same_mod = tree_same["tree"][0]["games"][0]["modalities"][0]
         self.assertIn("10–20 帧", same_mod["difference_summary_zh"])
         self.assertNotIn("含 ", same_mod["difference_summary_zh"])
+
+    def test_blind_audit_blitz_performance_caching_truth_and_chinese_labels(self):
+        """Regression tests for Blind-Audit Backend Blitz:
+        1. dataset_compact._compact_jobs_for SQL filter skips unrelated jobs;
+        2. /dash/api/datasets/samples memory cache avoids rescanning on warm tab switches;
+        3. /dash/api/command default 7-day window + job_stats + ?all=1 opt-in + versioned command-*.js ES imports;
+        4. ?inline=1 lossless 1440p private max-age=86400 + 304, JSON source gzip + ETag + 304;
+        5. Ghost busy_devices excluded, G-RT6 pass_pct=94.5 (no double-rounding), task_counts & superseded_count;
+        6. Honest inferred missing_channels, Chinese skip_reason_zh, and public model/GPU metadata."""
+        import dash as dash_mod
+        import dash_command
+        import fleet_health
+
+        auth_cookie = self._dash_view_cookie()
+
+        def raw_req(path, headers=None):
+            conn = http.client.HTTPConnection(*self.address, timeout=10)
+            try:
+                hdrs = {"Cookie": auth_cookie, "X-Expected-Node-ID": self.node_id, **(headers or {})}
+                conn.request("GET", path, headers=hdrs)
+                resp = conn.getresponse()
+                body = resp.read()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+            finally:
+                conn.close()
+
+        # 1. Versioned ES imports in command.js & static fast-path shell.js/shell.css
+        st_cmdjs, hdr_cmdjs, body_cmdjs = raw_req(
+            f"/dash/static/command.js?v={dash_mod._asset_version('command.js')}",
+            {"Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_cmdjs, 200)
+        self.assertEqual(hdr_cmdjs.get("content-encoding"), "gzip")
+        cmdjs_text = gzip.decompress(body_cmdjs).decode("utf-8")
+        util_ver = dash_mod._asset_version("command-util.js")
+        self.assertIn(f"./command-util.js?v={util_ver}", cmdjs_text)
+        # Fast-path shell.js does not wake background sampling
+        self.board.last_view = 0
+        self.board.wake.clear()
+        st_sh, _, _ = raw_req("/dash/static/shell.js")
+        self.assertEqual(st_sh, 200)
+        self.assertEqual(self.board.last_view, 0)
+        self.assertFalse(self.board.wake.is_set())
+
+        # 2. /dash/api/command default 7-day window + job_stats + ?all=1 opt-in
+        now_ts = time.time()
+        old_jid, new_jid = "111111111111", "222222222222"
+        for jid, ts, phone_write in ((old_jid, now_ts - 30 * 86400, True), (new_jid, now_ts - 3600, False)):
+            out_dir = Path(self.jobs.path(jid, "out"))
+            out_dir.mkdir(parents=True, exist_ok=True)
+            self.jobs._write_meta(jid, {
+                "id": jid, "bin": "custom", "argv": ["run"], "actor_id": "tester",
+                "research_id": "sr-blitz", "started": ts, "ended": ts + 10, "exit": 0,
+                "state": "finished", "phase": "finished", "outcome": "succeeded",
+                "device_access": "write" if phone_write else "none",
+            })
+        self.assertEqual(self.web("POST", "/research-state/research/sr-blitz", core.CoreFlowTests.write(
+            "create-sr-blitz", {"title": "Blitz 测试", "objective": "窗口验证"}))[0], 201)
+        code_def, cmd_def = self.web("GET", "/command", steer=False)
+        self.assertEqual(code_def, 200, cmd_def)
+        def_ids = {j["id"] for j in cmd_def["jobs"]}
+        self.assertIn(new_jid, def_ids)
+        self.assertNotIn(old_jid, def_ids)
+        self.assertGreaterEqual(cmd_def["job_stats"]["total_jobs"], 2)
+        self.assertGreaterEqual(cmd_def["job_stats"]["phone_jobs"], 1)
+        self.assertEqual(cmd_def["job_stats"]["by_research"].get("sr-blitz"), 2)
+        self.assertTrue(cmd_def["job_stats"]["truncated"])
+        self.assertEqual(cmd_def["job_stats"]["window_days"], 7)
+        code_all, cmd_all = self.web("GET", "/command?all=1", steer=False)
+        self.assertEqual(code_all, 200, cmd_all)
+        all_ids = {j["id"] for j in cmd_all["jobs"]}
+        self.assertIn(old_jid, all_ids)
+        self.assertIn(new_jid, all_ids)
+        self.assertFalse(cmd_all["job_stats"]["truncated"])
+        # Invalid days query -> 400
+        self.assertEqual(self.web("GET", "/command?days=abc", steer=False)[0], 400)
+
+        # 3. /dash/api/datasets/samples memory cache + ?inline=1 max-age=86400 + 304 + JSON source gzip/304
+        png_1440 = _make_png(3184, 1440)
+        jid_ds = "333333333333"
+        manifest_doc = {
+            "frames": [{
+                "job": jid_ds, "frame": "1",
+                "tiers": {
+                    "3184x1440": {
+                        "tonemapped": {"path": f"job:{jid_ds}:t.png", "bytes": len(png_1440), "size": [3184, 1440]},
+                        "depth": {"path": f"job:{jid_ds}:d.exr", "bytes": 16},
+                        "albedo": {"path": f"job:{jid_ds}:a.png", "bytes": len(png_1440)},
+                        "normal": {"path": f"job:{jid_ds}:n.png", "bytes": len(png_1440)},
+                        "material": {"path": f"job:{jid_ds}:m.png", "bytes": len(png_1440)},
+                    },
+                },
+            }],
+        }
+        self._register_dataset(
+            jid_ds, "gi-blitz-inferred-compact",
+            game_id="com.miHoYo.Yuanshen", device="HUAWEI LMR-AL10",
+            manifest_doc=manifest_doc,
+            png_files={"t.png": png_1440, "a.png": png_1440, "n.png": png_1440, "m.png": png_1440},
+            extra_files={"d.exr": b"\x76\x2f\x31\x01" + b"\x00" * 12},
+        )
+        # Inferred missing channels eliminate "原因待补录" on 6-ch pure-3D manifests
+        sp = self.web("GET", "/datasets/specs", steer=False)[1]["items"]["gi-blitz-inferred-compact"]
+        self.assertIn("lit_hdr", sp["missing_channels"])
+        self.assertIn("ui_layer", sp["missing_channels"])
+        # Warm /datasets/samples does not re-invoke dataset_samples.samples()
+        self.assertEqual(self.web("GET", "/datasets/samples", steer=False)[0], 200)
+        with mock.patch("dataset_samples.samples", side_effect=AssertionError("expected samples cache hit")):
+            self.assertEqual(self.web("GET", "/datasets/samples", steer=False)[0], 200)
+        # ?inline=1 lossless 1440p gets private, max-age=86400 + ETag + 304 (without Content-Length)
+        f0 = self.web("GET", "/results/gi-blitz-inferred-compact/download?list=1", steer=False)[1]["frames"][0]["name"]
+        in_url = f"/dash/api/results/gi-blitz-inferred-compact/download?frame={f0}&tier=3184x1440&channel=tonemapped&inline=1"
+        st_in, hin, bin_body = raw_req(in_url)
+        self.assertEqual(st_in, 200)
+        self.assertEqual(hin.get("cache-control"), "private, max-age=86400")
+        self.assertEqual(bin_body, png_1440)
+        st_in304, hin304, bin304 = raw_req(in_url, {"If-None-Match": hin["etag"]})
+        self.assertEqual(st_in304, 304)
+        self.assertNotIn("content-length", hin304)
+        self.assertEqual(bin304, b"")
+        # File-backed JSON source (dataset-manifest) gets gzip + private, max-age=3600 + ETag + 304
+        src_url = "/dash/api/results/gi-blitz-inferred-compact/sources/dataset-manifest"
+        st_jsrc, h_jsrc, b_jsrc = raw_req(src_url, {"Accept-Encoding": "gzip"})
+        self.assertEqual(st_jsrc, 200)
+        self.assertEqual(h_jsrc.get("cache-control"), "private, max-age=3600")
+        self.assertTrue(h_jsrc.get("etag"))
+        payload_jsrc = gzip.decompress(b_jsrc) if h_jsrc.get("content-encoding") == "gzip" else b_jsrc
+        self.assertIn("frames", json.loads(payload_jsrc.decode("utf-8")))
+        st_j304, h_j304, b_j304 = raw_req(src_url, {"If-None-Match": h_jsrc["etag"], "Range": "bytes=0-15"})
+        self.assertEqual(st_j304, 304)
+        self.assertNotIn("content-length", h_j304)
+        self.assertEqual(b_j304, b"")
+
+        # 3b. dataset_compact._compact_jobs_for SQL LIKE pre-filter (safe against `_` wildcards & unrelated jobs)
+        import dataset_compact
+        qdb = self.jobs.dispatch.queue
+        with qdb._transaction() as db:
+            db.execute(
+                "INSERT INTO jobs(sequence, job_id, request_id, fingerprint, spec, resources, submitted_at, state) "
+                "VALUES (?, ?, ?, ?, ?, '[]', ?, 'done')",
+                (999901, "aaaaaaaaaaaa", "req-aaa", "fp-aaa",
+                 json.dumps({"bin": "custom", "argv": ["other_x_rid"]}), now_ts),
+            )
+            db.execute(
+                "INSERT INTO jobs(sequence, job_id, request_id, fingerprint, spec, resources, submitted_at, state) "
+                "VALUES (?, ?, ?, ?, ?, '[]', ?, 'done')",
+                (999902, "bbbbbbbbbbbb", "req-bbb", "fp-bbb", json.dumps({
+                    "bin": "dataset_compact",
+                    "argv": ["--source-result", "ds_a_b", "--target-result", "ds_a_b-compact"],
+                }), now_ts),
+            )
+            db.execute(
+                "INSERT INTO jobs(sequence, job_id, request_id, fingerprint, spec, resources, submitted_at, state) "
+                "VALUES (?, ?, ?, ?, ?, '[]', ?, 'done')",
+                (999903, "cccccccccccc", "req-ccc", "fp-ccc", json.dumps({
+                    "bin": "dataset_compact",
+                    "argv": ["--source-result", "dsXaXb", "--target-result", "dsXaXb-compact"],
+                }), now_ts),
+            )
+        dc_svc = self.jobs.dataset_compact or dataset_compact.DatasetCompact(self.jobs, self.jobs.results)
+        matched_dc = dc_svc._compact_jobs_for("ds_a_b")
+        self.assertEqual([item["job_id"] for item in matched_dc], ["bbbbbbbbbbbb"])
+
+        # 3c. Ghost claimed target rows on disconnected/unknown nodes are excluded from _remote_holders() and busy_devices
+        fake_ghost = {
+            "id": "dddddddddddd",
+            "execution_node_id": "dead-ghost-node-999",
+            "device_selection": {"ref": "dead-ghost-node-999/GHOSTSERIAL"},
+            "observation": {"queue": {"state": "claimed"}, "state": "running", "label": "ghost-job"},
+            "request": {"spec": {"actor_id": "old", "research_id": None}},
+        }
+        with mock.patch.object(self.jobs.center.targets, "active_rows", return_value=[fake_ghost]):
+            self.assertEqual(self.board._remote_holders(), {})
+            code_sum_g, sum_g = self.web("GET", "/summary?refresh=1", steer=False)
+            self.assertEqual(code_sum_g, 200)
+            self.assertEqual(sum_g["fleet_health"]["busy_devices"], 0)
+            self.assertEqual(sum_g["fleet_health"]["busy_device_refs"], [])
+
+        # 3d. job_selection.phones() retired flag aligns with fleet_health 3-day threshold
+        import job_selection
+        ph_rows = job_selection.phones(
+            "node-remote-1", "remote-host",
+            {
+                "fleet": {
+                    "stale": False,
+                    "devices": [{"serial": "ONLINE1", "model": "NX809J", "online": True}],
+                    "last_seen": {"ONLINE1": now_ts - 5, "OLD1": now_ts - 10 * 86400},
+                },
+                "queue": {
+                    "items": [],
+                    "lease": {
+                        "device_scopes": {
+                            "registry_revision": 1,
+                            "global": {"status": "clear"},
+                            "devices": [
+                                {"device_id": "dev-online", "aliases": ["ONLINE1"], "status": "clear"},
+                                {"device_id": "dev-never", "aliases": ["NEVER1"], "status": "clear"},
+                                {"device_id": "dev-old", "aliases": ["OLD1"], "status": "clear"},
+                            ],
+                        },
+                    },
+                },
+            },
+            connected=True,
+        )
+        by_s = {p["serial"]: p for p in ph_rows}
+        self.assertFalse(by_s["ONLINE1"]["retired"])
+        self.assertEqual(by_s["ONLINE1"]["market_name"], "REDMAGIC 11 Pro")
+        self.assertTrue(by_s["NEVER1"]["retired"])
+        self.assertTrue(by_s["OLD1"]["retired"])
+
+        # 4. G-RT6 no double-rounding (52/55 -> pass_pct == 94.5, NOT 94.6!) & Chinese skip_reason_zh
+        svc = skills_gates.SkillsGatesService(jobs=self.jobs)
+        with mock.patch.object(svc, "_gate_telemetry", return_value=(
+            {"G-RT6": {"pass": 52, "fail": 3, "skip": 0, "other": 0}},
+            {"approved": 60, "vetoed": 23, "total_audits": 180},
+        )):
+            snap = svc.snapshot(selected_tags=["game:gi", "os:android", "api:vulkan", "stage:capture"])
+        grt6 = [g for g in snap["gates"] if g["id"] == "G-RT6"][0]
+        self.assertEqual(grt6["stats"]["pass_pct"], 94.5)
+        self.assertAlmostEqual(grt6["stats"]["pass_rate"], 52 / 55, places=5)
+        unmatched_reasons = " ".join(u["skip_reason_zh"] for u in snap["simulation"]["unmatched_skills"])
+        self.assertIn("洛克王国", unmatched_reasons)
+        self.assertIn("纯血鸿蒙 7.1", unmatched_reasons)
+        self.assertNotIn("game 不匹配", unmatched_reasons)
+        self.assertNotIn("stage 不匹配", unmatched_reasons)
+
+        # 5. Public device model -> market name + SoC/GPU catalog & summary true task_counts / superseded_count
+        hw = fleet_health.describe_device_model("HUAWEI LMR-AL10")
+        self.assertEqual(hw["market_name"], "HUAWEI Pura 80 Ultra")
+        self.assertEqual(hw["gpu"], "Maleoon 920")
+        hw_rm = fleet_health.describe_device_model("NX809J")
+        self.assertEqual(hw_rm["market_name"], "REDMAGIC 11 Pro")
+        self.assertEqual(hw_rm["gpu"], "Adreno 840")
+        code_sum, summary = self.web("GET", "/summary?refresh=1", steer=False)
+        self.assertEqual(code_sum, 200, summary)
+        self.assertIn("superseded_count", summary["redteam"])
+        self.assertIn("vetoed_active", summary["redteam"])
+        self.assertIn("vetoed_superseded", summary["redteam"])
+        self.assertIn("busy_device_refs", summary["fleet_health"])
+        self.assertIn("task_counts", summary)
+        self.assertGreaterEqual(summary["task_counts"]["active_chains"], 1)
 
 
 if __name__ == "__main__":
