@@ -200,7 +200,20 @@ html:not(.show-tech) .lock-idle :is(#lock-state, #lock-message, #lock-info, .loc
 .topology-host summary svg, .topology-host .phone-row svg { position:absolute; width:31px; left:-31px; bottom:50%; color:var(--axis); }
 .topology-host .phone-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr)); gap:14px; margin:0 0 0 19px; padding:22px 0 0 20px; }
 .topology-host .phone-row { position:relative; display:flex; flex-wrap:wrap; gap:6px 12px; padding:6px 12px; border:0; align-items:center; align-content:flex-start; min-width:0; overflow-wrap:anywhere; }
-.topology-host .phone-row svg { height:23px; width:24px; top:-24px; left:10px; transform:scaleX(-1); }
+@media (width > 650px) {
+  /* 分支从手机名称上方回连到列表左边，主干止于最后一排。 */
+  .topology-host .phone-list { position:relative; overflow:clip; row-gap:22px; }
+  .topology-host .phone-row { position:static; }
+  .topology-host .phone-row svg { display:none; }
+  .topology-host .phone-row::before, .topology-host .phone-row:last-child::after {
+    content:""; position:absolute; align-self:flex-start; margin-top:-18px; pointer-events:none;
+  }
+  .topology-host .phone-row::before {
+    width:100%; height:12px; transform:translateX(-100%);
+    border:solid var(--axis); border-width:1px 1px 0 0; border-top-right-radius:5px;
+  }
+  .topology-host .phone-row:last-child::after { left:0; height:100%; transform:translateY(-100%); border-left:1px solid var(--axis); }
+}
 .topology-host .phone-row:hover { background:var(--wash); }
 .topology-host .phone-name { font-size:15px; }
 .topology-host .phone-state { margin-left:auto; color:var(--teal-ink); }
@@ -216,7 +229,7 @@ html:not(.show-tech) .topology-host :is(.phone-root,.phone-serial,.phone-actions
   .topology-hosts { padding-left:12px; margin-left:6px; }
   .topology-host summary svg { width:13px; left:-13px; }
   .topology-host .phone-list { margin-left:10px; padding:10px 0 0 14px; grid-template-columns:1fr; border-left:1px solid var(--axis); }
-  .topology-host .phone-row svg { left:-15px; width:15px; top:4px; transform:none; }
+  .topology-host .phone-row svg { left:-15px; width:15px; height:23px; top:4px; }
   .topology-host summary { padding:8px; gap:6px; }
 }
 

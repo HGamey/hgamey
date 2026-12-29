@@ -87,7 +87,7 @@ step "4. 网页看板（README「登记手机，接入 agent」末尾）"
 PASS=$(cat "$HG_CONFIG_DIR/dash.pass")
 code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/dash/")
 [ "$code" = 303 ] || fail "/dash/ 未登录应转到登录页（303），实际 $code"
-for page in /dash/ /dash/fleet /dash/datasets /dash/jobs /dash/requirements \
+for page in /dash/ /dash/fleet /dash/skills /dash/datasets /dash/jobs /dash/requirements \
             /dash/command "/dash/command?view=map" /dash/showcase /dash/api/command \
             /dash/api/summary /dash/api/datasets/catalog.html /dash/research/report; do
   code=$(curl -s --noproxy '*' -u "x:$PASS" -o /dev/null -w '%{http_code}' "$URL$page")

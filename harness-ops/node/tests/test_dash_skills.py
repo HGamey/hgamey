@@ -55,7 +55,10 @@ class SkillPageTests(unittest.TestCase):
             page.wait_for_selector("#matched .skill-branch")
             page.wait_for_selector("#routes path", state="attached")
             self.assertEqual(page.locator("#matched .skill-branch").count(), page.locator("#routes path").count())
-            self.assertIn("交付必检", page.inner_text("#gate-list .always"))
+            self.assertIn("交付必检 · 三签锁", page.inner_text("#gate-list .always"))
+            for name in ("空间围栏", "8通道标注"):
+                self.assertIn(name, page.inner_text("#gate-list"))
+            self.assertNotRegex(page.inner_text("#rules") + page.inner_text("#cycle"), r"#(143|144|258)\b")
             self.assertNotIn("人工", page.inner_text("#matched"))
             self.assertNotIn("调优", page.inner_text("#matched"))
             self.assertNotIn("真人", page.inner_text("#matched"))
