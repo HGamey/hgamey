@@ -93,7 +93,7 @@ class DashSlimPR2Tests(unittest.TestCase):
                 self.assertNotIn("B", page.evaluate("""() => HGCatalog.explain("motion_vectors",{game:"原神"})"""))
                 self.assertIn("B=1", page.evaluate("""() => HGCatalog.explain("motion_vectors",{game:"异环"})"""))
                 self.assertEqual(page.locator(".ds-version").count(), 0)
-                self.assertGreaterEqual(page.locator(".level-type").count(), 6 * 4 * 6)
+                self.assertGreaterEqual(page.locator(".level-type").count(), 3 * 4 * 6)
                 page.click('.game-label:text-is("原神")')
                 page.click('.system-label:text-is("纯血鸿蒙 7.1")')
                 self.assertEqual(page.locator(".level-os:visible").count(), 1)

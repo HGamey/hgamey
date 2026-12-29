@@ -1,7 +1,7 @@
 // The catalog is a projection of the result index. No state here changes a sign-off or a frame.
 window.HGCatalog = (() => {
   'use strict';
-  const systems = ['纯血鸿蒙 7.1', '鸿蒙 4.3', 'ColorOS 15 · Android 15', 'ColorOS 16 · Android 16', 'REDMAGIC OS', 'MagicOS'];
+  const systems = ['纯血鸿蒙 7.1', '鸿蒙 4.3', 'Android'];
   const games = ['原神', '异环', '洛克王国', 'PUBG'];
   const types = {
     '连续帧连拍': [/连拍|连续帧|burst|sequence|temporal/i, '核对相邻帧位移与时序连续性'],
@@ -18,25 +18,18 @@ window.HGCatalog = (() => {
   function system(text) {
     if (/open\s*harmony\s*7\.1|纯血鸿蒙|hm71|ohos[-_ ]?71|鸿蒙\s*7\.1/i.test(text)) return systems[0];
     if (/harmonyos\s*4\.3|鸿蒙\s*4\.3|hm43/i.test(text)) return systems[1];
-    const android = /android[-_ ]?(\d+)/i.exec(text)?.[1];
-    const os = /(color\s*os|red\s*magic(?:\s*os)?|magic\s*os|origin\s*os|hyper\s*os|one\s*ui|oxygen\s*os)\s*(\d+(?:\.\d+)?)?/i.exec(text);
-    if (os) {
-      const family = {coloros:'ColorOS', redmagic:'REDMAGIC OS', redmagicos:'REDMAGIC OS', magicos:'MagicOS',
-        originos:'OriginOS', hyperos:'HyperOS', oneui:'One UI', oxygenos:'OxygenOS'}[os[1].replaceAll(' ','').toLowerCase()];
-      return [family + (os[2] ? ' ' + os[2] : ''), android && 'Android ' + android].filter(Boolean).join(' · ');
-    }
-    if (android) return 'Android ' + android;
-    if (/android/i.test(text)) return 'Android（版本待核）';
+    if (/android|color\s*os|red\s*magic|magic\s*os|origin\s*os|hyper\s*os|one\s*ui|oxygen\s*os|oneplus|oppo|honor|nx809j|plc110|pkg110|phk110|aap-an00/i.test(text)) return systems[2];
     if (/harmony|ohos|鸿蒙/i.test(text)) return '鸿蒙（版本待核）';
     return '系统待核';
   }
   function branchName(branch) {
+    if (branch.os_key === 'android' || branch.os_family === 'android') return systems[2];
     return branch.os_family === 'desktop' ? branch.os_label : system(branch.os_detail || branch.os_label);
   }
   function classify(item, gameName, model, branch) {
     const d = item.dataset, l = item.labels || {};
     const text = [l.device, model, l.system, l.os, l.api, d.capture_method, d.name, item.title, item.result_id, d.purpose].join(' ');
-    const os = branch && branch.os_key !== 'android-other' ? branchName(branch) : system(text);
+    const os = branch ? branchName(branch) : system(text);
     const game = gameName || (/原神|genshin|yuanshen|\bgi\b/i.test(text) ? '原神' :
       /异环|nte\b|\byh\b/i.test(text) ? '异环' : /洛克王国|\bnrc\b|\broco\b/i.test(text) ? '洛克王国' :
       /pubg/i.test(text + ' ' + l.game_id) ? 'PUBG' : '其他游戏');

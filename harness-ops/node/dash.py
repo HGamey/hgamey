@@ -30,7 +30,7 @@
   POST /dash/api/run/human|stop            改 human.md / 停止（掌舵密码）
   POST /dash/api/goal/draft|confirm        新目标起草 / 确认并开跑（掌舵密码）
 """
-import collections, glob, hashlib, hmac, json, os, re, shutil, stat, threading, time
+import collections, glob, gzip, hashlib, hmac, json, math, os, re, shutil, stat, threading, time
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from device_scope import scope as device_scope
 from device_registry import DeviceRegistry, RegistryError
@@ -69,14 +69,47 @@ STEER_FILE = os.path.join(CONFIG_DIR, "steer.pass")   # 掌舵密码：改 human
 STEER_COOKIE = "hg_steer"
 STEER_MAX_AGE = 12 * 3600
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash_static")
-# Pages link their CSS/JS with ?v=<content hash>; such a request may stay in the browser cache, so switching
+# Pages link their CSS/JS/SVG with ?v=<content hash>; such a request may stay in the browser cache, so switching
 # pages does not fetch every file again. Pages and unversioned requests stay no-store.
-ASSET_LINK = re.compile(r'(/dash/static/[a-z0-9_.-]+\.(?:js|css))"')
+ASSET_LINK = re.compile(r'(/dash/static/[a-z0-9_.-]+\.(?:js|css|svg))"')
 ASSET_CACHE = {"Cache-Control": "private, max-age=31536000, immutable"}
 _asset_versions = {}
+_static_cache = {}
+_static_cache_lock = threading.Lock()
+_GZIP_MIN_BYTES = 512
+
+# A fixed, self-contained icon is also available on the login page.
+DASH_MARK = b'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+<rect width="32" height="32" rx="7" fill="#12346b"/>
+<path fill="white" d="M6 6h5v8h10V6h5v20h-5v-8H11v8H6z"/>
+<path fill="#59e1be" d="M14 6h4v5h-4zm0 15h4v5h-4z"/></svg>'''
+MARK_VERSION = hashlib.sha256(DASH_MARK).hexdigest()[:12]
+
+
+def _accepts_gzip(header):
+    if not header:
+        return False
+    for item in header.split(","):
+        parts = [p.strip().lower() for p in item.split(";") if p.strip()]
+        if not parts or parts[0] not in ("gzip", "x-gzip"):
+            continue
+        q = 1.0
+        for param in parts[1:]:
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                    if not math.isfinite(q) or q < 0.0:
+                        q = 0.0
+                except ValueError:
+                    q = 0.0
+        if q > 0.0:
+            return True
+    return False
 
 
 def _asset_version(name):
+    if name == "mark.svg":
+        return MARK_VERSION
     path = os.path.join(STATIC_DIR, name)
     try:
         st = os.stat(path)
@@ -91,16 +124,32 @@ def _asset_version(name):
     return version
 
 
+def _static_asset_cached(name):
+    """Read a non-HTML static asset and cache both raw and gzipped bytes by (mtime_ns, size)."""
+    path = os.path.join(STATIC_DIR, name)
+    st = os.stat(path)
+    stamp = (st.st_mtime_ns, st.st_size)
+    with _static_cache_lock:
+        hit = _static_cache.get(name)
+        if hit and hit[0] == stamp:
+            return hit[1], hit[2]
+    with open(path, "rb") as f:
+        raw = f.read()
+    gz = None
+    if len(raw) >= _GZIP_MIN_BYTES:
+        comp = gzip.compress(raw, compresslevel=5)
+        if len(comp) < len(raw):
+            gz = comp
+    with _static_cache_lock:
+        _static_cache[name] = (stamp, raw, gz)
+    return raw, gz
+
+
 def _versioned_links(html):
     def link(m):
         version = _asset_version(m.group(1).rsplit("/", 1)[1])
         return f'{m.group(1)}?v={version}"' if version else m.group(0)
     return ASSET_LINK.sub(link, html.decode()).encode()
-# A fixed, self-contained icon is also available on the login page.
-DASH_MARK = b'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-<rect width="32" height="32" rx="7" fill="#12346b"/>
-<path fill="white" d="M6 6h5v8h10V6h5v20h-5v-8H11v8H6z"/>
-<path fill="#59e1be" d="M14 6h4v5h-4zm0 15h4v5h-4z"/></svg>'''
 STATIC_TYPES = {".json": "application/json; charset=utf-8", ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
 MEETING_TYPES = {
@@ -495,7 +544,13 @@ class Dash:
         if sub == ["speculation-rules"]:   # fetched by the browser itself, maybe before login; says nothing
             return self._send(h, 200, SPECULATION_RULES, "application/speculationrules+json")
         if sub == ["static", "mark.svg"]:
-            return self._send(h, 200, DASH_MARK, "image/svg+xml")
+            etag = f'"{MARK_VERSION}"'
+            cached = parse_qs(query).get("v") == [MARK_VERSION]
+            extra = {**(ASSET_CACHE if cached else {"Cache-Control": "private, max-age=3600"}), "ETag": etag}
+            inm = (h.headers.get("If-None-Match") or "") if getattr(h, "headers", None) is not None else ""
+            if inm and any(tok.strip() in (etag, f"W/{etag}", "*") for tok in inm.split(",")):
+                return self._send(h, 304, b"", "image/svg+xml", extra=extra)
+            return self._send(h, 200, DASH_MARK, "image/svg+xml", extra=extra)
         if not self.authed(h):
             if sub and sub[0] == "api" and not is_browser_nav_get(h):
                 return self._send(h, 401, {"error": "需要查看密码"}, extra={"WWW-Authenticate": 'Basic realm="HGamey dash"'})
@@ -598,7 +653,7 @@ class Dash:
         if sub == ["api", "shot"]:
             return self._shot(h, (q.get("serial") or [""])[0], (q.get("t") or [""])[0])
         if sub and sub[0] not in ("api", "static"):   # a mistyped or retired page: say so, with a way back
-            return self._send(h, 404, NOT_FOUND_HTML.encode(), "text/html; charset=utf-8")
+            return self._send(h, 404, _versioned_links(NOT_FOUND_HTML.encode()), "text/html; charset=utf-8")
         return self._send(h, 404, {"error": "not found"})
 
     def handle_post(self, h, parts, body):
@@ -746,15 +801,28 @@ class Dash:
         ext = os.path.splitext(name)[1]
         if not re.fullmatch(r"[a-z0-9_.-]+", name) or ext not in STATIC_TYPES:
             return self._send(h, 404, {"error": "not found"})
+        if ext == ".html":
+            try:
+                with open(os.path.join(STATIC_DIR, name), "rb") as f:
+                    data = f.read()
+            except OSError:
+                return self._send(h, 404, {"error": "not found"})
+            data = _versioned_links(data)
+            return self._send(h, 200, data, STATIC_TYPES[ext], None)
         try:
-            with open(os.path.join(STATIC_DIR, name), "rb") as f:
-                data = f.read()
+            data, gz = _static_asset_cached(name)
         except OSError:
             return self._send(h, 404, {"error": "not found"})
-        if ext == ".html":
-            data = _versioned_links(data)
-        cached = ext in (".js", ".css") and parse_qs(query).get("v") == [_asset_version(name)]
-        self._send(h, 200, data, STATIC_TYPES[ext], ASSET_CACHE if cached else None)
+        cached = ext in (".js", ".css", ".svg") and parse_qs(query).get("v") == [_asset_version(name)]
+        extra = dict(ASSET_CACHE) if cached else {}
+        hdrs = getattr(h, "headers", None)
+        ae = hdrs.get("Accept-Encoding", "") if hdrs is not None else ""
+        has_range = bool((hdrs.get("Range", "") if hdrs is not None else "").strip())
+        if gz is not None and not has_range and _accepts_gzip(ae):
+            extra["Content-Encoding"] = "gzip"
+            extra["Vary"] = "Accept-Encoding"
+            return self._send(h, 200, gz, STATIC_TYPES[ext], extra)
+        self._send(h, 200, data, STATIC_TYPES[ext], extra or None)
 
     def _dataset_samples(self, h):
         """Sample pictures of every dataset, by result ID, from files this center holds (dataset_samples)."""
@@ -1056,7 +1124,7 @@ class Dash:
         if not self._pass():
             html = html.replace("{{hint}}", "节点上还没设置查看密码（~/.config/hgamey/dash.pass）")
         html = html.replace("{{hint}}", "")
-        self._send(h, code, html.encode(), "text/html; charset=utf-8")
+        self._send(h, code, _versioned_links(html.encode()), "text/html; charset=utf-8")
 
     def _shot(self, h, serial="", taken=""):
         pat = (re.sub(r"[^0-9A-Za-z_-]", "_", serial) if serial else "*") + ".jpg"

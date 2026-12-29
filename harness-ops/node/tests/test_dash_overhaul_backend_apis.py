@@ -8,11 +8,14 @@
 4. Backward-compatible `capture_mode` (`auto` | `human_only`) and `skill_tags` on job submission (`POST /dash/api/jobs`
    and `POST /jobs`) persisted in spec/meta and exported to `PF_CAPTURE_MODE` / `PF_SKILL_TAGS`.
 """
+import gzip
 import http.client
+import io
 import json
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import zlib
@@ -101,17 +104,57 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
 
     def test_os_taxonomy_granularity(self):
         cases = [
-            ("HUAWEI Mate 70 Pro (OpenHarmony 7.1)", {}, "openharmony-7.1"),
-            ("HUAWEI LMR-AL10", {"transport": "hdc"}, "openharmony-7.1"),
-            ("HUAWEI LMR-AL00", {"os_str": "Android 12 (SDK 31)", "brand": "HUAWEI"}, "harmonyos-4.3"),
-            ("REDMAGIC NX809J", {"os_str": "Android 16 (SDK 36)", "brand": "REDMAGIC"}, "android-16-redmagic"),
-            ("ONEPLUS PLC110", {"os_str": "Android 15 (SDK 35)", "brand": "OnePlus"}, "android-15-coloros"),
-            ("OnePlus PKG110", {"os_str": "Android 16 (SDK 36)", "brand": "OnePlus"}, "android-16-coloros"),
-            ("HONOR AAP-AN00", {}, "android-magicos"),
+            ("HUAWEI Mate 70 Pro (OpenHarmony 7.1)", {}, "openharmony-7.1", "纯血鸿蒙 7.1 (OpenHarmony 7.1)"),
+            ("HUAWEI LMR-AL10", {"transport": "hdc"}, "openharmony-7.1", "纯血鸿蒙 7.1 (OpenHarmony 7.1)"),
+            ("HUAWEI LMR-AL00", {"os_str": "Android 12 (SDK 31)", "brand": "HUAWEI"}, "harmonyos-4.3", "鸿蒙 4.3 (HarmonyOS 4.3)"),
+            ("REDMAGIC NX809J", {"os_str": "Android 16 (SDK 36)", "brand": "REDMAGIC"}, "android", "Android"),
+            ("ONEPLUS PLC110", {"os_str": "Android 15 (SDK 35)", "brand": "OnePlus"}, "android", "Android"),
+            ("OnePlus PKG110", {"os_str": "Android 16 (SDK 36)", "brand": "OnePlus"}, "android", "Android"),
+            ("HONOR AAP-AN00", {}, "android", "Android"),
         ]
-        for label, kw, expected in cases:
+        for label, kw, expected_key, expected_label in cases:
             with self.subTest(label=label):
-                self.assertEqual(dataset_tree.classify_os(label, **kw)["os_key"], expected)
+                got = dataset_tree.classify_os(label, **kw)
+                self.assertEqual(got["os_key"], expected_key)
+                self.assertEqual(got["os_label"], expected_label)
+        # Android device detail preserves specific OS string while merging under unified `android` key.
+        self.assertEqual(
+            dataset_tree.classify_os("ONEPLUS PLC110", os_str="Android 15 (SDK 35)", brand="OnePlus")["os_detail"],
+            "Android 15 (SDK 35)",
+        )
+        # Desktop Linux branch is omitted when no real desktop datasets exist, and kept when one exists.
+        no_ds_desktop = dataset_tree.build_dataset_tree(
+            [], {}, {}, fleet_devices=[{"model": "NVIDIA RTX 4090 Linux", "state": "device"}],
+        )
+        self.assertNotIn("desktop-linux", [n["os_key"] for n in no_ds_desktop["tree"]])
+        with_ds_desktop = dataset_tree.build_dataset_tree(
+            [{"result_id": "gi-linux-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "NVIDIA RTX 4090 Linux"},
+              "dataset": {"name": "gi-linux", "frames": 2}}],
+            {}, {},
+        )
+        self.assertIn("desktop-linux", [n["os_key"] for n in with_ds_desktop["tree"]])
+        # Multiple Android vendor phones merge into ONE `android` node while keeping per-device model/OS details.
+        merged = dataset_tree.build_dataset_tree(
+            [
+                {"result_id": "gi-rm-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "gi-rm", "frames": 10}},
+                {"result_id": "roco-op-compact", "labels": {"game_id": "com.tencent.nrc", "device": "ONEPLUS PLC110"},
+                 "dataset": {"name": "roco-op", "frames": 8}},
+            ],
+            {}, {},
+            fleet_devices=[
+                {"model": "REDMAGIC NX809J", "os": "Android 16 (SDK 36)", "state": "device"},
+                {"model": "ONEPLUS PLC110", "os": "Android 15 (SDK 35)", "state": "device"},
+                {"model": "HONOR AAP-AN00", "os": "Android 15", "state": "offline"},
+            ],
+        )
+        self.assertEqual([n["os_key"] for n in merged["tree"]], ["android"])
+        android_node = merged["tree"][0]
+        self.assertEqual(android_node["os_label"], "Android")
+        self.assertEqual(android_node["os_detail"], "Android")
+        self.assertEqual(len(android_node["devices"]), 3)
+        self.assertEqual({d["model"] for d in android_node["devices"]}, {"REDMAGIC NX809J", "ONEPLUS PLC110", "HONOR AAP-AN00"})
+        self.assertEqual({d["os"] for d in android_node["devices"]}, {"Android 16 (SDK 36)", "Android 15 (SDK 35)", "Android 15"})
 
     def test_dataset_tree_eight_channels_annotations_and_true_1440p_inline(self):
         try:
@@ -248,7 +291,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertEqual(len(tree["standard_channels"]), 8)
             os_map = {n["os_key"]: n for n in tree["tree"]}
             self.assertIn("openharmony-7.1", os_map)
-            self.assertIn("android-15-coloros", os_map)
+            self.assertIn("android", os_map)
 
             # OpenHarmony 7.1 -> 原神 has 1 dataset (7/8 channels + explained missing ui_layer + flagged frame 2)
             oh_games = {g["game_key"]: g for g in os_map["openharmony-7.1"]["games"]}
@@ -276,8 +319,8 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertEqual(oh_games["roco"]["empty_reason_code"], "no_registered_dataset")
             self.assertTrue(oh_games["roco"]["missing_reason_zh"])
 
-            # ColorOS 15 -> 洛克王国 shows 4/8 + dynamic_mask + explained missing channels
-            cos_games = {g["game_key"]: g for g in os_map["android-15-coloros"]["games"]}
+            # Unified Android -> 洛克王国 shows 4/8 + dynamic_mask + explained missing channels
+            cos_games = {g["game_key"]: g for g in os_map["android"]["games"]}
             roco_leaf = cos_games["roco"]["modalities"][0]["datasets"][0]
             self.assertEqual(roco_leaf["standard_coverage"]["present"], 4)
             self.assertIn("dynamic_mask", roco_leaf["standard_coverage"]["extra_channels"])
@@ -618,7 +661,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             }
             self._register_dataset(
                 jid_bad, "gi-malformed-flags-compact",
-                game_id="com.miHoYo.Yuanshen", device="ONEPLUS PLC110",
+                game_id="com.miHoYo.Yuanshen", device="HUAWEI LMR-AL00 (HarmonyOS 4.3)",
                 manifest_doc=manifest_bad,
                 png_files={"t.png": png_ok},
             )
@@ -672,7 +715,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             code, tree_def = self.web("GET", "/datasets/tree", steer=False)
             self.assertEqual(code, 200, tree_def)
             os_map = {n["os_key"]: n for n in tree_def["tree"]}
-            rm_games = {g["game_key"]: g for g in os_map["android-16-redmagic"]["games"]}
+            rm_games = {g["game_key"]: g for g in os_map["android"]["games"]}
             rm_gi = rm_games["genshin"]
             # P1-1: v1 is superseded_by v2 -> default tree must only have v2 (total_sets=1, frames=2)
             rm_rids = [ds["result_id"] for m in rm_gi["modalities"] for ds in m["datasets"]]
@@ -695,7 +738,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             # include_superseded=1 brings v1 back!
             code, tree_sup = self.web("GET", "/datasets/tree?include_superseded=1", steer=False)
             self.assertEqual(code, 200, tree_sup)
-            rm_gi_sup = {g["game_key"]: g for g in {n["os_key"]: n for n in tree_sup["tree"]}["android-16-redmagic"]["games"]}["genshin"]
+            rm_gi_sup = {g["game_key"]: g for g in {n["os_key"]: n for n in tree_sup["tree"]}["android"]["games"]}["genshin"]
             rm_rids_sup = sorted(ds["result_id"] for m in rm_gi_sup["modalities"] for ds in m["datasets"])
             self.assertEqual(rm_rids_sup, ["gi-v1-compact", "gi-v2-compact"])
             self.assertEqual(rm_gi_sup["rollup"]["total_sets"], 2)
@@ -1239,6 +1282,418 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
                 self.assertEqual(len({s["name"] for s in snap["skills"]}), 14, _run)
                 matched_pf = [m for m in snap["simulation"]["matched_skills"] if m["name"] == "phonefarm"]
                 self.assertEqual(len(matched_pf), 1, _run)
+
+    def test_http_gzip_negotiation_static_cache_and_mark_svg_versioning(self):
+        """HTTP Gzip negotiation across JSON/HTML/JS/CSS, HEAD parity, q=0 opt-out, static gzip cache & mark.svg."""
+        import dash as dash_mod
+
+        auth_cookie = self._dash_view_cookie()
+
+        def raw_req(method, path, headers=None):
+            conn = http.client.HTTPConnection(*self.address, timeout=10)
+            try:
+                conn.request(method, path, headers=headers or {})
+                resp = conn.getresponse()
+                body = resp.read()
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                return resp.status, hdrs, body
+            finally:
+                conn.close()
+
+        # 1. JSON API: without Accept-Encoding -> raw uncompressed bytes (backwards-compatible)
+        st_raw, hdr_raw, body_raw = raw_req("GET", "/dash/api/skills-gates", {"Cookie": auth_cookie})
+        self.assertEqual(st_raw, 200)
+        self.assertNotIn("content-encoding", hdr_raw)
+        self.assertIn("accept-encoding", hdr_raw.get("vary", "").lower())
+        parsed_raw = json.loads(body_raw.decode("utf-8"))
+        self.assertGreaterEqual(len(body_raw), 512)
+
+        # 2. JSON API: with Accept-Encoding: gzip -> gzipped, smaller, Vary: Accept-Encoding, exact decompression
+        st_gz, hdr_gz, body_gz = raw_req("GET", "/dash/api/skills-gates", {
+            "Cookie": auth_cookie, "Accept-Encoding": "br, gzip;q=0.9",
+        })
+        self.assertEqual(st_gz, 200)
+        self.assertEqual(hdr_gz.get("content-encoding"), "gzip")
+        self.assertIn("accept-encoding", hdr_gz.get("vary", "").lower())
+        self.assertLess(len(body_gz), len(body_raw))
+        self.assertEqual(int(hdr_gz["content-length"]), len(body_gz))
+        parsed_gz = json.loads(gzip.decompress(body_gz).decode("utf-8"))
+        self.assertEqual(
+            {k: v for k, v in parsed_gz.items() if k != "generated_at"},
+            {k: v for k, v in parsed_raw.items() if k != "generated_at"},
+        )
+
+        # 3. gzip;q=0 explicitly refuses gzip
+        st_q0, hdr_q0, body_q0 = raw_req("GET", "/dash/api/skills-gates", {
+            "Cookie": auth_cookie, "Accept-Encoding": "gzip;q=0, br",
+        })
+        self.assertEqual(st_q0, 200)
+        self.assertNotIn("content-encoding", hdr_q0)
+        parsed_q0 = json.loads(body_q0.decode("utf-8"))
+        self.assertEqual(
+            {k: v for k, v in parsed_q0.items() if k != "generated_at"},
+            {k: v for k, v in parsed_raw.items() if k != "generated_at"},
+        )
+
+        # 4. HEAD parity: sends Content-Encoding: gzip + compressed Content-Length, empty body
+        st_head, hdr_head, body_head = raw_req("HEAD", "/dash/api/skills-gates", {
+            "Cookie": auth_cookie, "Accept-Encoding": "gzip",
+        })
+        self.assertEqual(st_head, 200)
+        self.assertEqual(hdr_head.get("content-encoding"), "gzip")
+        self.assertGreater(int(hdr_head["content-length"]), 0)
+        self.assertLess(int(hdr_head["content-length"]), len(body_raw))
+        self.assertEqual(body_head, b"")
+
+        # 5. Small payload (<512B, e.g. /health) is NOT gzipped
+        st_sm, hdr_sm, body_sm = raw_req("GET", "/health", {"Accept-Encoding": "gzip"})
+        self.assertEqual(st_sm, 200)
+        self.assertNotIn("content-encoding", hdr_sm)
+        self.assertLess(len(body_sm), 512)
+
+        # 6. HTML page gzip + versioned mark.svg link (?v=<MARK_VERSION>)
+        st_html, hdr_html, body_html = raw_req("GET", "/dash/datasets", {
+            "Cookie": auth_cookie, "Accept-Encoding": "gzip",
+        })
+        self.assertEqual(st_html, 200)
+        self.assertEqual(hdr_html.get("content-encoding"), "gzip")
+        html_text = gzip.decompress(body_html).decode("utf-8")
+        self.assertIn(f"/dash/static/mark.svg?v={dash_mod.MARK_VERSION}", html_text)
+
+        # 7. Versioned static JS uses pre-compressed static gzip cache + immutable Cache-Control
+        js_ver = dash_mod._asset_version("datasets.js")
+        self.assertTrue(js_ver)
+        st_js, hdr_js, body_js = raw_req("GET", f"/dash/static/datasets.js?v={js_ver}", {
+            "Cookie": auth_cookie, "Accept-Encoding": "gzip",
+        })
+        self.assertEqual(st_js, 200)
+        self.assertEqual(hdr_js.get("content-encoding"), "gzip")
+        self.assertEqual(hdr_js.get("cache-control"), "private, max-age=31536000, immutable")
+        self.assertIn("accept-encoding", hdr_js.get("vary", "").lower())
+        self.assertIn("HGCatalog", gzip.decompress(body_js).decode("utf-8"))
+        # Second hot hit reuses cached gzip bytes without invoking gzip.compress again
+        with mock.patch("dash.gzip.compress", side_effect=AssertionError("expected static gzip cache hit")), \
+                mock.patch("node_service.gzip.compress", side_effect=AssertionError("should not re-compress")):
+            st_js2, hdr_js2, body_js2 = raw_req("GET", f"/dash/static/datasets.js?v={js_ver}", {
+                "Cookie": auth_cookie, "Accept-Encoding": "gzip",
+            })
+        self.assertEqual(st_js2, 200)
+        self.assertEqual(hdr_js2.get("content-encoding"), "gzip")
+        self.assertEqual(body_js2, body_js)
+
+        # 8. mark.svg supports ?v=<hash> ASSET_CACHE + ETag + 304 Not Modified (RFC 9110 §8.6 omits Content-Length on 304)
+        st_m, hdr_m, body_m = raw_req("GET", f"/dash/static/mark.svg?v={dash_mod.MARK_VERSION}")
+        self.assertEqual(st_m, 200)
+        self.assertEqual(hdr_m.get("cache-control"), "private, max-age=31536000, immutable")
+        self.assertEqual(hdr_m.get("etag"), f'"{dash_mod.MARK_VERSION}"')
+        self.assertEqual(body_m, dash_mod.DASH_MARK)
+        st_m304, hdr_m304, body_m304 = raw_req("GET", f"/dash/static/mark.svg?v={dash_mod.MARK_VERSION}", {
+            "If-None-Match": hdr_m["etag"],
+        })
+        self.assertEqual(st_m304, 304)
+        self.assertNotIn("content-length", hdr_m304)
+        self.assertEqual(body_m304, b"")
+
+        # 9. Range requests skip gzip on both dynamic JSON and pre-compressed static JS; malformed q=inf/nan rejected
+        st_rj, hdr_rj, body_rj = raw_req("GET", "/dash/api/skills-gates", {
+            "Cookie": auth_cookie, "Accept-Encoding": "gzip", "Range": "bytes=0-1023",
+        })
+        self.assertEqual(st_rj, 200)
+        self.assertNotIn("content-encoding", hdr_rj)
+        self.assertGreaterEqual(len(body_rj), 512)
+        st_rs, hdr_rs, body_rs = raw_req("GET", f"/dash/static/datasets.js?v={js_ver}", {
+            "Cookie": auth_cookie, "Accept-Encoding": "gzip", "Range": "bytes=0-1023",
+        })
+        self.assertEqual(st_rs, 200)
+        self.assertNotIn("content-encoding", hdr_rs)
+        self.assertIn("HGCatalog", body_rs.decode("utf-8"))
+        st_inf, hdr_inf, _ = raw_req("GET", "/dash/api/skills-gates", {
+            "Cookie": auth_cookie, "Accept-Encoding": "gzip;q=inf",
+        })
+        self.assertEqual(st_inf, 200)
+        self.assertNotIn("content-encoding", hdr_inf)
+
+    def test_sample_thumbnails_etag_304_cache_and_lossless_inline_untouched(self):
+        """Sample URLs carry thumb=1, ?thumb=1 sends 480px JPEG + ETag + 304 + max-age=300, while ?inline=1 stays lossless."""
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is required for thumbnail compression verification")
+
+        # Create an opaque 1600x900 RGBA PNG (common game/Android capture format) + a translucent RGBA PNG
+        buf_opaque = io.BytesIO()
+        Image.new("RGBA", (1600, 900), (60, 120, 200, 255)).save(buf_opaque, "PNG")
+        opaque_rgba_png = buf_opaque.getvalue()
+        buf_alpha = io.BytesIO()
+        Image.new("RGBA", (1000, 500), (60, 120, 200, 128)).save(buf_alpha, "PNG")
+        translucent_png = buf_alpha.getvalue()
+
+        jid = "e1e1e1e1e1e1"
+        out = Path(self.jobs.path(jid, "out"))
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "preview_hr.png").write_bytes(opaque_rgba_png)
+        (out / "ui_alpha.png").write_bytes(translucent_png)
+        self.jobs._write_meta(jid, {"id": jid, "bin": "custom", "argv": ["capture"], "started": 1, "exit": 0})
+        aid = "9" * 32
+        self.jobs.research.upload_attachment(aid, "sheet.png", "image/png", opaque_rgba_png)
+
+        self.assertEqual(self.cli("POST", "/results", {
+            "schema": "phonefarm/result@1",
+            "result_id": "gi-thumb-cache-test-compact",
+            "title": "gi-thumb-cache-test-compact",
+            "job_id": jid,
+            "origin": {"evidence_origin": "synthetic"},
+            "limitations": ["fixture"],
+            "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+            "sources": [
+                {"name": "preview_hr.png", "kind": "job_output", "job_id": jid, "path": "preview_hr.png"},
+            ],
+            "dataset": {"name": "gi-thumb-cache", "version": "compact", "pairing": "real", "frames": 1},
+        })[0], 201)
+        self.assertEqual(self.cli("POST", "/results", {
+            "schema": "phonefarm/result@1",
+            "result_id": "gi-thumb-att-test-compact",
+            "title": "gi-thumb-att-test-compact",
+            "origin": {"evidence_origin": "synthetic"},
+            "limitations": ["fixture"],
+            "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+            "sources": [
+                {"name": "sheet.png", "kind": "attachment", "attachment_id": aid, "filename": "sheet.png", "local_path": "qa/sheet.png"},
+            ],
+            "dataset": {"name": "gi-thumb-att", "version": "compact", "pairing": "real", "frames": 1},
+        })[0], 201)
+
+        # 1. /dash/api/datasets/samples appends thumb=1 to both job_output and attachment URLs
+        code, sm = self.web("GET", "/datasets/samples", steer=False)
+        self.assertEqual(code, 200, sm)
+        job_sample_url = sm["items"]["gi-thumb-cache-test-compact"][0]["url"]
+        att_sample_url = sm["items"]["gi-thumb-att-test-compact"][0]["url"]
+        self.assertIn("thumb=1", job_sample_url)
+        self.assertIn("thumb=1", att_sample_url)
+
+        auth_cookie = self._dash_view_cookie()
+
+        def raw_req(path, headers=None):
+            conn = http.client.HTTPConnection(*self.address, timeout=10)
+            try:
+                hdrs = {"Cookie": auth_cookie, "X-Expected-Node-ID": self.node_id, **(headers or {})}
+                conn.request("GET", path, headers=hdrs)
+                resp = conn.getresponse()
+                body = resp.read()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+            finally:
+                conn.close()
+
+        # 2. Job output ?thumb=1: opaque RGBA -> 480px JPEG, Cache-Control: private, max-age=300, ETag, not gzipped
+        st, hdrs, body = raw_req(job_sample_url, {"Accept-Encoding": "gzip"})
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("content-type"), "image/jpeg")
+        self.assertEqual(hdrs.get("cache-control"), "private, max-age=300")
+        self.assertNotIn("content-encoding", hdrs)
+        self.assertTrue(hdrs.get("etag"))
+        self.assertEqual(Image.open(io.BytesIO(body)).size, (480, 270))
+
+        # 3. If-None-Match -> 304 Not Modified (no Content-Length per RFC 9110 §8.6), taking precedence over Range (§14.2)
+        st304, hdrs304, body304 = raw_req(job_sample_url, {"If-None-Match": hdrs["etag"]})
+        self.assertEqual(st304, 304)
+        self.assertNotIn("content-length", hdrs304)
+        self.assertEqual(body304, b"")
+        self.assertEqual(hdrs304.get("etag"), hdrs["etag"])
+        self.assertEqual(hdrs304.get("cache-control"), "private, max-age=300")
+        for rng in ("bytes=2-15", "bytes=999999-1000010"):
+            st_rng304, hdrs_rng304, body_rng304 = raw_req(job_sample_url, {
+                "If-None-Match": hdrs["etag"], "Range": rng,
+            })
+            self.assertEqual(st_rng304, 304, rng)
+            self.assertNotIn("content-length", hdrs_rng304, rng)
+            self.assertEqual(body_rng304, b"", rng)
+
+        # 3b. Small WebP (<=480px, no resize needed) still gets image/webp + max-age=300 + ETag + 304
+        buf_webp = io.BytesIO()
+        Image.new("RGB", (60, 25), (10, 180, 90)).save(buf_webp, "WEBP")
+        small_webp = buf_webp.getvalue()
+        (out / "tiny.webp").write_bytes(small_webp)
+        webp_url = f"/dash/api/jobs/{jid}/out?path=tiny.webp&thumb=1"
+        st_w, hdrs_w, body_w = raw_req(webp_url)
+        self.assertEqual(st_w, 200)
+        self.assertEqual(hdrs_w.get("content-type"), "image/webp")
+        self.assertEqual(hdrs_w.get("cache-control"), "private, max-age=300")
+        self.assertEqual(body_w, small_webp)
+        st_w304, hdrs_w304, body_w304 = raw_req(webp_url, {"If-None-Match": hdrs_w["etag"]})
+        self.assertEqual(st_w304, 304)
+        self.assertNotIn("content-length", hdrs_w304)
+        self.assertEqual(body_w304, b"")
+
+        # 4. Translucent RGBA PNG stays PNG (preserves transparency) with max-age=300
+        st_a, hdrs_a, body_a = raw_req(f"/dash/api/jobs/{jid}/out?path=ui_alpha.png&thumb=1")
+        self.assertEqual(st_a, 200)
+        self.assertEqual(hdrs_a.get("content-type"), "image/png")
+        self.assertEqual(hdrs_a.get("cache-control"), "private, max-age=300")
+        self.assertEqual(Image.open(io.BytesIO(body_a)).mode, "RGBA")
+
+        # 5. Attachment ?thumb=1 -> 480px JPEG + ETag + 304 + max-age=300
+        st_at, hdrs_at, body_at = raw_req(att_sample_url)
+        self.assertEqual(st_at, 200)
+        self.assertEqual(hdrs_at.get("content-type"), "image/jpeg")
+        self.assertEqual(hdrs_at.get("cache-control"), "private, max-age=300")
+        self.assertEqual(Image.open(io.BytesIO(body_at)).size, (480, 270))
+        st_at304, _, body_at304 = raw_req(att_sample_url, {"If-None-Match": hdrs_at["etag"]})
+        self.assertEqual(st_at304, 304)
+        self.assertEqual(body_at304, b"")
+
+        # 6. Original download without ?thumb=1 stays lossless PNG with Cache-Control: no-store
+        st_orig, hdrs_orig, body_orig = raw_req(f"/dash/api/jobs/{jid}/out?path=preview_hr.png")
+        self.assertEqual(st_orig, 200)
+        self.assertEqual(hdrs_orig.get("content-type"), "image/png")
+        self.assertEqual(hdrs_orig.get("cache-control"), "no-store")
+        self.assertEqual(body_orig, opaque_rgba_png)
+
+    def test_startup_fleet_warmup_nonblocking_and_modality_difference_summary(self):
+        """Cold-start async fleet warmup is non-blocking, skips clean nodes & slow leases; modality summary is consistent."""
+        import node_fleet
+        import node_service
+
+        # 1a. Clean node with zero known local devices does NOT invoke warmup_once at startup (preserves node_launch contract)
+        warm_calls = []
+        clean_fleet = type("F", (), {
+            "_last_seen": {},
+            "warmup_once": lambda self: (warm_calls.append("clean") or True),
+        })()
+        self.assertFalse(node_service._warmup_fleet_async(clean_fleet))
+        self.assertEqual(warm_calls, [])
+
+        # 1b. Node with previously seen devices invokes warmup_once; errors are swallowed safely
+        known_fleet = type("F", (), {
+            "_last_seen": {"DEV1": 1700000000.0},
+            "warmup_once": lambda self: (warm_calls.append("known") or True),
+        })()
+        self.assertTrue(node_service._warmup_fleet_async(known_fleet))
+        self.assertEqual(warm_calls, ["known"])
+        self.assertFalse(node_service._warmup_fleet_async(None))
+        logs = []
+        broken = type("B", (), {
+            "_last_seen": {"DEV1": 1700000000.0},
+            "warmup_once": lambda self: (_ for _ in ()).throw(RuntimeError("boom")),
+        })()
+        self.assertFalse(node_service._warmup_fleet_async(broken, log_fn=logs.append))
+        self.assertTrue(any("boom" in msg for msg in logs))
+
+        # 1c. Real FleetState.warmup_once() returns immediately even with slow lease reader & never calls cleaner
+        slow_leases = mock.Mock()
+        slow_leases.bins = {"phonefarm": ("/bin/true", str(self.tmp))}
+        slow_leases.env = {}
+        slow_leases.snapshot.side_effect = AssertionError("warmup_once must not call leases.snapshot synchronously or in warmup")
+        fs = node_fleet.FleetState(str(self.tmp), None, str(self.tmp / "shots"), lease_state=slow_leases)
+        fs.cleaner = mock.Mock()
+        fs.cleaner.run.side_effect = AssertionError("warmup_once must not invoke cleaner")
+        done_ev = threading.Event()
+        sample_payload = {"schema": "phonefarm/fleet@1", "observation": "sampled",
+                          "devices": [{"serial": "DEV1", "online": True, "state": "device"}], "notes": []}
+
+        def fake_sample(command, cwd, env):
+            self.assertNotIn("--screenshot-dir", command)
+            done_ev.set()
+            return sample_payload, None, None
+
+        try:
+            with mock.patch.object(node_fleet.FleetState, "_sample", staticmethod(fake_sample)):
+                t0 = time.monotonic()
+                self.assertTrue(fs.warmup_once())
+                self.assertLess(time.monotonic() - t0, 0.2)
+                self.assertTrue(done_ev.wait(timeout=3.0))
+                deadline = time.monotonic() + 3.0
+                while fs._sampled_at is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIsNotNone(fs._sampled_at)
+                self.assertEqual(fs._fleet["devices"][0]["serial"], "DEV1")
+                # Second call is a no-op once warmed
+                self.assertFalse(fs.warmup_once())
+            slow_leases.snapshot.assert_not_called()
+            fs.cleaner.run.assert_not_called()
+        finally:
+            fs.close()
+
+        # 2. Multi-set modality builds a 100% factual difference summary from real dataset names, frames, and devices
+        tree_multi = dataset_tree.build_dataset_tree(
+            [
+                {"result_id": "gi-hm71-burst-a-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "HUAWEI Mate 70 Pro (OpenHarmony 7.1)"},
+                 "dataset": {"name": "纯血鸿蒙 7.1 GLES 原神璃月层岩巨渊地表 CSM 4096² 精简集", "frames": 19}},
+                {"result_id": "gi-hm71-burst-b-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "HUAWEI Mate 70 Pro (OpenHarmony 7.1)"},
+                 "dataset": {"name": "纯血鸿蒙 7.1 GLES 原神稻妻镇守之森 CSM 4096² 精简集", "frames": 23}},
+                {"result_id": "gi-hm71-burst-c-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "HUAWEI Mate 70 Pro (OpenHarmony 7.1)"},
+                 "dataset": {"name": "纯血鸿蒙 7.1 GLES 原神龙脊雪山 CSM 4096² 精简集", "frames": 15}},
+                {"result_id": "gi-hm71-stereo-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "HUAWEI Mate 70 Pro (OpenHarmony 7.1)"},
+                 "dataset": {"name": "纯血鸿蒙 7.1 GLES 原神立体双目示例", "frames": 10}},
+            ],
+            {},
+            {
+                "gi-hm71-burst-a-compact": {"audit_status": "approved", "manifest_matches": True},
+                "gi-hm71-burst-b-compact": {"audit_status": "approved", "manifest_matches": True},
+                "gi-hm71-burst-c-compact": {"audit_status": "approved", "manifest_matches": True},
+            },
+        )
+        oh_games = {g["game_key"]: g for g in tree_multi["tree"][0]["games"]}
+        mods = {m["modality_key"]: m for m in oh_games["genshin"]["modalities"]}
+        burst_mod = mods["burst"]
+        self.assertEqual(burst_mod["variants_summary"]["total_sets"], 3)
+        self.assertEqual(burst_mod["variants_summary"]["frames_min"], 15)
+        self.assertEqual(burst_mod["variants_summary"]["frames_max"], 23)
+        self.assertIn("璃月层岩巨渊地表", burst_mod["difference_summary_zh"])
+        self.assertIn("稻妻镇守之森", burst_mod["difference_summary_zh"])
+        self.assertIn("15–23 帧", burst_mod["difference_summary_zh"])
+        # Single-set modality has no multi-set difference summary (None)
+        self.assertIsNone(mods["stereo"]["difference_summary_zh"])
+
+        # 3. Mixed 1 approved + 1 pending stays consistent with total_sets=2 (never says "共 1 个独立批次")
+        tree_mixed = dataset_tree.build_dataset_tree(
+            [
+                {"result_id": "gi-rm-burst-1-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神蒙德广场连拍", "frames": 12}},
+                {"result_id": "gi-rm-burst-2-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神稻妻海岸连拍", "frames": 39}},
+            ],
+            {},
+            {"gi-rm-burst-1-compact": {"audit_status": "approved", "manifest_matches": True}},
+        )
+        mixed_mod = tree_mixed["tree"][0]["games"][0]["modalities"][0]
+        self.assertEqual(mixed_mod["variants_summary"]["total_sets"], 2)
+        self.assertEqual(mixed_mod["variants_summary"]["frames_min"], 12)
+        self.assertEqual(mixed_mod["variants_summary"]["frames_max"], 39)
+        self.assertNotIn("共 1 个", mixed_mod["difference_summary_zh"])
+        self.assertIn("12–39 帧", mixed_mod["difference_summary_zh"])
+        self.assertIn("其中已三签 1/2 套", mixed_mod["difference_summary_zh"])
+
+        # 4. Batch-only names never falsely assert distinct scenes; identical names fall back to factual stats
+        tree_batch = dataset_tree.build_dataset_tree(
+            [
+                {"result_id": "ds-gen-1-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神蒙德 batch 0", "frames": 10}},
+                {"result_id": "ds-gen-2-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神蒙德 batch 1", "frames": 20}},
+            ],
+            {}, {},
+        )
+        batch_mod = tree_batch["tree"][0]["games"][0]["modalities"][0]
+        self.assertEqual(batch_mod["modality_key"], "general")
+        self.assertIn("共 2 个批次", batch_mod["difference_summary_zh"])
+        self.assertNotIn("不同场景", batch_mod["difference_summary_zh"])
+        self.assertIn("10–20 帧", batch_mod["difference_summary_zh"])
+        # Verify datasets.js aligns `general` modality key ("通用场景集" -> "通用场景")
+        datasets_js = (Path(__file__).resolve().parents[1] / "dash_static" / "datasets.js").read_text(encoding="utf-8")
+        self.assertIn("type.modality_key === 'general' ? '通用场景' : type.modality_label", datasets_js)
+
+        tree_same = dataset_tree.build_dataset_tree(
+            [
+                {"result_id": "ds-burst-1-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神测试集", "frames": 10}},
+                {"result_id": "ds-burst-2-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                 "dataset": {"name": "原神测试集", "frames": 20}},
+            ],
+            {}, {},
+        )
+        same_mod = tree_same["tree"][0]["games"][0]["modalities"][0]
+        self.assertIn("10–20 帧", same_mod["difference_summary_zh"])
+        self.assertNotIn("含 ", same_mod["difference_summary_zh"])
 
 
 if __name__ == "__main__":

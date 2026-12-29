@@ -172,13 +172,21 @@
     return key === 'approved' && !item.superseded_by ? key : ['vetoed', 'stale'].includes(key) ? 'vetoed' : 'pending';
   };
   const catalog = window.HGCatalog;
-  const leafIndex = new Map(), gapIndex = new Map();
+  const leafIndex = new Map(), gapIndex = new Map(), modDiffIndex = new Map();
   function indexBranches(tree) {
     leafIndex.clear();
     gapIndex.clear();
-    for (const os of tree || []) for (const game of os.games) {
-      if (game.missing_reason_zh) gapIndex.set(catalog.branchName(os) + '/' + game.game_name, game.missing_reason_zh);
-      for (const type of game.modalities) for (const leaf of type.datasets) leafIndex.set(leaf.result_id,leaf);
+    modDiffIndex.clear();
+    for (const os of tree || []) {
+      const osName = catalog.branchName(os);
+      for (const game of os.games) {
+        if (game.missing_reason_zh) gapIndex.set(osName + '/' + game.game_name, game.missing_reason_zh);
+        for (const type of game.modalities) {
+          const modLabel = type.modality_key === 'general' ? '通用场景' : type.modality_label;
+          if (type.difference_summary_zh) modDiffIndex.set(osName + '/' + game.game_name + '/' + modLabel, type.difference_summary_zh);
+          for (const leaf of type.datasets) leafIndex.set(leaf.result_id, leaf);
+        }
+      }
     }
   }
   const coverage = $('ds-coverage');
@@ -299,6 +307,10 @@
         const apis = [...new Set(subset.map(it => it.catalog.api).filter(Boolean))];
         if (apis.length) title.append(el('span', apis.join(' / '), 'pipeline'));
         title.append(el('span', subset[0].catalog.hint, 'branch-hint'));
+      }
+      if (field === 'type' && rows.length >= 2) {
+        const diffHint = modDiffIndex.get([...path, value].join('/'));
+        if (diffHint) title.append(el('span', diffHint, 'branch-hint'));
       }
       const msg = el('div', '', 'branch-note');
       msg.hidden = true;
@@ -2578,7 +2590,11 @@
   }
   async function sampleZoom(image, sample, rid) {
     const source = sample.original;
-    if (!source) return enlarge(HGTarget.url(sample.url), sample.label);
+    if (!source) {
+      const full = new URL(HGTarget.url(sample.url), location.origin);
+      full.searchParams.delete('thumb');
+      return enlarge(full.href, sample.label);
+    }
     const list = await json('/results/' + encodeURIComponent(rid) + '/download?list=1').catch(() => null);
     const shots = pngs(rid, list, source.frame, source.channel);
     return enlarge(image.src, sample.label, false, originalAt(shots, source.tier));

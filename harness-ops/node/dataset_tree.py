@@ -11,6 +11,7 @@ no private dataset IDs, serial numbers, or credentials are hardcoded here.
 """
 from __future__ import annotations
 
+import os
 import re
 
 import dataset_catalog
@@ -41,19 +42,15 @@ MODALITY_META = {
 OS_NOTES_ZH = {
     "openharmony-7.1": "纯血鸿蒙 GLES 3.2，深度已统一 Reverse-Z",
     "harmonyos-4.3": "鸿蒙 4.3 显式延迟，支持 Vulkan 多通道",
-    "android-16-redmagic": "红魔 Android 16，支持主动散热与 Vulkan 8 通道",
-    "android-16-coloros": "一加/OPPO ColorOS 16，16KB 页对齐采集",
-    "android-15-coloros": "一加/OPPO ColorOS 15，支持 GLES/Vulkan",
-    "android-magicos": "荣耀 MagicOS Android 采集设备",
+    "android": "Android 通用采集管线（Vulkan / GLES 多通道，机型与版本见明细）",
     "desktop-linux": "桌面 Linux GPU 参照验证环境",
-    "android-other": "Android 通用采集设备",
 }
 
 _ANDROID_VER_RE = re.compile(r"android\s*(\d+)", re.I)
 
 
 def classify_os(device_label="", *, os_str=None, brand=None, model=None, platform=None, transport=None):
-    """Classify a device or dataset's `labels.device` into a granular OS bucket."""
+    """Classify a device or dataset's `labels.device` into pipeline-distinct OS buckets."""
     dev = str(device_label or "").strip()
     os_text = str(os_str or "").strip()
     brand_text = str(brand or "").strip()
@@ -64,37 +61,21 @@ def classify_os(device_label="", *, os_str=None, brand=None, model=None, platfor
     low = blob.lower()
 
     if trans == "hdc" or "openharmony" in low or "hm71" in low or "hm 7.1" in low or "lmr-al10" in low or "mate 70" in low:
-        key, label, family = "openharmony-7.1", "纯血鸿蒙 7.1 (OpenHarmony 7.1)", "openharmony"
+        key, label, detail, family = "openharmony-7.1", "纯血鸿蒙 7.1 (OpenHarmony 7.1)", "纯血鸿蒙 7.1 (OpenHarmony 7.1)", "openharmony"
     elif "harmonyos 4.3" in low or "hm43" in low or "hm 4.3" in low or "lmr-al00" in low or "lmr_al00" in low or ("huawei" in low and "android 12" in low):
-        key, label, family = "harmonyos-4.3", "鸿蒙 4.3 (HarmonyOS 4.3)", "harmonyos"
+        key, label, detail, family = "harmonyos-4.3", "鸿蒙 4.3 (HarmonyOS 4.3)", "鸿蒙 4.3 (HarmonyOS 4.3)", "harmonyos"
     elif "rtx " in low or "nvidia" in low or "linux" in low:
-        key, label, family = "desktop-linux", "Linux 桌面 GPU", "desktop"
+        key, label, detail, family = "desktop-linux", "Linux 桌面 GPU", "Linux 桌面 GPU", "desktop"
     else:
         m_ver = _ANDROID_VER_RE.search(blob)
         ver = m_ver.group(1) if m_ver else ""
-        if "redmagic" in low or "nx809j" in low or "nubia" in low:
-            key = "android-16-redmagic"
-            label = f"Android {ver or '16'} · REDMAGIC OS"
-            family = "android"
-        elif "oneplus" in low or "oppo" in low or "coloros" in low or any(tok in low for tok in ("plc110", "pkg110", "phk110")):
-            if ver == "16" or ("pkg110" in low and not ver):
-                key, label = "android-16-coloros", "Android 16 · ColorOS 16"
-            else:
-                key, label = "android-15-coloros", f"Android {ver or '15'} · ColorOS {ver or '15'}"
-            family = "android"
-        elif "honor" in low or "magicos" in low or "aap-an00" in low:
-            key = "android-magicos"
-            label = f"Android {ver} · MagicOS".replace("  ", " ").strip() if ver else "Android · MagicOS"
-            family = "android"
-        else:
-            key = "android-other"
-            label = f"Android {ver} · 其他".replace("  ", " ") if ver else "Android · 其他"
-            family = "android"
+        key, label, family = "android", "Android", "android"
+        detail = os_text or (f"Android {ver}" if ver else "Android")
 
     return {
         "os_key": key,
         "os_label": label,
-        "os_detail": label,
+        "os_detail": detail,
         "os_family": family,
         "note_zh": OS_NOTES_ZH.get(key, "真机多档采集平台"),
     }
@@ -241,6 +222,138 @@ def _finalize_rollup(rollup):
     }
 
 
+_PAREN_RE = re.compile(r"[（(][^）)]*[）)]")
+_LEAD_OS_API_RE = re.compile(
+    r"^(?:纯血鸿蒙\s*7\.1|OpenHarmony\s*7\.1|鸿蒙\s*4\.3|HarmonyOS\s*4\.3|Android\s*\d*|GLES(?:\s*3\.2)?|Vulkan|VK)[\s·:：/-]*",
+    re.I,
+)
+_TRAIL_BOILERPLATE_RE = re.compile(
+    r"\s*(?:CSM\s*4096.*|\d+\s*帧.*|\d+\s*通道.*|四档.*|4\s*档.*|连续.*|摇镜.*|自由跑动.*|无缝.*|高多样性.*|精简集.*|配对集.*|v\d+\b.*)$",
+    re.I,
+)
+
+
+def _extract_scene_snippet(name, game_name=""):
+    """Extract a concise factual scene phrase directly from a dataset's registered `name`."""
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    s = _PAREN_RE.sub("", s).strip()
+    for _ in range(3):
+        prev = s
+        s = _LEAD_OS_API_RE.sub("", s).strip()
+        if game_name:
+            s = re.sub(r"^" + re.escape(game_name) + r"(?:：世界|[:：\s·/-]*)", "", s).strip()
+        if s == prev:
+            break
+    s = _TRAIL_BOILERPLATE_RE.sub("", s).strip(" ·-—:：、，,")
+    if len(s) > 14:
+        for sep in ("与", "、", "，"):
+            head = s.split(sep, 1)[0].strip()
+            if 4 <= len(head) <= 14:
+                s = head
+                break
+    if len(s) > 16:
+        s = s[:15] + "…"
+    return s
+
+
+def _strip_group_prefix(snippets):
+    """Strip a shared leading prefix common to >=3 distinct snippets (e.g. a shared city/zone prefix)."""
+    if len(snippets) < 3:
+        return snippets
+    prefix = os.path.commonprefix(snippets).strip()
+    if len(prefix) < 2 or any(len(sn) - len(prefix) < 3 for sn in snippets):
+        return snippets
+    # Only strip when prefix ends cleanly (non-ASCII char or space/separator) so English words aren't sliced mid-word.
+    if prefix[-1].isascii() and prefix[-1].isalnum():
+        return snippets
+    trimmed = [sn[len(prefix):].lstrip(" ·-—:：") for sn in snippets]
+    return trimmed if all(len(t) >= 2 for t in trimmed) else snippets
+
+
+_BATCH_SUFFIX_RE = re.compile(
+    r"(?:[\s·_#-]+(?:batch|run|part|set|pass|trial|wave|iter|round|v)\s*\d+|[\s·_#-]+\d+)\Z",
+    re.I,
+)
+
+
+def _names_differ_only_by_batch(snippets):
+    """True when distinct snippets collapse to the same base label once batch/version numbers are stripped."""
+    if len(snippets) < 2:
+        return True
+    bases = {(_BATCH_SUFFIX_RE.sub("", sn).strip(" ·-—:：_") or sn).lower() for sn in snippets}
+    return len(bases) <= 1
+
+
+def _build_variants_summary(leaves, game_name=""):
+    """Build a purely factual summary explaining what differs across multiple sets in one modality."""
+    total = len(leaves)
+    if total == 0:
+        return None
+    approved = [lf for lf in leaves if lf.get("status_bucket") == "approved"]
+    # Always compute counts and ranges over the full modality cohort (never mix total_sets with a 1-set subset);
+    # order approved sets first so representative examples highlight approved deliveries first.
+    ordered = approved + [lf for lf in leaves if lf.get("status_bucket") != "approved"]
+    raw_snips = []
+    seen_snips = set()
+    for lf in ordered:
+        sn = _extract_scene_snippet(lf.get("name"), game_name)
+        if sn and sn not in seen_snips:
+            seen_snips.add(sn)
+            raw_snips.append(sn)
+    snips = _strip_group_prefix(raw_snips)
+    frames_vals = [int(lf.get("frames") or 0) for lf in ordered if int(lf.get("frames") or 0) > 0]
+    fmin = min(frames_vals) if frames_vals else 0
+    fmax = max(frames_vals) if frames_vals else 0
+    devices = sorted({str(lf.get("device") or "").strip() for lf in ordered if str(lf.get("device") or "").strip()})
+    ch_counts = sorted({
+        int((lf.get("standard_coverage") or {}).get("present") or 0)
+        for lf in ordered
+        if lf.get("standard_coverage") is not None
+    })
+
+    diff_zh = None
+    if total >= 2:
+        parts = []
+        distinct_topics = len(snips) >= 2 and not _names_differ_only_by_batch(snips)
+        if distinct_topics:
+            sample_txt = "、".join(snips[:3])
+            more = " 等" if len(snips) > 3 else ""
+            if len(ch_counts) > 1 or len(devices) > 1:
+                parts.append(f"含 {sample_txt}{more}，涵盖不同条目与配置")
+            else:
+                parts.append(f"含 {sample_txt}{more}（共 {total} 套）")
+        elif len(snips) >= 2:
+            sample_txt = "、".join(snips[:3])
+            suffix = " 等" if len(snips) > 3 else ""
+            parts.append(f"共 {total} 个批次（{sample_txt}{suffix}）")
+        elif len(ch_counts) > 1:
+            parts.append(f"共 {total} 套，通道数涵盖 {'/'.join(str(c) for c in ch_counts)} 通道")
+        elif len(devices) > 1:
+            parts.append(f"共 {total} 套，覆盖 {len(devices)} 类机型")
+        else:
+            parts.append(f"共 {total} 个独立批次")
+        if fmin and fmax:
+            parts.append(f"单套 {fmin}–{fmax} 帧" if fmin != fmax else f"单套 {fmin} 帧")
+        if len(devices) > 1 and (distinct_topics or len(snips) >= 2):
+            parts.append(f"覆盖 {len(devices)} 类机型")
+        if 0 < len(approved) < total:
+            parts.append(f"其中已三签 {len(approved)}/{total} 套")
+        diff_zh = " · ".join(parts)
+
+    return {
+        "total_sets": total,
+        "approved_sets": len(approved),
+        "distinct_scenes_sample": snips[:5],
+        "frames_min": fmin,
+        "frames_max": fmax,
+        "distinct_devices": devices,
+        "channel_counts": ch_counts,
+        "difference_summary_zh": diff_zh,
+    }
+
+
 def _channel_nodes_from_leaves(leaves):
     out = []
     total = len(leaves)
@@ -356,7 +469,7 @@ def build_dataset_tree(
             platform=dev.get("platform") or obs.get("platform"),
             transport=dev.get("transport") or obs.get("transport"),
         )
-        bucket = os_registry.setdefault(info["os_key"], {**info, "devices": []})
+        bucket = os_registry.setdefault(info["os_key"], {**info, "os_detail": info["os_label"], "devices": []})
         raw_online = dev.get("online")
         raw_state = str(dev.get("state") or "").strip().lower()
         if raw_online is not None:
@@ -431,7 +544,7 @@ def build_dataset_tree(
                 fc["superseded_only"] += 1
             continue
 
-        os_registry.setdefault(os_info["os_key"], {**os_info, "devices": []})
+        os_registry.setdefault(os_info["os_key"], {**os_info, "os_detail": os_info["os_label"], "devices": []})
 
         gcat = games_catalog.setdefault(game_key, {
             "game_key": game_key, "game_name": game_name, "note_zh": game_note, "total_sets": 0,
@@ -510,16 +623,12 @@ def build_dataset_tree(
     for leaf in all_leaves:
         _add_leaf_to_rollup(global_rollup, leaf)
 
-    # Order OS buckets: OpenHarmony 7.1 -> HarmonyOS 4.3 -> Android flavors -> Desktop/Other.
+    # Order OS buckets by distinct capture pipelines: OpenHarmony 7.1 -> HarmonyOS 4.3 -> Android -> Desktop.
     os_order = {
         "openharmony-7.1": 0,
         "harmonyos-4.3": 1,
-        "android-16-redmagic": 2,
-        "android-16-coloros": 3,
-        "android-15-coloros": 4,
-        "android-magicos": 5,
-        "android-other": 6,
-        "desktop-linux": 7,
+        "android": 2,
+        "desktop-linux": 3,
     }
     for os_key in sorted(os_registry, key=lambda k: (os_order.get(k, 99), k)):
         os_entry = os_registry[os_key]
@@ -554,10 +663,13 @@ def build_dataset_tree(
                     _add_leaf_to_rollup(os_rollup, lf)
                 game_leaves.extend(m_leaves)
                 mlabel, mnote = MODALITY_META[mk]
+                vsum = _build_variants_summary(m_leaves, gcat["game_name"])
                 mod_nodes.append({
                     "modality_key": mk,
                     "modality_label": mlabel,
                     "note_zh": mnote,
+                    "difference_summary_zh": (vsum or {}).get("difference_summary_zh"),
+                    "variants_summary": vsum,
                     "rollup": _finalize_rollup(mod_rollup),
                     "channels": _channel_nodes_from_leaves(m_leaves),
                     "datasets": m_leaves,
@@ -578,6 +690,10 @@ def build_dataset_tree(
                 "channels": _channel_nodes_from_leaves(game_leaves),
                 "modalities": mod_nodes,
             })
+
+        # Only keep desktop-linux branch when real desktop datasets are present.
+        if os_key == "desktop-linux" and os_rollup["total_sets"] == 0:
+            continue
 
         os_nodes.append({
             "os_key": os_entry["os_key"],
