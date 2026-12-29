@@ -978,6 +978,24 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertEqual(sp_named["quality_annotations"]["passed_frames"], 1)
             self.assertEqual(sp_named["quality_annotations"]["flags_counts"], {"blur": 1})
 
+            # R3 P1: order-invariant two-pass exclusive claiming for explicit `frame-0001`/`frame-0002` names
+            # under BOTH `frame_annotations` and `quality_flags` top-level keys, forward and reversed order!
+            f_n1 = {"name": "frame-0001", "frame": 7, "tiers": {}}
+            f_n2 = {"name": "frame-0002", "frame": 7, "quality_pass": True, "tiers": {}}
+            for top_key in ("frame_annotations", "quality_flags"):
+                for order_name, pair in (("forward", [f_n1, f_n2]), ("reversed", [f_n2, f_n1])):
+                    with self.subTest(top_key=top_key, order=order_name):
+                        sp_ord = dataset_specs.compute_specs({
+                            top_key: {"frame-0001": {"flags": ["blur"]}},
+                            "frames": pair,
+                        })
+                        qa_ord = sp_ord["quality_annotations"]
+                        self.assertEqual(qa_ord["passed_frames"], 1)
+                        self.assertEqual(qa_ord["flagged_frames"], 1)
+                        self.assertEqual(qa_ord["flags_counts"], {"blur": 1})
+                        self.assertEqual(len(sp_ord["frame_annotations"]), 1)
+                        self.assertEqual(sp_ord["frame_annotations"][0]["frame"], "frame-0001")
+
             # R2 P2-3: dataset-level passed=False with explicit flagged_frames=0 must NOT fabricate per-frame flags
             sp_ds_fail = dataset_specs.compute_specs({
                 "quality_annotations": {

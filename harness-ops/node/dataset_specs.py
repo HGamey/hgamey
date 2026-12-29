@@ -124,42 +124,88 @@ def _safe_nonneg_int(val, default=0):
     return default
 
 
-def _resolve_top_level_frame_note(extra, entry, idx, key, key_counts, scoped_counts, name_counts):
-    """Resolve optional top-level `frame_annotations` / `quality_flags` entry for frame `idx` without
-    ever cross-contaminating duplicate bare frame numbers across rows."""
+def _resolve_top_level_frame_notes(extra, frames, keys):
+    """Resolve optional top-level `frame_annotations` / `quality_flags` entries across all rows using
+    order-invariant two-pass exclusive claiming:
+      Pass 1: claim exact unique `name`, then exact unique `job:frame` across the entire manifest.
+      Pass 2: only among unclaimed keys and unmatched rows, match positional `frame-XXXX` (for rows
+              without a conflicting explicit `name`) and globally unique bare `frame`/`f<frame>`.
+    """
+    n = len(frames)
     if isinstance(extra, list):
-        return extra[idx] if idx < len(extra) else None
-    if not isinstance(extra, dict):
-        return None
-    # 1. Exact explicit frame name (when unique)
-    raw_name = entry.get("name")
-    if isinstance(raw_name, str) and raw_name and name_counts.get(raw_name, 0) == 1 and raw_name in extra:
-        return extra[raw_name]
-    # 2. Scoped `job:frame` identifier (when unique)
-    job = entry.get("job")
-    scoped = f"{job}:{key}" if isinstance(job, str) and job else None
-    if scoped and scoped_counts.get(scoped, 0) == 1 and scoped in extra:
-        return extra[scoped]
-    # 3. Canonical download-list fallback name `frame-XXXX` (inherently unique by 1-based row index)
-    canonical = f"frame-{idx + 1:04d}"
-    if canonical in extra:
-        return extra[canonical]
-    # 4. Bare frame number ONLY when globally unique across the entire manifest
-    if key_counts[key] == 1:
-        if key in extra:
-            return extra[key]
-        if ("f" + key) in extra:
-            return extra["f" + key]
-    return None
+        return [extra[i] if i < len(extra) else None for i in range(n)]
+    if not isinstance(extra, dict) or not extra:
+        return [None] * n
+
+    key_counts = Counter(keys)
+    names = [
+        f.get("name") if (isinstance(f.get("name"), str) and f.get("name")) else None
+        for f in frames
+    ]
+    name_counts = Counter(nm for nm in names if nm)
+    scoped_keys = [
+        f"{f.get('job')}:{k}" if (isinstance(f.get("job"), str) and f.get("job")) else None
+        for f, k in zip(frames, keys)
+    ]
+    scoped_counts = Counter(sc for sc in scoped_keys if sc)
+
+    matched = [None] * n
+    claimed_keys = set()
+
+    # Pass 1a: exact unique `name`
+    for i, nm in enumerate(names):
+        if nm and name_counts[nm] == 1 and nm in extra and nm not in claimed_keys:
+            matched[i] = extra[nm]
+            claimed_keys.add(nm)
+
+    # Pass 1b: exact unique `job:frame`
+    for i, sc in enumerate(scoped_keys):
+        if matched[i] is None and sc and scoped_counts[sc] == 1 and sc in extra and sc not in claimed_keys:
+            matched[i] = extra[sc]
+            claimed_keys.add(sc)
+
+    # Pass 2a: unclaimed positional `frame-XXXX` (only when row has no conflicting explicit `name`)
+    pos_candidates = {}
+    for i in range(n):
+        if matched[i] is not None:
+            continue
+        canonical = f"frame-{i + 1:04d}"
+        if names[i] is not None and names[i] != canonical:
+            continue
+        if canonical in extra and canonical not in claimed_keys:
+            pos_candidates.setdefault(canonical, []).append(i)
+    for cand_key, idxs in pos_candidates.items():
+        if len(idxs) == 1:
+            matched[idxs[0]] = extra[cand_key]
+            claimed_keys.add(cand_key)
+
+    # Pass 2b: unclaimed globally unique bare `frame` / `f<frame>`
+    bare_candidates = {}
+    for i, key in enumerate(keys):
+        if matched[i] is not None or key_counts[key] != 1:
+            continue
+        cand_key = None
+        if key in extra and key not in claimed_keys:
+            cand_key = key
+        elif ("f" + key) in extra and ("f" + key) not in claimed_keys:
+            cand_key = "f" + key
+        if cand_key is not None:
+            bare_candidates.setdefault(cand_key, []).append(i)
+    for cand_key, idxs in bare_candidates.items():
+        if len(idxs) == 1:
+            matched[idxs[0]] = extra[cand_key]
+            claimed_keys.add(cand_key)
+
+    return matched
 
 
 def _extract_quality_annotations(manifest_doc, frames):
     """Extract structured `hgamey/quality-annotations@1` dataset & per-frame summary.
 
-    Merges inline per-frame fields strictly by row index and only applies top-level
-    `frame_annotations` / `quality_flags` on exact/unique frame identity so duplicate
-    jobless frame numbers never cross-contaminate. Preserves explicit dataset-level
-    `flagged_frames: 0` even when dataset-level `passed` is `False`.
+    Merges inline per-frame fields strictly by row index and resolves top-level
+    `frame_annotations` / `quality_flags` via order-invariant two-pass exclusive claiming so
+    duplicate jobless frame numbers and reverse-ordered explicit names never cross-contaminate.
+    Preserves explicit dataset-level `flagged_frames: 0` even when dataset-level `passed` is `False`.
     """
     top_qa = manifest_doc.get("quality_annotations")
     has_top = isinstance(top_qa, dict)
@@ -167,15 +213,7 @@ def _extract_quality_annotations(manifest_doc, frames):
     extra = manifest_doc.get("frame_annotations") or manifest_doc.get("quality_flags")
 
     keys = [str(frame.get("frame", i + 1)) for i, frame in enumerate(frames)]
-    key_counts = Counter(keys)
-    scoped_counts = Counter(
-        f"{frame.get('job')}:{k}" for frame, k in zip(frames, keys)
-        if isinstance(frame.get("job"), str) and frame.get("job")
-    )
-    name_counts = Counter(
-        frame.get("name") for frame in frames
-        if isinstance(frame.get("name"), str) and frame.get("name")
-    )
+    resolved_notes = _resolve_top_level_frame_notes(extra, frames, keys)
 
     annotated_frames = 0
     passed_frames = 0
@@ -184,14 +222,13 @@ def _extract_quality_annotations(manifest_doc, frames):
     failed_gates_counts = Counter()
     flagged_sample = []
 
-    for idx, (entry, key) in enumerate(zip(frames, keys)):
+    for idx, (entry, note) in enumerate(zip(frames, resolved_notes)):
         q_pass = entry.get("quality_pass")
         q_flags = _norm_str_list(entry.get("quality_flags"))
         q_gates = _norm_str_list(entry.get("quality_failed_gates"))
         raw_reason = entry.get("quality_reason_zh")
         q_reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else ""
 
-        note = _resolve_top_level_frame_note(extra, entry, idx, key, key_counts, scoped_counts, name_counts)
         note_dict = note if isinstance(note, dict) else ({"quality_flags": note} if note is not None else {})
         note_pass = note_dict.get("quality_pass")
         note_flags = list(dict.fromkeys(
@@ -227,9 +264,15 @@ def _extract_quality_annotations(manifest_doc, frames):
             for gt in merged_gates:
                 failed_gates_counts[gt] += 1
             if len(flagged_sample) < 20:
+                raw_name = entry.get("name")
                 job = entry.get("job")
                 frame_val = entry.get("frame")
-                fname = f"{job[:8]}-{frame_val}" if isinstance(job, str) and frame_val is not None else f"frame-{idx + 1:04d}"
+                if isinstance(raw_name, str) and raw_name:
+                    fname = raw_name
+                elif isinstance(job, str) and frame_val is not None:
+                    fname = f"{job[:8]}-{frame_val}"
+                else:
+                    fname = f"frame-{idx + 1:04d}"
                 flagged_sample.append({
                     "frame": fname,
                     "flags": merged_flags[:8],
@@ -554,14 +597,11 @@ def _annotations(doc, frames):
     extra = doc.get("frame_annotations") or doc.get("quality_flags") or {}
     keys = [str(frame.get("frame", i + 1)) for i, frame in enumerate(frames)]
     counts = Counter(keys)
-    scoped_counts = Counter(
-        f"{frame.get('job')}:{k}" for frame, k in zip(frames, keys)
-        if isinstance(frame.get("job"), str) and frame.get("job")
-    )
     name_counts = Counter(
         frame.get("name") for frame in frames
         if isinstance(frame.get("name"), str) and frame.get("name")
     )
+    resolved_notes = _resolve_top_level_frame_notes(extra, frames, keys)
 
     def labels(*values):
         result = {}
@@ -571,16 +611,23 @@ def _annotations(doc, frames):
                     result[word.strip()] = None
         return list(result)
 
-    for i, (frame, key) in enumerate(zip(frames, keys)):
+    for i, (frame, key, note) in enumerate(zip(frames, keys, resolved_notes)):
         job = frame.get("job")
         scoped = f"{job}:{key}" if isinstance(job, str) and job else None
-        note = _resolve_top_level_frame_note(extra, frame, i, key, counts, scoped_counts, name_counts)
+        raw_name = frame.get("name")
         data = note if isinstance(note, dict) else {"quality_flags": note}
         tags = labels(frame.get("quality_flags"), data.get("quality_flags"), data.get("flags"))
         gates = labels(frame.get("quality_failed_gates"), data.get("quality_failed_gates"), data.get("failed_gates"))
         reason = labels(frame.get("quality_reason_zh"), data.get("quality_reason_zh"), data.get("reason_zh"))
         if tags or gates or reason or frame.get("quality_pass") is False or data.get("quality_pass") is False:
-            frame_id = scoped if (scoped and counts[key] > 1) else (f"frame-{i + 1:04d}" if counts[key] > 1 else key)
+            if isinstance(raw_name, str) and raw_name and name_counts[raw_name] == 1:
+                frame_id = raw_name
+            elif scoped and counts[key] > 1:
+                frame_id = scoped
+            elif counts[key] > 1:
+                frame_id = f"frame-{i + 1:04d}"
+            else:
+                frame_id = key
             flags.append({"frame": frame_id,
                           "flags": tags, "gates": gates, "reason": "、".join(reason)})
     return flags
