@@ -689,12 +689,35 @@ class SkillsGatesService:
             })
         return head_sha, recipes
 
+    def _resolve_skill_dir(self, rel_dir):
+        """Locate a skill scan directory in either a source checkout or symlinked release deployment."""
+        primary = os.path.join(self.repo_root, rel_dir)
+        if os.path.isdir(primary):
+            return primary
+        candidates = []
+        top, _, rest = rel_dir.partition("/")
+        bins = getattr(self.jobs, "bins", None) if self.jobs is not None else None
+        if isinstance(bins, dict) and top in bins:
+            spec = bins[top]
+            if isinstance(spec, (tuple, list)) and len(spec) >= 2 and isinstance(spec[1], str) and spec[1]:
+                candidates.append(os.path.join(os.path.abspath(spec[1]), rest))
+        data_root = getattr(self.jobs, "data_root", None) if self.jobs is not None else None
+        if isinstance(data_root, str) and data_root:
+            abs_data = os.path.abspath(data_root)
+            if rel_dir == "phonefarm/skills":
+                candidates.append(os.path.join(abs_data, "skills"))
+            candidates.append(os.path.join(os.path.dirname(abs_data), rel_dir))
+        for cand in candidates:
+            if os.path.isdir(cand):
+                return cand
+        return None
+
     def _scan_skills(self):
         skills = []
         seen_paths = set()
         for rel_dir, default_layer in SKILL_SCAN_SUBDIRS:
-            abs_dir = os.path.join(self.repo_root, rel_dir)
-            if not os.path.isdir(abs_dir):
+            abs_dir = self._resolve_skill_dir(rel_dir)
+            if not abs_dir:
                 continue
             try:
                 entries = sorted(os.listdir(abs_dir))

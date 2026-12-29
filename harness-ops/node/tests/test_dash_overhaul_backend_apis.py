@@ -1142,6 +1142,51 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         finally:
             self._drain_caches()
 
+    def test_skills_scan_resolves_symlinked_release_layout(self):
+        """Production center symlinks `harness-ops -> releases/<rel>/harness-ops`, while `phonefarm`
+        and `game_opt_loop` live alongside `releases/` (or in configured `jobs.bins` cwds)."""
+        with tempfile.TemporaryDirectory() as td:
+            center = Path(td) / "center"
+            rel = center / "releases" / "20261229T000000-deadbeef"
+            (rel / "harness-ops" / "skills" / "sample-harness").mkdir(parents=True)
+            (rel / "harness-ops" / "skills" / "sample-harness" / "SKILL.md").write_text(
+                "---\nname: sample-harness\nlayer: platform\nsummary_20zh: 平台能力\ntags: [stage:capture]\n---\n",
+                encoding="utf-8",
+            )
+            (center / "phonefarm" / "skills" / "phonefarm").mkdir(parents=True)
+            (center / "phonefarm" / "skills" / "phonefarm" / "SKILL.md").write_text(
+                "---\nname: phonefarm\nlayer: platform\nsummary_20zh: 集群底座\ntags: [stage:capture]\n---\n",
+                encoding="utf-8",
+            )
+            (center / "game_opt_loop" / "skills" / "game_opt_loop").mkdir(parents=True)
+            (center / "game_opt_loop" / "skills" / "game_opt_loop" / "SKILL.md").write_text(
+                "---\nname: game_opt_loop\nlayer: platform\nsummary_20zh: 调优闭环\ntags: [stage:optimize]\n---\n",
+                encoding="utf-8",
+            )
+            fake_jobs = type("J", (), {
+                "data_root": str(center / "phonefarm"),
+                "bins": {
+                    "phonefarm": ("/bin/true", str(center / "phonefarm")),
+                    "game_opt_loop": ("/bin/true", str(center / "game_opt_loop")),
+                },
+                "experiment_mirror": None,
+                "dispatch": None,
+            })()
+            svc = skills_gates.SkillsGatesService(jobs=fake_jobs, repo_root=str(rel))
+            names = {s["name"] for s in svc.snapshot()["skills"]}
+            self.assertEqual(names, {"sample-harness", "phonefarm", "game_opt_loop"})
+
+            # Also verifies fallback via data_root sibling directory even when bins has no game_opt_loop entry.
+            fake_jobs_no_bins = type("J", (), {
+                "data_root": str(center / "phonefarm"),
+                "bins": {},
+                "experiment_mirror": None,
+                "dispatch": None,
+            })()
+            svc2 = skills_gates.SkillsGatesService(jobs=fake_jobs_no_bins, repo_root=str(rel))
+            names2 = {s["name"] for s in svc2.snapshot()["skills"]}
+            self.assertEqual(names2, {"sample-harness", "phonefarm", "game_opt_loop"})
+
 
 if __name__ == "__main__":
     unittest.main()
