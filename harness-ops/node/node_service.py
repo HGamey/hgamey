@@ -1633,10 +1633,11 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
 
         @staticmethod
         def _etag_matches(inm, quoted_etag):
-            if not inm:
+            if not inm or not quoted_etag:
                 return False
-            weak = f"W/{quoted_etag}"
-            return any(tok.strip() in (quoted_etag, weak, "*") for tok in inm.split(","))
+            bare = quoted_etag[2:] if quoted_etag.startswith("W/") else quoted_etag
+            weak = f"W/{bare}"
+            return any(tok.strip() in (bare, weak, "*") for tok in inm.split(","))
 
         def _send(self, code, data=b"", ctype="application/json", extra=None):
             if isinstance(data, (dict, list)):
@@ -2542,6 +2543,46 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 log(f"dataset download aborted: {rid} {name or '*'} range {start}-{end} "
                     f"{'client/transport' if client_side else 'source/other'} {type(exc).__name__}: {str(exc)[:120]}")
 
+        def _send_json_representation(self, raw_json, *, etag_token, sha256, extra_base=None):
+            """Send an immutable JSON representation with RFC 9110 §8.8.3.3 distinct ETag per encoding
+            (strong ETag for identity, weak `-gzip` ETag for gzip so cross-encoding If-Range never matches)
+            and RFC 9110 §15.4.5 `Vary: Accept-Encoding` on both 200 and 304."""
+            hdrs_in = getattr(self, "headers", None)
+            ae = hdrs_in.get("Accept-Encoding", "") if hdrs_in is not None else ""
+            inm = hdrs_in.get("If-None-Match", "") if hdrs_in is not None else ""
+            raw_etag = f'"{etag_token}"' if etag_token else None
+            gz_etag = f'W/"{etag_token}-gzip"' if etag_token else None
+            base = dict(extra_base or {})
+            base["X-Content-SHA256"] = sha256
+            base["X-Content-Type-Options"] = "nosniff"
+            base["Cache-Control"] = "private, max-age=3600" if etag_token else "no-store"
+            self._ensure_vary(base, "Accept-Encoding")
+            if len(raw_json) >= self._GZIP_MIN_BYTES and self._accepts_gzip(ae):
+                compressed = gzip.compress(raw_json, compresslevel=5)
+                if len(compressed) < len(raw_json):
+                    gz_hdr = {**base, "Content-Encoding": "gzip"}
+                    if gz_etag:
+                        gz_hdr["ETag"] = gz_etag
+                        if self._etag_matches(inm, gz_etag):
+                            hdr304 = {**base, "ETag": gz_etag}
+                            return self._send(304, b"", "application/json; charset=utf-8", hdr304)
+                    return self._send(200, compressed, "application/json; charset=utf-8", gz_hdr)
+            id_hdr = dict(base)
+            if raw_etag:
+                id_hdr["ETag"] = raw_etag
+                if self._etag_matches(inm, raw_etag):
+                    return self._send(304, b"", "application/json; charset=utf-8", id_hdr)
+            # Send uncompressed identity bytes without allowing _send to silently re-compress under strong ETag.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw_json)))
+            for k, v in id_hdr.items():
+                for one in (v if isinstance(v, list) else [v]):
+                    self.send_header(k, one)
+            self.end_headers()
+            if not getattr(self, "_head_only", False):
+                self.wfile.write(raw_json)
+
         def _result_source(self, source, q):
             blob, info = source
             if isinstance(info, dict) and "_source_path" in info:
@@ -2554,17 +2595,12 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                 # in the transaction. It needs no temporary file or rehash.
                 if "meta" in q:
                     return self._send(200, info)
-                etag = f'"{info["sha256"]}"' if info.get("sha256") else None
-                hdr = {
-                    "Content-Disposition": "attachment", "X-Content-SHA256": info["sha256"],
-                    "X-Content-Type-Options": "nosniff",
-                    "Cache-Control": "private, max-age=3600" if etag else "no-store",
-                }
-                if etag:
-                    hdr["ETag"] = etag
-                    if self._etag_matches(self.headers.get("If-None-Match", ""), etag):
-                        return self._send(304, b"", "application/json; charset=utf-8", hdr)
-                return self._send(200, blob, "application/json; charset=utf-8", hdr)
+                return self._send_json_representation(
+                    blob,
+                    etag_token=info.get("sha256"),
+                    sha256=info["sha256"],
+                    extra_base={"Content-Disposition": "attachment"},
+                )
             with blob:
                 # Immutable small JSON sources (e.g. previews.json, dataset-manifest.json) benefit from gzip +
                 # ETag/304 + private cache when served as a full GET/HEAD without chunked/meta params.
@@ -2572,17 +2608,36 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         and isinstance(info.get("size"), int) and info["size"] <= (4 << 20)
                         and not (set(q) & {"meta", "offset", "etag"})):
                     self._verify_stream_blob(blob, info)
-                    etag = f'"{info["etag"]}"'
-                    cache_hdr = {"Cache-Control": "private, max-age=3600", "ETag": etag,
-                                 "X-Content-SHA256": info["sha256"], "X-Total-Size": str(info["size"])}
+                    has_range = bool((self.headers.get("Range") or "").strip())
+                    inm = self.headers.get("If-None-Match", "")
+                    ae = self.headers.get("Accept-Encoding", "")
+                    raw_etag = f'"{info["etag"]}"'
+                    gz_etag = f'W/"{info["etag"]}-gzip"'
+                    base_hdr = {
+                        "Cache-Control": "private, max-age=3600",
+                        "X-Content-SHA256": info["sha256"],
+                        "X-Total-Size": str(info["size"]),
+                        "Vary": "Accept-Encoding",
+                    }
                     # Per RFC 9110 §14.2, evaluate If-None-Match before Range processing.
-                    if self._etag_matches(self.headers.get("If-None-Match", ""), etag):
-                        return self._send(304, b"", "application/json; charset=utf-8", cache_hdr)
-                    if not (self.headers.get("Range") or "").strip():
+                    if has_range:
+                        if self._etag_matches(inm, raw_etag):
+                            return self._send(304, b"", "application/json; charset=utf-8", {**base_hdr, "ETag": raw_etag})
+                    else:
+                        wants_gz = info["size"] >= self._GZIP_MIN_BYTES and self._accepts_gzip(ae)
+                        if wants_gz and self._etag_matches(inm, gz_etag):
+                            return self._send(304, b"", "application/json; charset=utf-8", {**base_hdr, "ETag": gz_etag})
+                        if (not wants_gz) and self._etag_matches(inm, raw_etag):
+                            return self._send(304, b"", "application/json; charset=utf-8", {**base_hdr, "ETag": raw_etag})
                         blob.seek(0)
                         raw_json = blob.read(info["size"] + 1)
                         if len(raw_json) == info["size"]:
-                            return self._send(200, raw_json, "application/json; charset=utf-8", cache_hdr)
+                            return self._send_json_representation(
+                                raw_json,
+                                etag_token=info["etag"],
+                                sha256=info["sha256"],
+                                extra_base={"X-Total-Size": str(info["size"])},
+                            )
                         blob.seek(0)
                 return self._stream_out(blob, info, q)
 

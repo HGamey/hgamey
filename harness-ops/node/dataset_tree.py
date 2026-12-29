@@ -156,34 +156,35 @@ def _leaf_channel_state(ch_info):
     return "missing"
 
 
+_PLACEHOLDER_PUNCT_RE = re.compile(r"^[\s—–\-_./\\?？]+$")
 _DEFECT_MISSING_RE = re.compile(
-    r"(?:原因待补录|待补录|未知|损坏|丢帧|黑屏|失败|错误|异常|截断|崩溃|漏导|\btodo\b|\btbd\b|defect|corrupt|broken|error|failed)",
+    r"(?:原因待补录|待补录|待补充|待核|未知|暂无|无说明|丢失|缺失|损坏|丢帧|黑屏|失败|错误|异常|截断|崩溃|漏导"
+    r"|\bn/?a\b|\bnone\b|\bnull\b|\bunknown\b|\btodo\b|\btbd\b|\bmissing\b|\blost\b|\bdrop(?:ped)?\b"
+    r"|defect|corrupt|broken|error|failed)",
     re.I,
 )
 
 
 def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
-    """Strictly evaluate channel completeness against provable pipeline contracts (zero fabrication).
+    """Strictly evaluate channel completeness against known game pipeline contracts (zero fabrication).
 
     Returns `{"met": True | False | None, "required": [...], "profile_zh": "..."}`.
-    `met` is `None` when the capture pipeline cannot be provably identified (`required == []`).
-    `met` is `True` only when `frames > 0`, `required` is non-empty, every required channel has
-    `coverage_state == "full"`, and no remaining standard channel is partial or has an
-    unexplained / placeholder / defective omission.
+    - Known game pipelines are matched strictly by `game_key` (`genshin` / `yh` / `roco`) and can NEVER
+      be downgraded by auxiliary channels like `dynamic_mask`.
+    - Unknown game pipelines always stay `{"met": None, "required": [], "profile_zh": "管线待核"}`.
+    - `met` is `True` only when `frames > 0`, every required channel has `coverage_state == "full"`,
+      and every non-required standard channel is either `full` or carries an explicit, non-placeholder,
+      non-defect explanation in `missing_channels`.
     """
-    extra = {str(x).lower() for x in ((std_cov or {}).get("extra_channels") or [])}
-    has_full_gbuffer = all(
-        _leaf_channel_state((std_ch or {}).get(c)) == "full" for c in ("albedo", "normal", "material")
-    )
-    if game_key == "roco" or ("dynamic_mask" in extra and not has_full_gbuffer):
-        required = ["tonemapped", "lit_hdr", "depth"]
-        profile_zh = "UE4 前向渲染 · 3 核心通道（配动体掩码）"
+    if game_key == "genshin":
+        required = ["tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"]
+        profile_zh = "Unity 延迟渲染 · 6 核心通道"
     elif game_key == "yh":
         required = ["tonemapped", "lit_hdr", "depth", "motion_vectors", "albedo", "normal", "material"]
         profile_zh = "UE5 延迟渲染 Vulkan · 7 核心通道"
-    elif game_key == "genshin":
-        required = ["tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"]
-        profile_zh = "Unity 延迟渲染 · 6 核心通道"
+    elif game_key == "roco":
+        required = ["tonemapped", "lit_hdr", "depth"]
+        profile_zh = "UE4 前向渲染 · 3 核心通道"
     else:
         return {"met": None, "required": [], "profile_zh": "管线待核"}
 
@@ -205,7 +206,7 @@ def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
         if st == "partial":
             return {"met": False, "required": required, "profile_zh": profile_zh}
         reason = str(missing_map.get(ch) or "").strip()
-        if not reason or _DEFECT_MISSING_RE.search(reason):
+        if not reason or _PLACEHOLDER_PUNCT_RE.match(reason) or _DEFECT_MISSING_RE.search(reason):
             return {"met": False, "required": required, "profile_zh": profile_zh}
 
     return {"met": True, "required": required, "profile_zh": profile_zh}

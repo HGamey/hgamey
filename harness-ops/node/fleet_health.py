@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -20,8 +21,10 @@ DEFAULT_RETIRED_NODE_AGE_S = 3 * 86400.0
 DEFAULT_RETIRED_DEVICE_AGE_S = 3 * 86400.0
 
 # Public smartphone model-code catalog (generic hardware facts only; zero serials/PII).
+# Reference: Huawei official HarmonyOS supported device list (`LMR-AL10` = Pura 80 Pro+, `LMU-AL10` = Pura 80 Ultra).
 PUBLIC_DEVICE_MODELS = {
-    "LMR-AL10": {"market_name": "HUAWEI Pura 80 Ultra", "soc": "Kirin 9020", "gpu": "Maleoon 920"},
+    "LMU-AL10": {"market_name": "HUAWEI Pura 80 Ultra", "soc": "Kirin 9020", "gpu": "Maleoon 920"},
+    "LMR-AL10": {"market_name": "HUAWEI Pura 80 Pro+", "soc": "Kirin 9020", "gpu": "Maleoon 920"},
     "LMR-AL00": {"market_name": "HUAWEI Pura 80 Pro", "soc": "Kirin 9020", "gpu": "Maleoon 920"},
     "NX809J": {"market_name": "REDMAGIC 11 Pro", "soc": "Snapdragon 8 Elite Gen 5", "gpu": "Adreno 840"},
     "PLC110": {"market_name": "OnePlus Ace 5 Ultra", "soc": "Dimensity 9400+", "gpu": "Immortalis-G925"},
@@ -30,16 +33,30 @@ PUBLIC_DEVICE_MODELS = {
     "PHP110": {"market_name": "OnePlus Ace 2V", "soc": "Dimensity 9000", "gpu": "Mali-G710"},
     "AAP-AN00": {"market_name": "HONOR Win", "soc": "Snapdragon 8 Elite Gen 5", "gpu": "Adreno 840"},
 }
+_MODEL_CODE_PATTERNS = tuple(
+    (code, re.compile(rf"(?<![A-Z0-9]){re.escape(code)}(?![A-Z0-9])"), meta)
+    for code, meta in PUBLIC_DEVICE_MODELS.items()
+)
+
+
+def is_device_retired(*, online, seen_at, now, retired_device_age_s=DEFAULT_RETIRED_DEVICE_AGE_S):
+    """Canonical device retirement predicate shared by `fleet_health` and `job_selection`."""
+    return (
+        not online
+        and isinstance(seen_at, (int, float))
+        and not isinstance(seen_at, bool)
+        and (float(now) - float(seen_at)) > float(retired_device_age_s)
+    )
 
 
 def describe_device_model(model_text):
-    """Return public market name / SoC / GPU metadata when a known hardware model code is present."""
+    """Return public market name / SoC / GPU metadata when a standalone known model code token is present."""
     raw = str(model_text or "").strip()
     if not raw:
         return {}
     upper = raw.upper()
-    for code, meta in PUBLIC_DEVICE_MODELS.items():
-        if code in upper:
+    for code, pat, meta in _MODEL_CODE_PATTERNS:
+        if pat.search(upper):
             return {
                 "model_code": code,
                 "market_name": meta["market_name"],

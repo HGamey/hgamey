@@ -525,6 +525,21 @@ class NodeResults:
         cursor = encode_cursor([self.node_id, filters, upper, rows[limit - 1]["sequence"]]) if len(rows) > limit else None
         return {"schema_version": 1, "node_id": self.node_id, "items": items, "next_cursor": cursor}
 
+    def dataset_version_stamps(self):
+        """Batch-read `(registered_at, sha256(manifest+observations))` per dataset in one SQLite query."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT result_id, registered_at, manifest, observations FROM results "
+                "WHERE json_extract(manifest, '$.dataset') IS NOT NULL"
+            ).fetchall()
+        stamps = {}
+        for row in rows:
+            digest = hashlib.sha256(
+                (str(row["manifest"] or "") + "\n" + str(row["observations"] or "")).encode("utf-8")
+            ).hexdigest()[:16]
+            stamps[row["result_id"]] = (row["registered_at"], digest)
+        return stamps
+
     def _open_source(self, source):
         if source["kind"] == "attachment":
             root = SafeRoot(self.jobs.data_root)

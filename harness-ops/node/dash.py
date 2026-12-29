@@ -109,6 +109,16 @@ def _accepts_gzip(header):
     return False
 
 
+def _command_js_stat_stamp():
+    """Stat-only dependency signature for `command.js` and `command-*.js` (zero file opens on hot hits)."""
+    stamps = []
+    for fn in sorted(os.listdir(STATIC_DIR)):
+        if fn == "command.js" or (fn.startswith("command-") and fn.endswith(".js")):
+            st = os.stat(os.path.join(STATIC_DIR, fn))
+            stamps.append((fn, st.st_mtime_ns, st.st_size))
+    return tuple(stamps)
+
+
 def _asset_version(name, _seen=None):
     if name == "mark.svg":
         return MARK_VERSION
@@ -125,6 +135,10 @@ def _asset_version(name, _seen=None):
                 version = hashlib.sha256(f.read()).hexdigest()[:12]
             _asset_versions[name] = (stamp, version)
             return version
+        dep_stamp = _command_js_stat_stamp()
+        known = _asset_versions.get(name)
+        if known and known[0] == dep_stamp:
+            return known[1]
         seen = set() if _seen is None else set(_seen)
         if name in seen:
             with open(path, "rb") as f:
@@ -134,7 +148,7 @@ def _asset_version(name, _seen=None):
             raw = f.read()
         rewritten = _versioned_es_imports(raw, _seen=seen)
         version = hashlib.sha256(rewritten).hexdigest()[:12]
-        _asset_versions[name] = ((st.st_mtime_ns, st.st_size, version), version)
+        _asset_versions[name] = (dep_stamp, version)
         return version
     except OSError:
         return None
@@ -626,13 +640,18 @@ class Dash:
             model = getattr(self, "_command_model", None)
             if model is None:
                 self._command_model = model = dash_command.CommandModel(self.job_service, getattr(self, "monitor", None))
-            q = parse_qs(query)
+            q = parse_qs(query, keep_blank_values=True)
             all_jobs = q.get("all") == ["1"]
             days = None
-            if "days" in q and q["days"]:
+            if "days" in q:
+                raw_days = q["days"]
+                if len(raw_days) != 1 or not str(raw_days[0]).strip():
+                    return self._send(h, 400, {"error": "days must be an integer between 1 and 365"})
                 try:
-                    days = max(1, min(365, int(q["days"][0])))
+                    days = int(raw_days[0])
                 except ValueError:
+                    return self._send(h, 400, {"error": "days must be an integer between 1 and 365"})
+                if days < 1 or days > 365:
                     return self._send(h, 400, {"error": "days must be an integer between 1 and 365"})
             try:
                 return self._send(h, 200, model.get(all_jobs=all_jobs, days=days))
@@ -877,6 +896,12 @@ class Dash:
             cache = {}
             self._samples_cache = cache
         now_m = time.monotonic()
+        stamps_by_rid = {}
+        if hasattr(results, "dataset_version_stamps"):
+            try:
+                stamps_by_rid = results.dataset_version_stamps() or {}
+            except (OSError, ValueError, sqlite3.Error):
+                stamps_by_rid = {}
         items_meta = []
         query = {"datasets": ["1"], "limit": ["100"]}
         while True:
@@ -890,7 +915,12 @@ class Dash:
         for item in items_meta:
             rid = item["result_id"]
             current_ids.add(rid)
-            ver_key = (item.get("registered_at"), item.get("manifest_sha256"), item.get("superseded_by"))
+            ver_key = (
+                item.get("registered_at"),
+                stamps_by_rid.get(rid),
+                item.get("manifest_sha256"),
+                item.get("superseded_by"),
+            )
             hit = None
             if not refresh:
                 with lock:
@@ -1642,66 +1672,104 @@ class Dash:
             include_retired=include_retired,
         )
         pw = self._phone_work()
-        # Only count busy devices that belong to currently active/online nodes (ignore historical ghost target rows).
-        # Resolve local serials to the canonical `/dash/api/phones` ref (`<node_id>/<quote(device_id_or_serial)>`).
-        local_dev_id_by_serial = {}
-        for rd in (reg_devices or []):
-            if not isinstance(rd, dict):
+        # Derive busy device refs directly from the canonical `job_selection.phones` projection over the
+        # exact same local/remote snapshots so `busy_device_refs` matches `/dash/api/phones` 1-to-1,
+        # deduplicates dual-alias registrations, and excludes disappeared devices even on ready nodes.
+        local_queue_snap = {}
+        if js is not None and getattr(js, "dispatch", None) is not None and hasattr(js.dispatch, "snapshot"):
+            try:
+                local_queue_snap = js.dispatch.snapshot() or {}
+            except (OSError, ValueError, sqlite3.Error):
+                local_queue_snap = {}
+        if not ((local_queue_snap.get("lease") or {}).get("device_scopes") or {}).get("devices") and reg_devices:
+            reg_scopes = []
+            for rd in reg_devices:
+                if not isinstance(rd, dict):
+                    continue
+                did = rd.get("device_id") or rd.get("id")
+                aliases = [a for a in [rd.get("serial"), *(rd.get("aliases") or [])] if a]
+                if did and aliases:
+                    reg_scopes.append({"device_id": str(did), "aliases": aliases, "status": "clear"})
+            if reg_scopes:
+                local_queue_snap = {
+                    **local_queue_snap,
+                    "lease": {**(local_queue_snap.get("lease") or {}),
+                              "device_scopes": {"registry_revision": 0, "global": {"status": "clear"}, "devices": reg_scopes}},
+                }
+        local_fleet_for_phones = local_fleet_snap
+        if not (local_fleet_for_phones or {}).get("devices"):
+            # Keep consistency when `fleet_health.evaluate` was mocked or supplied synthetic online local devices.
+            fh_local = [
+                {"serial": d.get("serial"), "model": d.get("model"), "online": bool(d.get("online"))}
+                for d in fh["devices"]
+                if d.get("node_id") == local_node_id and d.get("serial")
+            ]
+            if fh_local:
+                local_fleet_for_phones = {"devices": fh_local, "stale": False}
+        local_phones = job_selection.phones(
+            local_node_id, "local", {"fleet": local_fleet_for_phones, "queue": local_queue_snap}, True
+        )
+        local_phone_by_exact = {}
+        local_phone_by_norm = {}
+        for ph in local_phones:
+            if not ph.get("connected"):
                 continue
-            did = rd.get("device_id") or rd.get("id")
-            if not did:
-                continue
-            for alias in [rd.get("serial"), *(rd.get("aliases") or [])]:
-                if alias:
-                    local_dev_id_by_serial[fleet_health.normalize_serial(alias)] = str(did)
-        active_local_serials = {
-            fleet_health.normalize_serial(d.get("serial"))
-            for d in fh["devices"]
-            if d.get("node_id") == local_node_id and d.get("online")
-        }
+            for key_s in [ph.get("serial"), *(ph.get("aliases") or [])]:
+                if key_s:
+                    local_phone_by_exact.setdefault(str(key_s), ph)
+                    local_phone_by_norm.setdefault(fleet_health.normalize_serial(key_s), ph)
         active_remote_nodes = {n["node_id"] for n in fh["nodes"] if not n.get("local") and n.get("status") == "ready"}
-        remote_serial_by_ref = {}
+        remote_phone_by_ref = {}
         for entry in (remote_nodes or []):
             if not isinstance(entry, dict) or entry.get("node_id") not in active_remote_nodes:
                 continue
             rnid = entry["node_id"]
-            rscopes = (((entry.get("snapshot") or {}).get("queue") or {}).get("lease") or {}).get("device_scopes") or {}
-            for rd in (rscopes.get("devices") or []):
-                if isinstance(rd, dict) and rd.get("device_id"):
-                    rref = f"{rnid}/{quote(str(rd['device_id']), safe='')}"
-                    aliases = rd.get("aliases") or []
-                    if aliases:
-                        remote_serial_by_ref[rref] = str(aliases[0])
+            rsnap = entry.get("snapshot") or {}
+            if not ((rsnap.get("fleet") or {}).get("devices")):
+                fh_rem = [
+                    {"serial": d.get("serial"), "model": d.get("model"), "online": bool(d.get("online"))}
+                    for d in fh["devices"]
+                    if d.get("node_id") == rnid and d.get("serial")
+                ]
+                if fh_rem:
+                    rsnap = {**rsnap, "fleet": {"devices": fh_rem, "stale": False}}
+            for ph in job_selection.phones(rnid, entry.get("name") or rnid[:8], rsnap, True):
+                if ph.get("connected"):
+                    remote_phone_by_ref[ph["ref"]] = ph
+
         busy_device_entries = []
+        seen_busy_refs = set()
         for s, holder in (pw.get("local") or {}).items():
-            norm_s = fleet_health.normalize_serial(s)
-            if norm_s not in active_local_serials:
+            ph = local_phone_by_exact.get(str(s)) or local_phone_by_norm.get(fleet_health.normalize_serial(s))
+            if ph is None:
                 continue
-            dev_id = local_dev_id_by_serial.get(norm_s) or str(s)
-            ref = f"{local_node_id}/{quote(dev_id, safe='')}"
+            ref = ph["ref"]
+            if ref in seen_busy_refs:
+                continue
+            seen_busy_refs.add(ref)
             h = holder if isinstance(holder, dict) else {}
             busy_device_entries.append({
                 "ref": ref,
                 "node_id": local_node_id,
-                "device_id": dev_id,
-                "serial": str(s),
+                "device_id": ph["device_id"],
+                "serial": ph["serial"],
                 "local": True,
                 "job_id": h.get("job_id"),
                 "label": h.get("label"),
             })
         for ref, holder in (pw.get("remote") or {}).items():
-            if not isinstance(ref, str) or "/" not in ref:
+            if not isinstance(ref, str) or ref in seen_busy_refs:
                 continue
-            rnid, _, encoded_id = ref.partition("/")
-            if rnid not in active_remote_nodes:
+            ph = remote_phone_by_ref.get(ref)
+            if ph is None:
                 continue
-            dev_id = unquote(encoded_id)
+            seen_busy_refs.add(ref)
             h = holder if isinstance(holder, dict) else {}
             busy_device_entries.append({
                 "ref": ref,
-                "node_id": rnid,
-                "device_id": dev_id,
-                "serial": remote_serial_by_ref.get(ref) or dev_id,
+                "node_id": ph["node_id"],
+                "device_id": ph["device_id"],
+                "serial": ph["serial"],
                 "local": False,
                 "job_id": h.get("job_id"),
                 "label": h.get("label"),
@@ -1734,6 +1802,8 @@ class Dash:
                     ds = it.get("dataset") or {}
                     st = (smap.get(rid) or {}).get("audit_status") or "pending_redteam"
                     is_sup = bool(it.get("superseded_by"))
+                    if is_sup:
+                        redteam["superseded_count"] += 1
                     if st in ("vetoed", "quarantined"):
                         redteam["vetoed"] += 1
                         if is_sup:
@@ -1742,7 +1812,6 @@ class Dash:
                             redteam["vetoed_active"] += 1
                         continue
                     if is_sup:
-                        redteam["superseded_count"] += 1
                         continue
                     redteam["total_current"] += 1
                     if st in redteam:
@@ -2021,16 +2090,18 @@ class Dash:
         it sent there (the phone it chose, the state last reported), excluding stale rows on disconnected/unknown nodes."""
         center = getattr(self.job_service, "center", None) if self.job_service else None
         directory = getattr(self.job_service, "directory", None) if self.job_service else None
-        active_remote_nodes = None
-        if directory is not None:
-            try:
-                active_remote_nodes = {
-                    entry.get("node_id")
-                    for entry in directory.list()
-                    if isinstance(entry, dict) and (entry.get("connection") or {}).get("status") == "ready"
-                }
-            except (OSError, ValueError, sqlite3.Error):
-                active_remote_nodes = None
+        active_remote_nodes = set()
+        if directory is None:
+            return {}
+        try:
+            active_remote_nodes = {
+                entry.get("node_id")
+                for entry in directory.list()
+                if isinstance(entry, dict) and (entry.get("connection") or {}).get("status") == "ready"
+            }
+        except (OSError, ValueError, sqlite3.Error):
+            # Fail closed when directory state is unavailable so stale claimed rows never leak as busy.
+            return {}
         try:
             if center is not None:
                 records = (center.targets.active_rows(("claimed", "blocked"))

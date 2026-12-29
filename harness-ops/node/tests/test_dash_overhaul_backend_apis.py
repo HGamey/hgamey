@@ -327,7 +327,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertIn("UE4 Forward", roco_leaf["missing_channels"]["motion_vectors"])
 
             # 3. True lossless 1440p & 540p inline image serving + exact dimensions + #264 per-frame png + fail-closed 415
-            self.assertEqual(dataset_specs.CACHE_VERSION, 7)
+            self.assertEqual(dataset_specs.CACHE_VERSION, 8)
             self.assertEqual(dataset_specs.CHANNEL_NOTES_ZH["motion_vectors"], "屏幕空间运动矢量，异环B=1标动体")
             # Legacy composited `ui` must NOT count as independent transparent `ui_layer`!
             legacy_ui_specs = dataset_specs.compute_specs({
@@ -1769,13 +1769,15 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertIn(old_jid, all_ids)
         self.assertIn(new_jid, all_ids)
         self.assertFalse(cmd_all["job_stats"]["truncated"])
-        # Invalid days query -> 400
-        self.assertEqual(self.web("GET", "/command?days=abc", steer=False)[0], 400)
+        # Invalid days queries -> strict 400 (empty, 0, negative, >365, duplicate, non-int)
+        for bad_q in ("days=abc", "days=", "days=0", "days=-1", "days=366", "days=1&days=2"):
+            self.assertEqual(self.web("GET", f"/command?{bad_q}", steer=False)[0], 400, bad_q)
 
         # 3. /dash/api/datasets/samples memory cache + ?inline=1 max-age=86400 + 304 + JSON source gzip/304
         png_1440 = _make_png(3184, 1440)
         jid_ds = "333333333333"
         manifest_doc = {
+            "notes_pad": "x" * 900,  # ensure dataset-manifest.json exceeds _GZIP_MIN_BYTES (512 B)
             "frames": [{
                 "job": jid_ds, "frame": "1",
                 "tiers": {
@@ -1796,14 +1798,24 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             png_files={"t.png": png_1440, "a.png": png_1440, "n.png": png_1440, "m.png": png_1440},
             extra_files={"d.exr": b"\x76\x2f\x31\x01" + b"\x00" * 12},
         )
-        # Inferred missing channels eliminate "原因待补录" on 6-ch pure-3D manifests
+        # Explicit missing_channels stays empty (zero backend fabrication); hints live separately
         sp = self.web("GET", "/datasets/specs", steer=False)[1]["items"]["gi-blitz-inferred-compact"]
-        self.assertIn("lit_hdr", sp["missing_channels"])
-        self.assertIn("ui_layer", sp["missing_channels"])
-        # Warm /datasets/samples does not re-invoke dataset_samples.samples()
+        self.assertEqual(sp["missing_channels"], {})
+        self.assertIn("lit_hdr", sp["missing_channel_hints"])
+        self.assertIn("ui_layer", sp["missing_channel_hints"])
+        # Warm /datasets/samples uses real SQLite dataset_version_stamps() and caches cleanly
+        stamps_live = self.jobs.results.dataset_version_stamps()
+        self.assertIn("gi-blitz-inferred-compact", stamps_live)
+        self.assertIsNotNone(stamps_live["gi-blitz-inferred-compact"][1])
         self.assertEqual(self.web("GET", "/datasets/samples", steer=False)[0], 200)
         with mock.patch("dataset_samples.samples", side_effect=AssertionError("expected samples cache hit")):
             self.assertEqual(self.web("GET", "/datasets/samples", steer=False)[0], 200)
+        # Changing dataset_version_stamps() invalidates the cache on the very next read
+        with mock.patch.object(self.jobs.results, "dataset_version_stamps",
+                               return_value={"gi-blitz-inferred-compact": (now_ts, "changed-digest")}), \
+                mock.patch("dataset_samples.samples", return_value=[]) as mocked_samples:
+            self.assertEqual(self.web("GET", "/datasets/samples", steer=False)[0], 200)
+            self.assertGreaterEqual(mocked_samples.call_count, 1)
         # ?inline=1 lossless 1440p gets private, max-age=86400 + ETag + 304 (without Content-Length)
         f0 = self.web("GET", "/results/gi-blitz-inferred-compact/download?list=1", steer=False)[1]["frames"][0]["name"]
         in_url = f"/dash/api/results/gi-blitz-inferred-compact/download?frame={f0}&tier=3184x1440&channel=tonemapped&inline=1"
@@ -1815,16 +1827,39 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertEqual(st_in304, 304)
         self.assertNotIn("content-length", hin304)
         self.assertEqual(bin304, b"")
-        # File-backed JSON source (dataset-manifest) gets gzip + private, max-age=3600 + ETag + 304
+        # File-backed JSON source: distinct weak gzip ETag vs strong identity ETag (RFC 9110 §8.8.3.3 & §15.4.5)
         src_url = "/dash/api/results/gi-blitz-inferred-compact/sources/dataset-manifest"
-        st_jsrc, h_jsrc, b_jsrc = raw_req(src_url, {"Accept-Encoding": "gzip"})
-        self.assertEqual(st_jsrc, 200)
-        self.assertEqual(h_jsrc.get("cache-control"), "private, max-age=3600")
-        self.assertTrue(h_jsrc.get("etag"))
-        payload_jsrc = gzip.decompress(b_jsrc) if h_jsrc.get("content-encoding") == "gzip" else b_jsrc
-        self.assertIn("frames", json.loads(payload_jsrc.decode("utf-8")))
-        st_j304, h_j304, b_j304 = raw_req(src_url, {"If-None-Match": h_jsrc["etag"], "Range": "bytes=0-15"})
+        st_gz, h_gz, b_gz = raw_req(src_url, {"Accept-Encoding": "gzip"})
+        self.assertEqual(st_gz, 200)
+        self.assertEqual(h_gz.get("content-encoding"), "gzip")
+        self.assertEqual(h_gz.get("cache-control"), "private, max-age=3600")
+        self.assertIn("accept-encoding", (h_gz.get("vary") or "").lower())
+        self.assertTrue((h_gz.get("etag") or "").startswith('W/"'))
+        self.assertIn("frames", json.loads(gzip.decompress(b_gz).decode("utf-8")))
+        st_id, h_id, b_id = raw_req(src_url, {"Accept-Encoding": "identity"})
+        self.assertEqual(st_id, 200)
+        self.assertNotIn("content-encoding", h_id)
+        self.assertIn("accept-encoding", (h_id.get("vary") or "").lower())
+        self.assertTrue((h_id.get("etag") or "").startswith('"'))
+        self.assertNotEqual(h_gz["etag"], h_id["etag"])
+        # Cross-encoding If-Range with gzip ETag + identity Range MUST return full 200 raw bytes, NEVER 206!
+        st_xr, _, b_xr = raw_req(src_url, {
+            "Accept-Encoding": "identity", "If-Range": h_gz["etag"], "Range": "bytes=1-18",
+        })
+        self.assertEqual(st_xr, 200)
+        self.assertEqual(b_xr, b_id)
+        # Same-encoding gzip 304 retains Vary: Accept-Encoding and omits Content-Length
+        st_gz304, h_gz304, b_gz304 = raw_req(src_url, {"Accept-Encoding": "gzip", "If-None-Match": h_gz["etag"]})
+        self.assertEqual(st_gz304, 304)
+        self.assertIn("accept-encoding", (h_gz304.get("vary") or "").lower())
+        self.assertNotIn("content-length", h_gz304)
+        self.assertEqual(b_gz304, b"")
+        # Same-encoding identity 304 with Range evaluates If-None-Match first & retains Vary: Accept-Encoding
+        st_j304, h_j304, b_j304 = raw_req(src_url, {
+            "Accept-Encoding": "identity", "If-None-Match": h_id["etag"], "Range": "bytes=0-15",
+        })
         self.assertEqual(st_j304, 304)
+        self.assertIn("accept-encoding", (h_j304.get("vary") or "").lower())
         self.assertNotIn("content-length", h_j304)
         self.assertEqual(b_j304, b"")
 
@@ -1873,15 +1908,20 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertEqual(sum_g["fleet_health"]["busy_devices"], 0)
             self.assertEqual(sum_g["fleet_health"]["busy_device_refs"], [])
 
-        # 3d. job_selection.phones() retired flag aligns with fleet_health 3-day threshold
+        # 3d. job_selection.phones() retired flag aligns 100% with fleet_health 3-day threshold
         import job_selection
         ph_rows = job_selection.phones(
             "node-remote-1", "remote-host",
             {
                 "fleet": {
                     "stale": False,
-                    "devices": [{"serial": "ONLINE1", "model": "NX809J", "online": True}],
-                    "last_seen": {"ONLINE1": now_ts - 5, "OLD1": now_ts - 10 * 86400},
+                    "devices": [
+                        {"serial": "ONLINE1", "model": "NX809J", "online": True},
+                        {"serial": "hdc:simA", "model": "LMR-AL10", "online": False},
+                        {"serial": "OWNSEEN1", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400},
+                        {"serial": "OBS_NOTS", "model": None, "online": False},
+                    ],
+                    "last_seen": {"ONLINE1": now_ts - 5, "OLD1": now_ts - 10 * 86400, "simA": now_ts - 4 * 86400},
                 },
                 "queue": {
                     "items": [],
@@ -1905,6 +1945,9 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertEqual(by_s["ONLINE1"]["market_name"], "REDMAGIC 11 Pro")
         self.assertTrue(by_s["NEVER1"]["retired"])
         self.assertTrue(by_s["OLD1"]["retired"])
+        self.assertTrue(by_s["hdc:simA"]["retired"])
+        self.assertTrue(by_s["OWNSEEN1"]["retired"])
+        self.assertFalse(by_s["OBS_NOTS"]["retired"])
 
         # 4. G-RT6 no double-rounding (52/55 -> pass_pct == 94.5, NOT 94.6!) & Chinese skip_reason_zh
         svc = skills_gates.SkillsGatesService(jobs=self.jobs)
@@ -1919,13 +1962,17 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         unmatched_reasons = " ".join(u["skip_reason_zh"] for u in snap["simulation"]["unmatched_skills"])
         self.assertIn("洛克王国", unmatched_reasons)
         self.assertIn("纯血鸿蒙 7.1", unmatched_reasons)
-        self.assertNotIn("game 不匹配", unmatched_reasons)
-        self.assertNotIn("stage 不匹配", unmatched_reasons)
+        for leaked in ("game 不匹配", "stage 不匹配", "research", "remote-ops", "optimize", "diagnose"):
+            self.assertNotIn(leaked, unmatched_reasons)
 
-        # 5. Public device model -> market name + SoC/GPU catalog & summary true task_counts / superseded_count
-        hw = fleet_health.describe_device_model("HUAWEI LMR-AL10")
-        self.assertEqual(hw["market_name"], "HUAWEI Pura 80 Ultra")
-        self.assertEqual(hw["gpu"], "Maleoon 920")
+        # 5. Public device model -> market name + SoC/GPU catalog (official Huawei codes + word boundaries)
+        hw_pro_plus = fleet_health.describe_device_model("HUAWEI LMR-AL10")
+        self.assertEqual(hw_pro_plus["market_name"], "HUAWEI Pura 80 Pro+")
+        self.assertEqual(hw_pro_plus["gpu"], "Maleoon 920")
+        hw_ultra = fleet_health.describe_device_model("HUAWEI LMU-AL10")
+        self.assertEqual(hw_ultra["market_name"], "HUAWEI Pura 80 Ultra")
+        self.assertEqual(fleet_health.describe_device_model("XLMR-AL100"), {})
+        self.assertEqual(fleet_health.describe_device_model("MYNX809J2"), {})
         hw_rm = fleet_health.describe_device_model("NX809J")
         self.assertEqual(hw_rm["market_name"], "REDMAGIC 11 Pro")
         self.assertEqual(hw_rm["gpu"], "Adreno 840")
@@ -1939,6 +1986,28 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         self.assertIn("task_counts", summary)
         self.assertGreaterEqual(summary["task_counts"]["active_chains"], 1)
 
+        # 5b. superseded_count includes superseded vetoed sets too (approved 1/2 + vetoed 1/2 -> superseded_count=2)
+        fake_rt_items = [
+            {"result_id": "r-app-1", "dataset": {"frames": 10}, "superseded_by": None},
+            {"result_id": "r-app-old", "dataset": {"frames": 10}, "superseded_by": "r-app-1"},
+            {"result_id": "r-veto-1", "dataset": {"frames": 10}, "superseded_by": None},
+            {"result_id": "r-veto-old", "dataset": {"frames": 10}, "superseded_by": "r-app-1"},
+        ]
+        fake_rt_smap = {
+            "r-app-1": {"audit_status": "approved"},
+            "r-app-old": {"audit_status": "approved"},
+            "r-veto-1": {"audit_status": "vetoed"},
+            "r-veto-old": {"audit_status": "vetoed"},
+        }
+        with mock.patch.object(self.jobs.results, "list", return_value={"items": fake_rt_items, "next_cursor": None}), \
+                mock.patch.object(self.jobs.redteam_signoff, "status_summary_map", return_value=fake_rt_smap):
+            code_ss, sum_ss = self.web("GET", "/summary?refresh=1", steer=False)
+        self.assertEqual(code_ss, 200, sum_ss)
+        self.assertEqual(sum_ss["redteam"]["vetoed"], 2)
+        self.assertEqual(sum_ss["redteam"]["vetoed_active"], 1)
+        self.assertEqual(sum_ss["redteam"]["vetoed_superseded"], 1)
+        self.assertEqual(sum_ss["redteam"]["superseded_count"], 2)
+
         # 6. Strict `channel_contract` on /dash/api/datasets/tree leaves & rollups (zero fabrication)
         def _std_full(present_keys):
             return {
@@ -1951,11 +2020,37 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             "genshin",
             _std_full({"tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"}),
             {"extra_channels": []},
-            {"lit_hdr": "本管线当前精简采集未导出线性光照（lit_hdr）通道", "ui_layer": "本批纯 3D 无 HUD 场景采集"},
+            {"lit_hdr": "本管线精简采集未导出线性光照", "ui_layer": "本批纯 3D 场景无独立界面层"},
             10,
         )
         self.assertTrue(cc_gi_ok["met"])
         self.assertEqual(cc_gi_ok["required"], ["tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"])
+        # P1-1 counterexample: dynamic_mask with missing G-Buffer MUST NOT downgrade genshin/yh or promote unknown!
+        for bad_game, exp_met in (("genshin", False), ("yh", False), ("unknown_game", None)):
+            spec_dm = dataset_specs.compute_specs({
+                "frames": [{"frame": "0", "tiers": {"1080p": {
+                    "tonemapped": {"path": "t.png", "bytes": 10},
+                    "lit_hdr": {"path": "l.exr", "bytes": 10},
+                    "depth": {"path": "d.exr", "bytes": 10},
+                    "dynamic_mask": {"path": "dm.png", "bytes": 10},
+                }}}],
+            })
+            self.assertEqual(spec_dm["missing_channels"], {})
+            tree_dm = dataset_tree.build_dataset_tree(
+                result_items=[{
+                    "result_id": f"{bad_game}-dm-compact",
+                    "dataset": {"name": bad_game, "version": "compact", "frames": 1},
+                    "labels": {"game_id": {"genshin": "com.miHoYo.Yuanshen", "yh": "异环"}.get(bad_game, "com.example.unk"),
+                               "device": "REDMAGIC NX809J"},
+                }],
+                specs_by_id={f"{bad_game}-dm-compact": spec_dm},
+                signoff_map={},
+                game_names_map={"com.miHoYo.Yuanshen": "原神", "异环": "异环"},
+            )
+            lf_dm = tree_dm["tree"][0]["games"][0]["modalities"][0]["datasets"][0]
+            self.assertIs(lf_dm["channel_contract"]["met"], exp_met, bad_game)
+            self.assertEqual(tree_dm["summary"]["contract_met_sets"], 0, bad_game)
+            self.assertEqual(tree_dm["summary"]["contract_evaluated_sets"], 0 if exp_met is None else 1, bad_game)
         # Missing a required channel (motion_vectors) MUST yield met=False even when missing_channels text exists!
         cc_gi_missing_req = dataset_tree._evaluate_channel_contract(
             "genshin",
@@ -1965,26 +2060,47 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             10,
         )
         self.assertFalse(cc_gi_missing_req["met"])
-        # Unexplained or placeholder non-required missing channel yields met=False
-        cc_gi_placeholder = dataset_tree._evaluate_channel_contract(
-            "genshin",
-            _std_full({"tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"}),
-            {"extra_channels": []},
-            {"lit_hdr": "原因待补录", "ui_layer": "纯 3D 无 HUD"},
-            10,
-        )
-        self.assertFalse(cc_gi_placeholder["met"])
-        # UE4 Forward (roco) 3 core channels + dynamic_mask -> met=True
+        # Unexplained or placeholder/defect non-required missing channel yields met=False on BOTH leaf & summary
+        for bad_reason in ("", "—", "N/A", "unknown", "待补充", "原因待补录", "丢失"):
+            spec_ph = dataset_specs.compute_specs({
+                "missing_channels": {
+                    "lit_hdr": "本管线精简采集未导出线性光照",
+                    **({"ui_layer": bad_reason} if bad_reason else {}),
+                },
+                "frames": [{"frame": "0", "tiers": {"1080p": {
+                    "tonemapped": {"path": "t.png", "bytes": 10},
+                    "depth": {"path": "d.exr", "bytes": 10},
+                    "motion_vectors": {"path": "mv.exr", "bytes": 10},
+                    "albedo": {"path": "a.png", "bytes": 10},
+                    "normal": {"path": "n.png", "bytes": 10},
+                    "material": {"path": "m.png", "bytes": 10},
+                }}}],
+            })
+            tree_ph = dataset_tree.build_dataset_tree(
+                result_items=[{
+                    "result_id": "gi-ph-compact",
+                    "dataset": {"name": "原神测试", "version": "compact", "frames": 1},
+                    "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                }],
+                specs_by_id={"gi-ph-compact": spec_ph},
+                signoff_map={},
+                game_names_map={"com.miHoYo.Yuanshen": "原神"},
+            )
+            lf_ph = tree_ph["tree"][0]["games"][0]["modalities"][0]["datasets"][0]
+            self.assertFalse(lf_ph["channel_contract"]["met"], repr(bad_reason))
+            self.assertEqual(tree_ph["summary"]["contract_met_sets"], 0, repr(bad_reason))
+            self.assertEqual(tree_ph["summary"]["contract_evaluated_sets"], 1, repr(bad_reason))
+        # UE4 Forward (roco) 3 core channels -> met=True when non-required channels explicitly explained
         cc_roco = dataset_tree._evaluate_channel_contract(
             "roco",
             _std_full({"tonemapped", "lit_hdr", "depth"}),
             {"extra_channels": ["dynamic_mask"]},
             {
-                "motion_vectors": "前向渲染管线无 G-Buffer，改配 75 骨动体掩码",
-                "albedo": "前向渲染管线无 G-Buffer，改配 75 骨动体掩码",
-                "normal": "前向渲染管线无 G-Buffer，改配 75 骨动体掩码",
-                "material": "前向渲染管线无 G-Buffer，改配 75 骨动体掩码",
-                "ui_layer": "本批纯 3D 无 HUD 场景采集",
+                "motion_vectors": "前向渲染管线无 G-Buffer，改配动体掩码",
+                "albedo": "前向渲染管线无 G-Buffer，改配动体掩码",
+                "normal": "前向渲染管线无 G-Buffer，改配动体掩码",
+                "material": "前向渲染管线无 G-Buffer，改配动体掩码",
+                "ui_layer": "本批纯 3D 场景无独立界面层",
             },
             20,
         )
@@ -1995,7 +2111,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             "yh",
             _std_full({"tonemapped", "lit_hdr", "depth", "motion_vectors", "albedo", "normal", "material"}),
             {"extra_channels": []},
-            {"ui_layer": "本批纯 3D 无 HUD 场景采集"},
+            {"ui_layer": "本批纯 3D 场景无独立界面层"},
             15,
         )
         self.assertTrue(cc_yh["met"])
@@ -2018,8 +2134,12 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         # gi-blitz-inferred-compact had 5 channels (missing motion_vectors) -> strictly met=False!
         self.assertFalse(blitz_leaves[0]["channel_contract"]["met"])
 
-        # 7. Canonical `busy_device_refs` & `busy_device_entries` match `/dash/api/phones` `<node_id>/<device_id>` format
-        fake_reg = {"devices": [{"device_id": "RM11Pro", "serial": "LOCALSER1", "aliases": ["LOCALSER1"]}]}
+        # 7. Canonical `busy_device_refs` & `busy_device_entries` deduplicate aliases, match exact `/phones` refs,
+        #    exclude disappeared devices on ready remote nodes, and fail closed when directory.list() raises OSError.
+        fake_reg = {"devices": [
+            {"device_id": "RM11Pro", "serial": "LOCALSER1", "aliases": ["LOCALSER1", "LOCALALIAS2"]},
+            {"device_id": "HMReg", "serial": "simA", "aliases": ["simA"]},
+        ]}
         fake_fh = {
             "ok": True,
             "nodes": [
@@ -2028,6 +2148,8 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             ],
             "devices": [
                 {"node_id": self.node_id, "serial": "LOCALSER1", "online": True},
+                {"node_id": self.node_id, "serial": "LOCALALIAS2", "online": True},
+                {"node_id": self.node_id, "serial": "hdc:simA", "online": True},
                 {"node_id": "remote-node-1", "serial": "REMSER1", "online": True},
             ],
             "retired_nodes": [], "retired_devices": [], "alerts": [],
@@ -2035,14 +2157,24 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         fake_remote_nodes = [{
             "node_id": "remote-node-1", "name": "remote-1",
             "connection": {"status": "ready"},
-            "snapshot": {"queue": {"lease": {"device_scopes": {"devices": [
-                {"device_id": "HM71-Pura80Ultra", "aliases": ["REMSER1"]},
-            ]}}}},
+            "snapshot": {
+                "fleet": {"stale": False, "devices": [{"serial": "REMSER1", "model": "LMU-AL10", "online": True}]},
+                "queue": {"items": [], "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                    {"device_id": "HM71-Pura80Ultra", "aliases": ["REMSER1"], "status": "clear"},
+                ]}}},
+            },
         }]
         fake_pw = {
             "now": now_ts,
-            "local": {"LOCALSER1": {"job_id": "222222222222", "label": "capture-gi"}},
-            "remote": {"remote-node-1/HM71-Pura80Ultra": {"job_id": "333333333333", "label": "capture-hm71"}},
+            "local": {
+                "LOCALSER1": {"job_id": "222222222222", "label": "capture-gi"},
+                "LOCALALIAS2": {"job_id": "222222222222", "label": "capture-gi"},
+                "hdc:simA": {"job_id": "444444444444", "label": "capture-hdc"},
+            },
+            "remote": {
+                "remote-node-1/HM71-Pura80Ultra": {"job_id": "333333333333", "label": "capture-hm71"},
+                "remote-node-1/old-device": {"job_id": "555555555555", "label": "stale-device"},
+            },
         }
         with mock.patch("dash.fleet_health.evaluate", return_value=fake_fh), \
                 mock.patch.object(self.board, "_phone_work", return_value=fake_pw), \
@@ -2051,16 +2183,22 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             code_sb, sum_busy = self.web("GET", "/summary?refresh=1", steer=False)
         self.assertEqual(code_sb, 200, sum_busy)
         expected_local_ref = f"{self.node_id}/RM11Pro"
+        expected_hdc_ref = f"{self.node_id}/hdc%3AsimA"
         expected_remote_ref = "remote-node-1/HM71-Pura80Ultra"
-        self.assertEqual(sum_busy["fleet_health"]["busy_devices"], 2)
-        self.assertEqual(sum_busy["fleet_health"]["busy_device_refs"], [expected_local_ref, expected_remote_ref])
+        self.assertEqual(sum_busy["fleet_health"]["busy_devices"], 3)
+        self.assertEqual(sum_busy["fleet_health"]["busy_device_refs"],
+                         [expected_local_ref, expected_hdc_ref, expected_remote_ref])
         entries_by_ref = {e["ref"]: e for e in sum_busy["fleet_health"]["busy_device_entries"]}
         self.assertEqual(entries_by_ref[expected_local_ref]["device_id"], "RM11Pro")
-        self.assertEqual(entries_by_ref[expected_local_ref]["serial"], "LOCALSER1")
         self.assertTrue(entries_by_ref[expected_local_ref]["local"])
+        self.assertEqual(entries_by_ref[expected_hdc_ref]["device_id"], "hdc:simA")
         self.assertEqual(entries_by_ref[expected_remote_ref]["device_id"], "HM71-Pura80Ultra")
         self.assertEqual(entries_by_ref[expected_remote_ref]["serial"], "REMSER1")
         self.assertFalse(entries_by_ref[expected_remote_ref]["local"])
+        # Fail-closed when directory.list() raises OSError
+        with mock.patch.object(self.jobs.directory, "list", side_effect=OSError("dir unavailable")), \
+                mock.patch.object(self.jobs.center.targets, "active_rows", return_value=[fake_ghost]):
+            self.assertEqual(self.board._remote_holders(), {})
 
 
 if __name__ == "__main__":

@@ -12,13 +12,21 @@ def phones(node_id, name, snapshot, connected):
     fleet, queue = snapshot.get('fleet') or {}, snapshot.get('queue') or {}
     scopes = (queue.get('lease') or {}).get('device_scopes') or {}
     last_seen = fleet.get('last_seen') or {}
+    norm_last_seen = {}
+    if isinstance(last_seen, dict):
+        for k, ts in last_seen.items():
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                nk = fleet_health.normalize_serial(k)
+                if nk and (nk not in norm_last_seen or float(ts) > norm_last_seen[nk]):
+                    norm_last_seen[nk] = float(ts)
     result = {}
-    observed = list(fleet.get('devices') or [])
-    seen = {phone['serial'] for phone in observed}
+    observed = [(phone, True) for phone in (fleet.get('devices') or [])]
+    seen = {phone['serial'] for phone, _ in observed}
     for registered in scopes.get('devices', []):
         if not seen.intersection(registered.get('aliases', [])):
-            observed.append({'serial': registered['aliases'][0], 'model': None})
-    for phone in observed:
+            observed.append(({'serial': registered['aliases'][0], 'model': None}, False))
+    now = time.time()
+    for phone, in_fleet in observed:
         serial = phone['serial']
         registered = next((item for item in scopes.get('devices', [])
                            if serial == item['device_id'] or serial in item.get('aliases', [])), None)
@@ -30,15 +38,21 @@ def phones(node_id, name, snapshot, connected):
         present = connected and bool(phone.get('online'))
         free = (present and not fleet.get('stale', True) and not queued and registered is not None
                 and registered.get('status') == 'clear' and (scopes.get('global') or {}).get('status') == 'clear')
-        seen_at = max((last_seen[alias] for alias in {serial, *aliases} if alias in last_seen), default=None)
+        own_seen = phone.get('last_seen_at') if isinstance(phone.get('last_seen_at'), (int, float)) and not isinstance(phone.get('last_seen_at'), bool) else (
+            phone.get('last_seen') if isinstance(phone.get('last_seen'), (int, float)) and not isinstance(phone.get('last_seen'), bool) else None
+        )
+        seen_candidates = [float(own_seen)] if own_seen is not None else []
+        for alias in {serial, *aliases}:
+            if alias in last_seen and isinstance(last_seen[alias], (int, float)) and not isinstance(last_seen[alias], bool):
+                seen_candidates.append(float(last_seen[alias]))
+            na = fleet_health.normalize_serial(alias)
+            if na in norm_last_seen:
+                seen_candidates.append(norm_last_seen[na])
+        seen_at = max(seen_candidates, default=None)
         hw = fleet_health.describe_device_model(phone.get('model') or device_id)
-        now = time.time()
         is_retired = (
-            not present
-            and (
-                (seen_at is None and phone.get('model') is None and not fleet.get('stale', True) and connected)
-                or (isinstance(seen_at, (int, float)) and (now - seen_at) > fleet_health.DEFAULT_RETIRED_DEVICE_AGE_S)
-            )
+            fleet_health.is_device_retired(online=present, seen_at=seen_at, now=now)
+            or (not present and not in_fleet and seen_at is None and not fleet.get('stale', True) and connected)
         )
         result.setdefault(reference, {'ref': reference, 'node_id': node_id, 'node_name': name,
             'device_id': device_id, 'serial': serial, 'aliases': aliases,
