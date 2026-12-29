@@ -6,6 +6,7 @@
   const $ = id => document.getElementById(id), API = '/dash/api', DASH = '—';
   const PAIRING = {simulated: ['模拟低清', 'warn'], real: ['真实配对', 'ok'], unpaired: ['无配对', 'off'], mixed: ['混合（含模拟）', 'warn']};
   const REDTEAM_BADGE = {
+    archived: ['已替代归档', 'off'],
     approved: ['已三签可交付', 'ok'],
     stale: ['摘要漂移', 'bad'],
     vetoed: ['带问题标签', 'bad'],
@@ -24,8 +25,7 @@
     return;
   }
   const requested = new URLSearchParams(location.search).get('status');
-  const status = ['approved', 'vetoed', 'pending', 'all'].includes(requested) ? requested : 'approved';
-  // Summary includes raw sets and counts vetoed versions even after replacement.
+  const status = ['approved', 'vetoed', 'pending', 'archived', 'all'].includes(requested) ? requested : 'approved';
   const filterState = {status, game: 'all', os: 'all', showRaw: true, showSuperseded: status === 'vetoed'};
   let allLoadedItems = [];
   let hashResult = (() => {
@@ -103,7 +103,7 @@
   const fileName = source => base(source.path || source.name);
 
   async function read(path, init) {
-    const response = await HGTarget.fetch(API + path, {credentials: 'same-origin', cache: 'no-store', ...init});
+    const response = await HGTarget.fetch(API + path, {credentials: 'same-origin', cache: /[?&]inline=1(?:&|$)|\/sources\//.test(path) ? 'default' : 'no-store', ...init});
     if (response.ok) return response;
     const body = await response.json().catch(() => null), reason = typeof body?.error === 'string' ? body.error : body?.error?.message;
     const err = new Error(reason || `HTTP ${response.status}`);
@@ -114,7 +114,11 @@
   const postJson = async (path, data) => (await read(path, {
     method: 'POST', headers: {'Content-Type': 'application/json', 'X-HG': '1'}, body: JSON.stringify(data || {})
   })).json();
-  async function all() {
+  async function readCatalog() {
+    const snapshot = await json('/datasets/tree?include_raw=1&include_superseded=1&include_catalog=1').catch(() => null);
+    indexBranches(snapshot?.tree);
+    if (Array.isArray(snapshot?.catalog)) return snapshot.catalog;
+    // Older nodes and nodes without a local tree still have the cursor API.
     const items = [];
     for (let cursor = null; ;) {
       const query = new URLSearchParams({datasets: '1', limit: '100'});
@@ -137,13 +141,14 @@
   }
 
   function auditKey(item) {
+    if (item.superseded_by) return 'archived';
     const raw = item.audit_status || 'pending_redteam';
     if (raw === 'approved' && item.manifest_matches !== true) return 'stale';
     if (raw === 'quarantined') return 'vetoed';
     return raw;
   }
   function rejectionText(item) {
-    if (!item.reject_reason) return '';
+    if (item.superseded_by || !item.reject_reason) return '';
     const gates = auditKey(item) === 'stale' ? '摘要漂移' : item.failed_gates?.join(' · ');
     return `不行原因${gates ? '（' + gates + '）' : ''}：${item.reject_reason}`;
   }
@@ -169,7 +174,7 @@
   const pills = bar.querySelector('.ds-filter-pills'), controls = document.querySelector('.ds-filter-controls');
   const statusGroup = item => {
     const key = auditKey(item);
-    return key === 'approved' && !item.superseded_by ? key : ['vetoed', 'stale'].includes(key) ? 'vetoed' : 'pending';
+    return ['archived','approved'].includes(key) ? key : ['vetoed', 'stale'].includes(key) ? 'vetoed' : 'pending';
   };
   const catalog = window.HGCatalog;
   const leafIndex = new Map(), gapIndex = new Map(), modDiffIndex = new Map();
@@ -183,7 +188,9 @@
         if (game.missing_reason_zh) gapIndex.set(osName + '/' + game.game_name, game.missing_reason_zh);
         for (const type of game.modalities) {
           const modLabel = type.modality_key === 'general' ? '通用场景' : type.modality_label;
-          if (type.difference_summary_zh) modDiffIndex.set(osName + '/' + game.game_name + '/' + modLabel, type.difference_summary_zh);
+          if (type.difference_summary_zh) modDiffIndex.set(osName + '/' + game.game_name + '/' + modLabel, {
+            text:type.difference_summary_zh, ids:new Set(type.datasets.map(d => d.result_id))
+          });
           for (const leaf of type.datasets) leafIndex.set(leaf.result_id, leaf);
         }
       }
@@ -196,7 +203,7 @@
     return ['game', 'os'].every(k => filterState[k] === 'all' || filterState[k] === c[k]);
   }
   function countByStatus(items) {
-    const counts = {all: items.length, approved: 0, vetoed: 0, pending: 0};
+    const counts = {all: items.length, approved: 0, vetoed: 0, pending: 0, archived: 0};
     for (const item of items) counts[statusGroup(item)]++;
     return counts;
   }
@@ -205,10 +212,15 @@
     filterState.game = game;
     applySearch();
   }
+  let showQuiet = false;
   function drawMap(dims) {
+    const active = new Set(allLoadedItems.filter(it => ['approved','vetoed'].includes(statusGroup(it))).map(it => it.catalog.game));
+    const busy = dims.games.filter(g => active.has(g));
+    const folded = dims.games.length - busy.length;
+    const columns = showQuiet || !busy.length ? dims.games : busy;
     matrixButtons = [];
     const grid = el('div', null, 'coverage-grid');
-    grid.style.setProperty('--cols', dims.games.length);
+    grid.style.setProperty('--cols', columns.length);
     function choice(label, os, game, style) {
       const btn = el('button', label, style);
       btn.type = 'button';
@@ -224,60 +236,127 @@
     const top = el('div', null, 'coverage-top');
     top.append(el('h2', '游戏与系统覆盖'), el('span', '✓ 三签交付', 'is-ready'), el('span', '! 问题标签', 'is-issue'),
       choice('清除筛选', 'all', 'all', 'ghost'));
+    if (folded && busy.length) {
+      const toggle = el('button', showQuiet ? '收起其他项目' : '展开其他项目（' + folded + '）', 'ghost toggle-games');
+      toggle.setAttribute('aria-expanded', String(showQuiet));
+      toggle.onclick = () => {
+        showQuiet = !showQuiet;
+        if (!showQuiet && !active.has(filterState.game)) filterState.game = 'all';
+        drawMap(dims);
+        applySearch();
+        coverage.querySelector('.toggle-games').focus({preventScroll:true});
+      };
+      top.append(toggle);
+    }
     const map = el('div', null, 'coverage-map');
     grid.append(el('span', '系统 / 游戏'));
-    for (const game of dims.games) grid.append(choice(game, null, game, 'game-label'));
+    for (const game of columns) grid.append(choice(game, null, game, 'game-label'));
     for (const os of dims.systems) {
       grid.append(choice(os, os, null, 'system-label'));
-      for (const game of dims.games) {
+      for (const game of columns) {
         const subset = allLoadedItems.filter(it => it.catalog.os === os && it.catalog.game === game);
         const n = countByStatus(subset);
         const cell = choice('', os, game, 'coverage-cell');
-        cell.setAttribute('aria-label', os + ' ' + game + '，交付 ' + n.approved + '，问题 ' + n.vetoed + '，待审与归档 ' + n.pending);
+        cell.setAttribute('aria-label', os + ' ' + game + '，交付 ' + n.approved + '，问题 ' + n.vetoed + '，待审 ' + n.pending + '，归档 ' + n.archived);
         cell.append(el('span', '✓ ' + n.approved, n.approved ? 'is-ready' : ''), el('span', '! ' + n.vetoed, n.vetoed ? 'is-issue' : ''));
         cell.dataset.game = game;
-        if (!n.all) cell.classList.add('no-sets');
+        cell.title = cell.getAttribute('aria-label');
+        if (!n.approved && !n.vetoed) {
+          cell.classList.add('no-sets');
+          cell.replaceChildren(el('span', n.pending ? '待审 ' + n.pending : n.archived ? '归档 ' + n.archived : '未采集'));
+        }
         grid.append(cell);
       }
     }
     // Wrap wide catalogs by system on narrow screens instead of losing game columns.
-    grid.classList.toggle('many-games', dims.games.length > 4);
+    grid.classList.toggle('many-games', columns.length > 3);
     map.append(grid);
-    coverage.replaceChildren(top, map);
+    coverage.replaceChildren(top, map, el('small','浅色格显示交付和问题数，空白底标明其余状态。','coverage-key'));
     coverage.hidden = false;
   }
-  function track(items, specReady) {
+  function track(items) {
     const strip = el('span', null, 'channel-track');
     const summary = [];
-    const sets = items.map(it => specsById.get(it.result_id));
-    for (const key of catalog.keys) {
-      const complete = sets.filter(s => s?.frames && catalog.channel(s,key)?.frames === s.frames).length;
-      const partial = sets.some(s => catalog.channel(s,key));
-      const state = items.length && complete === items.length ? 'full' : partial ? 'part' : 'absent';
-      const name = catalog.standard[key] + ' ' + (specReady ? complete + '/' + items.length + ' 套齐全' : '核对中');
+    const sets = items.map(it => specsById.get(it.result_id) || leafIndex.get(it.result_id));
+    catalog.keys.forEach((key,i) => {
+      let complete = 0, partial = 0, absent = 0, unknown = 0;
+      for (const spec of sets) {
+        const ch = catalog.channel(spec,key);
+        if (!(spec?.frames > 0) || !spec.standard_channels && !spec.channels) unknown++;
+        else if (ch?.frames === spec.frames) complete++;
+        else if (ch?.frames > 0) partial++;
+        else absent++;
+      }
+      const state = complete === items.length ? 'full' : complete || partial ? 'part' : unknown ? 'unknown' : 'absent';
+      const note = [unknown < items.length && `${complete}/${items.length} 套全帧齐全`, partial && partial + ' 套仅部分帧', absent && absent + ' 套未列',
+        unknown && unknown + (specsReady ? ' 套待核' : ' 套核对中')].filter(Boolean).join('，');
+      const name = catalog.standard[key] + ' ' + key + '：' + note;
       const tick = el('i', null, state);
       tick.title = name;
+      tick.dataset.short = unknown === items.length ? (specsReady ? '待核' : '核对中') : `${complete}/${items.length}`;
+      tick.dataset.label = '成光深运本法材界'[i];
       strip.append(tick);
       summary.push(name);
-    }
+    });
     strip.setAttribute('role', 'img');
     strip.setAttribute('aria-label', summary.join('，'));
     return strip;
+  }
+  // Touch and keyboard users can also inspect all eight channel counts on expansion.
+  function channelSummary(b) {
+    const track = b.meter.querySelector('.channel-track');
+    if (!track || !b.node.open || b.node.hidden) { b.legend.replaceChildren(); return; }
+    b.legend.replaceChildren(...[...track.children].map((tick,i) => {
+      const text = tick.title.split('：')[1];
+      const note = el('button', catalog.standard[catalog.keys[i]] + ' ' + tick.dataset.short, tick.className);
+      note.title = tick.title;
+      note.type = 'button';
+      note.setAttribute('aria-label', tick.title);
+      note.onclick = () => {
+        const open = note.getAttribute('aria-expanded') === 'true';
+        note.setAttribute('aria-expanded',String(!open));
+        note.textContent = catalog.standard[catalog.keys[i]] + ' ' + (open ? tick.dataset.short : text);
+      };
+      note.setAttribute('aria-expanded','false');
+      return note;
+    }));
   }
   function checkChannels(item) {
     const box = el('section', null, 'channel-panel');
     box.dataset.rid = item.result_id;
     const s = specsById.get(item.result_id), c = item.catalog;
+    if (!s || !(s.frames > 0)) {
+      box.append(el('p', specsReady ? '通道清单暂不可用，无法核对覆盖情况。' : '核对通道清单中…', 'note'));
+      if (specsReady) {
+        const retry = el('button','重新核对','ghost');
+        retry.onclick = async () => {
+          retry.disabled = true;
+          try {
+            const result = await json('/results/' + encodeURIComponent(item.result_id) + '/specs');
+            if (box.isConnected && result.specs) {
+              specsById.set(item.result_id, result.specs);
+              box.closest('tr').previousElementSibling.querySelector('.version-track').replaceChildren(track([item]));
+            }
+          } catch { /* Keep a retry available. */ }
+          finally { if (box.isConnected) { box.replaceWith(checkChannels(item)); applySearch(); } }
+        };
+        box.append(retry);
+      }
+      return box;
+    }
     const list = el('div', null, 'channel-list');
     const extras = (s?.channels || []).map(ch => ch.key).filter(k => k.endsWith('_alpha') || k === 'dynamic_mask');
     for (const key of [...catalog.keys,...extras]) {
       const reason = catalog.reason(s,key);
-      const node = el('div', null, reason ? 'missing' : 'complete');
-      node.append(el('strong', (reason ? '缺 · ' : '✓ ') + (catalog.standard[key] || (key === 'dynamic_mask' ? '动态掩码' : '灰度副图'))),
-        el('code', key), el('span', reason || catalog.explain(key,c,s)));
+      const partial = !!catalog.channel(s,key);
+      const node = el('div', null, reason ? (partial ? 'partial' : 'unlisted') : 'complete');
+      node.append(el('strong', (reason ? (partial ? '部分 · ' : '未列 · ') : '✓ ') + (catalog.standard[key] || (key === 'dynamic_mask' ? '动态掩码' : '灰度副图'))),
+        el('code', key, 'tech'), el('span', reason || catalog.explain(key,c,s)));
       list.append(node);
     }
-    box.append(el('h3', '通道核对'), list);
+    const contract = s.channel_contract || leafIndex.get(item.result_id)?.channel_contract;
+    const status = contract?.met === true ? ' · 符合管线要求' : contract?.met === false ? ' · 未达到管线要求' : '';
+    box.append(el('h3', '通道核对' + status), list);
     const qa = s?.quality_annotations;
     const annotations = s?.frame_annotations?.length ? s.frame_annotations : qa?.flagged_frames_sample?.map(f =>
       ({frame:f.frame,reason:f.reason_zh,flags:f.flags || [],gates:f.failed_gates || []}));
@@ -292,7 +371,8 @@
     return box;
   }
   function drawTree(root, items, visibleItems, dims) {
-    const previous = new Map(branches.filter(b => b.rows.length || b.node.open).map(b => [b.key, b.node.open]));
+    const previous = new Map(branches.filter(b => b.status === filterState.status && (b.rows.length || b.node.open))
+      .map(b => [b.key, b.node.open]));
     branches = [];
     const short = visibleItems.length <= 8 && new Set(visibleItems.map(it => it.catalog.os)).size <= 3;
     const selected = new Set(visibleItems);
@@ -308,18 +388,19 @@
         if (apis.length) title.append(el('span', apis.join(' / '), 'pipeline'));
         title.append(el('span', subset[0].catalog.hint, 'branch-hint'));
       }
-      if (field === 'type' && rows.length >= 2) {
-        const diffHint = modDiffIndex.get([...path, value].join('/'));
-        if (diffHint) title.append(el('span', diffHint, 'branch-hint'));
-      }
+      if (field === 'os') { node.dataset.system = value; node.classList.add('hg-zone'); }
+      const difference = el('span', null, 'branch-hint difference');
+      if (field === 'type') title.append(difference);
       const msg = el('div', '', 'branch-note');
       msg.hidden = true;
       title.append(meter);
       const body = el('div', null, 'branch-body');
-      node.append(title, msg, body);
+      const legend = el('div', null, 'channel-summary');
+      node.append(title, msg, legend, body);
       parent.append(node);
       node.open = rows.some(it => opened.has(it.result_id)) || (previous.get(key) ?? (short && !!rows.length));
-      const b = {node, key, meter, rows, subset, msg, path:[...path,value], field};
+      const b = {node, key, status:filterState.status, meter, rows, subset, msg, legend, difference, path:[...path,value], field};
+      node.ontoggle = () => channelSummary(b);
       branches.push(b);
       if (field === 'type') {
         if (rows.length) {
@@ -368,11 +449,16 @@
         (game && filterState.game !== 'all' && filterState.game !== game) || (!!query && !rows.length);
       if (b.node.hidden) continue;
       if (query || (single && (rows.length || b.field !== 'type')) || (filterState.os !== 'all' && b.field === 'os')) b.node.open = true;
-      const issues = b.subset.filter(it => fits(it) && statusGroup(it) === 'vetoed').length;
+      if (b.field === 'type') {
+        b.difference.textContent = catalog.difference(rows, modDiffIndex.get(b.path.join('/')));
+        b.difference.hidden = !b.difference.textContent;
+      }
+      const issues = b.subset.filter(it => matches.has(it.result_id) && statusGroup(it) === 'vetoed').length;
       const emptyReason = b.subset.some(fits) ? '此筛选下无匹配，切至全部核对版本' : gapIndex.get(os + '/' + game) || '尚无此组合的采集登记';
       b.meter.replaceChildren(el('span', rows.length ? rows.length + ' 套' : b.subset.some(fits) ? '其他分区' : '未采集'));
-      if (issues) b.meter.append(el('span', '问题 ' + issues, 'is-issue'));
-      if (rows.length) b.meter.append(track(rows,specsReady));
+      if (issues && !['vetoed','archived'].includes(filterState.status)) b.meter.append(el('span', (filterState.status === 'all' ? '含问题 ' : '另有问题 ') + issues, 'is-issue'));
+      if (rows.length) b.meter.append(track(rows));
+      channelSummary(b);
       b.msg.hidden = !!rows.length;
       if (!rows.length) b.msg.textContent = emptyReason;
       if (!b.table) continue;
@@ -413,11 +499,14 @@
       applySearch();
     }
   });
-  for (const [key, label] of [['approved', '已三签交付'], ['vetoed', '带问题标签'], ['pending', '待审与归档'], ['all', '全部']]) {
+  for (const [key, label] of [['approved', '已三签交付'], ['vetoed', '带问题标签'], ['pending', '活跃待审'], ['archived', '历史归档'], ['all', '全部']]) {
     const btn = el('button', label, 'ds-filter-pill');
     btn.dataset.filterStatus = key;
+    btn.title = {approved:'三签交付须通过三方签审，且清单摘要一致', vetoed:'VETO 表示本批暂缓交付，保留整组供复核',
+      pending:'尚未完成签审的现行版本', archived:'已由后续版本替代，不计入当前告警', all:'包括精简集、原始集及历史版本'}[key];
     btn.append(el('span'));
     btn.onclick = () => {
+      if (key === filterState.status) return;
       filterState.status = key;
       const url = new URL(location.href);
       url.searchParams.set('status', key);
@@ -441,7 +530,7 @@
       const leaf = leafIndex.get(it.result_id);
       it.catalog = catalog.classify(it, gameName(l.game_id) || leaf?.game_name, models.get(l.device),leaf);
       it.searchText = [nameOf(it), it.result_id, it.dataset.version, it.dataset.purpose, l.game_id, l.device,
-        models.get(l.device), rejectionText(it), ...Object.values(it.catalog)].join(' ').toLowerCase();
+        models.get(l.device), leaf?.display_model, leaf?.gpu, leaf?.os_detail, rejectionText(it), ...Object.values(it.catalog)].join(' ').toLowerCase();
     }
     drawMap(catalog.dimensions(items));
     const current = items.filter(it => !it.superseded_by);
@@ -485,14 +574,15 @@
   }
 
   function row(item) {
-    const d = item.dataset, tr = el('tr', null, 'ds-version'), [word, tone] = PAIRING[d.pairing] || [d.pairing, 'warn'], open = el('button', (catalog.clean(d.version) && String(d.version).length < 25 ? d.version : '查看样本') + (item.superseded_by ? '（已替代）' : ''), 'ds-open');
-    const panel = el('tr', null, 'ds-detail'), cell = el('td'); cell.colSpan = COLUMNS.length + 2; panel.append(cell); panel.hidden = true;
+    const d = item.dataset, tr = el('tr', null, 'ds-version'), [word, tone] = PAIRING[d.pairing] || [d.pairing, 'warn'], open = el('button', (catalog.clean(d.version) && String(d.version).length < 25 ? d.version : '查看样本'), 'ds-open');
+    const panel = el('tr', null, 'ds-detail');
+    panel.hidden = true;
     open.type = 'button'; open.setAttribute('aria-expanded', 'false');
     tr.dataset.result = item.result_id; tr.dataset.pairing = d.pairing; tr.dataset.audit = auditKey(item);
     if (item.superseded_by) tr.classList.add('ds-superseded');
     const verBox = el('div', null, 'ds-ver-cell');
     verBox.append(open, auditBadge(item));
-    if (item.audit_status === 'approved' || item.verdict) {
+    if (!item.superseded_by && (item.audit_status === 'approved' || item.verdict)) {
       const match = item.manifest_matches === true;
       const digest = el('span', match ? 'SHA-256 一致' : 'SHA-256 未通过', 'ds-digest ' + (match ? 'match' : 'mismatch'));
       digest.title = 'manifest_sha256 · 当前清单与签审快照' + (match ? '一致' : '未能匹配');
@@ -508,10 +598,14 @@
       if (i === 7 || i === 8) cell.classList.add('tech');
     }
     const trackCell = el('td', null, 'version-track');
-    trackCell.append(track([item], specsReady));
+    trackCell.append(track([item]));
     tr.append(trackCell);
     const proof = el('td', null, 'version-proof');
     const deviceText = String(item.labels?.device || '');
+    const leaf = leafIndex.get(item.result_id);
+    const osDetail = leaf?.os_detail;
+    if (leaf?.display_model && !tr.children[3].textContent.includes(leaf.display_model)) proof.append(el('span',leaf.display_model));
+    if (catalog.clean(osDetail) && osDetail !== c.os && !deviceText.includes(osDetail)) proof.append(el('span',osDetail));
     const context = [tr.children[2].textContent ? '' : c.game, deviceText ? '' : c.os,
       deviceText.toLowerCase().includes(c.api?.toLowerCase()) ? '' : c.api].filter(Boolean);
     if (context.length) proof.append(el('span', context.join(' · ')));
@@ -521,7 +615,17 @@
     const toggle = () => {
       panel.hidden = !panel.hidden; open.setAttribute('aria-expanded', String(!panel.hidden));
       if (panel.hidden) opened.delete(item.result_id); else opened.add(item.result_id);
-      if (!panel.hidden && !built) { built = true; detail(cell, item); }
+      if (!panel.hidden && !built) {
+        built = true;
+        const cached = readings.details.get(item.result_id);
+        const cell = cached || el('td');
+        panel.append(cell);
+        if (!cached) {
+          cell.colSpan = COLUMNS.length + 2;
+          readings.details.set(item.result_id, cell);
+          detail(cell,item);
+        }
+      }
     };
     tr.addEventListener('click', toggle);
     if (opened.has(item.result_id)) { opened.delete(item.result_id); toggle(); }
@@ -537,7 +641,16 @@
     summary.append(td);
     return [tr, panel, summary];
   }
+  // A refresh starts a new read snapshot. Tab changes reuse even in-flight batches.
+  let readings, sampleObserver;
   function render(items, forceRefresh = false) {
+    sampleObserver?.disconnect();
+    if (items !== allLoadedItems) {
+      if (readings) for (const url of readings.urls) URL.revokeObjectURL(url);
+      readings = {details:new Map(),urls:new Set()};
+      specsById.clear();
+      specsReady = false;
+    }
     renderFilterBar(items);
     controls.hidden = filterState.status !== 'all';
     const box = $('datasets');
@@ -545,13 +658,12 @@
       if (filterState.status !== 'all') return statusGroup(item) === filterState.status;
       return item.superseded_by || filterState.showRaw || isCompactItem(item);
     });
-    const tree = el('div', null, 'catalog-tree');
+    const tree = el('div', null, 'catalog-tree hg-canvas');
     const note = el('p', '整组保留，异常帧单独打标。签审未通过前禁止交付。', 'catalog-policy');
     note.hidden = filterState.status !== 'vetoed';
     const intro = el('div', null, 'tree-key');
-    intro.append(el('h2', '按系统浏览'), el('span','8 通道'), el('span','● 齐全','is-ready'), el('span','◐ 部分','part-key'), el('span','○ 缺失或待核'));
+    intro.append(el('h2', '按系统浏览'), el('span','8 通道'), el('span','全帧齐全','key-ready'), el('span','部分','key-part'), el('span','未列或待核','key-empty'));
     tree.append(intro, note);
-    specsReady = false;
     drawTree(tree, items, visibleItems, catalog.dimensions(items));
     currentItems = items;
     currentTable = tree;
@@ -569,9 +681,9 @@
         return;
       }
     }
-    showSamples(tree);
+    showSamples(tree, forceRefresh);
     showSpecs(tree);
-    showStorage(tree, items, forceRefresh);
+    showStorage(tree, items, forceRefresh, true);
   }
   function versions(visibleItems, items) {
     const table = el('table', null, 'ds-table'), head = el('tr');
@@ -724,10 +836,12 @@
     if (dsBox?.parentNode) dsBox.parentNode.insertBefore(bar, dsBox);
   }
 
-  async function showStorage(table, items, forceRefresh = false) {
+  async function showStorage(table, items, forceRefresh = false, reuse = false) {
     if (stalePoll) { clearTimeout(stalePoll); stalePoll = null; }
     let found;
-    try { found = await json(forceRefresh ? '/datasets/storage?refresh=1' : '/datasets/storage'); } catch (_) { return; }
+    if (!table.isConnected) return;
+    if (!reuse || !readings.storage) readings.storage = json(forceRefresh ? '/datasets/storage?refresh=1' : '/datasets/storage');
+    try { found = await readings.storage; } catch (_) { return; }
     if (!table.isConnected) return;
     const byRid = found.items || {};
     const centerByRid = found.center_by_result || {};
@@ -928,16 +1042,19 @@
   }
   async function showSpecs(table) {
     let found;
-    try { found = (await json('/datasets/specs')).items || {}; } catch (_) { return; }
+    try { found = (await (readings.specs ??= json('/datasets/specs'))).items || {}; }
+    catch (_) { found = {}; }
     if (!table.isConnected) return;
-    specsById = new Map(Object.entries(found));
-    specsReady = true;
-    applySearch();
+    if (!specsReady) {
+      for (const [id, spec] of Object.entries(found)) specsById.set(id, spec);
+      specsReady = true;
+      applySearch();
+    }
     const byId = new Map(currentItems.map(it => [it.result_id, it]));
     for (const box of table.querySelectorAll('.channel-panel')) box.replaceWith(checkChannels(byId.get(box.dataset.rid)));
     for (const tr of table.querySelectorAll('tr.ds-version')) {
       const rid = tr.dataset.result, s = specsById.get(rid);
-      tr.querySelector('.version-track').replaceChildren(track([byId.get(rid)],true));
+      tr.querySelector('.version-track').replaceChildren(track([byId.get(rid)]));
       if (!s) continue;
       // Frame count and scene count on the row reflect the manifest directly (not hand-filled).
       if (tr.children[5]) tr.children[5].textContent = count(s.frames);
@@ -950,18 +1067,28 @@
   }
   // Under each name, a sample from its newest version that has one: a low-res / high-res pair, or one picture, from
   // files the center holds. A picture that does not load is left out.
-  async function showSamples(table) {
+  async function showSamples(table, forceRefresh) {
     let found;
-    try { found = (await json('/datasets/samples')).items || {}; } catch (_) { return; }
+    try { found = (await (readings.samples ??= json(forceRefresh ? '/datasets/samples?refresh=1' : '/datasets/samples'))).items || {}; } catch (_) { return; }
+    if (!table.isConnected) return;
+    sampleObserver = new IntersectionObserver((entries, observer) => {
+      for (const {target, isIntersecting} of entries) {
+        if (!isIntersecting || !target.isConnected || target.closest('details:not([open]),[hidden]')) continue;
+        observer.unobserve(target);
+        target.src = target.dataset.src;
+      }
+    }, {rootMargin:'480px 0px'});
     for (const box of table.querySelectorAll('.ds-samples')) {
       const rid = box.dataset.results.split(' ').find(id => found[id]?.length);
       const chosen = found[rid];
       if (!chosen) continue;
       for (const sample of chosen) {
         const figure = el('figure', null, 'ds-sample'), image = el('img');
-        const src = new URL(HGTarget.url(sample.url), location.origin);
-        src.searchParams.set('thumb', '1');
-        Object.assign(image, {alt: sample.label, loading: 'lazy', src: src.href});
+        const src = catalog.thumbnail(sample.url);
+        if (!src) continue;
+        Object.assign(image, {alt: sample.label, loading: 'lazy', decoding: 'async'});
+        image.dataset.src = HGTarget.url(src);
+        sampleObserver.observe(image);
         image.onerror = () => { figure.remove(); box.hidden = !box.children.length; };
         const preview = el('button');
         preview.type = 'button';
@@ -983,13 +1110,12 @@
     try {
       const node = await HGTarget.ready();
       if (!node.capabilities?.includes('results.index-v1')) return showMessage('这个节点读不了数据集。');
-      const [items] = await Promise.all([all(),
-        json('/datasets/tree?include_raw=1&include_superseded=1').then(value => indexBranches(value.tree), () => indexBranches([])),
+      const [items] = await Promise.all([readCatalog(),
         json('/nodes').then(value => { computers = new Map((value.items || []).map(item => [item.node_id, item.name])); }, () => {}),
         json('/phones').then(value => {
           models = new Map();
           for (const phone of value.items || []) {
-            const seen = phone.observation || {}, model = [seen.brand, seen.model || phone.model].filter(Boolean).join(' ');
+            const seen = phone.observation || {}, model = phone.display_model || [seen.brand, seen.model || phone.model].filter(Boolean).join(' ');
             if (model) for (const name of [phone.serial, phone.device_id, ...(phone.aliases || [])]) if (name) models.set(name, model);
           }
         }, () => {}),
@@ -1811,11 +1937,18 @@
       add('QC 结论', qcBox);
       slot.replaceChildren(dl);
     }
-    if (specsById.has(rid)) {
-      draw(specsById.get(rid));
-    } else {
-      json(`/results/${encodeURIComponent(rid)}/specs`).then(res => { if (slot.isConnected && res?.specs) { specsById.set(rid, res.specs); draw(res.specs); } }).catch(() => {});
-    }
+    if (specsById.has(rid)) draw(specsById.get(rid));
+    else queueMicrotask(async () => {
+      const snapshot = readings;
+      try {
+        const batched = await snapshot.specs?.catch(() => null);
+        const spec = batched?.items?.[rid] || (await json(`/results/${encodeURIComponent(rid)}/specs`))?.specs;
+        if (!spec || snapshot !== readings) return;
+        specsById.set(rid,spec);
+        draw(spec);
+        if (!batched?.items?.[rid] && slot.isConnected) showSpecs(currentTable);
+      } catch { /* The channel panel offers a manual retry. */ }
+    });
     return slot;
   }
 
@@ -2331,39 +2464,15 @@
   // (or <frame>.<W>x<H>.…), as registered picture sources or listed in a previews.json index; an index entry is
   // job:<job>:<path>, or a path beside the index.
   const INDEX = 'previews.json', FIRST_FRAMES = 4;
-  const SHOT = /^(?:(.+?)\.)?(\d+)x(\d+)\.([A-Za-z0-9_-]+?)(\.detail|\.original)?\.(?:png|jpe?g|webp|gif|avif)$/i, JOB_REF = /^job:([0-9a-f]{12}):(.+)$/;
-  const CHANNEL = {tonemapped: '成品画面', lit_hdr: '光照', depth: '深度', albedo: '物体本色'};
-  const outputUrl = (job, path) => `/jobs/${encodeURIComponent(job)}/out?${new URLSearchParams({path})}`;
-  // Frames whose pictures follow the naming, in the order given; null unless some frame has two tiers or more.
-  function shots(entries, listed = []) {
-    const frames = new Map(listed.map(f => [f.key, {key: f.key, label: f.label || f.key, box: f.detail, pictures: new Map()}]));
-    const tiers = new Map(), channels = [];
-    for (const {path, url} of entries) {
-      const parts = String(path).split('/'), file = parts.pop(), m = SHOT.exec(file);
-      if (!m) continue;
-      const key = m[1] || parts.pop() || '', tier = `${m[2]}x${m[3]}`, channel = m[4];
-      if (!frames.has(key)) frames.set(key, {key, label: key, box: null, pictures: new Map()});
-      frames.get(key).pictures.set(`${tier}|${channel}|${m[5] ? m[5].slice(1) : 'whole'}`, {url, path});
-      tiers.set(tier, {tier, width: +m[2], height: +m[3]});
-      if (!channels.includes(channel)) channels.push(channel);
-    }
-    const used = [...frames.values()].filter(f => f.pictures.size);
-    if (!used.some(f => new Set([...f.pictures.keys()].map(k => k.split('|')[0])).size > 1)) return null;
-    const known = Object.keys(CHANNEL);
-    return {frames: used, tiers: [...tiers.values()].sort((a, b) => a.width - b.width || a.height - b.height),
-      channels: channels.sort((a, b) => (known.indexOf(a) + 1 || 99) - (known.indexOf(b) + 1 || 99))};
-  }
+  const {shots, standard:CHANNEL} = catalog;
   function indexed(source, state, pictures, current, get) {
     const box = el('div', null, 'ds-pairs-slot'), fallback = () => pictures.length ? previews(pictures, current) : el('span');
     (async () => {
       box.replaceChildren(el('p', '正在读取…', 'note'));
       try {
         if (!state?.url) throw new Error('原件读不到');
-        const list = await (await read(state.url, {signal: AbortSignal.timeout(60000)})).json(), dir = String(source.path).split('/').slice(0, -1).join('/');
-        const entries = (Array.isArray(list.files) ? list.files : []).map(file => {
-          const ref = JOB_REF.exec(String(file)), path = ref ? ref[2] : [dir, file].filter(Boolean).join('/');
-          return {path, url: outputUrl(ref ? ref[1] : source.job_id, path)};
-        });
+        const list = await (await read(state.url, {signal: AbortSignal.timeout(60000)})).json();
+        const entries = catalog.indexEntries(source, list);
         const found = shots(entries, (Array.isArray(list.frames) ? list.frames : []).filter(f => typeof f?.key === 'string'));
         if (found && Array.isArray(list.channels)) found.channels.sort((a, b) => (list.channels.indexOf(a) + 1 || 99) - (list.channels.indexOf(b) + 1 || 99));
         if (found && typeof list.detail?.label === 'string') found.detailLabel = list.detail.label;
@@ -2396,11 +2505,29 @@
     const note = el('span', found.detailLabel || '', 'ds-pair-note'); note.hidden = true;
     if (detailed) bar.append(choice([[false, '整幅'], [true, '细节']], false, d => { view.detail = d; note.hidden = !d; redraw(); }));
     if (detailed && found.detailLabel) bar.append(note);
+    if (found.frames.some(f => f.box?.length === 4)) bar.append(el('small','红框标出「细节」放大的取景区。','crop-caption'));
     if (bar.children.length) box.append(bar);
     let shown = 0;
     const more = el('button', '', 'ghost'); more.type = 'button';
+    const queue = [], snapshot = readings;
+    let active = 0;
+    async function imageUrl(url) {
+      if (active >= 4) await new Promise(resolve => queue.push(resolve));
+      active++;
+      try {
+        const res = await read(url, {signal:AbortSignal.timeout(60000)});
+        const blob = await res.blob();
+        if (snapshot !== readings) throw new Error('已刷新');
+        const local = URL.createObjectURL(blob);
+        snapshot.urls.add(local);
+        return local;
+      } finally {
+        active--;
+        queue.shift()?.();
+      }
+    }
     const blob = url => {
-      if (!loaded.has(url)) loaded.set(url, read(url, {signal: AbortSignal.timeout(60000)}).then(r => r.blob()).then(b => URL.createObjectURL(b))
+      if (!loaded.has(url)) loaded.set(url, imageUrl(url)
         .catch(error => { loaded.delete(url); throw error; }));
       return loaded.get(url);
     };
@@ -2485,9 +2612,12 @@
     tile.classList.remove('failed'); tile.textContent = ''; tile.onclick = null;
     if (!state?.url) { tile.textContent = '原件读不到'; tile.classList.add('failed'); return; }
     try {
+      const snapshot = readings;
       const bytes = await (await read(state.url, {signal: AbortSignal.timeout(60000)})).arrayBuffer();
+      if (snapshot !== readings) return;
       const image = el('img'); image.alt = source.name;
       image.src = URL.createObjectURL(new Blob([bytes], {type: MIME[fileName(source).split('.').pop().toLowerCase()]}));
+      snapshot.urls.add(image.src);
       tile.append(image);
       tile.onclick = () => enlarge(image.src, source.name);
     } catch (_) { tile.textContent = '没读到，点这里重试'; tile.classList.add('failed'); tile.onclick = () => picture(tile, source, state); }
@@ -2614,20 +2744,49 @@
   }
   function setPixels(level, at = centerOf(pane)) {
     scale = level;
-    for (const img of stage.querySelectorAll('img')) {
-      img.style.width = scale ? img.naturalWidth * scale / devicePixelRatio + 'px' : '';
+    // Equal pane and image dimensions keep the same UV window, even for rounded tier widths.
+    const images = [...stage.querySelectorAll('img')];
+    const ref = images.reduce((a,b) => a.naturalHeight >= b.naturalHeight ? a : b);
+    if (!ref.naturalHeight) return;
+    const factor = scale ? scale / devicePixelRatio : Math.min(...images.flatMap(i =>
+      [i.parentNode.clientWidth / ref.naturalWidth, i.parentNode.clientHeight / ref.naturalHeight]));
+    for (const img of images) {
+      img.style.width = ref.naturalWidth * factor + 'px';
+      img.style.height = ref.naturalHeight * factor + 'px';
       img.classList.toggle('ds-original', !!scale);
-      img.style.imageRendering = level > 1 ? 'pixelated' : '';
-      move(img.parentNode, at);
+      const ratio = ref.naturalHeight * factor * devicePixelRatio / img.naturalHeight;
+      img.style.imageRendering = ratio > 1 ? 'pixelated' : '';
+      img.title = sizeOf(img) + ' · ' + Math.round(ratio * 100) + '%';
     }
+    for (const img of images) move(img.parentNode, at);
+    if (images.length === 2) $('zoom-status').textContent = images.map(i => i.title).join(' 对照 ');
     $('zoom-toggle').textContent = scale === 1 ? '适应屏幕' : '1:1 原像素';
     for (const b of zoom.querySelectorAll('[data-zoom]')) b.setAttribute('aria-pressed', String(+b.dataset.zoom === scale));
   }
   $('zoom-toggle').onclick = () => setPixels(scale === 1 ? 0 : 1);
   for (const b of zoom.querySelectorAll('[data-zoom]')) b.onclick = () => setPixels(+b.dataset.zoom === scale ? 0 : +b.dataset.zoom);
   $('zoom-close').onclick = () => zoom.close();
-  zoom.onclick = e => { if (e.target === zoom || e.target === pane || e.target === zoomImage) zoom.close(); };
-  window.addEventListener('resize', () => { if (zoom.open && scale) setPixels(scale); });
+  let pan;
+  stage.addEventListener('pointerdown', e => {
+    pan = null;
+    if (!scale || e.pointerType !== 'mouse' || e.button !== 0 || e.target.tagName !== 'IMG') return;
+    e.preventDefault();
+    const box = e.target.parentNode;
+    pan = {box, x:e.clientX, y:e.clientY, left:box.scrollLeft, top:box.scrollTop};
+    e.target.setPointerCapture(e.pointerId);
+  });
+  stage.addEventListener('pointermove', e => {
+    if (!pan || !e.buttons || !e.target.hasPointerCapture(e.pointerId)) return;
+    const dx = e.clientX - pan.x, dy = e.clientY - pan.y;
+    if (Math.abs(dx) + Math.abs(dy) < 3) return;
+    pan.moved = true;
+    pan.box.scrollTo(pan.left - dx, pan.top - dy);
+  });
+  zoom.onclick = e => {
+    if (!pan?.moved && (e.target === zoom || e.target === pane || e.target === zoomImage)) zoom.close();
+    pan = null;
+  };
+  window.addEventListener('resize', () => { if (zoom.open) setPixels(scale); });
   async function decode(source, request) {
     const timer = setTimeout(() => request.controller.abort(), 120000);
     let blob;
@@ -2661,7 +2820,7 @@
       stage.append(box);
       $('zoom-status').textContent = sizeOf(zoomImage) + ' 对照 ' + sizeOf(img);
       compare.textContent = '单图';
-      setPixels(scale || 1, at);
+      setPixels(scale, at);
     } catch {
       if (zooming === request) $('zoom-status').textContent = sizeOf(zoomImage) + ' · 对照原图不可用';
     } finally { compare.disabled = false; }
@@ -2702,7 +2861,7 @@
       $('zoom-status').textContent = (full ? '原图 ' : '仅预览 ') + sizeOf(zoomImage) + (mismatch ? ' · 与登记档位不符' : '');
       compare.hidden = !full || !wanted.compare;
       for (const b of buttons) b.disabled = false;
-      setPixels(full ? 1 : 0, [.5,.5]);
+      setPixels(0, [.5,.5]);
     } catch {
       if (zooming === wanted) $('zoom-status').textContent = '原件无法读取，请检查存储状态';
     }

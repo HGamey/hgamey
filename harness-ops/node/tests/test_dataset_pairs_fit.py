@@ -123,6 +123,7 @@ class DatasetPairsFitTests(unittest.TestCase):
                              "the page shows previews; an original is read only when opened")
             page.set_viewport_size({"width": 500, "height": 400})
             frames.nth(0).locator(".ds-pair-shot").nth(3).click()
+            page.click("#zoom-toggle")
             page.wait_for_selector("#zoom[open] img.ds-original")
             shown = page.evaluate("""() => { const d = document.querySelector('#zoom .pixel-stage > div'), i = d.querySelector('img');
                 return {alt: i.alt, natural: i.naturalWidth, width: i.getBoundingClientRect().width, scrolls: d.scrollWidth > d.clientWidth,

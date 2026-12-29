@@ -34,8 +34,10 @@ window.HGFleetPhones = (() => {
   function fields(item, node, holder, running) {
     const phone = HGPhoneState.of(item), note = HGPhoneState.note(phone);
     const name = el('div', null, 'phone-name');
-    const label = el('strong', phone.title, view.dataset.layout === 'tree' ? 'st-title' : '');
-    label.title = phone.title;
+    const topology = view.dataset.layout === 'tree';
+    const full = item.display_model || phone.title;
+    const label = el('strong', topology ? full : phone.title, topology ? 'st-title' : '');
+    label.title = full;
     name.append(label, el('span', item.serial, 'phone-serial'));
     const state = el('span', null, 'phone-state');
     state.append(el('i', null, 'phone-dot'), el('span', STATE[phone.state]));

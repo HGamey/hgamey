@@ -26,31 +26,36 @@
 </header><script src="/dash/static/shell.js"></script>
 <main class="home" aria-busy="true">
   <div class="home-intro">
-    <div><h1>运行总览</h1><p>跟踪真机实验和数据交付进度。任务进行中可随时留言，完成后可查阅报告并反馈。</p></div>
+    <div><h1>运行总览</h1><p>任务进行中可随时留言，报告按专题归档。</p></div>
     <a href="/dash/meeting/tuesday">周二出厂评审 ↗</a>
   </div>
-  <section id="overview-kpi" aria-busy="true" class="ov-kpi-grid" aria-label="核心运行指标">
-    <article class="ov-kpi" id="kpi-redteam">
+  <section id="overview-kpi" aria-busy="true" class="ov-kpi-grid hg-canvas" aria-label="核心运行指标">
+    <article class="ov-kpi hg-zone" id="kpi-redteam" title="三签通过并核对文件摘要后才可交付。">
       <div class="ov-kpi-head"><span>数据集签审</span><a href="/dash/datasets">数据 →</a></div>
       <div class="ov-kpi-val" id="kpi-redteam-val">—</div>
       <div class="ov-kpi-sub" id="kpi-redteam-sub">读取中…</div>
     </article>
-    <article class="ov-kpi" id="kpi-fleet">
+    <article class="ov-kpi hg-zone" id="kpi-fleet">
       <div class="ov-kpi-head"><span>现役机群</span><a href="/dash/fleet">手机 →</a></div>
       <div class="ov-kpi-val" id="kpi-fleet-val">—</div>
       <div class="ov-kpi-sub" id="kpi-fleet-sub">读取中…</div>
     </article>
-    <article class="ov-kpi" id="kpi-jobs">
-      <div class="ov-kpi-head"><span>近期任务</span><a href="/dash/jobs">任务 →</a></div>
+    <article class="ov-kpi hg-zone" id="kpi-jobs">
+      <div class="ov-kpi-head"><span>实时采集队列</span><a href="/dash/jobs">任务 →</a></div>
       <div class="ov-kpi-val" id="kpi-jobs-val">—</div>
       <div class="ov-kpi-sub" id="kpi-jobs-sub">读取中…</div>
     </article>
-    <article class="ov-kpi" id="kpi-storage">
-      <div class="ov-kpi-head"><span>存储余量</span><a href="/dash/meeting/">复盘汇报 →</a></div>
+    <article class="ov-kpi hg-zone" id="kpi-storage">
+      <div class="ov-kpi-head"><span>存储余量</span><a href="#storage-space" id="disk-open">空间明细 →</a></div>
       <div class="ov-kpi-val" id="kpi-storage-val">—</div>
       <div class="ov-kpi-sub" id="kpi-storage-sub">读取中…</div>
     </article>
   </section>
+  <dialog id="storage-space" class="dlg dlg-sm" aria-labelledby="storage-title">
+    <h2 id="storage-title">存储空间</h2><div id="disk-list">正在读取空间明细…</div>
+    <form method="dialog"><button class="btn">关闭</button></form>
+  </dialog>
+  <p id="summary-warning" role="status" hidden></p>
   <section id="retired-sec" class="ov-retired-strip" hidden></section>
   <div class="home-asks">
   <section id="ask-sec" class="home-ask" aria-labelledby="h-questions" hidden>
@@ -62,14 +67,18 @@
     <ul id="reviews" class="q-list"></ul>
   </section>
   </div>
+  <section id="delivery-samples" aria-labelledby="delivery-heading" hidden>
+    <div class="sec-head"><h2 id="delivery-heading">已三签 · 游戏与系统</h2><a class="sec-link" href="/dash/datasets">查看全部</a></div>
+    <div id="delivery-groups"></div>
+  </section>
   <div class="home-grid">
     <div class="home-main">
       <section aria-labelledby="h-tasks">
-        <div class="sec-head"><h2 id="h-tasks" tabindex="-1">进行中</h2><span id="tasks-count" class="count"></span><a class="sec-link" href="/dash/research">全部任务</a></div>
+        <div class="sec-head"><h2 id="h-tasks" tabindex="-1">研究与交付专题</h2><span id="tasks-count" class="count"></span><a class="sec-link" href="/dash/research">全部任务</a></div>
         <ul id="tasks" class="task-list"><li class="loading-row">读取中…</li></ul>
       </section>
       <section aria-labelledby="h-reports">
-        <div class="sec-head"><h2 id="h-reports">已交付</h2><span id="reports-count" class="count"></span></div>
+        <div class="sec-head"><h2 id="h-reports">已交付专题</h2><span id="reports-count" class="count"></span></div>
         <ul id="reports" class="report-list"></ul>
       </section>
       <section id="closed-sec" hidden>
@@ -106,4 +115,4 @@
   <p id="research-msg" class="msg" role="status"></p>
   <div class="row-btns"><button class="btn" type="button" data-close>取消</button><button id="research-submit" class="btn primary" type="submit">创建任务</button></div>
 </form></dialog>
-<script src="/dash/static/target.js"></script><script src="/dash/static/job-state.js"></script><script src="/dash/static/phone-state.js"></script><script src="/dash/static/home.js"></script></body></html>
+<script src="/dash/static/target.js"></script><script src="/dash/static/catalog.js"></script><script src="/dash/static/job-state.js"></script><script src="/dash/static/phone-state.js"></script><script src="/dash/static/home.js"></script></body></html>

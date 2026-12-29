@@ -90,7 +90,7 @@ input::placeholder { color: var(--muted); }
 .m-copy-btn.copied { background: var(--good-soft); color: var(--good); border-color: var(--good); }
 .m-gallery { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; margin-top: 1rem; }
 .m-shot { padding: 0 0 .8rem; overflow: hidden; cursor: zoom-in; font-size: .88rem; }
-.m-shot img { display: block; width: 100%; aspect-ratio: 16/9; object-fit: cover; margin-bottom: .7rem; }
+.m-shot img { display: block; width: 100%; aspect-ratio: 16/9; object-fit: contain; background:#0c1218; margin-bottom: .7rem; }
 #m-lb[open] { display: flex; flex-direction: column; }
 #m-lb-stage { display: flex; flex: 1; overflow: auto; min-height: 0; }
 #m-lb-stage:focus-visible { outline-offset: -3px; }
@@ -175,3 +175,16 @@ input::placeholder { color: var(--muted); }
 #channel-guide dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:1em; }
 #channel-guide dt { font-weight:650; }
 #channel-guide dd { margin:0; font-size:.93em; }
+
+.m-versions { font-size:.87rem; color:var(--ink2); white-space:nowrap; }
+@media screen {
+  #sec-trace:not(:has(#m-versions:checked)) #m-defect-table:not(.show-versions) :is(th,td):nth-child(3) { display:none; }
+}
+.m-compare { display:block; position:relative; margin-bottom:.7rem; }
+.m-compare img { margin-bottom:0; }
+.m-compare::before,.m-compare::after {
+  position:absolute; top:30%; width:12%; height:32%; padding:1%; display:flex; align-items:end;
+  border:2px solid #ff786b; color:white; text-shadow:0 1px 3px black; font-size:12px;
+}
+.m-compare::before { content:"修复前"; left:2%; }
+.m-compare::after { content:"修复后"; left:76.5%; }

@@ -295,7 +295,10 @@ button.follow[aria-pressed="true"] { color: var(--teal); background: rgba(92, 20
 .hero { display: flex; align-items: baseline; gap: 10px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
 .hero b { font: 600 64px/1 var(--mono); color: var(--gold); letter-spacing: -.03em; } .hero span { color: var(--ink2); }
 
-.tip { position: fixed; z-index: 20; max-width: 320px; padding: 10px 12px; border-radius: 10px; background: rgba(21, 30, 40, .98); border: 1px solid var(--line2);
+.map-key { color:var(--ink2); font-size:12px; line-height:1.7; }
+.map-key span, .map-key a { color:var(--teal); }
+.roster li[hidden] { display:none; }
+.tip { --ink:#f8fafc; --ink2:#e2e8f0; position: fixed; z-index: 20; max-width: 320px; padding: 10px 12px; border-radius: 10px; background: rgba(21, 30, 40, .98); border: 1px solid var(--line2);
   box-shadow: 0 14px 30px rgba(0, 0, 0, .45); font-size: 12px; line-height: 1.55; color: var(--ink2); pointer-events: none; }
 .tip b { display: block; color: var(--ink); font-size: 13px; margin-bottom: 2px; }
 .help { background: var(--raise); color: var(--ink); border: 1px solid var(--line2); border-radius: 14px; padding: 20px 24px; min-width: 320px; }

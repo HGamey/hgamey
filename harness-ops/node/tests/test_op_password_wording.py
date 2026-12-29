@@ -1,5 +1,5 @@
-"""The password that unlocks writes is called 操作口令 everywhere a page shows it, and every box asking for it says
-向管理员要 until something is typed. Only the shown words changed: the API's codes and the cookie keep their names."""
+"""The write password is called 操作口令. The collection form prompts for authorization
+directly. Other pages still say whom to ask. The API and cookie keep their names."""
 import http.client
 import json
 import re
@@ -27,7 +27,10 @@ class OpPasswordWordingTests(unittest.TestCase):
                  for tag in re.findall(r'<input[^>]*type="password"[^>]*>', path.read_text())]
         self.assertGreaterEqual(len(boxes), 5)
         for name, tag in boxes:
-            self.assertRegex(tag, r'placeholder="向管理员要', name)
+            if name == "skills.html" and 'id="password"' in tag:
+                self.assertIn('placeholder="请输入操作授权口令"', tag)
+            else:
+                self.assertRegex(tag, r'placeholder="向管理员要', name)
 
         with self._browser_page() as page:
             page.goto("http://%s:%d/dash" % self.address)

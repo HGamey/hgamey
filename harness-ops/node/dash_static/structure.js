@@ -81,7 +81,9 @@
               facts: [seen.os || '暂无读数', item.observation?.root == null ? null : seen.root ? 'root' : '无 root', seen.transport].filter(Boolean),
               jobs: on(item.node_id, job => job.device_binding?.device_id === item.device_id)};
     };
-    const devices = phones.items.filter(item => item.node_id !== local.node_id || !disabled.has(item.device_id)).map(phone);
+    const registered = phones.items.filter(item => item.node_id !== local.node_id || !disabled.has(item.device_id));
+    const devices = registered.filter(item => !item.retired).map(phone);
+    const retired = registered.filter(item => item.retired);
     const phonesOf = id => devices.filter(p => p.item.node_id === id).sort((a,b) => Number(b.online) - Number(a.online));
     const center = {id: 'n:' + local.node_id, kind: 'node', role: 'center', title: local.host?.hostname || '中心', host: null,
                     platform: PLATFORMS[local.host?.platform] || local.host?.platform, revision: local.service?.revision,
@@ -107,7 +109,7 @@
     const zones = names.map(name => ({name, tone: name === NO_ZONE ? null : tone++ % 4,
       agents: people.filter(agent => agent.zone === name), nodes: all.filter(node => node.zone === name)}));
     const hosts = new Map(all.map(n => [n.id,n.title]));
-    return {center, nodes: all, agents: people, zones, jobs: active.length, devices, hosts, workKnown: !!work};
+    return {center, nodes: all, agents: people, zones, jobs: active.length, devices, retired, hosts, workKnown: !!work};
   }
   const members = zone => [...zone.agents.map(agent => agent.id), ...zone.nodes.flatMap(node => [node.id, ...node.phones.map(phone => phone.id)])];
 
@@ -153,7 +155,7 @@
     const line = el('div','st-phone-info');
     line.append(facts,task);
     card.replaceChildren(name, host, state, line, use);
-    card.setAttribute('aria-label', [phone.title, state.textContent, phone.os, task.textContent, use.textContent].filter(Boolean).join('，'));
+    card.setAttribute('aria-label', [item.display_model || phone.title, state.textContent, phone.os, task.textContent, use.textContent].filter(Boolean).join('，'));
   }
   function agentCard(agent, card) {
     card.className = `st-card st-agent${agent.enabled ? '' : ' is-off'}${agent.jobs ? ' is-running' : ''}`;
@@ -183,6 +185,14 @@
     const focus = document.activeElement;
     const ref = focus.closest('[data-ref]')?.dataset.ref, edit = focus.dataset.edit;
     const phones = data.devices;
+    const archive = $('retired-phones');
+    archive.hidden = !data.retired.length;
+    archive.querySelector('summary').textContent = `已退役手机 · ${data.retired.length} 台`;
+    archive.querySelector('ul').replaceChildren(...data.retired.map(p => {
+      const line = document.createElement('li');
+      line.textContent = [HGPhoneState.of(p).title,p.node_name].filter(Boolean).join(' · ');
+      return line;
+    }));
     $('all-phones-count').textContent = `${phones.length} 台 · ${phones.filter(p => p.online).length} 台在线`;
     if (flat()) {
       const ul = el('ul','phone-list');

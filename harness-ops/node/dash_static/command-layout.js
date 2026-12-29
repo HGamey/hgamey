@@ -7,7 +7,7 @@
 import {begun, hm} from './command-util.js';
 
 export const CHIP_X = 240, CHIP_W = 236, CHIP_H = 58, GEN_W = CHIP_W + 172, DOT = 12, DOTS_ROW = 18, DOTS_TOP = 10, TAG_H = 18;
-export const PILL_H = 22, STUB_H = 26, ORB = 75, LABEL_Y = 100, LABEL_W = 300, LABEL_H = 96, PIN_SPACE = 92;
+export const PILL_H = 22, STUB_H = 26, ORB = 75, LABEL_Y = 143, LABEL_W = 440, LABEL_H = 118, PIN_SPACE = 92;
 const NODE_GAP = 22, GAP_X = 140, GAP_Y = 120, PILL_X = 14, PILL_MAX = 138, STUB_MAX = 260;
 const textW = (s, px = 14) => [...String(s || '')].reduce((w, c) => w + (c.charCodeAt(0) > 0x2e80 ? px : px * .58), 0);
 export const pillW = label => Math.round(Math.min(PILL_MAX, textW(label, 11) + 30));

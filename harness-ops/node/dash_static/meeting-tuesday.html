@@ -43,22 +43,22 @@
   <div class="m-kpi-grid" aria-label="实时交付真值">
     <a class="m-kpi approved" href="/dash/datasets?status=approved">
       <span class="m-kpi-k"><svg viewBox="0 0 24 24"><path d="M12 2 3 6v6c0 5 6 9 9 10 3-1 9-5 9-10V6zM8 12l3 3 5-6"/></svg>已过审 · 可交付</span>
-      <span class="m-kpi-v" id="m-kpi-approved">—</span>
+      <span class="m-kpi-v" id="m-kpi-approved">读取中</span>
       <span id="m-kpi-approved-sub">读取中…</span>
     </a>
     <a class="m-kpi vetoed" href="/dash/datasets?status=vetoed">
-      <span class="m-kpi-k"><svg viewBox="0 0 24 24"><path d="M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3M12 14v3"/></svg>VETO 硬锁</span>
-      <span class="m-kpi-v" id="m-kpi-vetoed">—</span>
+      <span class="m-kpi-k"><svg viewBox="0 0 24 24"><path d="M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3M12 14v3"/></svg>问题标签 · VETO</span>
+      <span class="m-kpi-v" id="m-kpi-vetoed">读取中</span>
       <span id="m-kpi-vetoed-sub">读取中…</span>
     </a>
     <a class="m-kpi pending" href="/dash/datasets?status=pending">
       <span class="m-kpi-k"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l4 2"/></svg>待签审</span>
-      <span class="m-kpi-v" id="m-kpi-pending">—</span>
+      <span class="m-kpi-v" id="m-kpi-pending">读取中</span>
       <span id="m-kpi-pending-sub">读取中…</span>
     </a>
     <a class="m-kpi fleet" href="/dash/fleet">
       <span class="m-kpi-k"><svg viewBox="0 0 24 24"><path d="M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2M11 18h2"/></svg>现役机群</span>
-      <span class="m-kpi-v" id="m-kpi-fleet">—</span>
+      <span class="m-kpi-v" id="m-kpi-fleet">读取中</span>
       <span id="m-kpi-fleet-sub">读取中…</span>
     </a>
   </div>
@@ -74,7 +74,7 @@
     <div class="m-flow">
       <button class="m-stage" data-layer="灰层采集" aria-pressed="false" aria-controls="sec-trace">
         <span><svg viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg> LAYER 01</span>
-        <strong>灰层采集</strong>Vulkan / GLES 状态校验
+        <strong title="灰层在图形接口调用时记录渲染数据">灰层采集</strong>Vulkan / GLES 状态校验
         <b>Host C++ · 23/23</b>
       </button>
       <svg class="m-arrow" viewBox="0 0 32 16" aria-hidden="true"><path d="M1 8h29m-6-6 6 6-6 6"/></svg>
@@ -132,6 +132,7 @@
   <section class="m-card" id="sec-trace" tabindex="-1">
     <div class="m-title">
       <h2>历史缺陷追溯</h2>
+      <label class="m-versions"><input type="checkbox" id="m-versions"> 显示修复版本</label>
       <input id="m-defect-search" type="search" placeholder="搜索缺陷、版本或门禁编号" aria-label="搜索历史缺陷">
     </div>
     <div class="m-filter-row">
@@ -141,7 +142,7 @@
     <button id="m-clear" hidden></button>
     <div class="m-table-wrap">
       <table class="m-table" id="m-defect-table">
-        <thead><tr><th>#</th><th>历史暴露缺陷</th><th>根因修复 PR / Commit</th><th>固化门禁与单测覆盖</th><th>实盘拦截 / 现状</th></tr></thead>
+        <thead><tr><th>#</th><th>历史暴露缺陷</th><th>修复版本</th><th>固化门禁与单测覆盖</th><th>实盘拦截 / 现状</th></tr></thead>
         <tbody>
           <tr data-tags="灰层采集 出厂门禁"><td>1</td><td><strong>TAA / 运动模糊重影与 <code>native_history</code> 残留</strong></td><td><code>internal#37@56ba711</code>, <code>#38@628d55c</code>, <code>#42@1e4c1c7</code></td><td>Vulkan MV/Compute 时序截断 + 提交态 <code>g_history</code> + <code>G-RT3</code>（扫全量 <code>frame.json</code>/<code>*replay.json</code>/<code>reads[*].tonemap</code>）；<code>framedump_vk_hardening_test.cpp</code> + <code>test_grt3_*</code></td><td>历史 3 套引擎泄漏旧集清入隔离区；新采集 <code>native_history=0</code></td></tr>
           <tr data-tags="灰层采集 出厂门禁 阴影渲染"><td>2</td><td><strong>GLES FBO 静默回退（<code>gl_errors=0</code> 假绿）与阴影糊化</strong></td><td><code>internal#41@22c7005</code>, <code>experiments#137@8fbe26a</code></td><td>OOM/残缺 FBO 强制置错中止、多上下文 <code>(ctx, gen, tex)</code> CSM 隔离、4 象限预热 + <code>G-RT4</code> 1440p 局部阴影/边缘锐度增益；<code>gles_replay_fault_test.cpp</code></td><td>早期 15 套鸿蒙低分阴影旧集隔离；鸿蒙 CSM 4× 连续 <strong>20/20</strong> 套通过并交付</td></tr>
@@ -205,8 +206,8 @@
         <li>提 PR 后 GitHub Actions 自动跑通 <code>py3.10</code> / <code>py3.12</code> 全量回归，双绿评审通过即生效。</li>
       </ol>
     </details>
-    <details class="m-details" open>
-      <summary>日常本地校验与全库 N×N 回归标准命令</summary>
+    <details class="m-details" id="m-engineering">
+      <summary>工程师命令 · 本地校验与全库交叉回归</summary>
       <pre class="m-codeblock" id="m-cli-cmds"># 1) 对单套交付目录或 .tar/.tar.gz 运行完整交付校验 + G-RT1..G-RT10 硬闸（强制跨集查重）
 python3 dataset/delivery_audit.py /path/to/dataset-compact \
   --adversarial --catalog-index /path/to/catalog_index.json --require-catalog-index \
@@ -234,13 +235,13 @@ python3 dataset/ci_cli_help.py</pre>
     <h2>通道速查</h2>
     <dl>
       <div><dt>成片</dt><dd>看原生边缘，纯三维画面无界面</dd></div>
-      <div><dt>光照 HDR</dt><dd>保留映射前亮部细节</dd></div>
+      <div><dt>线性光照</dt><dd>保留映射前亮部细节</dd></div>
       <div><dt>深度</dt><dd>鸿蒙 GLES 已翻转，近亮远暗</dd></div>
       <div><dt>运动矢量</dt><dd>原神 RG 记录全屏位移</dd><dd>异环 B=1 标出写入速度的动体</dd></div>
       <div><dt>本色</dt><dd>去光照颜色，分离透明度防黑块</dd></div>
       <div><dt>法线</dt><dd>颜色表示表面朝向</dd></div>
       <div><dt>材质</dt><dd>着色编号另存灰度副图</dd></div>
-      <div><dt>界面</dt><dd>黑白双底分离，纯三维采集不含</dd></div>
+      <div><dt>透明界面</dt><dd>黑白双底分离，纯三维采集不含</dd></div>
     </dl>
   </section>
 
@@ -260,9 +261,10 @@ python3 dataset/ci_cli_help.py</pre>
     <button id="m-zoom">1:1 原像素</button>
     <button id="m-lb-close" autofocus>关闭</button>
   </div>
-  <div id="m-lb-stage" tabindex="0"><img id="m-lb-img" alt=""></div>
+  <div id="m-lb-stage" tabindex="0"></div>
   <span id="m-loading" role="status"></span>
 </dialog>
+<script data-display src="/dash/static/target.js"></script>
 <script src="/dash/static/meeting-tuesday.js"></script>
 </body>
 </html>

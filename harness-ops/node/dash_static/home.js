@@ -39,7 +39,7 @@
   const initial = name => esc((Array.from(String(name || "?").replace(/^[^\p{L}\p{N}]+/u, ""))[0] || "?").toUpperCase());
   const avatar = (name, human = false) => `<span class="av${human ? " human" : ""}" aria-hidden="true">${human ? "人" : initial(name)}</span>`;
   const speaker = note => note.auth_channel === "dashboard_steer" ? "人工" : note.auth_channel === "admin_token" ? "管理员" : note.actor_label || "agent";
-  const model = s => s ? (s.model || s.device_id || s.serial) : "";   // an offline phone has no model reading: its registered name
+  const model = s => s ? (s.model || s.display_model || s.device_id || s.serial) : "";   // an offline phone has no model reading: its registered name
   // A polled list is touched only where what it shows changed: rows are matched by their data-* key (data-task,
   // data-report, ...), inside a row nodes by position, and only the attributes and text that differ are written. A relative time ticking
   // from 3 to 4 分钟前 therefore changes one text node, and a focused link, hover or text selection elsewhere survives.
@@ -81,29 +81,39 @@
     if (!r.ok) { const error = new Error(j.error || `HTTP ${r.status}`); error.data = j; error.status = r.status; throw error; }
     return j;
   }
+  $("disk-open").onclick = event => {
+    event.preventDefault();
+    $("storage-space").showModal();
+  };
   function renderSummary(s) {
     if (!s || !$("overview-kpi")) return;
+    $("summary-warning").hidden = true;
     $("overview-kpi").setAttribute("aria-busy", "false");
     const rt = s.redteam || {};
-    const approved = rt.approved ?? 0, vetoed = rt.vetoed ?? 0, pending = (rt.pending_redteam ?? 0) + (rt.pending_vlm ?? 0);
+    const approved = rt.approved, vetoed = rt.vetoed_active ?? rt.vetoed;
+    const pending = rt.pending_redteam + rt.pending_vlm;
+    updateDelivery(rt);
     const frames = rt.approved_frames ? `${rt.approved_frames.toLocaleString("zh-CN")} 帧` : "";
-    $("kpi-redteam-val").innerHTML = `<span class="ov-ok">${approved} 套已三签</span>`;
+    $("kpi-redteam-val").innerHTML = Number.isFinite(approved) ? `<span class="ov-ok">${approved} 套已三签</span>` : '汇总待核';
     const pendDetail = (rt.pending_compact || rt.pending_raw)
       ? `（精简 ${rt.pending_compact || 0} / 原始 ${rt.pending_raw || 0}${rt.pending_vlm ? " / 视觉复核 " + rt.pending_vlm : ""}）` : "";
     $("kpi-redteam-sub").innerHTML =
-      `<span class="ov-pill ov-bad">VETO ${vetoed}</span> `
-      + `<span class="ov-pill ov-warn">待审 ${pending}${esc(pendDetail)}</span>`
+      `<a class="ov-pill ov-bad" href="/dash/datasets?status=vetoed">问题标签 · VETO ${Number.isFinite(vetoed) ? vetoed : '待核'}</a> `
+      + `<a class="ov-pill ov-warn" href="/dash/datasets?status=pending">待审 ${Number.isFinite(pending) ? pending : '待核'}${esc(pendDetail)}</a>`
       + (frames ? `<span class="ov-muted">${esc(frames)}</span>` : "");
 
     const fh = s.fleet_health || {};
-    const online = fh.online_devices ?? 0, total = fh.total_devices ?? 0, busy = fh.busy_devices ?? 0;
+    const {online_devices:online,total_devices:total,busy_devices:busy} = fh;
     const alerts = fh.alerts || [];
     $("kpi-fleet").classList.toggle("warning", !!alerts.length);
-    $("kpi-fleet-val").innerHTML = `<span class="${alerts.length ? "ov-warn-txt" : "ov-ok"}">${online} / ${total} 在线</span>`;
+    $("kpi-fleet-val").innerHTML = Number.isFinite(online) && Number.isFinite(total)
+      ? `<span class="${alerts.length ? "ov-warn-txt" : "ov-ok"}">${online} / ${total} 在线</span>` : "机群待核";
+    const openAlerts = $("kpi-fleet-sub").querySelector("details")?.open;
     const alertLine = alerts.length
-      ? `<span class="ov-pill ov-bad">${alerts.length} 条告警</span> ${esc((alerts[0].detail || alerts[0].kind || "").slice(0, 42))}`
-      : `<span class="ov-pill ov-good">健康正常</span> 在用 ${busy} 台`;
-    $("kpi-fleet-sub").innerHTML = alertLine;
+      ? `<details${openAlerts ? " open" : ""}><summary>${alerts.length} 条告警 · 查看详情</summary>
+        ${alerts.map(a => `<p>${esc(a.detail || a.kind)}</p>`).join("")}</details>`
+      : `<span class="ov-pill ov-good">健康正常</span>`;
+    polled("kpi-fleet-sub").innerHTML = Number.isFinite(busy) ? `在用 ${busy} 台 ${alertLine}` : "在用状态待核";
 
     const rNodes = fh.retired_nodes || [], rDevs = fh.retired_devices || [];
     const rSec = $("retired-sec");
@@ -124,15 +134,21 @@
     const activeJobs = rj.filter(j => ["running", "preparing", "queued", "blocked"].includes(j.state));
     $("kpi-jobs-val").innerHTML = activeJobs.length
       ? `<span class="ov-acc">${activeJobs.length} 个进行中</span>`
-      : `<span class="ov-muted-big">暂无进行中任务</span>`;
+      : `<span class="ov-muted-big">暂无活跃作业</span>`;
     $("kpi-jobs-sub").innerHTML = activeJobs.length
-      ? esc(activeJobs.slice(0, 2).map(j => j.label || j.id).join(" · "))
-      : `近 72h 记录 ${rj.length} 笔 · <a href="/dash/jobs">查看作业队列</a>`;
+      ? "最近作业 · " + esc(activeJobs.slice(0, 2).map(j => j.label || HGJobState.label(j)).join(" · "))
+      : `最近 ${rj.length} 笔作业 · <a href="/dash/jobs">查看完整队列</a>`;
 
     const disks = (s.storage && s.storage.disks) || [];
     const center = disks.find(d => d.id === "center") || disks[0];
     const others = disks.filter(d => d !== center);
+    $("disk-list").innerHTML = disks.map(d => {
+      const text = d.pending ? "正在探测" : Number.isFinite(d.free_bytes) ?
+        `空闲 ${fmtBytes(d.free_bytes)}${Number.isFinite(d.total_bytes) ? " / 共 " + fmtBytes(d.total_bytes) : ""}` : "无法读取";
+      return `<p><b>${esc(d.name || d.id)}</b><br>${esc(text)}${d.below_floor ? " · 低于保留空间" : ""}</p>`;
+    }).join("") || "暂无已登记的存储目标";
     const anyLow = disks.some(d => d.below_floor);
+    if (disks.length > 1) $("disk-list").append("按存储目标分别显示，可能共用物理盘，容量不累加。");
     $("kpi-storage").classList.toggle("critical", anyLow);
     $("kpi-storage-val").innerHTML = center
       ? `<span class="${anyLow ? "ov-bad-txt" : ""}">${esc(fmtBytes(center.free_bytes))} 空闲</span>`
@@ -142,12 +158,65 @@
       : (center ? `中心已用 ${center.used_pct ?? "—"}%` : "无存储目标");
   }
 
+  // Optional, bounded preview strip. Never block the independent KPI or home reads.
+  let deliveryKey, lastDelivery = 0;
+  async function updateDelivery(rt) {
+    const key = [rt.approved,rt.approved_frames].join('/');
+    if (key === deliveryKey && Date.now() - lastDelivery < 60000) return;
+    deliveryKey = key;
+    lastDelivery = Date.now();
+    const section = $("delivery-samples");
+    if (!rt.approved) { section.hidden = true; return; }
+    if (section.dataset.signature !== key) section.hidden = true;
+    try {
+      const tree = await api("/dash/api/datasets/tree");
+      const assets = HGCatalog.approved(tree);
+      if (deliveryKey !== key) return;
+      if (!assets.length) { section.hidden = true; return; }
+      const groups = new Map();
+      for (const asset of assets) {
+        const name = asset.game_name + ' · ' + HGCatalog.branchName(asset);
+        if (!groups.has(name)) groups.set(name,[]);
+        groups.get(name).push(asset);
+      }
+      const samples = (await api('/dash/api/datasets/samples')).items || {};
+      if (deliveryKey !== key) return;
+      const links = [...groups].sort((a,b) => b[1].length - a[1].length).slice(0,4).map(([name,group]) => {
+        const item = group.find(a => samples[a.result_id]?.length) || group[0];
+        const link = document.createElement("a");
+        link.href = HGTarget.url("/dash/datasets#result=" + encodeURIComponent(item.result_id));
+        const src = HGCatalog.thumbnail(samples[item.result_id]?.at(-1)?.url);
+        if (src) {
+          const image = new Image();
+          image.alt = "";
+          image.decoding = "async";
+          image.loading = "lazy";
+          image.onerror = () => image.remove();
+          image.src = HGTarget.url(src);
+          link.append(image);
+        }
+        const text = document.createElement("span");
+        text.textContent = name;
+        const count = document.createElement("b");
+        count.textContent = group.length + " 套";
+        text.append(count);
+        link.append(text);
+        return link;
+      });
+      $("delivery-groups").replaceChildren(...links);
+      section.dataset.signature = key;
+      section.hidden = false;
+    } catch (_) { if (deliveryKey === key) section.hidden = true; }
+  }
+
   let polling = null, summaryPolling = null;
   function pollSummary() {
     if (summaryPolling) return summaryPolling;
     summaryPolling = api("/dash/api/summary")
-      .then(summary => { if (summary) { S.summary = summary; renderSummary(summary); } })
+      .then(summary => { if (summary) { S.summary = summary; renderSummary(summary); if (S.home) renderPhones(S.home); } })
       .catch(() => {
+        $("summary-warning").textContent = S.summary ? "更新中断，保留上次读数，正在重试。" : "暂时无法读取汇总，正在重试。";
+        $("summary-warning").hidden = false;
         if (!S.summary) {
           $("overview-kpi").setAttribute("aria-busy", "false");
           for (const sub of document.querySelectorAll(".ov-kpi-sub")) sub.textContent = "暂时无法读取，稍后自动重试";
@@ -201,19 +270,22 @@
   }
   function renderTasks(h) {
     const tasks = (h.tasks || []).filter(t => !["delivered", "closed"].includes(t.state));
-    $("tasks-count").textContent = tasks.length ? String(tasks.length) : "";
+    const total = h.task_counts?.active_chains ?? tasks.length;
+    $("tasks-count").textContent = total ? total + " 个进行中" : "";
     polled("tasks").innerHTML = tasks.map(t => {
       const note = t.latest_note;
       return `<li data-task="${esc(t.id)}" class="task-row">
         <a class="task-title" href="${esc(taskURL(t))}" title="${esc(t.title || t.id)}">${esc(t.title || t.id)}</a>
         <div class="task-meta">${ownerLine(t)}${t.now ? `<span>${chainNow(t)}</span>` : t.follow_ons ? `<span>${chainOf(t)}</span>` : ""}${t.jobs.map(j => jobChip(h, j)).join("")}<span class="task-time">${when(h.now, note?.updated_at || t.updated_at)}</span></div>
-        ${note ? `<p class="task-note"><span><b>${esc(speaker(note))}</b>${esc(note.text)}</span></p>` : ""}
+        ${note ? `<p class="task-note${["dashboard_steer","admin_token"].includes(note.auth_channel) ? "" : " tech"}"><span><b>${esc(speaker(note))}</b>${esc(note.text)}</span></p>` : ""}
       </li>`;
     }).join("") || `<li class="empty-row">没有进行中的任务。<button class="link-btn" type="button" data-new>新建任务</button></li>`;
   }
   function renderReports(h) {
     const reports = (h.tasks || []).filter(t => t.state === "delivered");
-    $("reports-count").textContent = reports.length ? String(reports.length) : "";
+    const totals = h.task_counts;
+    $("reports-count").textContent = totals ? `${totals.delivered_chains} 条主线 · ${totals.delivered_tasks} 份报告 · 展示 ${reports.length} 条` :
+      reports.length ? String(reports.length) : "";
     polled("reports").innerHTML = reports.map(t => `<li data-report="${esc(t.id)}"><a href="${esc(taskURL(t))}" title="${esc(t.title || t.id)}">${esc(t.title || t.id)}</a><span class="report-meta">${[esc(t.owner || "无人负责"), chainOf(t), when(h.now, t.updated_at)].filter(Boolean).join(" · ")}</span></li>`).join("")
       || `<li class="empty-row">还没有交付报告</li>`;
     // Closed tasks stay findable, folded under the reports; reopening one brings it back to 进行中.
@@ -230,11 +302,21 @@
     const state = entry.state && entry.state !== "running" ? `<span class="tag off">${esc(HGJobState.label({state: entry.state}))}</span>` : "";
     return `<div class="doing" data-kind="${kind}"><span class="doing-k">${kind}</span>${entry.actor_id ? `<span class="who">${avatar(entry.actor_id)}${esc(entry.actor_id)}</span>` : ""}${state}<span class="doing-what">${taskFor(entry)}</span></div>`;
   }
+  function hardwareLine(phone) {
+    const detail = [phone.market_name, phone.gpu].filter(Boolean).join(' · ') || phone.display_model;
+    return detail && detail !== model(phone) ? `<div class="muted hardware">${esc(detail)}</div>` : "";
+  }
+  function summaryHolder(phone) {
+    const entry = phone.summaryEntry;
+    if (entry?.job_id) return holderLine("任务", entry);
+    return `<div class="doing"><a href="/dash/jobs">${esc(entry?.label || "核对在用作业 →")}</a></div>`;
+  }
   function phoneStatus(s, job, global) {
     if (!s.online) return `<span class="tag bad">${esc(s.state || "离线")}</span>`;
     if (job) return `<span class="tag acc">${job.reserved ? "已预留" : "使用中"}</span>`;
     if (global) return `<span class="tag acc">${global.reserved ? "全局预留" : "全局锁"}</span>`;
     if (s.holder?.kind === "external") return `<span class="tag warn">外部占用</span>`;
+    if (s.activeRef) return `<span class="tag acc">使用中</span>`;
     return s.busy ? `<span class="tag warn">占用</span>` : `<span class="tag ok">空闲</span>`;
   }
   // Phones on other joined computers, from their last report: no live view, 空闲 only means last seen idle, and a phone
@@ -244,12 +326,12 @@
     const there = computer.connected && p.connected !== false;
     const status = !computer.connected ? `<span class="tag bad">已断开</span>` : !there ? `<span class="tag bad">离线</span>`
       : job ? `<span class="tag acc">使用中</span>` : computer.stale ? `<span class="tag warn">读数过期</span>`
-      : p.idle ? `<span class="tag ok" title="最近看到空闲，用时由那台电脑加锁">空闲</span>`
+      : p.activeRef ? `<span class="tag acc">使用中</span>` : p.idle ? `<span class="tag ok" title="最近看到空闲，用时由那台电脑加锁">空闲</span>`
       : p.registered === false ? `<span class="tag" title="不在那台电脑的设备登记里，作业不会排到它">未登记</span>` : `<span class="tag warn">不空闲</span>`;
     return `<div class="phone-card" data-ref="${esc(p.ref)}"><div class="meta">
       <div class="phone-head"><span class="name" title="${esc(p.serial)}">${esc(model(p) || "未知型号")}</span>${status}${warned(p, there)}</div>
-      <div class="stats">${stats(p, there)}</div>
-      ${!there && p.last_seen ? `<div class="doing muted">最后在线 ${when(now, p.last_seen)}</div>` : ""}${job ? holderLine("任务", job) : ""}${cleanedLine(p)}</div></div>`;
+      ${hardwareLine(p)}<div class="stats">${stats(p, there)}</div>
+      ${!there && p.last_seen ? `<div class="doing muted">最后在线 ${when(now, p.last_seen)}</div>` : ""}${job ? holderLine("任务", job) : p.activeRef ? summaryHolder(p) : ""}${cleanedLine(p)}</div></div>`;
   }
   // A phone a person should look at (battery under 10%, a SoC at 45 °C or more), as on the 设备 page: amber tags beside
   // its state. Shown only; jobs are still sent to it.
@@ -261,7 +343,27 @@
     return cleanup ? `<div class="cleaned" title="${esc(cleanup.title)}">${esc(cleanup.text)}</div>` : "";
   }
   function renderPhones(h) {
-    const on = h.slots.filter(Boolean), elsewhere = h.elsewhere || [], usable = elsewhere.filter(c => c.connected);
+    const health = S.summary?.fleet_health;
+    const refs = new Set(health?.busy_device_refs);
+    const entries = health?.busy_device_entries || [];
+    const byRef = new Map(entries.map(e => [e.ref, e]));
+    const bySerial = new Map(entries.map(e => [e.node_id + '/' + e.serial, e]));
+    const active = new Map((health?.devices || []).map(p => [p.node_id + '/' + p.serial,p]));
+    const retired = new Set((health?.retired_devices || []).map(p => p.node_id + '/' + p.serial));
+    const enrich = p => {
+      const node = p.ref?.split('/')[0] || HGTarget.binding()?.node_id;
+      const key = node + '/' + p.serial;
+      const device = active.get(key);
+      // A local slot reports its serial, but the canonical ref can use a registered alias.
+      const summaryEntry = byRef.get(p.ref) || bySerial.get(key);
+      const activeRef = !!summaryEntry || refs.has(key) || refs.has(p.ref);
+      return {...p, display_model:device?.display_model || p.display_model, activeRef, summaryEntry,
+        market_name:device?.market_name || p.market_name, gpu:device?.gpu || p.gpu,
+        busy:activeRef || p.busy, idle:!activeRef && p.idle, retired:p.retired || retired.has(key)};
+    };
+    const on = h.slots.filter(Boolean).map(enrich).filter(p => !p.retired);
+    const elsewhere = (h.elsewhere || []).map(c => ({...c,phones:c.phones.map(enrich).filter(p => !p.retired)}));
+    const usable = elsewhere.filter(c => c.connected);
     const idle = on.filter(s => s.online !== false && !s.busy).length + usable.reduce((n, c) => n + c.phones.filter(p => p.idle && !c.stale).length, 0);
     const total = on.length + usable.reduce((n, c) => n + c.phones.length, 0);
     const offline = on.filter(s => s.online === false).length + usable.reduce((n, c) => n + c.phones.filter(p => p.connected === false).length, 0);
@@ -269,13 +371,14 @@
       const job = s.holder?.kind === "job" ? s.holder : null, global = s.global_holder;
       const doing = (job ? holderLine(job.reserved ? "预留" : "任务", job) : "")
         + (global ? holderLine(global.reserved ? "全局预留" : "全局锁", global) : "")
+        + (s.activeRef && !job && !global && !s.holder ? summaryHolder(s) : "")
         + (s.holder?.kind === "external" ? `<div class="doing"><span class="doing-k">外部</span><span class="doing-what">${esc(s.holder.label)}</span></div>`
           : !job && s.goal ? `<div class="doing"><span class="doing-k">目标</span><span class="doing-what">${esc(s.goal.summary)}</span></div>`
           : !job && s.waiting_goal ? `<div class="doing"><span class="doing-k">目标记录</span><span class="doing-what">${esc(s.waiting_goal.summary)} · 设备归属未确认</span></div>`
-          : !job && !global && s.busy ? `<div class="doing muted">已占用，未记录占用者</div>` : "");
+          : !job && !global && s.busy && !s.activeRef ? `<div class="doing muted">已占用，未记录占用者</div>` : "");
       return `<div class="phone-card"><div class="meta">
         <div class="phone-head"><span class="name" title="${esc(s.serial)}">${esc(model(s) || "未知型号")}</span>${phoneStatus(s, job, global)}${warned(s, s.online)}</div>
-        <div class="stats">${stats(s, s.online !== false)}</div>
+        ${hardwareLine(s)}<div class="stats">${stats(s, s.online !== false)}</div>
         ${doing}${cleanedLine(s, h.now)}
         <div class="phone-detail">${s.screen_on === false ? '<span class="asleep">息屏</span>' : ''}
         <a href="${esc(HGTarget.url('/dash/live?serial=' + encodeURIComponent(s.serial)))}">查看画面</a></div></div></div>`;
@@ -285,7 +388,9 @@
     polled("phones").innerHTML = !elsewhere.length ? local || empty
       : `<div class="phone-group" data-computer="local"><h3 class="phone-computer">本机</h3>${local || empty}</div>` + elsewhere.map(c =>
         `<div class="phone-group" data-computer="${esc(c.name)}"><h3 class="phone-computer">${esc(c.name)}<span>${c.connected ? "" : "已断开 · "}${c.sampled_at ? `采样于 ${when(h.now, c.sampled_at)}` : "还没有读数"}</span></h3>${c.phones.map(p => remotePhone(c, p, h.now)).join("")}</div>`).join("");
-    $("phones-more").textContent = total ? [`${total} 台`, offline && `${offline} 台离线`, total > offline && (idle ? `${idle} 台空闲` : "都在用")]
+    $("phones-more").textContent = health?.busy_device_refs && health.total_devices === total ?
+      [`${health.online_devices} / ${health.total_devices} 在线`, offline && `${offline} 台离线`, `${health.busy_devices} 台在用`].filter(Boolean).join(" · ")
+      : total ? [`${total} 台`, offline && `${offline} 台离线`, total > offline && (idle ? `${idle} 台空闲` : "都在用")]
       .filter(Boolean).join(" · ") : "";
   }
   function renderQuestions(h) {
@@ -320,7 +425,9 @@
   // Why an agent is folded away under 已归档.
   const ARCHIVED = {idle: "3 天没有活动", manual: "手动归档", disabled: "已停用", tour: "体验身份"};
   function renderAgents(h) {
-    const agents = h.agents || [], shown = agents.filter(a => !a.archived), folded = agents.filter(a => a.archived);
+    const agents = h.agents || [], folded = agents.filter(a => a.archived);
+    const shown = agents.filter(a => !a.archived && (!a.checkin_at || h.now - a.checkin_at <= 3 * 86400));
+    const inactive = agents.filter(a => !a.archived && !shown.includes(a));
     $("agents-count").textContent = shown.length ? String(shown.length) : "";
     const row = a => {
       const f = freshness(h.now, a.checkin_at);
@@ -334,7 +441,10 @@
     // Agents with nothing going on for three days, archived by hand or disabled fold into one line; any activity brings
     // one back. The fold stays open or closed across the page's refreshes.
     const open = document.querySelector("#agents .agent-archived")?.open || false;
-    polled("agents").innerHTML = (shown.map(row).join("") || (folded.length ? "" : `<li class="empty-row">还没有注册 agent</li>`))
+    polled("agents").innerHTML = shown.map(row).join("")
+      + (inactive.length ? `<li class="agent-archived-row"><details class="inactive"${document.querySelector("#agents .inactive")?.open ? " open" : ""}>
+        <summary>超过 3 天未签到 · ${inactive.length} 人</summary><ul class="agent-list">${inactive.map(row).join("")}</ul></details></li>` : "")
+      + (!agents.length ? `<li class="empty-row">暂无成员</li>` : "")
       + (folded.length ? `<li class="agent-archived-row"><details class="agent-archived"${open ? " open" : ""}><summary>已归档 ${folded.length} 个</summary>
         <ul class="agent-list">${folded.map(row).join("")}</ul></details></li>` : "");
   }

@@ -3,6 +3,11 @@
   'use strict';
   const KEY='hgamey.target.pin', ID=/^[0-9a-f]{32}$/, origin=location.origin;
   const rawFetch=window.fetch.bind(window), operator=location.pathname==='/dash/control';
+  // Standalone displays have no controls or target selector. Share only the GET retry policy.
+  if (document.currentScript?.hasAttribute('data-display')) {
+    window.readDisplay = (path, opts = {}) => readWithBackoff(path, {...opts, method:'GET'});
+    return;
+  }
   const discovery=operator?'/dash/api/remote/node':'/dash/api/node';
   let pin=null, identity=null, verified=false, error='', flight=null, attempted=false, failure='';
   const explicit=new URL(location.href).searchParams.getAll('expected_node_id');
@@ -44,6 +49,21 @@
     box.querySelector('button').disabled=!!flight;
     decorate();document.dispatchEvent(new CustomEvent('hgamey-target-change',{detail:{verified,canWrite:canWrite()}}));
   }
+  // Only retry transient failures of idempotent reads. Preserve the original pin and deadline.
+  async function readWithBackoff(value, init, target) {
+    for (let attempt = 0; ; attempt++) {
+      if (attempt && target) assert(target);
+      try {
+        const response = await rawFetch(value,init);
+        if (attempt >= 2 || ![502,503,504].includes(response.status)) return response;
+        response.body?.cancel().catch(() => {});
+      } catch (e) {
+        if (attempt >= 2 || init.signal?.aborted || e.name !== 'TypeError') throw e;
+      }
+      await new Promise(resolve => setTimeout(resolve,200 * 2 ** attempt));
+      init.signal?.throwIfAborted();
+    }
+  }
   async function refresh(){
     if(flight)return flight;
     if(explicit.length&&(explicit.length!==1||!ID.test(explicit[0])))throw localError(error,'invalid_target');
@@ -51,7 +71,7 @@
     flight=(async()=>{
       const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),10000);
       try{
-        const response=await rawFetch(discovery,{credentials:'same-origin',cache:'no-store',redirect:'error',signal:ctl.signal,headers:operator?{'X-HG':'1'}:{}});
+        const response=await readWithBackoff(discovery,{credentials:'same-origin',cache:'no-store',redirect:'error',signal:ctl.signal,headers:operator?{'X-HG':'1'}:{}});
         if(!response.ok)throw localError(`无法读取节点身份（HTTP ${response.status}）；请核对登录后刷新目标。`);
         const value=await response.json();if(!ID.test(value?.node_id))throw localError('节点身份协议不可读。');identity=value;
         if(!pin){pin={entry:origin,node_id:value.node_id};persist();}
@@ -79,7 +99,9 @@
     const values=u.searchParams.getAll('expected_node_id');if(values.length&&(values.length!==1||values[0]!==target.node_id))throw localError('链接与请求的目标 ID 不一致。','invalid_target');
     if (/^\/dash\/api\/live\/(stream|frame)$/.test(u.pathname))u.searchParams.set('expected_node_id',target.node_id);
     const headers=new Headers(init.headers||{});const old=headers.get('X-Expected-Node-ID');if(old&&old!==target.node_id)throw localError('请求头的目标 ID 不一致。','invalid_target');headers.set('X-Expected-Node-ID',target.node_id);
-    const response=await rawFetch(u.href,{...init,headers,redirect:'error'});
+    const optionsForFetch={...init,headers,redirect:'error'};
+    const response=method==='GET' && !observing(u) ? await readWithBackoff(u.href,optionsForFetch,target)
+      : await rawFetch(u.href,optionsForFetch);
     if(response.status===409&&(response.headers.get('Content-Type')||'').includes('application/json')){
       try{const body=await response.clone().json();if((body.code||body.error?.code)==='target_mismatch'){verified=false;error='节点身份已变化，保留原请求与目标，停止后续操作。请刷新目标核对。';render();}}catch(_){/* Original response remains available to the caller. */}
     }

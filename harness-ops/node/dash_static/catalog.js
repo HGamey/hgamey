@@ -11,8 +11,8 @@ window.HGCatalog = (() => {
     '战斗特效': [/战斗|特效|battle|combat|vfx/i, '检查高速运动下的粒子与遮挡'],
     '通用场景': [/.*/, '对照场景光照与几何细节'],
   };
-  const standard = {tonemapped:'成片', lit_hdr:'光照', depth:'深度', motion_vectors:'运动矢量',
-    albedo:'本色', normal:'法线', material:'材质', ui_layer:'界面'};
+  const standard = {tonemapped:'成片', lit_hdr:'线性光照', depth:'深度', motion_vectors:'运动矢量',
+    albedo:'本色', normal:'法线', material:'材质', ui_layer:'透明界面'};
   const keys = Object.keys(standard);
   const clean = v => !!v && !/^(?:unknown|未提供|未记录|—)$/i.test(String(v).trim());
   function system(text) {
@@ -40,8 +40,8 @@ window.HGCatalog = (() => {
     const training = !/功能样本|功能验证|functional|probe/i.test(text) && (/训练|training/i.test(text) || ['通用场景','连续帧连拍'].includes(type));
     const hint = game === '异环' ? '动体位移与材质编号分开存' :
       game === '洛克王国' ? '多档原生画面与角色动态掩码' :
-      game === '原神' && os === systems[0] ? '纯三维画面，深度已翻转统一' :
-      game === '原神' && api === 'Vulkan' ? '原生反向深度，界面单独保存' :
+      game === '原神' && os === systems[0] ? '深度已翻转统一，近亮远暗' :
+      game === '原神' && api === 'Vulkan' ? '原生反向深度，近亮远暗' :
       game === 'PUBG' ? '对照远近目标和快速转向画面' : types[type][1];
     return {os, game, api, type, hint, training, proof: types[type][1]};
   }
@@ -71,13 +71,76 @@ window.HGCatalog = (() => {
     if (ch) return ch.frames < spec.frames ? '仅 ' + ch.frames + '/' + spec.frames + ' 帧包含此通道' : '';
     const note = spec.missing_channels?.[key];
     if (clean(note)) return note;
-    return '采集清单未列此通道，原因待补录';
+    return '此批次清单未列该通道';
   }
   function dimensions(items) {
     const collect = field => [...new Set(items.map(it => it.catalog[field]))];
     const actual = collect('os');
-    const wanted = systems.filter(os => !actual.some(name => name.startsWith(os)));
-    return {systems:[...actual, ...wanted], games:[...new Set([...games, ...collect('game')])], types:Object.keys(types)};
+    const wanted = [...systems].reverse();
+    return {systems:[...new Set([...wanted, ...actual])], games:[...new Set([...games, ...collect('game')])], types:Object.keys(types)};
   }
-  return {branchName, classify, dimensions, standard, keys, channel, reason, explain, clean};
+  // Summarize exactly this visible cohort. A modality's server summary can include archived versions.
+  function difference(rows, group) {
+    if (rows.length < 2) return '';
+    const ids = group?.ids;
+    if (group?.text && ids.size === rows.length && rows.every(row => ids.has(row.result_id))) return group.text;
+    const distinct = values => [...new Set(values.filter(clean))];
+    const names = distinct(rows.map(it => it.dataset.name).filter(v => /[\u4e00-\u9fff]/.test(v)));
+    const devices = distinct(rows.map(it => it.labels?.device));
+    const versions = distinct(rows.map(it => it.dataset.version));
+    const frames = rows.map(it => it.dataset.frames).filter(n => Number.isFinite(n) && n > 0);
+    const parts = [];
+    if (names.length > 1) {
+      let start = 0;
+      while (start < names[0].length && names.every(t => t[start] === names[0][start])) start++;
+      const labels = names.slice(0, 3).map(s => s.slice(start).trim());
+      const suffix = labels.every(s => /[\u4e00-\u9fff]/.test(s)) ? labels : names.slice(0, 3);
+      parts.push('含' + suffix.map(s => s.length > 16 ? s.slice(0, 15) + '…' : s).join('、') + (names.length > 3 ? '等' : ''));
+    }
+    if (devices.length > 1) parts.push(devices.length + ' 种设备配置');
+    if (frames.length === rows.length && Math.min(...frames) !== Math.max(...frames)) parts.push(`每套 ${Math.min(...frames)}–${Math.max(...frames)} 帧`);
+    if (versions.length > 1) parts.push(versions.length + ' 个版本');
+    return parts.join(' · ') || '分批登记，清单未区分场景';
+  }
+  const SHOT = /^(?:(.+?)\.)?(\d+)x(\d+)\.([A-Za-z0-9_-]+?)(\.detail|\.original)?\.(?:png|jpe?g|webp|gif|avif)$/i, JOB_REF = /^job:([0-9a-f]{12}):(.+)$/;
+  const outputUrl = (job, path) => `/jobs/${encodeURIComponent(job)}/out?${new URLSearchParams({path})}`;
+  // Frames whose pictures follow the naming, in the order given; null unless some frame has two tiers or more.
+  function shots(entries, listed = [], multi = true) {
+    const frames = new Map(listed.map(f => [f.key, {key: f.key, label: f.label || f.key, box: f.detail, pictures: new Map()}]));
+    const tiers = new Map(), channels = [];
+    for (const {path, url} of entries) {
+      const parts = String(path).split('/'), file = parts.pop(), m = SHOT.exec(file);
+      if (!m) continue;
+      const key = m[1] || parts.pop() || '', tier = `${m[2]}x${m[3]}`, channel = m[4];
+      if (!frames.has(key)) frames.set(key, {key, label: key, box: null, pictures: new Map()});
+      frames.get(key).pictures.set(`${tier}|${channel}|${m[5] ? m[5].slice(1) : 'whole'}`, {url, path});
+      tiers.set(tier, {tier, width: +m[2], height: +m[3]});
+      if (!channels.includes(channel)) channels.push(channel);
+    }
+    const used = [...frames.values()].filter(f => f.pictures.size);
+    if (!used.length || multi && !used.some(f => new Set([...f.pictures.keys()].map(k => k.split('|')[0])).size > 1)) return null;
+    const known = keys;
+    return {frames: used, tiers: [...tiers.values()].sort((a, b) => a.width - b.width || a.height - b.height),
+      channels: channels.sort((a, b) => (known.indexOf(a) + 1 || 99) - (known.indexOf(b) + 1 || 99))};
+  }
+
+  function indexEntries(source, list) {
+    const dir = String(source.path).split('/').slice(0, -1).join('/');
+    return (Array.isArray(list.files) ? list.files : []).map(file => {
+      const ref = JOB_REF.exec(String(file)), path = ref ? ref[2] : [dir, file].filter(Boolean).join('/');
+      return {path, url:outputUrl(ref ? ref[1] : source.job_id, path)};
+    });
+  }
+  function approved(tree) {
+    return tree.tree.flatMap(os => os.games.flatMap(g => g.modalities.flatMap(t => t.datasets)))
+      .filter(d => d.status_bucket === 'approved' && d.manifest_matches !== false && !d.superseded_by);
+  }
+  function thumbnail(path) {
+    if (typeof path !== 'string' || !path.startsWith('/dash/api/')) return null;
+    const url = new URL(path,location.origin);
+    if (url.origin !== location.origin || !/^\/dash\/api\/(jobs\/[^/]+\/out|research-attachments\/[^/]+)$/.test(url.pathname)) return null;
+    url.searchParams.set('thumb','1');
+    return url.pathname + url.search;
+  }
+  return {approved, thumbnail, shots, indexEntries, outputUrl, difference, branchName, classify, dimensions, standard, keys, channel, reason, explain, clean};
 })();

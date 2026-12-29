@@ -22,8 +22,12 @@ class CommandAgentNameTests(unittest.TestCase):
         with self._browser_page() as page:
             page.route(re.compile(r".*/dash/api/command(\?.*)?$"), lambda route: route.fulfill(json=model(time.time())))
             page.set_viewport_size({"width": 1440, "height": 900})
+            reads = []
+            page.on("request", lambda r: reads.append(r.url) if "/api/command" in r.url else None)
             page.goto("http://%s:%d/dash/command?view=map" % self.address)
             page.wait_for_function("() => window.__ready === true", timeout=20000)
+            self.assertEqual(len(reads), 1)
+            self.assertEqual(page.locator("#roster li:visible").count(), 0)
             self.assertEqual(page.eval_on_selector_all("#roster li .who b", "e => e.map(b => b.textContent)"),
                              ["claude-lead", "kimi", "claude-researcher"])
             page.wait_for_function("() => [...document.querySelectorAll('.mono')].some(e => e.textContent.startsWith('claude-researcher ·'))")

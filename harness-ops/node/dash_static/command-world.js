@@ -206,7 +206,8 @@ export class World {
 function ringSvg(done) {
   const N = 60; let dots = '';
   for (let k = 0; k < N; k++) { const a = -Math.PI / 2 + k * 2 * Math.PI / N; dots += `<circle cx="${(115 + 100 * Math.cos(a)).toFixed(1)}" cy="${(115 + 100 * Math.sin(a)).toFixed(1)}" r="1.4" fill="rgba(150,175,200,.16)"/>`; }
-  done.forEach(([, good], k) => {
+  // Show at most three rings. All attempts still count towards the total.
+  done.slice(-3 * N).forEach(([, good], k) => {
     const ring = Math.floor(k / N), a = -Math.PI / 2 + (k % N) * 2 * Math.PI / N, r = 100 + ring * 9, x = (115 + r * Math.cos(a)).toFixed(1), y = (115 + r * Math.sin(a)).toFixed(1);
     dots += good ? `<circle cx="${x}" cy="${y}" r="3.4" fill="#5ccfc0"/>` : `<circle cx="${x}" cy="${y}" r="2.8" fill="none" stroke="#66778a" stroke-width="1.2"/>`;
   });

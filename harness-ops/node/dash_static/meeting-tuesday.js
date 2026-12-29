@@ -1,5 +1,11 @@
 (() => {
-  "use strict";
+  'use strict';
+  try {
+    if (localStorage.getItem('hgamey-tech') === '1') {
+      document.getElementById('m-engineering').open = true;
+      document.getElementById('m-versions').checked = true;
+    }
+  } catch (_) { /* The disclosure still works without storage. */ }
   const $ = id => document.getElementById(id);
   const root = document.documentElement;
   const refresh = $("m-refresh"), stamp = $("m-live-stamp");
@@ -8,7 +14,7 @@
     refresh.disabled = true;
     refresh.setAttribute("aria-busy", "true");
     try {
-      const response = await fetch("/dash/api/summary" + (force ? "?refresh=1" : ""), {
+      const response = await readDisplay("/dash/api/summary" + (force ? "?refresh=1" : ""), {
         credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(15000)
       });
       if (response.status === 401) {
@@ -28,7 +34,7 @@
         $("m-kpi-" + id + "-sub").textContent = sub;
       };
       paint("approved", rt.approved, "套", "三签通过 · " + rt.approved_frames.toLocaleString("zh-CN") + " 帧");
-      paint("vetoed", rt.vetoed, "套", "禁止交付 · HTTP 409");
+      paint("vetoed", rt.vetoed_active ?? rt.vetoed, "套", "待复核 · 暂停交付");
       paint("pending", rt.pending_redteam + rt.pending_vlm, "套",
         "精简 " + rt.pending_compact + " · 原始 " + rt.pending_raw + (rt.pending_vlm ? " · 视觉复核 " + rt.pending_vlm : ""));
       paint("fleet", fleet.online_devices + " / " + fleet.total_devices, "在线",
@@ -88,6 +94,7 @@
   function filter(tag = category) {
     category = tag;
     const q = search.value.trim().toLowerCase();
+    $('m-defect-table').classList.toggle('show-versions', !!q && rows.some(row => row.cells[2].textContent.toLowerCase().includes(q)));
     let count = 0;
     for (const row of rows) {
       row.hidden = !!((tag && !row.dataset.tags.split(" ").includes(tag)) ||
@@ -156,14 +163,16 @@
   addEventListener("afterprint", () => folded?.forEach(detail => { detail.open = false; }));
 
   const GALLERY_ITEMS = [
-    ["08-RedTeam-Audit-20261224/08_hm71_shadow_csm_4way_2x.png", "HM 7.1 CSM 4× 阴影清晰度修复前后对照"],
-    ["08-RedTeam-Audit-20261224/12_hm71_chinju_csm4_shadow_2x.png", "镇守之森原场景 CSM 4× 实拍对比（+140% 边缘梯度）"],
-    ["08-RedTeam-Audit-20261224/05_rgb_plus_sidecar_panel.jpg", "PNG Alpha 剥离为无损灰度 Sidecar：黑块彻底清零"],
-    ["08-RedTeam-Audit-20261224/07_combat_after_56ba711_clean.jpg", "Vulkan 时序截断根治战斗特效边缘虚影（修复后）"],
-    ["08-RedTeam-Audit-20261224/11_hm71_chinju_csm4_rgb_revz.png", "统一 Reverse-Z 深度与纯 RGB 交付通道实拍"],
-    ["08-RedTeam-Audit-20261224/14_roco_1x_nomsaa_v2_contact.jpg", "洛克 1× 无 MSAA 纯净样板（零棋盘格/零贴墙）"],
+    ["08-RedTeam-Audit-20261224/08_hm71_shadow_csm_4way_2x.png", "鸿蒙 7.1 阴影 · 比较红框中悬崖边的阶梯"],
+    ["08-RedTeam-Audit-20261224/12_hm71_chinju_csm4_shadow_2x.png", "镇守之森 · 对比同一片叶子边缘的清晰度"],
+    ["08-RedTeam-Audit-20261224/05_rgb_plus_sidecar_panel.jpg", "本色与材质编号分开看，检查暗部黑块"],
+    ["08-RedTeam-Audit-20261224/07_combat_after_56ba711_clean.jpg", "修复后 · 检查角色转身时轮廓有无残影"],
+    ["08-RedTeam-Audit-20261224/11_hm71_chinju_csm4_rgb_revz.png", "反向深度 · 看角色与远处树木的明暗差异"],
+    ["08-RedTeam-Audit-20261224/14_roco_1x_nomsaa_v2_contact.jpg", "洛克王国 · 看窗沿和桌腿有无棋盘格重影"],
   ];
-  const gallery = $("m-gallery"), lb = $("m-lb"), image = $("m-lb-img");
+  const gallery = $("m-gallery"), lb = $("m-lb"), image = new Image();
+  image.id = "m-lb-img";
+  $("m-lb-stage").append(image);
   const stage = $("m-lb-stage"), zoom = $("m-zoom"), loading = $("m-loading");
   let selected;
   function setPixels(pixels) {
@@ -220,7 +229,12 @@
     button.className = "m-shot";
     button.hidden = true;
     button.dataset.full = "/dash/meeting/" + rel;
-    button.append(thumb, caption);
+    if (rel.includes('08_hm71_shadow')) {
+      const comparison = document.createElement('span');
+      comparison.className = 'm-compare';
+      comparison.append(thumb);
+      button.append(comparison, caption);
+    } else button.append(thumb, caption);
     gallery.append(button);
     thumb.alt = "";
     thumb.decoding = "async";
