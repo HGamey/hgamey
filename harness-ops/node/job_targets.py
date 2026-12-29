@@ -11,6 +11,7 @@ _SORT_STARTED_EXPR = (
     "THEN json_extract(value, '$.submitted_at') ELSE 0 END, "
     "0)"
 )
+_OBS_STATE_EXPR = "COALESCE(json_extract(value, '$.observation.queue.state'), '')"
 
 
 def _target_search_text(job_id, value):
@@ -44,6 +45,11 @@ class JobTargets:
                         updates.append((_target_search_text(mrow['job_id'], val_obj), mrow['job_id']))
                     db.executemany('UPDATE job_targets SET search_text=? WHERE job_id=?', updates)
             db.execute(f'CREATE INDEX IF NOT EXISTS job_targets_sort_started ON job_targets({_SORT_STARTED_EXPR} DESC, job_id DESC)')
+            db.execute("DROP INDEX IF EXISTS idx_job_targets_obs_state")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_targets_obs_state_v2 "
+                f"ON job_targets({_OBS_STATE_EXPR}, {_SORT_STARTED_EXPR} DESC, job_id DESC)"
+            )
 
     @staticmethod
     def _value(row):
@@ -74,9 +80,18 @@ class JobTargets:
         with self.queue._transaction() as db:
             return [self._value(row) for row in db.execute('SELECT value FROM job_targets')]
 
-    def list_recent(self, limit=200, offset=0, *, research=None, search=None, after=None):
+    def list_recent(self, limit=200, offset=0, *, states=None, research=None, search=None, after=None):
         """SQL-paginated remote job targets ordered newest-first by effective started time."""
         clauses, params = [], []
+        if states is not None:
+            state_vals = list(dict.fromkeys(str(s) for s in states))
+            if not state_vals:
+                return []
+            if any(s != "done" for s in state_vals) and "" not in state_vals:
+                state_vals.append("")
+            slots = ",".join("?" for _ in state_vals)
+            clauses.append(f"{_OBS_STATE_EXPR} IN ({slots})")
+            params.extend(state_vals)
         if research:
             clauses.append("json_extract(value, '$.request.spec.research_id') = ?")
             params.append(research)

@@ -39,6 +39,30 @@ _MODEL_CODE_PATTERNS = tuple(
 )
 
 
+def format_duration_zh(seconds):
+    """Format a duration in seconds as plain Chinese (e.g. `4 分 46 秒`, `9.9 小时`, `12.4 天`)."""
+    try:
+        s = float(seconds)
+    except (TypeError, ValueError):
+        return "0 秒"
+    if not (s == s) or s <= 0:
+        return "0 秒"
+    if s < 60:
+        return f"{max(1, int(round(s)))} 秒"
+    if s < 3600:
+        mins, rem = divmod(int(round(s)), 60)
+        if mins >= 60:
+            return "1 小时"
+        return f"{mins} 分钟" if rem == 0 else f"{mins} 分 {rem} 秒"
+    if s < 86400:
+        hrs = s / 3600.0
+        txt = f"{hrs:.1f}".rstrip("0").rstrip(".")
+        return f"{txt} 小时"
+    days = s / 86400.0
+    txt = f"{days:.1f}".rstrip("0").rstrip(".")
+    return f"{txt} 天"
+
+
 def latest_seen_at(*candidates):
     """Return the newest numeric timestamp among candidates (ignoring bool/None)."""
     nums = [float(x) for x in candidates if isinstance(x, (int, float)) and not isinstance(x, bool)]
@@ -189,7 +213,7 @@ def _collapse_node_entities(
                 "node_name": node_name,
                 "serial": disp_serial,
                 "last_seen_at": seen_at,
-                "detail": f"{missing_alert_prefix}{disp_serial} 已从节点 {node_name} 离线消失（上次在线 {int(now - seen_at)}s 前）",
+                "detail": f"{missing_alert_prefix}{disp_serial} 已从节点 {node_name} 离线消失（上次在线 {format_duration_zh(now - seen_at)}前）",
             })
 
     return collapsed_devs, live_aliases
@@ -486,6 +510,7 @@ def evaluate(
         "online_count": sum(1 for d in local_devs.values() if d["online"]),
     })
     if local_stale or local_err:
+        local_status_zh = "采样失败" if local_status == "error" else ("快照已过期" if local_status == "stale" else local_status)
         alerts.append({
             "kind": "node_disconnected",
             "severity": "critical",
@@ -494,9 +519,9 @@ def evaluate(
             "serial": None,
             "status": local_status,
             "age_s": round(float(local_age), 1) if isinstance(local_age, (int, float)) else None,
-            "detail": f"本地节点 {local_node_name} 采样异常：{local_status}"
+            "detail": f"本地节点 {local_node_name} 采样异常：{local_status_zh}"
             + (f"（{local_err}）" if local_err else "")
-            + (f"（滞后 {int(local_age)}s）" if isinstance(local_age, (int, float)) else ""),
+            + (f"（滞后 {format_duration_zh(local_age)}）" if isinstance(local_age, (int, float)) else ""),
         })
     alerts.extend(local_offline_alerts)
 
@@ -567,6 +592,7 @@ def evaluate(
         remote_by_node[nid] = (name, devs, rem_live_aliases, status)
         nodes_out.append(node_entry)
         if status != "ready" or (age_s is not None and age_s > node_stale_s):
+            remote_status_zh = {"disconnected": "离线", "stale": "快照过期", "error": "异常"}.get(status, status)
             alerts.append({
                 "kind": "node_disconnected",
                 "severity": "critical",
@@ -575,7 +601,8 @@ def evaluate(
                 "serial": None,
                 "status": status,
                 "age_s": round(age_s, 1) if age_s is not None else None,
-                "detail": f"远端节点 {name} ({nid[:8]}) 状态异常：{status}" + (f"（失联 {int(age_s)}s）" if age_s is not None else ""),
+                "detail": f"远端节点 {name} ({nid[:8]}) 状态异常：{remote_status_zh}"
+                + (f"（失联 {format_duration_zh(age_s)}）" if age_s is not None else ""),
             })
         alerts.extend(rem_offline_alerts)
 
@@ -673,7 +700,10 @@ def evaluate(
                 "serial": serial,
                 "battery_pct": bat,
                 "charging": rec.get("charging"),
-                "detail": f"设备 {serial}（节点 {name}）电量过低：{bat}% < {low_battery_pct}%（charging={rec.get('charging')}）",
+                "detail": (
+                    f"设备 {serial}（节点 {name}）电量过低：{bat}% < {low_battery_pct}%"
+                    f"（{'充电中' if rec.get('charging') else ('未充电' if rec.get('charging') is False else '充电状态未知')}）"
+                ),
             })
         temp = rec.get("temp_c")
         if isinstance(temp, (int, float)) and temp >= high_temp_c:

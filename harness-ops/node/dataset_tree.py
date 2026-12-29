@@ -189,16 +189,20 @@ def _is_valid_missing_reason(reason):
     return True
 
 
-def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
-    """Strictly evaluate channel completeness against known game pipeline contracts (zero fabrication).
+def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames, *, invalid_missing_ch=None):
+    """Strictly evaluate core channel compliance vs `#144` optional-channel note completeness (zero fabrication).
 
-    Returns `{"met": True | False | None, "required": [...], "profile_zh": "..."}`.
+    Returns `{"met": True | False | None, "required": [...], "profile_zh": "...", "missing_notes_complete": True | False | None}`.
     - Known game pipelines are matched strictly by `game_key` (`genshin` / `yh` / `roco`) and can NEVER
       be downgraded by auxiliary channels like `dynamic_mask`.
-    - Unknown game pipelines always stay `{"met": None, "required": [], "profile_zh": "管线待核"}`.
-    - `met` is `True` only when `frames > 0`, every required channel has `coverage_state == "full"`,
-      and every non-required standard channel is either `full` or carries an explicit, non-placeholder,
-      non-defect explanation in `missing_channels`.
+    - Unknown game pipelines always stay `{"met": None, "required": [], "profile_zh": "管线待核", "missing_notes_complete": None}`.
+    - `met` is `True` only when `frames > 0`, every required core channel has `coverage_state == "full"`,
+      no non-required standard channel is `"partial"` (half-present frames), and any explicitly declared
+      entry in `missing_channels` carries a substantive non-placeholder, non-defect explanation.
+      Legacy pre-`#144` manifests with `missing_channels == {}` are not penalized on `met` when all core
+      required channels are `full`, and are transparently distinguished via `missing_notes_complete = False`.
+    - `missing_notes_complete` is `True` only when every missing non-required standard channel carries an
+      explicit, substantive explanation in `missing_channels`.
     """
     if game_key == "genshin":
         required = ["tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"]
@@ -210,17 +214,17 @@ def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
         required = ["tonemapped", "lit_hdr", "depth"]
         profile_zh = "UE4 前向渲染 · 3 核心通道"
     else:
-        return {"met": None, "required": [], "profile_zh": "管线待核"}
-
-    if int(frames or 0) <= 0:
-        return {"met": False, "required": required, "profile_zh": profile_zh}
-
-    for ch in required:
-        if _leaf_channel_state((std_ch or {}).get(ch)) != "full":
-            return {"met": False, "required": required, "profile_zh": profile_zh}
+        return {"met": None, "required": [], "profile_zh": "管线待核", "missing_notes_complete": None}
 
     req_set = set(required)
     missing_map = missing_ch if isinstance(missing_ch, dict) else {}
+    # Validate EVERY explicitly declared `missing_channels` entry first — regardless of whether the channel
+    # is present, required, or optional — so explicit empty/placeholder/defect claims always fail `met`.
+    has_invalid_explicit_note = bool(invalid_missing_ch) or any(
+        not _is_valid_missing_reason(v) for v in missing_map.values()
+    )
+    notes_complete = not has_invalid_explicit_note
+    has_partial_optional = False
     for ch in STANDARD_8_CHANNELS:
         if ch in req_set:
             continue
@@ -228,11 +232,28 @@ def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
         if st == "full":
             continue
         if st == "partial":
-            return {"met": False, "required": required, "profile_zh": profile_zh}
-        if not _is_valid_missing_reason(missing_map.get(ch)):
-            return {"met": False, "required": required, "profile_zh": profile_zh}
+            has_partial_optional = True
+            notes_complete = False
+            continue
+        if ch not in missing_map or not _is_valid_missing_reason(missing_map.get(ch)):
+            notes_complete = False
 
-    return {"met": True, "required": required, "profile_zh": profile_zh}
+    if int(frames or 0) <= 0:
+        return {"met": False, "required": required, "profile_zh": profile_zh, "missing_notes_complete": False}
+
+    for ch in required:
+        if _leaf_channel_state((std_ch or {}).get(ch)) != "full":
+            return {"met": False, "required": required, "profile_zh": profile_zh, "missing_notes_complete": False}
+
+    if has_partial_optional or has_invalid_explicit_note:
+        return {"met": False, "required": required, "profile_zh": profile_zh, "missing_notes_complete": False}
+
+    return {
+        "met": True,
+        "required": required,
+        "profile_zh": profile_zh,
+        "missing_notes_complete": notes_complete,
+    }
 
 
 def _rollup_empty():
@@ -246,6 +267,7 @@ def _rollup_empty():
         "approved_frames": 0,
         "contract_met_sets": 0,
         "contract_evaluated_sets": 0,
+        "notes_complete_sets": 0,
         "channel_present_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
         "channel_full_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
         "channel_partial_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
@@ -268,6 +290,8 @@ def _add_leaf_to_rollup(rollup, leaf):
         rollup["contract_evaluated_sets"] += 1
         if cc.get("met") is True:
             rollup["contract_met_sets"] += 1
+        if cc.get("missing_notes_complete") is True:
+            rollup["notes_complete_sets"] += 1
     qa = leaf.get("quality_annotations") or {}
     has_qa_issue = (
         int(qa.get("flagged_frames") or 0) > 0
@@ -669,10 +693,13 @@ def build_dataset_tree(
             "extra_channels": [],
         }
         missing_ch = specs.get("missing_channels") or {}
+        invalid_missing_ch = specs.get("invalid_missing_channels") or []
         qa = specs.get("quality_annotations") or {"available": False, "flagged_frames": 0}
 
         hw_leaf = fleet_health.describe_device_model(dev_label)
-        channel_contract = _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames)
+        channel_contract = _evaluate_channel_contract(
+            game_key, std_ch, std_cov, missing_ch, frames, invalid_missing_ch=invalid_missing_ch
+        )
         leaf = {
             "result_id": rid,
             "name": ds.get("name") or rid,
