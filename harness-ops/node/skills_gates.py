@@ -701,12 +701,20 @@ class SkillsGatesService:
             spec = bins[top]
             if isinstance(spec, (tuple, list)) and len(spec) >= 2 and isinstance(spec[1], str) and spec[1]:
                 candidates.append(os.path.join(os.path.abspath(spec[1]), rest))
+        pf_root = getattr(self.jobs, "root", None) if self.jobs is not None else None
+        if isinstance(pf_root, str) and pf_root:
+            abs_pf = os.path.abspath(pf_root)
+            if rel_dir == "phonefarm/skills":
+                candidates.append(os.path.join(abs_pf, "skills"))
+            candidates.append(os.path.join(os.path.dirname(abs_pf), rel_dir))
         data_root = getattr(self.jobs, "data_root", None) if self.jobs is not None else None
         if isinstance(data_root, str) and data_root:
             abs_data = os.path.abspath(data_root)
-            if rel_dir == "phonefarm/skills":
-                candidates.append(os.path.join(abs_data, "skills"))
+            # Check sibling component directory first so an independent `--data-dir` (e.g. `center/runtime`)
+            # never shadows a real sibling `center/phonefarm/skills` directory.
             candidates.append(os.path.join(os.path.dirname(abs_data), rel_dir))
+            if rel_dir == "phonefarm/skills" and os.path.basename(abs_data) == "phonefarm":
+                candidates.append(os.path.join(abs_data, "skills"))
         for cand in candidates:
             if os.path.isdir(cand):
                 return cand
@@ -715,10 +723,17 @@ class SkillsGatesService:
     def _scan_skills(self):
         skills = []
         seen_paths = set()
+        seen_real_dirs = set()
+        seen_real_files = set()
+        seen_names = set()
         for rel_dir, default_layer in SKILL_SCAN_SUBDIRS:
             abs_dir = self._resolve_skill_dir(rel_dir)
             if not abs_dir:
                 continue
+            real_dir = os.path.realpath(abs_dir)
+            if real_dir in seen_real_dirs:
+                continue
+            seen_real_dirs.add(real_dir)
             try:
                 entries = sorted(os.listdir(abs_dir))
             except OSError:
@@ -727,6 +742,10 @@ class SkillsGatesService:
                 skill_file = os.path.join(abs_dir, entry, "SKILL.md")
                 if not os.path.isfile(skill_file):
                     continue
+                real_file = os.path.realpath(skill_file)
+                if real_file in seen_real_files:
+                    continue
+                seen_real_files.add(real_file)
                 seen_paths.add(skill_file)
                 try:
                     st = os.stat(skill_file)
@@ -737,7 +756,9 @@ class SkillsGatesService:
                 with self._lock:
                     cached = self._skill_cache.get(skill_file)
                 if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-                    skills.append(dict(cached[2]))
+                    if cached[2]["name"] not in seen_names:
+                        seen_names.add(cached[2]["name"])
+                        skills.append(dict(cached[2]))
                     continue
                 try:
                     with open(skill_file, "r", encoding="utf-8") as fh:
@@ -748,6 +769,9 @@ class SkillsGatesService:
                     continue
                 front, headings = parse_skill_markdown(raw)
                 name = str(front.get("name") or entry).strip()
+                if name in seen_names:
+                    continue
+                seen_names.add(name)
                 fb = _FALLBACK_SKILL_META.get(name) or {}
                 meta = front.get("metadata") if isinstance(front.get("metadata"), dict) else {}
                 version = str(front.get("version") or meta.get("version") or "1.0.0").strip()

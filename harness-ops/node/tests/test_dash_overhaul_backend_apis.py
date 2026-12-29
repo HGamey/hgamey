@@ -1144,26 +1144,26 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
 
     def test_skills_scan_resolves_symlinked_release_layout(self):
         """Production center symlinks `harness-ops -> releases/<rel>/harness-ops`, while `phonefarm`
-        and `game_opt_loop` live alongside `releases/` (or in configured `jobs.bins` cwds)."""
+        and `game_opt_loop` live alongside `releases/` (or in configured `jobs.bins` cwds).
+        Verifies: real symlink layout (all 14 real skills), independent `jobs.bins` cwd,
+        independent `--data-dir` not shadowing sibling `phonefarm/skills`, and realpath dedup."""
+        import os
+        import shutil
+
+        repo = Path(__file__).resolve().parents[3]
         with tempfile.TemporaryDirectory() as td:
             center = Path(td) / "center"
             rel = center / "releases" / "20261229T000000-deadbeef"
-            (rel / "harness-ops" / "skills" / "sample-harness").mkdir(parents=True)
-            (rel / "harness-ops" / "skills" / "sample-harness" / "SKILL.md").write_text(
-                "---\nname: sample-harness\nlayer: platform\nsummary_20zh: 平台能力\ntags: [stage:capture]\n---\n",
-                encoding="utf-8",
-            )
-            (center / "phonefarm" / "skills" / "phonefarm").mkdir(parents=True)
-            (center / "phonefarm" / "skills" / "phonefarm" / "SKILL.md").write_text(
-                "---\nname: phonefarm\nlayer: platform\nsummary_20zh: 集群底座\ntags: [stage:capture]\n---\n",
-                encoding="utf-8",
-            )
-            (center / "game_opt_loop" / "skills" / "game_opt_loop").mkdir(parents=True)
-            (center / "game_opt_loop" / "skills" / "game_opt_loop" / "SKILL.md").write_text(
-                "---\nname: game_opt_loop\nlayer: platform\nsummary_20zh: 调优闭环\ntags: [stage:optimize]\n---\n",
-                encoding="utf-8",
-            )
+            shutil.copytree(repo / "harness-ops" / "skills", rel / "harness-ops" / "skills")
+            shutil.copytree(repo / "phonefarm" / "skills", center / "phonefarm" / "skills")
+            shutil.copytree(repo / "game_opt_loop" / "skills", center / "game_opt_loop" / "skills")
+            # Real relative symlink matching ThinkCentre deployment (`harness-ops -> releases/<rel>/harness-ops`)
+            os.symlink("releases/20261229T000000-deadbeef/harness-ops", center / "harness-ops")
+            resolved_release_root = Path(os.path.realpath(center / "harness-ops")).parent
+
+            # 1. Standard symlinked release layout recovers all 14 real skills without duplicates
             fake_jobs = type("J", (), {
+                "root": str(center / "phonefarm"),
                 "data_root": str(center / "phonefarm"),
                 "bins": {
                     "phonefarm": ("/bin/true", str(center / "phonefarm")),
@@ -1172,20 +1172,73 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
                 "experiment_mirror": None,
                 "dispatch": None,
             })()
-            svc = skills_gates.SkillsGatesService(jobs=fake_jobs, repo_root=str(rel))
-            names = {s["name"] for s in svc.snapshot()["skills"]}
-            self.assertEqual(names, {"sample-harness", "phonefarm", "game_opt_loop"})
+            svc = skills_gates.SkillsGatesService(jobs=fake_jobs, repo_root=str(resolved_release_root))
+            got = svc.snapshot()["skills"]
+            self.assertEqual(len(got), 14)
+            self.assertEqual(len({s["name"] for s in got}), 14)
 
-            # Also verifies fallback via data_root sibling directory even when bins has no game_opt_loop entry.
-            fake_jobs_no_bins = type("J", (), {
-                "data_root": str(center / "phonefarm"),
+            # 2. Independent `--data-dir` (`center/runtime`) with its own `skills/` must NOT shadow sibling `center/phonefarm/skills`
+            runtime_dir = center / "runtime"
+            (runtime_dir / "skills" / "runtime-sample").mkdir(parents=True)
+            (runtime_dir / "skills" / "runtime-sample" / "SKILL.md").write_text(
+                "---\nname: runtime-sample\nlayer: platform\nsummary_20zh: 不应遮蔽\ntags: [stage:capture]\n---\n",
+                encoding="utf-8",
+            )
+            fake_jobs_datadir = type("J", (), {
+                "data_root": str(runtime_dir),
                 "bins": {},
                 "experiment_mirror": None,
                 "dispatch": None,
             })()
-            svc2 = skills_gates.SkillsGatesService(jobs=fake_jobs_no_bins, repo_root=str(rel))
-            names2 = {s["name"] for s in svc2.snapshot()["skills"]}
-            self.assertEqual(names2, {"sample-harness", "phonefarm", "game_opt_loop"})
+            svc_dd = skills_gates.SkillsGatesService(jobs=fake_jobs_datadir, repo_root=str(resolved_release_root))
+            got_dd = svc_dd.snapshot()["skills"]
+            dd_names = {s["name"] for s in got_dd}
+            self.assertEqual(len(got_dd), 14)
+            self.assertNotIn("runtime-sample", dd_names)
+            self.assertIn("phonefarm", dd_names)
+            self.assertIn("game_opt_loop", dd_names)
+
+            # 3. Standalone non-sibling `jobs.bins` cwd (unreachable via sibling lookup) is resolved cleanly
+            isolated_gol = Path(td) / "external_opt"
+            shutil.copytree(repo / "game_opt_loop" / "skills", isolated_gol / "skills")
+            isolated_pf = Path(td) / "external_pf"
+            shutil.copytree(repo / "phonefarm" / "skills", isolated_pf / "skills")
+            fake_jobs_bins_only = type("J", (), {
+                "data_root": str(Path(td) / "empty_runtime"),
+                "bins": {
+                    "phonefarm": ("/bin/true", str(isolated_pf)),
+                    "game_opt_loop": ("/bin/true", str(isolated_gol)),
+                },
+                "experiment_mirror": None,
+                "dispatch": None,
+            })()
+            svc_bins = skills_gates.SkillsGatesService(jobs=fake_jobs_bins_only, repo_root=str(resolved_release_root))
+            got_bins = svc_bins.snapshot()["skills"]
+            self.assertEqual(len(got_bins), 14)
+            self.assertEqual(len({s["name"] for s in got_bins}), 14)
+
+            # 4. Shared physical directory via symlink across two component entries deduplicates cleanly (cold & warm)
+            shared_tools = Path(td) / "shared_tools"
+            shutil.copytree(repo / "phonefarm" / "skills", shared_tools / "skills")
+            shutil.copytree(repo / "game_opt_loop" / "skills" / "game_opt_loop", shared_tools / "skills" / "game_opt_loop")
+            shared_link = Path(td) / "shared_tools_link"
+            os.symlink(str(shared_tools), str(shared_link))
+            fake_jobs_shared = type("J", (), {
+                "data_root": str(Path(td) / "empty_runtime"),
+                "bins": {
+                    "phonefarm": ("/bin/true", str(shared_tools)),
+                    "game_opt_loop": ("/bin/true", str(shared_link)),
+                },
+                "experiment_mirror": None,
+                "dispatch": None,
+            })()
+            svc_shared = skills_gates.SkillsGatesService(jobs=fake_jobs_shared, repo_root=str(resolved_release_root))
+            for _run in ("cold", "warm"):
+                snap = svc_shared.snapshot(selected_tags=["stage:capture", "os:android"])
+                self.assertEqual(len(snap["skills"]), 14, _run)
+                self.assertEqual(len({s["name"] for s in snap["skills"]}), 14, _run)
+                matched_pf = [m for m in snap["simulation"]["matched_skills"] if m["name"] == "phonefarm"]
+                self.assertEqual(len(matched_pf), 1, _run)
 
 
 if __name__ == "__main__":
