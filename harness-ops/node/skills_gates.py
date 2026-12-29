@@ -12,9 +12,11 @@ server-verified tag-based Skill injection simulation (`?tags=game:gi,os:openharm
 from __future__ import annotations
 
 from collections import Counter
+import ast
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import threading
@@ -128,41 +130,199 @@ CAPTURE_RECIPE_TEMPLATES = (
 )
 
 # Server-side fail-closed guardrails for `capture_mode == "human_only"` (Zero-AI-Input Policy).
-_HUMAN_ONLY_FORBIDDEN_ADB_TOKENS = frozenset({
-    "input", "tap", "swipe", "keyevent", "text", "motionevent", "monkey",
+_HUMAN_ONLY_FORBIDDEN_SHELL_CMDS = frozenset({
+    "input", "monkey", "sendevent", "uinput", "tap", "swipe", "keyevent", "motionevent",
 })
+_HUMAN_ONLY_SHELL_WRAPPERS = frozenset({
+    "sh", "bash", "ash", "dash", "su", "env", "exec", "nohup", "timeout", "toybox", "busybox",
+})
+_HUMAN_ONLY_RAW_INPUT_DEV_RE = re.compile(r"/dev/(?:input(?:/|\b)|uinput\b)", re.I)
+_HUMAN_ONLY_SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||[;\n|&`])")
+_HUMAN_ONLY_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
 _HUMAN_ONLY_FORBIDDEN_PF_SUBCOMMANDS = frozenset({
-    "tap", "swipe", "text", "key", "uinput", "nav", "traverse", "vlm", "gamepad",
+    "tap", "swipe", "text", "key", "keyevent", "input", "monkey", "sendevent",
+    "uinput", "nav", "traverse", "vlm", "gamepad", "click", "longpress", "drag", "gesture", "touch",
 })
+_PF_BOOL_GLOBAL_FLAGS = frozenset({
+    "-v", "--verbose", "-q", "--quiet", "--json", "--debug", "--no-color", "--dry-run", "-h", "--help",
+})
+_ADB_VALUE_GLOBAL_FLAGS = frozenset({"-s", "-t", "-H", "-P", "-L"})
+_ADB_SHELL_VALUE_FLAGS = frozenset({"-e"})
+
 _HUMAN_ONLY_FORBIDDEN_EXP_FLAGS = frozenset({
-    "--burst-pan", "--burst-roam", "--burst-combat", "--burst-climb",
-    "--burst-motion", "--pre-tap", "--pre-nav", "--nav-seed",
+    "--burst", "--burst-pan", "--burst-roam", "--burst-combat", "--burst-battle",
+    "--burst-climb", "--burst-motion", "--pre-tap", "--pre-nav", "--nav-seed",
     "--motion", "--walk", "--enter-tap", "--auto-nav", "--tap", "--swipe", "--vlm-nav",
+    "--zoom-in", "--roam", "--roam-far", "--revive", "--frames",
 })
-_REPLAY_SCRIPT_RE = re.compile(r"(?:^|/)dataset/[a-z0-9_]+_replay\.py\Z", re.I)
+_HUMAN_ONLY_ALLOWED_MOVE_VALUES = frozenset({"none", "static"})
+_HUMAN_ONLY_SUPPORTED_SCRIPTS = frozenset(
+    tpl["script"] for tpl in CAPTURE_RECIPE_TEMPLATES if tpl.get("human_only_supported")
+)
+_REPLAY_SCRIPT_RE = re.compile(r"(?:^|/)(dataset/[a-z0-9_]+_replay\.py)\Z", re.I)
+_FORBIDDEN_AUTO_SCRIPT_RE = re.compile(
+    r"(?:^|/)dataset/(?:gi_enter|gi_nav|[a-z0-9_]+_(?:enter|nav|roam|pilot|walk))\.py\Z", re.I
+)
+
+
+def _check_shell_command_for_input(shell_text, depth=0):
+    """Fail-closed inspection of an `adb shell` / `phonefarm shell` command string by command position."""
+    if depth > 4:
+        raise ValueError("capture_mode=human_only 拒绝过深嵌套的 shell 命令")
+    text = str(shell_text or "")
+    if _HUMAN_ONLY_RAW_INPUT_DEV_RE.search(text):
+        raise ValueError("capture_mode=human_only 禁止直接访问 /dev/input 或 /dev/uinput 设备节点")
+
+    # Expand command substitutions `$(...)` for recursive inspection as well.
+    for sub_m in re.finditer(r"\$\(([^)]+)\)", text):
+        _check_shell_command_for_input(sub_m.group(1), depth + 1)
+
+    for seg in _HUMAN_ONLY_SHELL_SPLIT_RE.split(text):
+        seg = seg.strip()
+        if not seg:
+            continue
+        try:
+            tokens = shlex.split(seg, posix=True)
+        except ValueError:
+            tokens = [t.strip("'\"") for t in seg.split() if t.strip("'\"")]
+        if not tokens:
+            continue
+
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if _HUMAN_ONLY_ENV_ASSIGN_RE.match(tok):
+                idx += 1
+                continue
+            base = os.path.basename(tok.replace("\\", "/")).lower()
+            if base in _HUMAN_ONLY_FORBIDDEN_SHELL_CMDS:
+                raise ValueError(f"capture_mode=human_only 禁止设备侧自动操控或触控注入命令 {base!r}")
+            if base in _HUMAN_ONLY_SHELL_WRAPPERS:
+                idx += 1
+                # Walk wrapper options (e.g., `sh -c '...'`, `su 0 ...`, `timeout 5 ...`, `env FOO=1 ...`)
+                while idx < len(tokens):
+                    w = tokens[idx]
+                    if w == "-c" and idx + 1 < len(tokens):
+                        _check_shell_command_for_input(tokens[idx + 1], depth + 1)
+                        idx += 2
+                        break
+                    if w.startswith("-") or _HUMAN_ONLY_ENV_ASSIGN_RE.match(w) or (base in ("su", "timeout") and w.isdigit()):
+                        idx += 1
+                        continue
+                    break
+                continue
+            # Command position resolved to a non-forbidden executable (e.g. `dumpsys input` -> `dumpsys`).
+            break
+
+
+def _resolve_phonefarm_subcommand(args):
+    """Return `(subcommand, rest_args)` after skipping leading global options like `-s SER` or `--serial SER`."""
+    i = 0
+    while i < len(args):
+        tok = args[i].strip()
+        if tok == "--":
+            i += 1
+            break
+        if not tok.startswith("-"):
+            break
+        if "=" in tok or tok.lower() in _PF_BOOL_GLOBAL_FLAGS:
+            i += 1
+            continue
+        # Value-taking global option (e.g. `-s SER`, `--serial SER`, `--timeout 30`)
+        i += 2 if (i + 1 < len(args) and not args[i + 1].startswith("-")) else 1
+    if i >= len(args):
+        return "", []
+    return args[i].strip().lower(), args[i + 1:]
+
+
+def _resolve_adb_subcommand(args):
+    """Return `(subcommand, rest_args)` after skipping leading adb global flags."""
+    i = 0
+    while i < len(args):
+        tok = args[i].strip()
+        if tok == "--":
+            i += 1
+            break
+        if not tok.startswith("-"):
+            break
+        if tok in _ADB_VALUE_GLOBAL_FLAGS:
+            i += 2
+            continue
+        i += 1
+    if i >= len(args):
+        return "", []
+    return args[i].strip().lower(), args[i + 1:]
 
 
 def validate_human_only_command(binname, argv):
     """Fail-closed validation ensuring `capture_mode == 'human_only'` never injects automated UI input."""
     args = [str(a) for a in (argv or [])]
     if binname == "adb":
-        for tok in args:
-            low = tok.strip().lower()
-            parts = low.split()
-            if low in _HUMAN_ONLY_FORBIDDEN_ADB_TOKENS or any(p in _HUMAN_ONLY_FORBIDDEN_ADB_TOKENS for p in parts):
-                raise ValueError("capture_mode=human_only 禁止 adb 自动操控或触控注入命令")
+        sub, rest = _resolve_adb_subcommand(args)
+        if sub in _HUMAN_ONLY_FORBIDDEN_SHELL_CMDS or sub == "emu":
+            raise ValueError("capture_mode=human_only 禁止 adb 自动操控或触控注入命令")
+        if sub == "shell":
+            # Skip leading adb shell transport flags (`-n`, `-T`, `-t`, `-x`, `-e <esc>`).
+            j = 0
+            while j < len(rest):
+                t = rest[j].strip()
+                if t == "--":
+                    j += 1
+                    break
+                if not t.startswith("-"):
+                    break
+                j += 2 if t in _ADB_SHELL_VALUE_FLAGS else 1
+            shell_args = rest[j:]
+            _check_shell_command_for_input(" ".join(shell_args))
     elif binname == "phonefarm":
-        sub = args[0].strip().lower() if args else ""
+        sub, rest = _resolve_phonefarm_subcommand(args)
         if sub in _HUMAN_ONLY_FORBIDDEN_PF_SUBCOMMANDS:
             raise ValueError(f"capture_mode=human_only 禁止 phonefarm 自动操控子命令 {sub!r}")
+        if sub == "shell":
+            _check_shell_command_for_input(" ".join(rest))
     elif binname == "experiment":
-        script = args[0] if args else ""
-        for tok in args[1:]:
-            flag = tok.split("=", 1)[0].strip().lower()
-            if flag in _HUMAN_ONLY_FORBIDDEN_EXP_FLAGS:
-                raise ValueError(f"capture_mode=human_only 禁止自动运镜/触控参数 {flag}")
-        if _REPLAY_SCRIPT_RE.search(script) and ("--human-play" not in args[1:] or "--manual-entry" not in args[1:]):
-            raise ValueError("capture_mode=human_only 运行采集脚本时必须同时显式传入 --human-play 与 --manual-entry，禁止自动操控")
+        raw_script = args[0] if args else ""
+        norm_script = raw_script.strip().replace("\\", "/")
+        while norm_script.startswith("./"):
+            norm_script = norm_script[2:]
+        if _FORBIDDEN_AUTO_SCRIPT_RE.search(norm_script):
+            raise ValueError(f"capture_mode=human_only 禁止自动入场或跑图脚本 {norm_script}")
+
+        exp_args = args[1:]
+        i = 0
+        while i < len(exp_args):
+            tok = exp_args[i]
+            if "=" in tok:
+                flag, val = tok.split("=", 1)
+                flag_low = flag.strip().lower()
+                if flag_low in _HUMAN_ONLY_FORBIDDEN_EXP_FLAGS:
+                    raise ValueError(f"capture_mode=human_only 禁止自动运镜/触控参数 {flag_low}")
+                if flag_low == "--move":
+                    if val.strip().lower() not in _HUMAN_ONLY_ALLOWED_MOVE_VALUES:
+                        raise ValueError(f"capture_mode=human_only 禁止自动走位参数 --move={val}")
+            else:
+                flag_low = tok.strip().lower()
+                if flag_low in _HUMAN_ONLY_FORBIDDEN_EXP_FLAGS:
+                    raise ValueError(f"capture_mode=human_only 禁止自动运镜/触控参数 {flag_low}")
+                if flag_low == "--move":
+                    next_val = exp_args[i + 1].strip().lower() if i + 1 < len(exp_args) else ""
+                    if next_val not in _HUMAN_ONLY_ALLOWED_MOVE_VALUES:
+                        raise ValueError(f"capture_mode=human_only 禁止自动走位参数 --move {next_val or '(empty)'}")
+                    i += 1
+            i += 1
+
+        m_replay = _REPLAY_SCRIPT_RE.search(norm_script)
+        if m_replay:
+            rel_script = m_replay.group(1).lower()
+            if rel_script not in _HUMAN_ONLY_SUPPORTED_SCRIPTS:
+                raise ValueError(
+                    f"capture_mode=human_only 暂不支持采集脚本 {rel_script}（仅允许已支持零操控配方的脚本）"
+                )
+            if "--human-play" not in exp_args or "--manual-entry" not in exp_args:
+                raise ValueError(
+                    "capture_mode=human_only 运行采集脚本时必须同时显式传入 --human-play 与 --manual-entry，禁止自动操控"
+                )
 
 SKILL_SCAN_SUBDIRS = (
     ("harness-ops/skills", "platform"),
@@ -378,6 +538,36 @@ def _short_summary(text, limit=24):
     return first[: limit - 1].rstrip("，、 ") + "…"
 
 
+def _script_declares_cli_flags(source_text, required_flags):
+    """Return True iff Python `source_text` declares every flag in `required_flags` via CLI option
+    declarations (e.g. `add_argument("--manual-entry", ...)`), ignoring comments and docstrings."""
+    needed = set(required_flags)
+    found = set()
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                attr = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+                if attr in ("add_argument", "add_option", "option"):
+                    for arg in node.args:
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value in needed:
+                            found.add(arg.value)
+        return needed.issubset(found)
+
+    # Fallback when file contains non-standard syntax (e.g. replaced invalid UTF-8 bytes in a comment):
+    # strip `#` comments and match explicit `.add_argument(...)` / `.add_option(...)` string literals.
+    no_comments = "\n".join(line.split("#", 1)[0] for line in source_text.splitlines())
+    for fl in needed:
+        pat = re.compile(r"""\.add_(?:argument|option)\s*\([^)]{0,240}["']""" + re.escape(fl) + r"""["']""")
+        if pat.search(no_comments):
+            found.add(fl)
+    return needed.issubset(found)
+
+
 class SkillsGatesService:
     """Cached reader for repository `SKILL.md` assets + live SQLite gate & skill_tags telemetry."""
 
@@ -387,61 +577,72 @@ class SkillsGatesService:
         self.repo_root = os.path.abspath(repo_root) if repo_root else _discover_repo_root()
         self._lock = threading.Lock()
         self._skill_cache = {}  # abs_path -> (mtime_ns, size, parsed_dict)
-        self._exp_cache = None  # (monotonic_ts, mirror_path, head_sha, scripts_set)
+        self._exp_cache = None  # (monotonic_ts, mirror_path, head_sha, ls_ok, scripts_fset, manual_entry_fset)
 
     def _experiments_snapshot(self, ttl_s=15.0):
         """Read current `experiments` mirror HEAD SHA, existing `dataset/` scripts, and `--manual-entry` support."""
         mirror = getattr(self.jobs, "experiment_mirror", None) if self.jobs is not None else None
         if not mirror or not os.path.isdir(mirror):
-            return None, set(), set()
+            return None, False, set(), set()
         now_m = time.monotonic()
         with self._lock:
             cached = self._exp_cache
         if cached and cached[1] == mirror and (now_m - cached[0]) < ttl_s:
-            return cached[2], set(cached[3]), set(cached[4])
+            return cached[2], cached[3], set(cached[4]), set(cached[5])
         head_sha = None
+        ls_ok = False
         scripts = set()
         manual_entry_scripts = set()
         try:
             res = subprocess.run(
                 ["git", "--git-dir", mirror, "rev-parse", "--verify", "refs/experiments/heads/main"],
-                capture_output=True, text=True, timeout=3, check=False,
+                capture_output=True, timeout=3, check=False,
             )
-            if res.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", res.stdout.strip()):
-                head_sha = res.stdout.strip()
+            out_head = (res.stdout or b"").decode("utf-8", errors="replace").strip()
+            if res.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", out_head):
+                head_sha = out_head
                 ls = subprocess.run(
                     ["git", "--git-dir", mirror, "ls-tree", "-r", "--name-only", head_sha, "dataset"],
-                    capture_output=True, text=True, timeout=3, check=False,
+                    capture_output=True, timeout=3, check=False,
                 )
                 if ls.returncode == 0:
-                    scripts = {ln.strip() for ln in ls.stdout.splitlines() if ln.strip()}
-                for tpl in CAPTURE_RECIPE_TEMPLATES:
-                    if not tpl.get("human_only_supported"):
-                        continue
-                    sc = tpl["script"]
-                    if scripts and sc not in scripts:
-                        continue
-                    show = subprocess.run(
-                        ["git", "--git-dir", mirror, "show", f"{head_sha}:{sc}"],
-                        capture_output=True, text=True, timeout=3, check=False,
-                    )
-                    if show.returncode == 0 and "--manual-entry" in show.stdout and "--human-play" in show.stdout:
-                        manual_entry_scripts.add(sc)
+                    ls_ok = True
+                    ls_text = (ls.stdout or b"").decode("utf-8", errors="replace")
+                    scripts = {ln.strip() for ln in ls_text.splitlines() if ln.strip()}
+                    for tpl in CAPTURE_RECIPE_TEMPLATES:
+                        if not tpl.get("human_only_supported"):
+                            continue
+                        sc = tpl["script"]
+                        if sc not in scripts:
+                            continue
+                        show = subprocess.run(
+                            ["git", "--git-dir", mirror, "show", f"{head_sha}:{sc}"],
+                            capture_output=True, timeout=3, check=False,
+                        )
+                        if show.returncode == 0:
+                            src_text = (show.stdout or b"").decode("utf-8", errors="replace")
+                            if _script_declares_cli_flags(src_text, ("--human-play", "--manual-entry")):
+                                manual_entry_scripts.add(sc)
         except (OSError, subprocess.SubprocessError):
-            head_sha, scripts, manual_entry_scripts = None, set(), set()
+            head_sha, ls_ok, scripts, manual_entry_scripts = None, False, set(), set()
         with self._lock:
-            self._exp_cache = (now_m, mirror, head_sha, frozenset(scripts), frozenset(manual_entry_scripts))
-        return head_sha, scripts, manual_entry_scripts
+            self._exp_cache = (
+                now_m, mirror, head_sha, ls_ok, frozenset(scripts), frozenset(manual_entry_scripts),
+            )
+        return head_sha, ls_ok, scripts, manual_entry_scripts
 
     def _capture_recipes(self):
-        head_sha, scripts, manual_entry_scripts = self._experiments_snapshot()
+        head_sha, ls_ok, scripts, manual_entry_scripts = self._experiments_snapshot()
         recipes = []
         for tpl in CAPTURE_RECIPE_TEMPLATES:
             script = tpl["script"]
             if head_sha is None:
                 avail = False
                 reason = "中心尚未同步实验脚本镜像，暂不可通过 Web 发起实验采集"
-            elif scripts and script not in scripts:
+            elif not ls_ok:
+                avail = False
+                reason = f"无法读取实验镜像 {head_sha[:7]} 的 dataset 目录清单"
+            elif script not in scripts:
                 avail = False
                 reason = f"当前实验镜像 {head_sha[:7]} 中未找到脚本 {script}"
             else:
@@ -450,7 +651,7 @@ class SkillsGatesService:
 
             argv_templates = {k: list(v) for k, v in (tpl.get("argv_templates") or {}).items()}
             if tpl.get("human_only_supported"):
-                if head_sha is not None and script in manual_entry_scripts:
+                if avail and script in manual_entry_scripts:
                     ho_supported = True
                     ho_reason = None
                     modes = ["auto", "human_only"]
@@ -458,7 +659,7 @@ class SkillsGatesService:
                     ho_supported = False
                     ho_reason = (
                         "中心尚未同步实验脚本镜像，暂不可校验 --manual-entry 零点击支持"
-                        if head_sha is None
+                        if not avail
                         else "当前 experiments 版本进世界仍含自动点击，待升级含 --manual-entry 版本后自动解锁"
                     )
                     modes = ["auto"]

@@ -157,6 +157,23 @@ def _status_bucket(audit_status, manifest_matches):
     return "pending_redteam"
 
 
+def _leaf_channel_state(ch_info):
+    if not isinstance(ch_info, dict):
+        return "missing"
+    cov = ch_info.get("coverage_state")
+    if cov in ("full", "partial", "missing"):
+        return cov
+    if ch_info.get("all_frames") is True:
+        return "full"
+    if ch_info.get("present"):
+        tf = ch_info.get("total_frames")
+        fr = ch_info.get("frames")
+        if isinstance(tf, int) and not isinstance(tf, bool) and tf > 0 and isinstance(fr, int) and not isinstance(fr, bool):
+            return "full" if fr >= tf else "partial"
+        return "full"
+    return "missing"
+
+
 def _rollup_empty():
     return {
         "total_sets": 0,
@@ -167,6 +184,8 @@ def _rollup_empty():
         "total_frames": 0,
         "approved_frames": 0,
         "channel_present_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
+        "channel_full_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
+        "channel_partial_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
     }
 
 
@@ -182,12 +201,17 @@ def _add_leaf_to_rollup(rollup, leaf):
     else:
         rollup["pending_sets"] += 1
     qa = leaf.get("quality_annotations") or {}
-    if int(qa.get("flagged_frames") or 0) > 0 or st in ("vetoed", "stale"):
+    if int(qa.get("flagged_frames") or 0) > 0 or qa.get("passed") is False or st in ("vetoed", "stale"):
         rollup["flagged_sets"] += 1
     std = leaf.get("standard_channels") or {}
     for ch in STANDARD_8_CHANNELS:
-        if (std.get(ch) or {}).get("present"):
+        ch_state = _leaf_channel_state(std.get(ch))
+        if ch_state == "full":
             rollup["channel_present_sets"][ch] += 1
+            rollup["channel_full_sets"][ch] += 1
+        elif ch_state == "partial":
+            rollup["channel_present_sets"][ch] += 1
+            rollup["channel_partial_sets"][ch] += 1
 
 
 def _finalize_rollup(rollup):
@@ -201,9 +225,11 @@ def _finalize_rollup(rollup):
     else:
         state = "flagged"
     covered_ch = sum(1 for ch in STANDARD_8_CHANNELS if rollup["channel_present_sets"][ch] > 0)
+    full_ch = sum(1 for ch in STANDARD_8_CHANNELS if total > 0 and rollup["channel_full_sets"][ch] == total)
     return {
         **rollup,
         "standard_channels_covered": covered_ch,
+        "standard_channels_full": full_ch,
         "standard_channels_total": len(STANDARD_8_CHANNELS),
         "status_summary": state,
     }
@@ -214,12 +240,28 @@ def _channel_nodes_from_leaves(leaves):
     total = len(leaves)
     for ch in STANDARD_8_CHANNELS:
         present_sets = 0
+        full_sets = 0
+        partial_sets = 0
         reasons = []
         seen_reasons = set()
         for leaf in leaves:
             ch_info = (leaf.get("standard_channels") or {}).get(ch) or {}
-            if ch_info.get("present"):
+            cov = _leaf_channel_state(ch_info)
+            if cov == "full":
                 present_sets += 1
+                full_sets += 1
+            elif cov == "partial":
+                present_sets += 1
+                partial_sets += 1
+                r = (leaf.get("missing_channels") or {}).get(ch)
+                if not r:
+                    fr = ch_info.get("frames")
+                    tf = ch_info.get("total_frames") or leaf.get("frames")
+                    if isinstance(fr, int) and isinstance(tf, int) and tf > 0:
+                        r = f"仅 {fr}/{tf} 帧包含该通道"
+                if r and r not in seen_reasons:
+                    seen_reasons.add(r)
+                    reasons.append(r)
             else:
                 r = (leaf.get("missing_channels") or {}).get(ch)
                 if r and r not in seen_reasons:
@@ -227,7 +269,7 @@ def _channel_nodes_from_leaves(leaves):
                     reasons.append(r)
         if total == 0:
             state = "empty"
-        elif present_sets == total:
+        elif full_sets == total:
             state = "complete"
         elif present_sets > 0:
             state = "partial"
@@ -239,20 +281,39 @@ def _channel_nodes_from_leaves(leaves):
             "note_zh": CHANNEL_NOTES_ZH.get(ch, ""),
             "status": state,
             "present_sets": present_sets,
+            "full_sets": full_sets,
+            "partial_sets": partial_sets,
             "total_sets": total,
             "missing_reasons": reasons[:3],
         })
     return out
 
 
-def _empty_branch_reason(os_entry, game_name):
+def _empty_branch_reason(os_entry, game_name, filtered_counts=None):
     """Factual empty-branch explanation grounded strictly in live registry/fleet facts (no guessing)."""
+    fc = filtered_counts or {}
+    if fc.get("raw_only", 0) > 0:
+        n = fc["raw_only"]
+        return (
+            "filtered_raw_only",
+            f"中心库已登记 {n} 套该系统「{game_name}」待审原始集，当前默认视图已筛除（传 include_raw=1 可查看）",
+        )
+    if fc.get("superseded", 0) > 0:
+        n = fc["superseded"]
+        return (
+            "filtered_superseded_only",
+            f"中心库仅有 {n} 套该系统「{game_name}」已被替代的历史版本，默认视图已筛除（传 include_superseded=1 可查看）",
+        )
     devices = os_entry.get("devices") or []
-    online = [d for d in devices if d.get("online")]
+    online = [d for d in devices if d.get("online") is True]
+    offline = [d for d in devices if d.get("online") is False]
+    unknown = [d for d in devices if d.get("online") is None]
     if online:
         return "no_registered_dataset", f"中心库未登记该系统「{game_name}」数据集（当前在线真机 {len(online)} 台）"
-    if devices:
+    if offline:
         return "device_offline", f"中心库未登记该系统「{game_name}」数据集（已登记真机当前离线或未授权）"
+    if unknown:
+        return "device_state_unknown", f"中心库未登记该系统「{game_name}」数据集（已登记真机在线状态未知）"
     return "no_registered_dataset", f"中心库未登记该系统「{game_name}」数据集"
 
 
@@ -284,12 +345,22 @@ def build_dataset_tree(
             transport=dev.get("transport") or obs.get("transport"),
         )
         bucket = os_registry.setdefault(info["os_key"], {**info, "devices": []})
+        raw_online = dev.get("online")
+        raw_state = str(dev.get("state") or "").strip().lower()
+        if raw_online is not None:
+            online_flag = bool(raw_online)
+        elif raw_state == "device":
+            online_flag = True
+        elif raw_state in ("offline", "unauthorized", "disconnected", "missing", "absent"):
+            online_flag = False
+        else:
+            online_flag = None
         bucket["devices"].append({
             "model": dev.get("model") or obs.get("model") or "未知机型",
             "brand": obs.get("brand"),
             "os": dev.get("os") or obs.get("os") or info["os_label"],
             "transport": dev.get("transport") or obs.get("transport") or "adb",
-            "online": bool(dev.get("online")) if dev.get("online") is not None else (dev.get("state") == "device"),
+            "online": online_flag,
             "state": dev.get("state") or "unknown",
         })
 
@@ -311,20 +382,12 @@ def build_dataset_tree(
             )
 
     all_leaves = []
+    filtered_by_os_game = {}  # (os_key, game_key) -> {"raw_only": int, "superseded": int}
     for item in result_items or []:
         if not item.get("dataset"):
             continue
-        if not include_superseded and item.get("superseded"):
-            continue
         rid = item["result_id"]
         specs = specs_map.get(rid) or {}
-        is_compact = bool((specs.get("storage") or {}).get("is_compact")) or rid.endswith("-compact")
-        if not include_raw and not is_compact:
-            # Keep non-compact items only if they are explicitly approved or vetoed so nothing disappears silently.
-            s_raw = (smap.get(rid) or {}).get("audit_status") or item.get("audit_status")
-            if s_raw not in ("approved", "vetoed", "quarantined"):
-                continue
-
         labels = item.get("labels") or {}
         dev_label = labels.get("device") or ""
         os_info = None
@@ -335,9 +398,24 @@ def build_dataset_tree(
                 break
         if os_info is None:
             os_info = classify_os(dev_label)
+        game_key, game_name, game_note = _normalize_game(labels.get("game_id"), names_map)
+
+        is_superseded = bool(item.get("superseded_by") or item.get("superseded"))
+        if not include_superseded and is_superseded:
+            fc = filtered_by_os_game.setdefault((os_info["os_key"], game_key), {"raw_only": 0, "superseded": 0})
+            fc["superseded"] += 1
+            continue
+        is_compact = bool((specs.get("storage") or {}).get("is_compact")) or rid.endswith("-compact")
+        if not include_raw and not is_compact:
+            # Keep non-compact items only if they are explicitly approved or vetoed so nothing disappears silently.
+            s_raw = (smap.get(rid) or {}).get("audit_status") or item.get("audit_status")
+            if s_raw not in ("approved", "vetoed", "quarantined"):
+                fc = filtered_by_os_game.setdefault((os_info["os_key"], game_key), {"raw_only": 0, "superseded": 0})
+                fc["raw_only"] += 1
+                continue
+
         os_registry.setdefault(os_info["os_key"], {**os_info, "devices": []})
 
-        game_key, game_name, game_note = _normalize_game(labels.get("game_id"), names_map)
         gcat = games_catalog.setdefault(game_key, {
             "game_key": game_key, "game_name": game_name, "note_zh": game_note, "total_sets": 0,
         })
@@ -468,7 +546,11 @@ def build_dataset_tree(
                     "datasets": m_leaves,
                 })
 
-            empty_code, missing_reason = (None, None) if game_leaves else _empty_branch_reason(os_entry, gcat["game_name"])
+            empty_code, missing_reason = (
+                (None, None)
+                if game_leaves
+                else _empty_branch_reason(os_entry, gcat["game_name"], filtered_by_os_game.get((os_key, gk)))
+            )
             game_nodes.append({
                 "game_key": gk,
                 "game_name": gcat["game_name"],

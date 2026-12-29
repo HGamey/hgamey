@@ -58,7 +58,7 @@ pf-node --detach --resource device:<DEVICE_ID> \
   experiment dataset/gi_replay.py <SERIAL> \
   --so @layer --beauty --fan --ui-layer \
   --heights 540,720,1080,1440 \
-  --human-play --play-seconds 1800 --interval 12 --max-battery-c 40 \
+  --human-play --manual-entry --play-seconds 1800 --interval 12 --max-battery-c 40 \
   --knob framedump_beauty_post=1 --scene <SCENE_TAG> --out @out
 ```
 

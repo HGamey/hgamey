@@ -19,6 +19,8 @@ import os
 import re
 import struct
 import tarfile
+from urllib.parse import quote
+import zlib
 
 from artifact_io import relative_path
 from node_results import ResultError
@@ -36,16 +38,39 @@ INLINE_IMAGE_MIME = {
 }
 
 
+_PNG_VALID_DEPTHS = {
+    0: (1, 2, 4, 8, 16),
+    2: (8, 16),
+    3: (1, 2, 4, 8),
+    4: (8, 16),
+    6: (8, 16),
+}
+
+
 def read_png_dimensions(stream):
-    """Read `(width, height)` from a PNG IHDR header without disturbing stream position."""
+    """Read `(width, height)` from a strictly validated 33-byte PNG signature + IHDR chunk (length,
+    type, fields, and CRC-32) without disturbing stream position."""
     pos = stream.tell()
     try:
         stream.seek(0)
-        head = stream.read(24)
-        if len(head) == 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
-            w, h = struct.unpack(">II", head[16:24])
-            if w > 0 and h > 0:
-                return w, h
+        head = stream.read(33)
+        if len(head) != 33 or head[:8] != b"\x89PNG\r\n\x1a\n":
+            return None
+        ihdr_len = struct.unpack(">I", head[8:12])[0]
+        if ihdr_len != 13 or head[12:16] != b"IHDR":
+            return None
+        w, h, bit_depth, color_type, compression, flt, interlace = struct.unpack(">IIBBBBB", head[16:29])
+        expected_crc = struct.unpack(">I", head[29:33])[0]
+        actual_crc = zlib.crc32(head[12:29]) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            return None
+        if not (1 <= w <= 0x7FFFFFFF and 1 <= h <= 0x7FFFFFFF):
+            return None
+        if color_type not in _PNG_VALID_DEPTHS or bit_depth not in _PNG_VALID_DEPTHS[color_type]:
+            return None
+        if compression != 0 or flt != 0 or interlace not in (0, 1):
+            return None
+        return w, h
     except OSError:
         pass
     finally:
@@ -152,7 +177,7 @@ class Dataset:
         return {"result_id": self.rid, "png": png, "frames": [{"name": name, "bytes": sum(f["bytes"] for f in files)}
                                                   for name, (_, files) in self.frames.items()],
                 "tiers": tiers, "tier_sizes": tier_sizes, "inline_channels": inline_channels,
-                "native_preview_url_template": f"/dash/api/results/{self.rid}/download?frame={{frame}}&tier={{tier}}&channel={{channel}}&inline=1",
+                "native_preview_url_template": f"/dash/api/results/{quote(self.rid, safe='')}/download?frame={{frame}}&tier={{tier}}&channel={{channel}}&inline=1",
                 "extensions": {key: kinds.pop() for key, kinds in found.items() if len(kinds) == 1},
                 "files": sum(len(files) for _, files in self.frames.values()),
                 "bytes": sum(f["bytes"] for _, files in self.frames.values() for f in files),

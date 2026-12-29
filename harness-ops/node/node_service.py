@@ -1978,7 +1978,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                             break
                     rids = [it["result_id"] for it in all_ds_items if it.get("dataset")]
                     smap = redteam_signoff_svc.status_summary_map(rids) if (redteam_signoff_svc and rids) else {}
-                    specs_by_id = dataset_specs_svc.all_datasets()["items"]
+                    specs_by_id = dataset_specs_svc.all_datasets(result_ids=rids)["items"]
                     fleet_devs = []
                     seen_dev_keys = set()
                     if board is not None:
@@ -2410,7 +2410,7 @@ def make_handler(mcp, jobs, token, board=None, node=None, fleet=None, remote=Non
                         dims = None
                         if media_type == "image/png":
                             dims = dataset_download.read_png_dimensions(blob)
-                        if dims is None and item.get("size"):
+                        elif item.get("size"):
                             dims = (item["size"][0], item["size"][1])
                         if dims is not None:
                             extra_headers["X-Image-Width"] = str(dims[0])

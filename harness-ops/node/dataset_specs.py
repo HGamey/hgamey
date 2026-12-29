@@ -91,11 +91,54 @@ def _base_standard_channel(ch_name):
     return None, is_stereo, False
 
 
-def _extract_quality_annotations(manifest_doc, frames):
-    """Extract structured `hgamey/quality-annotations@1` dataset & per-frame summary."""
+def _norm_str_list(val):
+    """Safely extract unique non-empty strings from a list/tuple/str, ignoring malformed types."""
+    out = []
+    seen = set()
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            if isinstance(item, str):
+                s = item.strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    out.append(s)
+    return out
+
+
+def _safe_nonneg_int(val, default=0):
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, int):
+        return val if val >= 0 else default
+    if isinstance(val, float) and math.isfinite(val) and val >= 0:
+        return int(val)
+    if isinstance(val, str):
+        try:
+            n = int(val.strip())
+            return n if n >= 0 else default
+        except ValueError:
+            return default
+    return default
+
+
+def _extract_quality_annotations(manifest_doc, frames, legacy_frame_annotations=None):
+    """Extract structured `hgamey/quality-annotations@1` dataset & per-frame summary.
+
+    Tolerates malformed non-list/non-string `flags`/`gates` and reflects `#264` top-level
+    `frame_annotations` / `quality_flags` as well as legacy dataset-level `quality_annotations`.
+    """
     top_qa = manifest_doc.get("quality_annotations")
     has_top = isinstance(top_qa, dict)
     ds_level = top_qa.get("dataset") if (has_top and isinstance(top_qa.get("dataset"), dict)) else (top_qa if has_top else {})
+    legacy_list = [a for a in (legacy_frame_annotations or []) if isinstance(a, dict)]
+    legacy_by_frame = {str(a.get("frame")): a for a in legacy_list if a.get("frame") is not None}
+
+    keys = [str(frame.get("frame", i + 1)) for i, frame in enumerate(frames)]
+    key_counts = Counter(keys)
+
     annotated_frames = 0
     passed_frames = 0
     flagged_frames = 0
@@ -103,37 +146,58 @@ def _extract_quality_annotations(manifest_doc, frames):
     failed_gates_counts = Counter()
     flagged_sample = []
 
-    for idx, entry in enumerate(frames):
+    for idx, (entry, key) in enumerate(zip(frames, keys)):
         q_pass = entry.get("quality_pass")
-        q_flags = entry.get("quality_flags")
-        q_gates = entry.get("quality_failed_gates")
-        q_reason = entry.get("quality_reason_zh")
-        if q_pass is None and not q_flags and not q_gates and not q_reason:
+        q_flags = _norm_str_list(entry.get("quality_flags"))
+        q_gates = _norm_str_list(entry.get("quality_failed_gates"))
+        raw_reason = entry.get("quality_reason_zh")
+        q_reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else ""
+
+        job = entry.get("job")
+        scoped = f"{job}:{key}" if job else None
+        legacy_key = scoped if (scoped and key_counts[key] > 1) else key
+        legacy_hit = legacy_by_frame.get(legacy_key)
+
+        merged_flags = list(dict.fromkeys(q_flags + _norm_str_list((legacy_hit or {}).get("flags"))))
+        merged_gates = list(dict.fromkeys(q_gates + _norm_str_list((legacy_hit or {}).get("gates"))))
+        legacy_reason = str((legacy_hit or {}).get("reason") or "").strip() if legacy_hit else ""
+        merged_reason = q_reason or legacy_reason
+
+        has_inline_signal = (q_pass is not None) or bool(q_flags or q_gates or q_reason)
+        if not has_inline_signal and legacy_hit is None:
             continue
+
         annotated_frames += 1
-        is_ok = (q_pass is not False) and not q_flags and not q_gates
-        if is_ok:
+        is_flagged = (q_pass is False) or bool(merged_flags or merged_gates or merged_reason) or (legacy_hit is not None)
+        if not is_flagged:
             passed_frames += 1
         else:
             flagged_frames += 1
-            for fl in (q_flags if isinstance(q_flags, list) else []):
-                if isinstance(fl, str) and fl.strip():
-                    flags_counts[fl.strip()] += 1
-            for gt in (q_gates if isinstance(q_gates, list) else []):
-                if isinstance(gt, str) and gt.strip():
-                    failed_gates_counts[gt.strip()] += 1
+            for fl in merged_flags:
+                flags_counts[fl] += 1
+            for gt in merged_gates:
+                failed_gates_counts[gt] += 1
             if len(flagged_sample) < 20:
-                job = entry.get("job")
                 frame_val = entry.get("frame")
                 fname = f"{job[:8]}-{frame_val}" if isinstance(job, str) and frame_val is not None else f"frame-{idx + 1:04d}"
                 flagged_sample.append({
                     "frame": fname,
-                    "flags": [str(f) for f in (q_flags or []) if str(f).strip()][:8],
-                    "failed_gates": [str(g) for g in (q_gates or []) if str(g).strip()][:8],
-                    "reason_zh": str(q_reason or "").strip()[:120],
+                    "flags": merged_flags[:8],
+                    "failed_gates": merged_gates[:8],
+                    "reason_zh": merged_reason[:120],
                 })
 
-    available = bool(has_top or annotated_frames > 0)
+    # Reflect legacy dataset-level tags/flags/failed_gates when no per-frame entries were annotated.
+    top_flags = _norm_str_list(ds_level.get("flags") if isinstance(ds_level, dict) else None)
+    top_tags = _norm_str_list(ds_level.get("tags") if isinstance(ds_level, dict) else None)
+    top_gates = _norm_str_list(ds_level.get("failed_gates") if isinstance(ds_level, dict) else None)
+    if annotated_frames == 0 and has_top:
+        for fl in dict.fromkeys(top_flags + top_tags):
+            flags_counts[fl] += 1
+        for gt in top_gates:
+            failed_gates_counts[gt] += 1
+
+    available = bool(has_top or annotated_frames > 0 or legacy_list)
     if not available:
         return {
             "available": False,
@@ -151,17 +215,25 @@ def _extract_quality_annotations(manifest_doc, frames):
             "flagged_frames_sample": [],
         }
 
+    ds_passed = ds_level.get("passed") if (isinstance(ds_level, dict) and isinstance(ds_level.get("passed"), bool)) else None
+    ds_verdict = ds_level.get("verdict") if (isinstance(ds_level, dict) and isinstance(ds_level.get("verdict"), str)) else None
+    ds_summary = ds_level.get("summary_zh") if (isinstance(ds_level, dict) and isinstance(ds_level.get("summary_zh"), str)) else None
+    ds_passed_frames = _safe_nonneg_int(ds_level.get("passed_frames") if isinstance(ds_level, dict) else 0)
+    ds_flagged_frames = _safe_nonneg_int(ds_level.get("flagged_frames") if isinstance(ds_level, dict) else 0)
+    if annotated_frames == 0 and ds_flagged_frames == 0 and (ds_passed is False or top_flags or top_tags or top_gates):
+        ds_flagged_frames = len(frames) if frames else 1
+
     return {
         "available": True,
-        "schema": top_qa.get("schema") if has_top else None,
-        "policy": top_qa.get("policy") if has_top else "annotate_no_drop",
-        "passed": ds_level.get("passed") if isinstance(ds_level, dict) else None,
-        "verdict": ds_level.get("verdict") if isinstance(ds_level, dict) else None,
-        "summary_zh": ds_level.get("summary_zh") if isinstance(ds_level, dict) else None,
+        "schema": top_qa.get("schema") if (has_top and isinstance(top_qa.get("schema"), str)) else None,
+        "policy": top_qa.get("policy") if (has_top and isinstance(top_qa.get("policy"), str)) else "annotate_no_drop",
+        "passed": ds_passed,
+        "verdict": ds_verdict,
+        "summary_zh": ds_summary,
         "total_frames": len(frames),
         "annotated_frames": annotated_frames,
-        "passed_frames": passed_frames if annotated_frames else int(ds_level.get("passed_frames") or 0),
-        "flagged_frames": flagged_frames if annotated_frames else int(ds_level.get("flagged_frames") or 0),
+        "passed_frames": passed_frames if annotated_frames else ds_passed_frames,
+        "flagged_frames": flagged_frames if annotated_frames else ds_flagged_frames,
         "flags_counts": dict(flags_counts.most_common(16)),
         "failed_gates_counts": dict(failed_gates_counts.most_common(16)),
         "flagged_frames_sample": flagged_sample,
@@ -471,6 +543,7 @@ def compute_specs(manifest_doc, qc_doc=None):
 
     tier_sizes = {}
     channel_info = {}
+    std_frame_counts = {ch: 0 for ch in STANDARD_8_CHANNELS}
     scene_counts = Counter()
     total_files = 0
     total_bytes = 0
@@ -486,6 +559,7 @@ def compute_specs(manifest_doc, qc_doc=None):
         if not isinstance(tiers, dict):
             continue
         frame_channels = set()
+        frame_std_channels = set()
         for tier_name, channels in tiers.items():
             if not isinstance(channels, dict):
                 continue
@@ -494,11 +568,13 @@ def compute_specs(manifest_doc, qc_doc=None):
                     continue
                 total_files += 1
                 b = item.get("bytes")
-                if isinstance(b, int) and b >= 0:
+                if isinstance(b, int) and not isinstance(b, bool) and b >= 0:
                     total_bytes += b
                 rb = (item.get("raw") or {}).get("bytes") if isinstance(item.get("raw"), dict) else None
-                raw_bytes += rb if isinstance(rb, int) and rb >= 0 else (b if isinstance(b, int) and b >= 0 else 0)
-                path = item.get("path") or ""
+                raw_bytes += rb if (isinstance(rb, int) and not isinstance(rb, bool) and rb >= 0) else (
+                    b if (isinstance(b, int) and not isinstance(b, bool) and b >= 0) else 0
+                )
+                path = item.get("path") if isinstance(item.get("path"), str) else ""
                 if path.startswith("archive:"):
                     archive_files += 1
                 elif path.startswith("job:"):
@@ -506,7 +582,7 @@ def compute_specs(manifest_doc, qc_doc=None):
 
                 if tier_name not in tier_sizes:
                     sz = item.get("size")
-                    if isinstance(sz, list) and len(sz) == 2 and all(isinstance(v, int) and v > 0 for v in sz):
+                    if isinstance(sz, list) and len(sz) == 2 and all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in sz):
                         tier_sizes[tier_name] = (sz[0], sz[1])
                     else:
                         m = TIER_RE.fullmatch(str(tier_name))
@@ -520,8 +596,13 @@ def compute_specs(manifest_doc, qc_doc=None):
                 if ext:
                     info["extensions"].add(ext)
                 frame_channels.add(ch_name)
+                std_key, _, _ = _base_standard_channel(ch_name)
+                if std_key is not None:
+                    frame_std_channels.add(std_key)
         for ch_name in frame_channels:
             channel_info[ch_name]["frames"] += 1
+        for std_key in frame_std_channels:
+            std_frame_counts[std_key] += 1
 
     tiers_out = [
         {"tier": name, "width": w, "height": h, "label": f"{h}p"}
@@ -559,7 +640,7 @@ def compute_specs(manifest_doc, qc_doc=None):
         elif std_key is not None:
             slot = std_present[std_key]
             slot["present"] = True
-            slot["frames"] = max(slot["frames"], int(cinfo["frames"]))
+            slot["frames"] = std_frame_counts[std_key]
             if ch_name not in slot["aliases"]:
                 slot["aliases"].append(ch_name)
         else:
@@ -602,7 +683,10 @@ def compute_specs(manifest_doc, qc_doc=None):
         "has_rgb_sidecar": has_rgb_sidecar,
         "extra_channels": sorted(extra_channels),
     }
-    quality_annotations = _extract_quality_annotations(manifest_doc, frames)
+    frame_annotations = _annotations(manifest_doc, frames)
+    quality_annotations = _extract_quality_annotations(
+        manifest_doc, frames, legacy_frame_annotations=frame_annotations,
+    )
 
     qc_out = _compute_qc(frames, qc_doc)
     computed_from = [MANIFEST_SOURCE]
@@ -617,7 +701,7 @@ def compute_specs(manifest_doc, qc_doc=None):
         "standard_channels": standard_channels,
         "standard_coverage": standard_coverage,
         "missing_channels": missing_channels,
-        "frame_annotations": _annotations(manifest_doc, frames),
+        "frame_annotations": frame_annotations,
         "quality_annotations": quality_annotations,
         "scenes": {"count": len(scene_counts), "counts": dict(scene_counts.most_common(32))},
         "segments": _compute_segments(frames),
@@ -640,6 +724,8 @@ class DatasetSpecs:
         self.results = results
         self._guard = threading.Lock()
         self._mem = {}
+        self._mem_by_rid = {}
+        self._no_manifest = set()
         root = SafeRoot(jobs.data_root)
         try:
             root.mkdir("_results")
@@ -697,17 +783,37 @@ class DatasetSpecs:
                 return None
             return info["sha256"]
 
+    def _cache_mem(self, rid, manifest_sha, qc_sha, specs):
+        with self._guard:
+            if len(self._mem) >= 512:
+                self._mem.clear()
+            if len(self._mem_by_rid) >= 2048:
+                self._mem_by_rid.clear()
+            self._mem[(rid, CACHE_VERSION, manifest_sha, qc_sha)] = specs
+            self._mem_by_rid[rid] = (CACHE_VERSION, specs)
+            self._no_manifest.discard(rid)
+
     def get(self, rid):
         rid = identifier(rid)
-        self.results.manifest(rid)  # ensures 404 for unknown result_id
+        rmani = self.results.manifest(rid)  # ensures 404 for unknown result_id
+        sources = rmani.get("sources") if isinstance(rmani, dict) else None
+        source_names = {s.get("name") for s in (sources or []) if isinstance(s, dict)}
+        if MANIFEST_SOURCE not in source_names:
+            with self._guard:
+                if len(self._no_manifest) >= 2048:
+                    self._no_manifest.clear()
+                self._no_manifest.add(rid)
+            return {"schema_version": 1, "result_id": rid, "has_manifest": False, "specs": None}
         manifest_sha = self._source_digest(rid, MANIFEST_SOURCE, MANIFEST_LIMIT)
         if manifest_sha is None:
             return {"schema_version": 1, "result_id": rid, "has_manifest": False, "specs": None}
-        qc_sha = self._source_digest(rid, QC_SOURCE, QC_LIMIT)
+        qc_sha = self._source_digest(rid, QC_SOURCE, QC_LIMIT) if QC_SOURCE in source_names else None
         key = (rid, CACHE_VERSION, manifest_sha, qc_sha)
         with self._guard:
             cached = self._mem.get(key)
         if cached is not None:
+            with self._guard:
+                self._mem_by_rid[rid] = (CACHE_VERSION, cached)
             return {"schema_version": 1, "result_id": rid, "has_manifest": True, "specs": cached}
 
         with self._db() as db:
@@ -717,19 +823,16 @@ class DatasetSpecs:
             ).fetchone()
         if row is not None:
             specs = json.loads(row["specs_json"])
-            with self._guard:
-                if len(self._mem) >= 512:
-                    self._mem.clear()
-                self._mem[key] = specs
+            self._cache_mem(rid, manifest_sha, qc_sha, specs)
             return {"schema_version": 1, "result_id": rid, "has_manifest": True, "specs": specs}
 
         manifest_doc, m_sha = self._read_json_source(rid, MANIFEST_SOURCE, MANIFEST_LIMIT)
         if manifest_doc is None:
             return {"schema_version": 1, "result_id": rid, "has_manifest": False, "specs": None}
-        qc_doc, q_sha = self._read_json_source(rid, QC_SOURCE, QC_LIMIT)
+        qc_doc, q_sha = self._read_json_source(rid, QC_SOURCE, QC_LIMIT) if QC_SOURCE in source_names else (None, None)
         try:
             specs = compute_specs(manifest_doc, qc_doc)
-        except ValueError:
+        except (ValueError, TypeError, KeyError):
             return {"schema_version": 1, "result_id": rid, "has_manifest": False, "specs": None}
 
         encoded = json.dumps(specs, ensure_ascii=False, separators=(",", ":"))
@@ -745,27 +848,70 @@ class DatasetSpecs:
                        computed_at=excluded.computed_at""",
                 (rid, CACHE_VERSION, m_sha, q_sha, encoded, time.time()),
             )
-        with self._guard:
-            if len(self._mem) >= 512:
-                self._mem.clear()
-            self._mem[(rid, CACHE_VERSION, m_sha, q_sha)] = specs
+        self._cache_mem(rid, m_sha, q_sha, specs)
         return {"schema_version": 1, "result_id": rid, "has_manifest": True, "specs": specs}
 
-    def all_datasets(self):
-        items, cursor = {}, None
-        while True:
-            query = {"datasets": ["1"], "limit": ["100"]}
-            if cursor:
-                query["cursor"] = [cursor]
-            page = self.results.list(query)
-            for item in page["items"]:
-                rid = item["result_id"]
+    def all_datasets(self, result_ids=None):
+        """Return computed specs for all registered datasets, reusing hot in-memory & SQLite cache
+        with zero per-dataset DB/disk source opens once cached (results are immutable once registered)."""
+        if result_ids is None:
+            rids, cursor = [], None
+            while True:
+                query = {"datasets": ["1"], "limit": ["100"]}
+                if cursor:
+                    query["cursor"] = [cursor]
+                page = self.results.list(query)
+                for item in page["items"]:
+                    rids.append(item["result_id"])
+                cursor = page.get("next_cursor")
+                if not cursor:
+                    break
+        else:
+            rids = list(dict.fromkeys(result_ids))
+
+        items = {}
+        missing = []
+        with self._guard:
+            for rid in rids:
+                hit = self._mem_by_rid.get(rid)
+                if hit is not None and hit[0] == CACHE_VERSION:
+                    items[rid] = hit[1]
+                elif rid not in self._no_manifest:
+                    missing.append(rid)
+
+        if missing:
+            still_missing = []
+            # Batch-load cached v4 rows from SQLite in chunks (registered results are immutable).
+            cached_rows = {}
+            with self._db() as db:
+                for start in range(0, len(missing), 400):
+                    chunk = missing[start:start + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    rows = db.execute(
+                        f"SELECT result_id, manifest_sha256, qc_sha256, specs_json "
+                        f"FROM dataset_specs_cache WHERE cache_version=? AND result_id IN ({ph})",
+                        (CACHE_VERSION, *chunk),
+                    ).fetchall()
+                    for row in rows:
+                        cached_rows[row["result_id"]] = row
+            for rid in missing:
+                row = cached_rows.get(rid)
+                if row is not None:
+                    try:
+                        specs = json.loads(row["specs_json"])
+                        self._cache_mem(rid, row["manifest_sha256"], row["qc_sha256"], specs)
+                        items[rid] = specs
+                        continue
+                    except ValueError:
+                        pass
+                still_missing.append(rid)
+
+            for rid in still_missing:
                 try:
                     res = self.get(rid)
                     if res["has_manifest"] and res["specs"] is not None:
                         items[rid] = res["specs"]
-                except (ResultError, OSError, ValueError):
+                except (ResultError, OSError, ValueError, TypeError, KeyError):
                     continue
-            cursor = page.get("next_cursor")
-            if not cursor:
-                return {"schema_version": 1, "items": items}
+
+        return {"schema_version": 1, "items": items}
