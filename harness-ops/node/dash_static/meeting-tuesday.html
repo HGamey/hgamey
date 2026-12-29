@@ -12,6 +12,7 @@
 <nav class="m-topbar" aria-label="评审导航">
   <div class="m-wrap m-topbar-inner">
     <a class="m-back shell-brand" href="/dash" aria-label="返回 HGamey 总览"><img class="shell-mark" width="28" height="28" src="/dash/static/mark.svg" alt=""> HGamey</a>
+    <div class="m-pages"><a href="/dash">总览</a><a href="/dash/fleet">手机</a><a href="/dash/datasets">数据</a><a href="/dash/command">指挥中心</a></div>
     <div class="m-nav-links">
       <a href="#sec-defenses">四道防线</a>
       <a href="#sec-trace">缺陷追溯</a>
@@ -22,7 +23,7 @@
     <div class="m-actions">
       <a href="/dash/requirements">要求对照 ↗</a>
       <button id="m-present" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M2 4h20M4 4v13h16V4M12 17v4M8 21h8M8 12l3-3 2 2 3-3"/></svg>投屏大字模式</button>
-      <button id="m-theme" aria-label="深色模式" aria-pressed="false" title="切换深浅色">
+      <button data-theme-toggle id="m-theme" aria-label="深色模式" aria-pressed="false" title="切换深浅色">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18" fill="currentColor"/></svg>
       </button>
     </div>
@@ -42,7 +43,7 @@
   </div>
   <div class="m-kpi-grid" aria-label="实时交付真值">
     <a class="m-kpi approved" href="/dash/datasets?status=approved">
-      <span class="m-kpi-k"><svg viewBox="0 0 24 24"><path d="M12 2 3 6v6c0 5 6 9 9 10 3-1 9-5 9-10V6zM8 12l3 3 5-6"/></svg>已过审 · 可交付</span>
+      <span class="m-kpi-k"><svg viewBox="0 0 24 24"><path d="M12 2 3 6v6c0 5 6 9 9 10 3-1 9-5 9-10V6zM8 12l3 3 5-6"/></svg>现网已过审 · 可交付</span>
       <span class="m-kpi-v" id="m-kpi-approved">读取中</span>
       <span id="m-kpi-approved-sub">读取中…</span>
     </a>
@@ -87,7 +88,7 @@
       <button class="m-stage" data-layer="出厂门禁" aria-pressed="false" aria-controls="sec-trace">
         <span><svg viewBox="0 0 24 24"><path d="M5 3h14v18H5zM9 3v3h6V3M8 13l3 3 5-6"/></svg> LAYER 03</span>
         <strong>出厂门禁</strong>G-RT1..G-RT10 与跨集查重
-        <b>空间围栏 · 53 套零误杀</b>
+        <b>历史回测 · 53 套零误杀</b>
       </button>
       <svg class="m-arrow" viewBox="0 0 32 16" aria-hidden="true"><path d="M1 8h29m-6-6 6 6-6 6"/></svg>
       <button class="m-stage" data-layer="平台强锁" aria-pressed="false" aria-controls="sec-trace">
@@ -111,13 +112,13 @@
             <td><strong>打包导出</strong></td>
             <td>HGamey/experiments<br><code>#134@fa5dba9</code> <code>#138@82224e7</code> <code>#139@2546cca</code> <code>#142@db6faed7</code></td>
             <td>单向采集，全路径校验 EXR / D24S8 / D32F。统一 Reverse-Z，RGB 与灰度 Alpha 分离。重打包校验 PNG 文件头与 SHA-256，成功后原子替换。</td>
-            <td>导出与重打包单测通过。<code>ci_cli_help.py</code> 覆盖 <strong>42/42</strong> 个 CLI 入口。</td>
+            <td>导出与重打包单测通过。<code class="tech">ci_cli_help.py</code> CLI 冒烟测试覆盖 <strong>42/42</strong> 个 CLI 入口。</td>
           </tr>
           <tr>
             <td><strong>出厂门禁</strong></td>
             <td>HGamey/experiments<br><code>#135@7358677</code> <code>#139@2546cca</code> <code>#140@2fa5cb4</code> <code>#141@332db7a</code> <code>#143@a1b62fdd</code></td>
             <td>目录与归档执行同一组 10 道硬闸。检测 UE4 1px 棋盘格淡出，用 3D 相机空间邻近度围栏识别同景重拍。缺证据返回 <code>INCOMPLETE</code>。</td>
-            <td><code>dataset/test_*.py</code> 全量 py3.10 / py3.12 双绿。围栏实测 <strong>53 套 0 误杀</strong>。</td>
+            <td><span class="tech"><code>dataset/test_*.py</code> </span>数据集测试全量 py3.10 / py3.12 双绿。围栏历史回测 <strong>53 套 0 误杀</strong>。</td>
           </tr>
           <tr>
             <td><strong>平台强锁</strong></td>
@@ -144,25 +145,25 @@
       <table class="m-table" id="m-defect-table">
         <thead><tr><th>#</th><th>历史暴露缺陷</th><th>修复版本</th><th>固化门禁与单测覆盖</th><th>实盘拦截 / 现状</th></tr></thead>
         <tbody>
-          <tr data-tags="灰层采集 出厂门禁"><td>1</td><td><strong>TAA / 运动模糊重影与 <code>native_history</code> 残留</strong></td><td><code>internal#37@56ba711</code>, <code>#38@628d55c</code>, <code>#42@1e4c1c7</code></td><td>Vulkan MV/Compute 时序截断 + 提交态 <code>g_history</code> + <code>G-RT3</code>（扫全量 <code>frame.json</code>/<code>*replay.json</code>/<code>reads[*].tonemap</code>）；<code>framedump_vk_hardening_test.cpp</code> + <code>test_grt3_*</code></td><td>历史 3 套引擎泄漏旧集清入隔离区；新采集 <code>native_history=0</code></td></tr>
-          <tr data-tags="灰层采集 出厂门禁 阴影渲染"><td>2</td><td><strong>GLES FBO 静默回退（<code>gl_errors=0</code> 假绿）与阴影糊化</strong></td><td><code>internal#41@22c7005</code>, <code>experiments#137@8fbe26a</code></td><td>OOM/残缺 FBO 强制置错中止、多上下文 <code>(ctx, gen, tex)</code> CSM 隔离、4 象限预热 + <code>G-RT4</code> 1440p 局部阴影/边缘锐度增益；<code>gles_replay_fault_test.cpp</code></td><td>早期 15 套鸿蒙低分阴影旧集隔离；鸿蒙 CSM 4× 连续 <strong>20/20</strong> 套通过并交付</td></tr>
+          <tr data-tags="灰层采集 出厂门禁"><td>1</td><td><strong>TAA / 运动模糊重影与 <code>native_history</code> 残留</strong></td><td><code>internal#37@56ba711</code>, <code>#38@628d55c</code>, <code>#42@1e4c1c7</code></td><td>Vulkan MV/Compute 时序截断 + 提交态 <code>g_history</code> + <code>G-RT3</code>（扫全量 <code>frame.json</code>/<code>*replay.json</code>/<code>reads[*].tonemap</code>）；<span class="tech"><code>framedump_vk_hardening_test.cpp</code> + <code>test_grt3_*</code></span>采集和导出回归测试</td><td>历史 3 套引擎泄漏旧集清入隔离区；新采集 <code>native_history=0</code></td></tr>
+          <tr data-tags="灰层采集 出厂门禁 阴影渲染"><td>2</td><td><strong>GLES FBO 静默回退（<code>gl_errors=0</code> 假绿）与阴影糊化</strong></td><td><code>internal#41@22c7005</code>, <code>experiments#137@8fbe26a</code></td><td>OOM/残缺 FBO 强制置错中止、多上下文 <code>(ctx, gen, tex)</code> CSM 隔离、4 象限预热 + <code>G-RT4</code> 1440p 局部阴影/边缘锐度增益；<code class="tech">gles_replay_fault_test.cpp</code> 回放异常测试</td><td>早期 15 套鸿蒙低分阴影旧集隔离；鸿蒙 CSM 4× 连续 <strong>20/20</strong> 套通过并交付</td></tr>
           <tr data-tags="打包导出 出厂门禁"><td>3</td><td><strong><code>RGBA A=0</code> 黑块、<code>ui.png</code> 局部透明与退化 sidecar</strong></td><td><code>experiments#134@fa5dba9</code>, <code>#136@26f4a9f</code>, <code>#139@2546cca</code></td><td>打包层剥离 Alpha 为无损灰度 sidecar + <code>G-RT1</code>（除 <code>ui_layer.png</code> 外全通道禁 <code>RGBA</code>/<code>A&lt;255</code>、禁非天空纯黑洞、禁全 0/255 退化 sidecar）；<code>test_grt1_*</code></td><td>修复早期暴露的 55/80 黑块与 <code>ui.png</code> 透明问题；现交付盘 0 黑块</td></tr>
-          <tr data-tags="灰层采集 出厂门禁"><td>4</td><td><strong>HUD/UI 漏出与 <code>ui_layer.png</code> 3D 场景渗透</strong></td><td><code>internal#31/#32</code>, <code>experiments#139@2546cca</code></td><td>取消 <code>ui_layer.png</code> 无条件豁免，<code>G-RT1</code> 增补不透明占比上限（<code>&gt;65%</code> FAIL）与最小有效透明/非零 Alpha 校验；<code>test_grt1_black_hole_degenerate_sidecar_and_ui_layer_3d_bleed</code></td><td>杜绝整屏 3D 画面渗入 UI 层与 UID 裸露</td></tr>
+          <tr data-tags="灰层采集 出厂门禁"><td>4</td><td><strong>HUD/UI 漏出与 <code>ui_layer.png</code> 3D 场景渗透</strong></td><td><code>internal#31/#32</code>, <code>experiments#139@2546cca</code></td><td>取消 <code>ui_layer.png</code> 无条件豁免，<code>G-RT1</code> 增补不透明占比上限（<code>&gt;65%</code> FAIL）与最小有效透明/非零 Alpha 校验；<code class="tech">test_grt1_black_hole_degenerate_sidecar_and_ui_layer_3d_bleed</code> 界面渗漏测试</td><td>杜绝整屏 3D 画面渗入 UI 层与 UID 裸露</td></tr>
           <tr data-tags="打包导出 出厂门禁 深度几何"><td>5</td><td><strong>跨平台 Standard-Z / Reverse-Z 静默反向与 <code>float32</code> 边界漂移</strong></td><td><code>experiments#134@fa5dba9</code>, <code>#138@82224e7</code>, <code>#139@2546cca</code>, <code>#140@2fa5cb4</code></td><td>导出默认统一 Reverse-Z；<code>G-RT2</code> 取消 32 帧抽样上限全帧扫 NaN/Inf/立体右眼深度，无天空室内禁 <code>ambiguous</code> 静默放行；统一 <code>SKY_REV_TOL</code> 消除 <code>1e-4</code> 往返偏移</td><td>跨游戏（Unity/UE4/UE5）深度规范 100% 显式对齐，无静默反向</td></tr>
-          <tr data-tags="灰层采集 出厂门禁 深度几何"><td>6</td><td><strong>相机重投影失配与立体假视差（左右眼雷同/均匀偏置/反号）</strong></td><td><code>experiments#126@58ab192</code>, <code>#133@d8bd8b3</code>, <code>#139@2546cca</code>, <code>internal#42@1e4c1c7</code></td><td><code>delivery_audit.py</code> 2×NN 一致性与重投影核验；<code>G-RT8</code> 逐帧逐档强验左右色图+深度+有限位姿+基线及视差符号（拒 <code>+2</code> 灰阶伪立体与残缺 EXR）；<code>test_grt8_*</code></td><td>截获 <code>yh-hm43</code> 立体 UBO 命中旧相机事故并从灰层与门禁双端根治</td></tr>
+          <tr data-tags="灰层采集 出厂门禁 深度几何"><td>6</td><td><strong>相机重投影失配与立体假视差（左右眼雷同/均匀偏置/反号）</strong></td><td><code>experiments#126@58ab192</code>, <code>#133@d8bd8b3</code>, <code>#139@2546cca</code>, <code>internal#42@1e4c1c7</code></td><td><code class="tech">delivery_audit.py</code> 交付审计 2×NN 一致性与重投影核验；<code>G-RT8</code> 逐帧逐档强验左右色图+深度+有限位姿+基线及视差符号（拒 <code>+2</code> 灰阶伪立体与残缺 EXR）；<code>test_grt8_*</code></td><td>截获 <code>yh-hm43</code> 立体 UBO 命中旧相机事故并从灰层与门禁双端根治</td></tr>
           <tr data-tags="出厂门禁 查重空间"><td>7</td><td><strong>帧内循环/冻结灌水与跨集高重合、Unity 浮动原点误杀</strong></td><td><code>experiments#139@2546cca</code></td><td><code>G-RT5</code> 补齐全帧跨时间聚类与冻结尾帧检测、<code>samples/</code> 禁 100% 静止废片；<code>G-RT6</code> 默认强校目录索引、双向对称比对、<code>game_id</code> 隔离与浮动原点安全匹配、增 <code>--audit-catalog-nxn</code></td><td>截杀 <code>seq=363</code>（跨集重合）与 <code>seq=385</code>（<code>near_dup=23.46%</code>）；全库 N×N 查重零盲区</td></tr>
           <tr data-tags="出厂门禁 深度几何"><td>8</td><td><strong>贴岩/面壁/尾帧崩坏、天空稀释 <code>dP50</code> 与高纹理岩壁盲区</strong></td><td><code>experiments#139@2546cca</code>, <code>#140@2fa5cb4</code></td><td><code>G-RT9</code> 用未舍入非天空 <code>dP50_nonsky</code>（天空豁免收紧至 <code>&gt;=0.85</code>）+ 规范 <code>180p</code> 精确面积池化与子单元标准差 <code>sub_std</code>（任意 <code>k×NN</code> 缩放 <code>0.00e+00</code> 不变性）拦截 <code>near_plane_wall_dead_end</code>；<code>G-RT10</code> 禁训练孤段与跨缺失帧时间倒退</td><td>37 套洁净室内/室外/样本集 <strong>0/37 假阳性</strong>；自动拦截 <code>seq=386</code>（40/115 灰岩壁）与 <code>seq=387</code>（<code>dP50_nonsky=0.1349</code> 贴巨石）</td></tr>
           <tr data-tags="出厂门禁 平台强锁"><td>9</td><td><strong>未审计直推交付机、产审同源绕过与 <code>.tar</code> 重复成员遮蔽</strong></td><td><code>hgamey#258@b38593a</code>, <code>experiments#139@2546cca</code></td><td>平台 SQLite 强锁 <code>pending_redteam</code>/<code>vetoed</code> 拒推交付副本（HTTP <code>409</code>），强校 <code>signer != producer</code> 与 Token RBAC（HTTP <code>403</code>）；<code>G-RT3</code> 禁 <code>.tar/.tar.gz</code> 重复规范化成员名</td><td>实盘已硬锁全部 <code>vetoed</code> 集及未签 raw，实测交付拦截稳定返回 <code>409</code></td></tr>
           <tr data-tags="平台强锁"><td>10</td><td><strong>交付看板扫描超时与状态源漂移</strong></td><td><code>hgamey#259@632043c7</code> <code>#260@7ca13d92</code> <code>#261@6e938b8d</code></td><td>SQLite 倒序分页索引与快照缓存。首屏独立读取签审摘要，冷启动也计入远程设备。</td><td>概览直接读取 <code>/dash/api/summary</code>，不等待任务列表。</td></tr>
           <tr data-tags="出厂门禁"><td>11</td><td><strong>UE4 近距相机淡出产生 1px 棋盘格重影</strong></td><td><code>experiments#141@332db7a</code></td><td>出厂检查识别近距淡出时的单像素交错图案，纳入数据集回归测试。</td><td>交付前拦截棋盘格残影。</td></tr>
           <tr data-tags="灰层采集 打包导出 深度几何"><td>12</td><td><strong>Android TBDR 回放丢失 G-Buffer 通道</strong></td><td><code>internal#43@ea7c418f</code> <code>experiments#142@db6faed7</code></td><td>回放强制 <code>force_store=1</code>，防止 <code>storeOp=DONT_CARE</code> 丢弃分块缓存。导出覆盖 EXR / D24S8 / D32F 全路径。</td><td>单向采集，导出时复核通道完整性。</td></tr>
-          <tr data-tags="出厂门禁 查重空间"><td>13</td><td><strong>跨集同景重拍漏检</strong></td><td><code>experiments#143@a1b62fdd</code></td><td>增加 3D 相机空间邻近度围栏，在不同数据集间比较相机位置，补充图像查重。</td><td>实盘 <strong>0.14s</strong> 拦截同景重拍，53 套 0 误杀。</td></tr>
-          <tr data-tags="灰层采集 阴影渲染"><td>14</td><td><strong>CSM 4× 远坡掠射角出现 D16 阴影粉刺</strong></td><td><code>internal#44@4511322</code></td><td>按 OpenGL ES 3.2 §13.7.2 修正 <code>glPolygonOffset</code> 常量 <code>units</code> 误缩，保留原斜率和常量偏移。</td><td>修复已合入 <code>gray-layer</code>，OHOS 交叉编译通过。<code>gles-ohos-4511322</code> 已注册为非默认金丝雀灰层。</td></tr>
+          <tr data-tags="出厂门禁 查重空间"><td>13</td><td><strong>跨集同景重拍漏检</strong></td><td><code>experiments#143@a1b62fdd</code></td><td>增加 3D 相机空间邻近度围栏，在不同数据集间比较相机位置，补充图像查重。</td><td>实盘 <strong>0.14s</strong> 拦截同景重拍，历史回测 53 套 0 误杀。</td></tr>
+          <tr data-tags="灰层采集 阴影渲染"><td>14</td><td><strong>CSM 4× 远坡掠射角出现 D16 阴影粉刺</strong></td><td><code>internal#44@4511322</code></td><td>按 OpenGL ES 3.2 §13.7.2 修正 <code>glPolygonOffset</code> 常量 <code>units</code> 误缩，保留原斜率和常量偏移。</td><td>修复已合入 <code>gray-layer</code>，OHOS 交叉编译通过。<code class="tech">gles-ohos-4511322</code> 已注册为非默认金丝雀灰层。</td></tr>
         </tbody>
       </table>
     </div>
     <div id="m-empty" hidden>没有匹配的缺陷。<button id="m-reset">重置筛选</button></div>
-    <p class="m-note">实时卡片取自中控签审库。交付盘外的历史隔离区另存 60 套旧集，包含早期 56 套与 G-RT9 追加隔离的 4 套。</p>
+    <p class="m-note">现网交付数以页首签审库为准。历史隔离区的 60 套旧集不计入交付。</p>
   </section>
 
   <section class="m-card" id="sec-boundary">
@@ -191,6 +192,8 @@
 
   <section class="m-card" id="sec-extend">
     <h2>新增门禁规则 · G-RT11 接入示例</h2>
+    <p class="m-card-lead">每条新规则都要用一份已知缺陷和一份正常样本验证，分别确认能检出问题、不会误拦。</p>
+    <div class="tech">
     <p class="m-card-lead">如需新增业务质量红线（如特定材质通道异常、特定相机姿态约束或新构图指标），可直接按以下标准路径接入 <code>HGamey/experiments</code>：</p>
     <ul>
       <li><strong>硬闸实现</strong>：<code>HGamey/experiments/dataset/adversarial_audit.py</code>（<code>evaluate_grt1_png_alpha</code> .. <code>evaluate_grt10_segment_time_integrity</code> 及 <code>run_adversarial_audit</code>）</li>
@@ -206,6 +209,7 @@
         <li>提 PR 后 GitHub Actions 自动跑通 <code>py3.10</code> / <code>py3.12</code> 全量回归，双绿评审通过即生效。</li>
       </ol>
     </details>
+    </div>
     <details class="m-details" id="m-engineering">
       <summary>工程师命令 · 本地校验与全库交叉回归</summary>
       <pre class="m-codeblock" id="m-cli-cmds"># 1) 对单套交付目录或 .tar/.tar.gz 运行完整交付校验 + G-RT1..G-RT10 硬闸（强制跨集查重）

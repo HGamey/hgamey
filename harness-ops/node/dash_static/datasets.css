@@ -87,7 +87,7 @@
   .ds-sample img { height: 68px; max-width: 172px; }
   .ds-sample { justify-items: center; }
   .ds-name .ds-samples { max-width: 358px; flex-wrap: nowrap; }
-  .ds-name .ds-samples::before { position:absolute; left:4px; top:4px; padding:1px 4px; background:var(--card); pointer-events:none; }
+
   .ds-sample figcaption { white-space:nowrap; max-width:168px; overflow:hidden; text-overflow:ellipsis; }
 }
 @container (max-width: 819px) {
@@ -280,7 +280,7 @@ img.ds-pixels { image-rendering: pixelated; }
 .ds-version .version-proof span:last-child { color:var(--ink2); }
 .ds-table .ds-detail > td > * { position:static; max-width:100%; }
 .ds-detail > td { padding:12px; }
-.ds-name .ds-samples::before, .ds-pair-tile figcaption::after { content:attr(data-hint); align-self:center; font-size:12px; font-weight:400; color:var(--ink2); }
+.ds-sample figcaption[data-hint]::after, .ds-pair-tile figcaption::after { content:"  ·  " attr(data-hint); align-self:center; font-size:12px; font-weight:400; color:var(--ink2); }
 .ds-pair-tile figcaption { flex-wrap:wrap; }
 .channel-panel { padding-block:10px; font-size:14px; }
 .channel-panel h3 { font-size:15px; margin:0 0 10px; }

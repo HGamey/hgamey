@@ -2,6 +2,7 @@
   'use strict';
   try {
     if (localStorage.getItem('hgamey-tech') === '1') {
+      document.documentElement.classList.add('show-tech');
       document.getElementById('m-engineering').open = true;
       document.getElementById('m-versions').checked = true;
     }
@@ -53,16 +54,6 @@
   refresh.addEventListener("click", () => loadLiveTruth(true));
   loadLiveTruth();
 
-  const scheme = matchMedia("(prefers-color-scheme: dark)");
-  const dark = () => root.dataset.theme ? root.dataset.theme === "dark" : scheme.matches;
-  const theme = $("m-theme");
-  const syncTheme = () => theme.setAttribute("aria-pressed", String(dark()));
-  theme.onclick = () => {
-    root.dataset.theme = dark() ? "light" : "dark";
-    syncTheme();
-  };
-  scheme.addEventListener("change", syncTheme);
-  syncTheme();
   $("m-present").onclick = () => {
     $("m-present").setAttribute("aria-pressed", String(root.classList.toggle("project")));
   };

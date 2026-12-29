@@ -106,6 +106,37 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertEqual(attempts, ["POST"])
         self._drain_caches()
 
+    def test_home_keeps_all_delivery_groups_and_separates_unacknowledged_jobs(self):
+        leaves = [{"result_id": f"set-{i}", "status_bucket": "approved", "manifest_matches": True,
+                   "os_label": "Android", "game_name": f"测试游戏 {i}"} for i in range(5)]
+        tree = {"tree": [{"games": [{"modalities": [{"datasets": leaves}]}]}]}
+        home = {"now": 1234, "steer": False, "questions": [], "reviews": [], "slots": [], "agents": [],
+                "tasks": [{"id": "task-a", "state": "active", "updated_at": 1200,
+                           "jobs": [{"state": "unknown", "phase": "submission_unknown", "label": "待核查记录"}]}]}
+
+        def summary(route):
+            data = route.fetch().json()
+            data["redteam"]["approved"] = len(leaves)
+            data["recent_jobs"] = [{"state": "running", "phase": "submission_unknown"}]
+            route.fulfill(json=data)
+
+        with self._browser_page() as page:
+            page.route("**/api/summary", summary)
+            page.route("**/api/home", lambda route: route.fulfill(json=home))
+            page.route("**/api/datasets/tree", lambda route: route.fulfill(json=tree))
+            page.route("**/api/datasets/samples", lambda route: route.fulfill(json={"items": {}}))
+            page.goto("http://%s:%d/dash" % self.address)
+            page.wait_for_selector("#delivery-groups a")
+            self.assertEqual(page.locator("#delivery-groups b").all_text_contents(), ["1 套"] * 5)
+            self.assertIn("暂无活跃作业", page.inner_text("#kpi-jobs-val"))
+            self.assertIn("只读预览", page.get_attribute("#new-btn", "title"))
+            self.assertTrue(page.is_disabled("#new-btn"))
+            page.wait_for_selector(".submission-history")
+            self.assertFalse(page.is_visible(".submission-history .run"))
+            page.click(".submission-history summary")
+            self.assertIn("等待那台电脑受理", page.inner_text(".submission-history"))
+        self._drain_caches()
+
     def test_catalog_closed_samples_long_purpose_and_read_only_tabs(self):
         """Real four-line copy stays above the version. No reads per tab, or media for a closed branch."""
         from test_dataset_download import png
@@ -181,6 +212,8 @@ class DashSlimPR2Tests(unittest.TestCase):
         requests = []
         try:
             with self._browser_page() as page:
+                lists = []
+                page.on("request", lambda req: lists.append(req.url) if "/download?list=1" in req.url else None)
                 page.on("request", lambda req: requests.append(req.url) if "/download?frame=" in req.url else None)
                 page.goto(base + "/dash/results")
                 self.assertEqual(page.url, base + "/dash/datasets")
@@ -234,6 +267,27 @@ class DashSlimPR2Tests(unittest.TestCase):
                 self.assertTrue(all("thumb" not in url and "channel=tonemapped" in url and "inline=1" in url for url in requests))
                 page.keyboard.press("Escape")
                 page.wait_for_selector("#zoom", state="hidden")
+                # A reopened original reuses both the listing and decoded image.
+                page.locator(".originals button").first.click()
+                page.wait_for_selector("#zoom-toggle:enabled")
+                self.assertIn("3212 × 1440", page.inner_text("#zoom-status"))
+                self.assertEqual(len(lists), 1)
+                self.assertEqual(len(requests), 2)
+                # The headers arrived, but the first comparison body was interrupted.
+                page.evaluate("""() => {
+                    const blob = Response.prototype.blob;
+                    Response.prototype.blob = function() {
+                        if (this.url.includes('inline=1')) {
+                            Response.prototype.blob = blob;
+                            return Promise.reject(new TypeError('stream interrupted'));
+                        }
+                        return blob.call(this);
+                    };
+                }""")
+                page.click("#zoom-compare")
+                page.wait_for_selector(".pixel-stage > div:nth-child(2) img")
+                self.assertEqual(len(requests), 4)
+                page.keyboard.press("Escape")
         finally:
             self._drain_caches()
 
@@ -468,6 +522,8 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertIn("待签审", page.inner_text(".m-kpi-grid"))
             page.click("#m-present")
             self.assertEqual(page.get_attribute("#m-present", "aria-pressed"), "true")
+            self.assertEqual(page.eval_on_selector("#m-defect-table tbody tr:last-child td", "c=>getComputedStyle(c).whiteSpace"), "nowrap")
+            self.assertEqual(page.locator(".m-topbar .m-pages a").count(), 4)
             page.click("#m-theme")
             self.assertEqual(page.evaluate("getComputedStyle(document.documentElement).colorScheme"), "dark")
             with page.expect_request("**/dash/api/summary?refresh=1"):

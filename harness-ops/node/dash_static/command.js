@@ -17,7 +17,7 @@ const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 function showEmpty(html) { empty.innerHTML = html; empty.hidden = !html; }
 const slow = setTimeout(() => showEmpty('<div><div class="spinner"></div>读取中…</div>'), 300);
 async function fetchModel(src) {
-  const r = await readDisplay(SOURCES[src], {credentials: 'same-origin', cache: 'no-store'});
+  const r = await readDisplay(SOURCES[src], {credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(20000)});
   if (r.status === 401) { location.href = '/dash/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash); throw new Error('需要登录'); }
   if (!r.ok) { let msg = `HTTP ${r.status}`; try { msg = (await r.json()).error || msg; } catch (_) {} const e = new Error(msg); e.status = r.status; throw e; }
   return r.json();
@@ -46,7 +46,7 @@ function normalize(raw, src) {
   const agents = [...new Set([...(raw.agents || []), ...jobs.map(j => j.agent).filter(Boolean)])];
   return {src, stats:raw.job_stats, at: raw.at, source: raw.source, history: raw.history || null, agents, tasks, jobs,
     dirs: (raw.directions || []).filter(onTree).map(d => ({...lift(d), task_id: d.research_id})), notes: (raw.notes || []).filter(n => onTree(n) && n.at).map(lift),
-    phones: (raw.phones || []).map(p => ({...p, key: phoneKey(p.brand)})), phonesAt: raw.phones_sampled_at || raw.at};
+    phones: raw.phones || [], phonesAt: raw.phones_sampled_at || raw.at};
 }
 
 // ── State
@@ -161,7 +161,7 @@ function refresh(animate) {
   }
   overlay.place(where);
   S.where = where; S.doing = doing; S.waiting = waiting;
-  S.asks = M.notes.filter(n => n.ask && n.at <= t && (() => { const r = M.notes.find(x => x.reply_to === n.id && x.who === 'human'); return r ? r.at > t : n.open; })());
+  S.asks = M.notes.filter(n => !n.archived && n.ask && n.at <= t && (() => { const r = M.notes.find(x => x.reply_to === n.id && x.who === 'human'); return r ? r.at > t : n.open; })());
   overlay.setPins(S.asks, n => select(n.research_id, {notes: true}));
   overlay.dirty = true;
   for (const e of fresh) {
@@ -216,13 +216,21 @@ function rosterHeat() {
     }
   }
 }
-const phoneOf = j => j.device && S.M.phones.find(p => p.key === phoneKey(j.device) || p.serial === j.device);
+function phoneOf(job) {
+  if (!job.device) return;
+  const exact = S.M.phones.find(p => p.serial === job.device || p.device_id === job.device);
+  if (exact) return exact;
+  const matches = S.M.phones.filter(p => phoneKey(p.brand) === phoneKey(job.device));
+  return matches.length === 1 ? matches[0] : undefined;
+}
 function phoneCards() {
   const box = $('phones'); box.innerHTML = '';
-  $('phones-n').textContent = `${S.M.phones.length} 台`;
-  for (const p of S.M.phones) {
-    const li = el('li', '', `<b>${esc(BRAND[p.key] || p.brand || '?')}<small>${esc(p.model || '')}</small></b><span class="temp"></span><span class="doing">空闲</span><span class="bar"><i></i></span>`);
-    li.dataset.key = p.key; box.append(li);
+  $('phones-n').textContent = `本机 ${S.M.phones.length} 台`;
+  for (const [index, p] of S.M.phones.entries()) {
+    const brand = BRAND[phoneKey(p.brand)] || p.brand;
+    const name = p.display_model || p.market_name || [brand, p.model].filter(Boolean).join(' ') || p.device_id || p.serial || '本机设备';
+    const li = el('li', '', `<b>${esc(name)}</b><span class="temp"></span><span class="doing"></span><span class="bar"><i></i></span>`);
+    li.dataset.key = index; box.append(li);
   }
   const ghost = el('li', 'ghost', '<span>＋</span>'); ghost.hidden = true; ghost.id = 'ghost'; box.append(ghost);
 }
@@ -230,16 +238,20 @@ function phones() {
   const t = S.now, fresh = S.live || t >= S.T1 - 900;
   let busy = 0;
   for (const li of $('phones').querySelectorAll('li[data-key]')) {
-    const p = S.M.phones.find(x => x.key === li.dataset.key), job = S.M.jobs.find(j => j.phone && phoneOf(j) === p && jobAt(j, t) === 'running');
+    const p = S.M.phones[li.dataset.key];
+    const offline = p.online === false || p.status === 'offline' || ['offline','disconnected','unauthorized','off'].includes(p.state) ||
+      (!p.model && !p.brand && !p.display_model && !['online','device'].includes(p.state) && !p.online);
+    const job = !offline && S.M.jobs.find(j => j.phone && phoneOf(j) === p && jobAt(j, t) === 'running');
     const temp = p.temp_c ?? p.soc_c;   // battery temperature for every phone (SoC is missing on some)
     const sampled = S.live ? Date.now() / 1000 - (S.M.phonesAt || S.M.at) : S.T1 - (S.M.phonesAt || S.M.at), old = sampled > 600;
-    li.querySelector('.temp').innerHTML = fresh && temp ? `${temp.toFixed(0)}°C${old ? `<small>${esc(ago(sampled))}前</small>` : ''}` : '';
+    li.querySelector('.temp').innerHTML = fresh && !offline && Number.isFinite(temp) ? `${temp.toFixed(0)}°C${old ? `<small>${esc(ago(sampled))}前</small>` : ''}` : '';
     li.classList.toggle('old', fresh && old);
-    li.classList.toggle('warm', fresh && temp >= 40);
+    li.classList.toggle('warm', fresh && !offline && temp >= 40);
     li.classList.toggle('busy', !!job); if (job) busy++;
-    li.querySelector('.doing').textContent = job ? `${agentName(job.agent)} · ${job.kind}` : '空闲';
+    const status = offline ? '离线' : old ? '状态已过期' : '空闲';
+    li.querySelector('.doing').textContent = job ? `${agentName(job.agent)} · ${job.kind}` : status;
     li.querySelector('.bar i').style.width = job?.ended ? clamp((t - begun(job)) / (job.ended - begun(job)) * 100, 0, 100) + '%' : job ? '100%' : '0';
-    li.title = job ? `${agentName(job.agent)} · ${job.kind} · 从 ${hm(begun(job))} 开始` : '空闲';
+    li.title = job ? `${agentName(job.agent)} · ${job.kind} · 从 ${hm(begun(job))} 开始` : status;
   }
   S.phonesBusy = busy;
   const q = $('queue'), w = S.waiting || [];
@@ -300,7 +312,7 @@ $('feed').addEventListener('click', e => { const li = e.target.closest('li[data-
 function clock() {
   const sec = Math.floor(S.now);
   if (sec === S.clockAt) return; S.clockAt = sec;
-  $('clock').textContent = hm(S.now); $('date').textContent = day(S.now);
+  $('map-clock').textContent = $('clock').textContent = hm(S.now); $('date').textContent = day(S.now);
 }
 
 // ── Top bar
@@ -528,6 +540,9 @@ $('t-live').addEventListener('click', () => setLive(!S.live));
 $('b-follow').addEventListener('click', () => { setFollow(true); S.followAt = 0; if (!S.focus) fitAll(); });
 $('b-fit').addEventListener('click', () => { setFollow(false); fitAll(); });
 $('b-help').addEventListener('click', () => $('help').showModal());
+$('rail-open').addEventListener('click', () => { toggleRail(true); $('rail-toggle').focus(); });
+const mobile = matchMedia('(max-width: 780px)');
+stage.addEventListener('pointerdown', () => { if (mobile.matches) toggleRail(false); });
 $('rail-toggle').addEventListener('click', () => { S.railAuto = S.railNarrow = false; toggleRail(); });
 // A window narrowed past the breakpoint collapses the rail as a narrow first load does (else the map is left a sliver);
 // widening again brings it back only if that collapse was this one, not the user's own choice since.
@@ -542,6 +557,7 @@ narrow.addEventListener('change', () => {
 for (const b of $('src').querySelectorAll('button')) b.addEventListener('click', () => switchSource(b.dataset.src));
 function toggleRail(open = app.classList.contains('rail-collapsed')) {
   app.classList.toggle('rail-collapsed', !open);
+  $('rail-open').setAttribute('aria-expanded', String(open));
   $('rail-toggle').setAttribute('aria-expanded', String(open)); $('rail-toggle').textContent = open ? '⟨' : '⟩';
   $('rail-toggle').setAttribute('aria-label', open ? '收起侧栏' : '展开侧栏');
 }
@@ -559,7 +575,9 @@ addEventListener('keydown', e => {
   const act = {
     ' ': () => $('t-play').click(), k: () => $('t-play').click(), l: () => setLive(!S.live), c: () => $('b-follow').click(), f: () => $('b-fit').click(), '!': () => $('b-fit').click(),
     w: () => $('b-wins').click(), '[': () => { S.railAuto = S.railNarrow = false; toggleRail(); }, '?': () => $('help').showModal(),
-    Escape: () => { if (!closePanel()) { setFollow(false); world.highlight(null); } },
+    Escape: () => {
+      if (mobile.matches && !app.classList.contains('rail-collapsed')) { toggleRail(false); $('rail-open').focus(); return; }
+      if (!closePanel()) { setFollow(false); world.highlight(null); } },
     ArrowLeft: () => { setFollow(false); cam.panBy(pan, 0); }, ArrowRight: () => { setFollow(false); cam.panBy(-pan, 0); },
     ArrowUp: () => { setFollow(false); cam.panBy(0, pan); }, ArrowDown: () => { setFollow(false); cam.panBy(0, -pan); },
     '+': () => { setFollow(false); cam.zoomBy(1.4); }, '=': () => { setFollow(false); cam.zoomBy(1.4); }, '-': () => { setFollow(false); cam.zoomBy(1 / 1.4); },
@@ -591,7 +609,9 @@ async function poll(now) {
     // What can change on screen: the agents, how many of each record, and the times runs and records moved.
     const sig = JSON.stringify([raw.job_stats?.research_jobs, raw.job_stats?.phone_jobs, raw.agents, raw.research?.length, raw.directions?.length, raw.notes?.length, raw.jobs?.length, raw.jobs?.map(j => [j.ended, j.claimed, j.queued]).flat().reduce((a, b) => a + (b || 0), 0), raw.research?.map(r => r.updated_at).reduce((a, b) => a + b, 0), raw.directions?.map(r => r.updated_at).reduce((a, b) => a + b, 0)]);
     if (sig !== S.sig && S.src === 'live') { S.sig = sig; adopt(raw, 'live', true); if (S.live) { S.T1 = wallNow(); refresh(true); } else refresh(false); }
-    else if (S.src === 'live') { S.M.phones = normalize(raw, 'live').phones; }
+    else if (S.src === 'live') { S.M.phones = raw.phones || [];
+      S.M.phonesAt = raw.phones_sampled_at || raw.at;
+      phoneCards(); phones(); }
     pollTimer = setTimeout(poll, POLL_MS);
   } catch (err) {
     S.misses++; S.error = `连接中断（${err.message}）· 显示 ${S.lastOk ? hm(S.lastOk / 1000) : '之前'} 的数据，${Math.min(30, 2 ** S.misses)} 秒后重试`;
@@ -664,6 +684,7 @@ async function onEnd() {
 
 // ── Start
 (async () => {
+  if (narrow.matches) { toggleRail(false); S.railNarrow = true; }
   const want = Q.get('src') || 'live';
   const [liveR, snapR] = await Promise.allSettled([fetchModel('live'), want === 'snapshot' ? fetchModel('snapshot') : Promise.reject()]);
   clearTimeout(slow);
@@ -674,7 +695,8 @@ async function onEnd() {
   if (!pick) {
     // The chosen data could not be read: say so and offer a retry (and the other source if there is one); never switch silently.
     const other = want === 'live' && S.hasSnapshot ? 'snapshot' : want === 'snapshot' && liveOk ? 'live' : null;
-    const why = (want === 'snapshot' ? snapR : liveR).reason?.message || '';
+    const reason = (want === 'snapshot' ? snapR : liveR).reason;
+    const why = reason?.status ? reason.message : '连接超时或中断，请重试';
     showEmpty(`<div>${want === 'snapshot' ? '读不到快照' : '读不到本节点的数据'}<small>${esc(why)}</small><button type="button" id="retry">重试</button>${other ? `<button type="button" id="other">${other === 'snapshot' ? '看快照' : '看本节点'}</button>` : ''}</div>`);
     $('mode').className = 'mode stale'; $('mode').innerHTML = '<i></i><b>读取失败</b>';
     $('retry').addEventListener('click', () => location.reload());
@@ -684,7 +706,6 @@ async function onEnd() {
   if (!explicit && pick === 'snapshot' && !liveOk) S.error = `本节点数据读取失败（${liveR.reason?.message || ''}），显示的是快照`;
   const raw = pick === 'live' ? liveR.value : snapR.value;
   if (pick === 'live') { S.skew = Date.now() / 1000 - raw.at; S.lastOk = Date.now(); }
-  if (innerWidth < 1180) toggleRail(false);
   adopt(raw, pick, false); app.classList.remove('booting');
   S.speed = SPEEDS.includes(Number(Q.get('speed'))) ? Number(Q.get('speed')) : 900; $('t-speed').value = String(S.speed);
   $('t-range').value = ['all', '24', '6', 'today'].includes(S.range) ? S.range : (S.range = 'all');

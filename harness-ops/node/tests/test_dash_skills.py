@@ -78,6 +78,7 @@ class SkillPageTests(unittest.TestCase):
             page.wait_for_selector("#routes path", state="attached")
             self.assertEqual(page.locator("#matched .skill-branch").count(), page.locator("#routes path").count())
             self.assertIn("交付必检 · 三签锁", page.inner_text("#gate-list .always"))
+            self.assertEqual(page.inner_text("#gate-list").count("硬门禁 · 强制启用"), 3)
             for name in ("空间围栏", "8通道标注"):
                 self.assertIn(name, page.inner_text("#gate-list"))
             self.assertNotRegex(page.inner_text("#rules") + page.inner_text("#cycle"), r"#(143|144|258)\b")

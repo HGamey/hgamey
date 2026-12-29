@@ -177,21 +177,23 @@ function gates(d) {
     const labels = {SPATIAL_FENCE:'空间围栏',CHANNEL_BASELINE:'8通道标注',REDTEAM_SIGNOFF_HARD_LOCK:'三签锁'};
     const s = g.stats;
     const percent = s?.evaluated && s.pass_rate != null ? (s.pass_pct ?? s.pass * 100 / s.evaluated).toFixed(1) : null;
-    const stats = percent ? `${s.pass}/${s.evaluated} · ${percent}%` : s?.skip ? `跳过 ${s.skip} 次` : '待评估';
+    const hard = Object.hasOwn(labels, g.id);
+    const stats = hard ? '硬门禁 · 强制启用' : percent ? `${s.pass}/${s.evaluated} · ${percent}%` : s?.skip ? `跳过 ${s.skip} 次` : '待评估';
     return '<div class="check-rule"><small>' + esc(labels[g.id] || g.id) + '</small><b>' + esc(g.name_zh.replace(/^#\d+\s*/,'')) + '</b>' +
-      '<span>' + esc(stats) + '</span><i style="--rate:' + (percent || 0) + '%"></i></div>';
+      '<span>' + esc(stats) + '</span>' + (hard ? '' : '<i style="--rate:' + (percent || 0) + '%"></i>') + '</div>';
   }).join('');
   return '<div class="rule-wall">' + items + '</div><p class="caption">历史通过次数 / 已评估次数 · 跳过项不计入分母</p>';
 }
 // A missing-channel note can describe a defect. Only an explicit verdict is evidence of compliance.
 function contractSummary(assets) {
   const byProfile = new Map();
-  let met = 0, evaluated = 0;
+  let met = 0, evaluated = 0, missingNotes = 0;
   for (const asset of assets) {
     const rule = asset.channel_contract;
     if (typeof rule?.met !== 'boolean') continue;
     evaluated++;
     if (rule.met) met++;
+    if (rule.missing_notes_complete === false) missingNotes++;
     if (rule.profile_zh) {
       const counts = byProfile.get(rule.profile_zh) || {met:0,total:0};
       counts.total++;
@@ -205,6 +207,7 @@ function contractSummary(assets) {
     lead:'按管线核对通道。前向渲染和纯三维采集的输出可能不同。',
   };
   const parts = [...byProfile].map(([profile,n]) => profile + ' ' + n.met + '/' + n.total + ' 套达标');
+  if (missingNotes) parts.push(missingNotes + ' 套待补可选通道缺失说明');
   if (unknown) parts.push('另有 ' + unknown + ' 套待核');
   return {
     title:met + ' / ' + evaluated + ' 套达标',
@@ -222,7 +225,7 @@ function chapter(i,d) {
       facts:[[f.total_devices,'台','设备总数'],[f.busy_devices,'台','正在使用','teal']],
       to:'/dash/fleet',action:'查看设备结构图',scene:devices},
     {...contractSummary(assets),
-      facts:[[assets.length,'套','通道核对范围'],[coverage.filter(n => n > 0).length,'类','已覆盖通道','teal']],
+      facts:[[assets.length,'套','核心通道核对范围'],[coverage.filter(n => n > 0).length,'类','已覆盖通道','teal']],
       to:'/dash/datasets',action:'逐套看原图',scene:layers},
     {title:d.rules + ' 道校验',lead:'采集端优先修复。异常帧保留并打标，签审未通过的整组数据暂停交付。',
       facts:[[d.gates.filter(g => g.category === 'redteam').length,'项','红队检查','teal'],[rt.vetoed,'套','带问题标签','gold']],

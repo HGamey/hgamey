@@ -11,6 +11,10 @@ svg { width: 1.15em; height: 1.15em; fill: none; stroke: currentColor; stroke-wi
 @supports not (backdrop-filter: blur(12px)) { .m-topbar { background: var(--card); } }
 .m-topbar-inner, .m-title, .m-filter-row { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: .75rem; }
 .m-topbar-inner { min-height: 4rem; padding: .5rem 0; font-size: .875rem; }
+.m-pages { display:flex; align-items:center; gap:1em; }
+.m-pages a { color:var(--ink2); font-weight:550; }
+.m-pages a:hover { color:var(--acc-ink); }
+html:not(.show-tech) .m-baseline :is(th,td):nth-child(2) { display:none; }
 .m-back { font-size: 1.1rem; font-weight: 700; }
 .m-actions, .m-nav-links, #m-tags { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; }
 .m-actions { font-size: .875rem; gap: .65rem; }
@@ -68,7 +72,7 @@ summary { cursor: pointer; font-weight: 600; }
 .m-table th { font-size: .85rem; color: var(--ink2); background: var(--wash); }
 .m-table th:first-child { width: 13%; }
 .m-baseline th:nth-child(3) { width: 38%; }
-#m-defect-table th:first-child { width: 4%; }
+#m-defect-table :is(th,td):first-child { white-space:nowrap; min-width:2.5em; width:3.3em; text-align:center; padding-inline:.35em; }
 #m-defect-table th:nth-child(2) { width: 19%; }
 #m-defect-table th:nth-child(3) { width: 22%; }
 #m-defect-table th:nth-child(4) { width: 33%; }
@@ -128,6 +132,7 @@ input::placeholder { color: var(--muted); }
   .m-topbar-inner { gap: .4rem; }
   .m-topbar .m-actions a, .m-kpi::after { display: none; }
   .m-actions { gap: .45rem; }
+  .m-pages { order:2; width:100%; justify-content:space-between; }
   .m-nav-links { gap: 0; font-size: .78rem; }
   .m-nav-links a { padding: .45rem .16rem; }
   .m-header { padding: 1rem 0; }

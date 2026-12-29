@@ -2241,17 +2241,18 @@ class Dash:
 LOGIN_HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>HGamey 实时看板</title><link rel="icon" href="/dash/static/mark.svg">
 <style>
-:root{--bg:#f4f3ef;--card:#fcfcfb;--ink:#0b0b0b;--sub:#52514e;--line:rgba(11,11,11,.12);--acc:#2a78d6;--btn:#2470cc;--bad:#d03b3b}
-@media (prefers-color-scheme:dark){:root{--bg:#0d0d0d;--card:#1a1a19;--ink:#f0efec;--sub:#c3c2b7;--line:rgba(255,255,255,.12);--acc:#3987e5}}
-body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font:16px system-ui,-apple-system,"PingFang SC",sans-serif}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px;width:min(340px,calc(100vw - 32px));box-sizing:border-box}
-h1{margin:0;font-size:22px}.sub{color:var(--sub);margin:4px 0 18px}.err{color:var(--bad)}.hint{color:var(--sub);font-size:13px}
+:root{color-scheme:light;--bg:#f3f7fb;--card:#fff;--ink:#152940;--sub:#506579;--line:#c7d2de;--acc:#154d9d;--btn:#1f5fbf;--bad:#b32534}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0d151e;--card:#16222f;--ink:#f1f5fa;--sub:#b8cadb;--line:#435567;--acc:#8dbfff;--bad:#ff9898}}
+body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(circle,color-mix(in srgb,var(--line) 58%,transparent) 1px,transparent 1px) 0 0/22px 22px,var(--bg);color:var(--ink);font:16px system-ui,-apple-system,"PingFang SC",sans-serif}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:30px;width:min(376px,calc(100vw - 32px));box-sizing:border-box}
+h1{display:flex;align-items:center;gap:10px;margin:0;font-size:24px}.sub{color:var(--sub);margin:12px 0 24px}.err{color:var(--bad)}.hint{color:var(--sub);font-size:13px;margin:12px 0 0}
 input,button{width:100%;box-sizing:border-box;font:inherit;padding:11px 12px;border-radius:9px;border:1px solid var(--line);background:transparent;color:var(--ink)}
-button{margin-top:10px;background:var(--btn);border:0;color:#fff;font-weight:600;cursor:pointer}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button{margin-top:14px;background:var(--btn);border:0;color:#fff;font-weight:600;cursor:pointer}
 </style></head><body>
 <form method="post" class="card">
-<h1>HGamey 实时看板</h1><p class="sub">真手机实时状态 · 用查看密码只能看</p>{{msg}}
-<input type="password" name="pw" placeholder="查看密码" autofocus autocomplete="current-password" required>
+<h1><img alt="" width="34" height="34" src="/dash/static/mark.svg">HGamey 实时看板</h1><p class="sub">真机采集、画面质检与数据交付</p>{{msg}}
+<input type="password" name="pw" aria-label="查看密码" placeholder="查看密码" autofocus autocomplete="current-password" required>
 <button type="submit">进入</button><p class="hint">{{hint}}</p></form></body></html>"""
 
 NOT_FOUND_HTML = LOGIN_HTML.split("<body>")[0].replace("<title>HGamey 实时看板</title>", "<title>HGamey · 没有这个页面</title>") + """<body>
