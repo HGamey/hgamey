@@ -72,7 +72,7 @@ class DatasetPairsFitTests(unittest.TestCase):
         self.paired()
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1366, "height": 900})
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.click('tr[data-result="ds-four"]')
             loaded = "() => [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].length === 8 && [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].every(i => i.complete && i.naturalWidth > 0)"
             page.wait_for_function(loaded)
@@ -110,7 +110,7 @@ class DatasetPairsFitTests(unittest.TestCase):
         self.paired(preview_width=120, originals=("f1",))
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1366, "height": 900})
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.click('tr[data-result="ds-four"]')
             page.wait_for_function("() => [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].length === 8 && [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].every(i => i.complete && i.naturalWidth > 0)")
             frames = page.locator(".ds-pairs .ds-pair-frame")
@@ -124,7 +124,7 @@ class DatasetPairsFitTests(unittest.TestCase):
             page.set_viewport_size({"width": 500, "height": 400})
             frames.nth(0).locator(".ds-pair-shot").nth(3).click()
             page.wait_for_selector("#zoom[open] img.ds-original")
-            shown = page.evaluate("""() => { const d = document.querySelector('#zoom'), i = d.querySelector('img');
+            shown = page.evaluate("""() => { const d = document.querySelector('#zoom .pixel-stage > div'), i = d.querySelector('img');
                 return {alt: i.alt, natural: i.naturalWidth, width: i.getBoundingClientRect().width, scrolls: d.scrollWidth > d.clientWidth,
                         loading: i.classList.contains('ds-loading')}; }""")
             self.assertEqual(shown, {"alt": "previews/f1/589x266.tonemapped.original.png", "natural": 589, "width": 589,
@@ -139,7 +139,7 @@ class DatasetPairsFitTests(unittest.TestCase):
     def test_the_details_say_how_their_region_was_chosen_when_the_index_does(self):
         self.paired(detail_label="各档差别最大的区域")
         with self._browser_page() as page:
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.click('tr[data-result="ds-four"]')
             page.wait_for_selector(".ds-pairs .ds-pair-frame img")
             self.assertFalse(page.is_visible(".ds-pair-note"), "整幅 shows no detail label")
@@ -154,7 +154,7 @@ class DatasetPairsFitTests(unittest.TestCase):
         with self._browser_page() as page:
             page.route(re.compile(r".*/dash/api/games(\?.*)?$"), lambda route: route.fulfill(json={"schema_version": 1, "items": [PILOT]}))
             page.set_viewport_size({"width": 1400, "height": 900})
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.wait_for_selector('tr[data-result="ds-sequence"]')
             self.assertEqual(page.inner_text('tr[data-result="ds-retail"] td:nth-child(3)'), "原神")
             self.assertEqual(page.inner_text('tr[data-result="ds-sequence"] td:nth-child(3)'), "原神")

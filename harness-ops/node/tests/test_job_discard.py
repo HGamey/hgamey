@@ -284,7 +284,8 @@ class JobDiscardTests(unittest.TestCase):
                 "value": self.steer_cookie.split("=", 1)[1],
                 "url": "http://%s:%d" % self.address,
             }])
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             unref = page.locator("#unreferenced-jobs")
             unref.wait_for(state="visible", timeout=10000)
             row = unref.locator(f'tr[data-job="{j_large}"]')
@@ -433,7 +434,8 @@ class JobDiscardTests(unittest.TestCase):
         self.assertEqual([it["job_id"] for it in listing["items"]], [j_cand])
 
         with self._browser_page() as page:
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             unref = page.locator("#unreferenced-jobs")
             unref.wait_for(state="visible", timeout=10000)
             warn = unref.locator(".ds-unknown-refs")
@@ -1391,7 +1393,8 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 "value": self.steer_cookie.split("=", 1)[1],
                 "url": "http://%s:%d" % self.address,
             }])
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             unref = page.locator("#unreferenced-jobs")
             unref.wait_for(state="visible", timeout=10000)
             unref.locator(f'tr[data-job="{j_new_big}"] input.ds-cleanup-check').check()
@@ -1821,7 +1824,8 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 "value": self.steer_cookie.split("=", 1)[1],
                 "url": "http://%s:%d" % self.address,
             }])
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             unref = page.locator("#unreferenced-jobs")
             unref.wait_for(state="visible", timeout=10000)
             unref.locator("#cleanup-category").select_option("offloaded_job")
@@ -1849,7 +1853,8 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 "value": self.steer_cookie.split("=", 1)[1],
                 "url": "http://%s:%d" % self.address,
             }])
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             unref = page.locator("#unreferenced-jobs")
             unref.wait_for(state="visible", timeout=10000)
             r_row = unref.locator(f'tr[data-job="{j_restored}"]')
@@ -2061,7 +2066,8 @@ class JobColdOffloadAndBatchTests(unittest.TestCase):
                 "value": self.steer_cookie.split("=", 1)[1],
                 "url": "http://%s:%d" % self.address,
             }])
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             unref = page.locator("#unreferenced-jobs")
             unref.wait_for(state="visible", timeout=10000)
             unref.locator("#cleanup-category").select_option("offloaded_job")

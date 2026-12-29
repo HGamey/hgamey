@@ -280,3 +280,7 @@ header.top:not(.shell-top) { display: none !important; }
   .viewer-title { flex-basis: 100%; font-size: 14px; }
   .viewer-bar button { padding: 6px 9px; }
 }
+.shell-mode { display:inline-flex; align-items:center; gap:6px; border:0; background:none; color:var(--ink2); font:500 13px var(--font); padding:6px 2px; cursor:pointer; }
+.shell-mode::before { content:""; width:28px; height:16px; border-radius:12px; background:radial-gradient(circle at 8px,white 5px,transparent 6px),var(--muted); }
+.shell-mode[aria-pressed=true]::before { background:radial-gradient(circle at 20px,white 5px,transparent 6px),var(--acc); }
+@media (max-width:1020px) { .shell-actions .shell-mode { display:none; } }

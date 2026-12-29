@@ -39,7 +39,7 @@ class DatasetPlainTests(unittest.TestCase):
 
         with self._browser_page() as page:
             page.route("**/dash/api/phones", lambda route: route.fulfill(json=PHONES))
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.wait_for_selector('tr[data-result="ds-s9"]')
             devices = {rid: page.inner_text(f'tr[data-result="{rid}"] td:nth-child(4)') for rid in ("ds-gi", "ds-doom", "ds-s9")}
             self.assertEqual(devices, {"ds-gi": "REDMAGIC NX809J / Android 16 / root",

@@ -289,7 +289,8 @@ class DatasetSpecsApiAndUiTests(unittest.TestCase):
         # Browser UI renders computed specs both on the version row and inside the expanded panel.
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1400, "height": 900})
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             row = page.locator('tr.ds-version[data-result="ds-seq"]')
             row.locator(".ds-row-specs").wait_for(state="visible", timeout=10000)
             row_summary = row.locator(".ds-row-specs").inner_text()

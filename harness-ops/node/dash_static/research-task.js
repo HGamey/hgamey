@@ -131,7 +131,7 @@
       } else if (ref.kind === 'external') item.append(el('span', ref.locator));
       else if (['result', 'result_source'].includes(ref.kind) && ref.node_id === local) {
         const link = el('a', `结果 ${ref.result_id}${ref.source_name ? ` · 来源 ${ref.source_name}` : ''}`);
-        link.href = HGTarget.url(`/dash/results#result=${encodeURIComponent(ref.result_id)}`); item.append(link);
+        link.href = HGTarget.url(`/dash/datasets?evidence=1#result=${encodeURIComponent(ref.result_id)}`); item.append(link);
       } else item.append(el('span', `${ref.kind} · ${ref.node_id || '未绑定节点'} · ${ref.job_id || ref.result_id || ''}`));
       list.append(item);
     }
@@ -585,7 +585,7 @@
         }
         for (const result of results.items.filter(result => result.labels?.direction_id === direction.id)) {
           const row = el('li', null, 'run-row'), link = el('a', result.title || result.result_id), [label, tone] = RESULT_OUTCOME[result.outcome] || [result.outcome, 'off'];
-          link.href = HGTarget.url(`/dash/results#result=${encodeURIComponent(result.result_id)}`);
+          link.href = HGTarget.url(`/dash/datasets?evidence=1#result=${encodeURIComponent(result.result_id)}`);
           row.append(tag('结果 · ' + label, tone), link); related.append(row);
         }
         if (related.childElementCount) item.append(related);

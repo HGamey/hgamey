@@ -754,7 +754,8 @@ class DatasetCompactTests(unittest.TestCase):
                 "value": self.steer_cookie.split("=", 1)[1],
                 "url": "http://%s:%d" % self.address,
             }])
-            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets")
+            page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
+            page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
             row = page.locator('tr.ds-version[data-result="ds-ui"]')
             row.wait_for(state="visible", timeout=10000)
             row.click()

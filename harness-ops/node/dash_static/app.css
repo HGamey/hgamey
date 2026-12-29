@@ -14,7 +14,7 @@
   --good: #12805C; --good-ink: #0B7A0B; --warn: #B54708; --bad: #B42318; --bad-ink: #B42828; --bad-soft: #FDEBEB; --void: #8593A6;
   --acc: #1F5FBF; --series: var(--blue);
   --held: rgba(181,119,30,.14); --log-bg: #F0F3F8;
-  --shadow: 0 1px 2px rgba(15,39,68,.06), 0 4px 16px rgba(15,39,68,.05);
+  --shadow: 0 1px 2px rgba(16,16,16,.06), 0 4px 16px rgba(16,16,16,.05);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -329,8 +329,8 @@ button.ghost { font: inherit; font-size: 14px; background: none; border: 1px sol
 details.gm summary { cursor: pointer; font-size: 14px; font-weight: 600; }
 details.gm pre { margin: 8px 0 0; background: var(--panel); border-radius: 10px; padding: 10px; font: 12px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow: auto; }
 
-.dlg { border: 1px solid var(--line); border-radius: 16px; padding: 0; width: min(620px, calc(100vw - 32px)); background: var(--card); color: var(--ink); box-shadow: 0 20px 60px rgba(15,39,68,.25); }
-.dlg::backdrop { background: rgba(15,39,68,.35); }
+.dlg { border: 1px solid var(--line); border-radius: 16px; padding: 0; width: min(620px, calc(100vw - 32px)); background: var(--card); color: var(--ink); box-shadow: 0 20px 60px rgba(16,16,16,.25); }
+.dlg::backdrop { background: rgba(16,16,16,.35); }
 .dlg form, .dlg .body { padding: 18px 20px; display: flex; flex-direction: column; gap: 10px; }
 .dlg h3 { margin: 0; font-size: 17px; }
 .dlg label { font-size: 14px; color: var(--ink2); display: flex; flex-direction: column; gap: 4px; }

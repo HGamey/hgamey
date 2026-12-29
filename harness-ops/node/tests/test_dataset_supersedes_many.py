@@ -84,7 +84,7 @@ class DatasetSupersedesManyTests(unittest.TestCase):
         self.register("genshin-sr-20261110", "genshin-sr", "genshin-sr-20261101")
         self.register("gi-route-20261117", "gi-route", ["gi-seq-inland-20261113", "gi-seq-sea-20261113"])
         with self._browser_page() as page:
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.wait_for_selector(".ds-version")
             names = page.eval_on_selector_all(".ds-name th", "e => e.map(t => t.firstChild.textContent)")
             self.assertEqual(names, ["gi-route", "genshin-sr", "gi-seq-sea", "gi-seq-inland"])

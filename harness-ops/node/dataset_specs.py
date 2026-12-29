@@ -22,7 +22,7 @@ MANIFEST_SOURCE = "dataset-manifest"
 QC_SOURCE = "release-qc"
 MANIFEST_LIMIT = 64 << 20
 QC_LIMIT = 32 << 20
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 DEFAULT_SEGMENT_MAX_GAP_S = 0.5
 
 CHANNEL_ORDER = ("tonemapped", "lit_hdr", "albedo", "depth", "motion_vectors", "ui")
@@ -296,6 +296,33 @@ def _compute_qc(frames, qc_doc):
     }
 
 
+def _annotations(doc, frames):
+    """Keep frame order and only surface labelled frames. Old manifests can omit all these fields."""
+    flags = []
+    extra = doc.get("frame_annotations") or doc.get("quality_flags") or {}
+    for i, frame in enumerate(frames):
+        key = str(frame.get("frame", i + 1))
+        if isinstance(extra, dict):
+            note = extra.get(key, extra.get("f" + key))
+        else:
+            note = extra[i] if isinstance(extra, list) and i < len(extra) else None
+        data = note if isinstance(note, dict) else {"quality_flags": note}
+        def field(name):
+            return frame.get(name, data.get(name))
+
+        def labels(value):
+            if isinstance(value, str):
+                return [value] if value.strip() else []
+            return [v for v in value if isinstance(v, str) and v] if isinstance(value, list) else []
+
+        tags = labels(field("quality_flags") or data.get("flags"))
+        gates = labels(field("quality_failed_gates"))
+        reason = labels(field("quality_reason_zh") or data.get("reason_zh"))
+        if tags or gates or reason or field("quality_pass") is False:
+            flags.append({"frame": key, "flags": tags, "gates": gates, "reason": "、".join(reason)})
+    return flags
+
+
 def compute_specs(manifest_doc, qc_doc=None):
     """Compute full dataset specs purely from manifest JSON and optional release-qc JSON."""
     if not isinstance(manifest_doc, dict) or not isinstance(manifest_doc.get("frames"), list):
@@ -385,6 +412,9 @@ def compute_specs(manifest_doc, qc_doc=None):
         "frames": len(frames),
         "tiers": tiers_out,
         "channels": channels_out,
+        "missing_channels": {k: v for k, v in manifest_doc["missing_channels"].items()
+                             if isinstance(v, str) and v.strip()} if isinstance(manifest_doc.get("missing_channels"), dict) else {},
+        "frame_annotations": _annotations(manifest_doc, frames),
         "scenes": {"count": len(scene_counts), "counts": dict(scene_counts.most_common(32))},
         "segments": _compute_segments(frames),
         "timing": _compute_timing(manifest_doc, frames),

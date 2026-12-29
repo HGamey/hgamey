@@ -26,7 +26,7 @@ class DatasetAboutTests(unittest.TestCase):
         self.register("told", "com.miHoYo.Yuanshen", "simulated", 500, purpose="红魔上录的原神画面，用来训练超分")
         with self._browser_page() as page:
             page.route(re.compile(r".*/dash/api/games(\?.*)?$"), lambda route: route.fulfill(json={"schema_version": 1, "items": [GAME]}))
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.wait_for_selector('tr[data-result="told"]')
             about = page.eval_on_selector_all(".ds-name th", "e => Object.fromEntries(e.map(th => [th.firstChild.textContent, th.querySelector('.ds-purpose')?.textContent]))")
             self.assertEqual(about, {"gi-sim": "原神画面，模拟低清配对，1.2 万帧", "mc-sim": "Megacity画面，真实配对，773 帧",

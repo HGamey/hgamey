@@ -29,10 +29,10 @@ class KnownGameNameTests(unittest.TestCase):
         self.register("lab", "com.example.lab", "simulated", 10)
         with self._browser_page() as page:
             page.route(re.compile(r".*/dash/api/games(\?.*)?$"), lambda route: route.fulfill(json=NO_GAMES))
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.wait_for_selector('tr[data-result="lab"]')
             cell = 'tr[data-result="%s"] td:nth-child(3)'
-            self.assertEqual([page.inner_text(cell % rid) for rid in ("mc", "gi", "lab")], ["Megacity", "原神", "com.example.lab"])
+            self.assertEqual([page.inner_text(cell % rid) for rid in ("mc", "gi", "lab")], ["Megacity", "原神", "其他游戏"])
             self.assertEqual(page.text_content(cell % "mc"), "Megacity com.unity.megacity.metro 1.0", "the package is folded")
             about = page.eval_on_selector_all(".ds-name th", "e => Object.fromEntries(e.map(th => [th.firstChild.textContent, th.querySelector('.ds-purpose')?.textContent]))")
             self.assertEqual(about, {"mc": "Megacity画面，真实配对，773 帧", "gi": "原神画面，模拟低清配对，1.2 万帧", "lab": "模拟低清配对，10 帧"})

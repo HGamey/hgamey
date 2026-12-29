@@ -19,7 +19,7 @@
   const errorText = error => error.name === 'AbortError' ? '请求超时或已取消，不能据此判定是否保存。' : error.message;
   function el(tag, value, className) { const item = document.createElement(tag); if (value != null) item.textContent = String(value); if (className) item.className = className; return item; }
   function message(id, value, error = false) { $(id).textContent = value; $(id).classList.toggle('task-error', error); }
-  function facts(element, values) { element.replaceChildren(...values.flatMap(([label, value]) => [el('dt', label), el('dd', text(value))])); }
+  function facts(element, values) { element.replaceChildren(...values.filter(([, v]) => !/^(?:unknown|未提供|未记录|—|无)?$/i.test(String(v ?? "").trim())).flatMap(([label, value]) => [el('dt', label), el('dd', text(value))])); }
   function link(value, label, target = HGTarget.binding()) {
     const item = el('a', label);
     try {
@@ -112,7 +112,7 @@
       const li = el('li'), button = el('button', null, 'result-choice'), state = el('span'); button.type = 'button';
       button.setAttribute('aria-current', String(item.result_id === selected)); badge(state, item.outcome);
       button.append(el('strong', item.title || item.result_id), el('span', `${item.result_id} · ${time(item.registered_at)}`, 'result-meta'),
-        el('span', [item.labels?.game_id, item.labels?.game_version, item.labels?.device].filter(Boolean).join(' · ') || '未提供游戏 / 设备标签', 'result-meta'),
+        el('span', [window.HGGameNames[item.labels?.game_id], item.labels?.game_version, item.labels?.device].filter(Boolean).join(' · '), 'result-meta'),
         el('span', `${Number.isInteger(item.metric_count) ? item.metric_count : '未知'} 项指标 · ${Number.isInteger(item.source_count) ? item.source_count : '未知'} 项来源${ranOn(item) && ranOn(item) !== HGTarget.binding()?.node_id ? ` · 在 ${computerName(ranOn(item))}` : ''}`, 'result-meta'), state);
       button.addEventListener('click', () => { selectResult(item.result_id); $('detail-heading').focus(); });
       const add = makeButton('加入比较', () => addCompareColumn(item.result_id)); add.classList.add('compare-list-add'); add.disabled = !!compareProblem() || compareColumns.length >= 4; li.append(button, add); return li;
@@ -178,9 +178,8 @@
     const m = value.manifest, current = value.current || {}, origin = m.origin || {};
     $('detail-content').hidden = false; $('result-title').textContent = m.title || value.result_id; badge($('result-outcome'), m.outcome);
     $('detail-updated').textContent = `登记于 ${time(value.registered_at)}；当前来源读取于 ${new Date().toLocaleString()}`;
-    facts($('result-info'), [['结果 ID', value.result_id], ['执行电脑', computerName(ranOn(value))], ['登记来源', value.provenance?.kind === 'import' ? `报告导入 · ${text(value.provenance.import_id)}` : value.provenance?.kind === 'registration' ? '显式登记' : '未提供'], ['关联任务', m.job_id || '无'],
-      ...Object.entries({game_id: '游戏', game_version: '版本', device: '设备标签', research_id: '研究', direction_id: '方向'}).map(([key, label]) => [label, m.labels?.[key]]),
-      ['原报告结论', m.source_outcome], ['生产者声明', origin.producer], ['生产者版本', origin.producer_version], ['证据来源声明', origin.evidence_origin || 'unknown'], ['观测时间声明', time(origin.observed_at)], ['替代旧记录', m.supersedes || '无']]);
+    facts($('result-info'), [['执行电脑', computerName(ranOn(value))], ['游戏', window.HGGameNames[m.labels?.game_id]],
+      ['版本', m.labels?.game_version], ['设备', m.labels?.device], ['原报告结论', OUTCOMES[m.source_outcome]]]);
     $('result-claims').replaceChildren(...(m.claims || []).map(value => el('li', value)));
     $('result-limitations').replaceChildren(...(m.limitations || []).map(value => el('li', value)));
     const evidence = new Map((value.metric_evidence || []).map(item => [item.index, item]));
@@ -411,7 +410,7 @@
       section.append(el('h3', `${columnCaption(column,index)} · ${column.label}`), el('p', `${computerName(ranOn(column.result))} · ${column.result_id}`, 'result-meta'));
       if (column.status !== 'available' || !manifest) { section.append(el('p', `结果不可读取：${column.error?.message || '原因未提供'}`, 'note task-error')); output.append(section); continue; }
       const details = el('dl', null, 'facts'); facts(details, [['登记序号',record.sequence], ['登记时间', time(record.registered_at)], ['原登记结论', OUTCOMES[manifest.outcome] || '未知'], ['原报告结论', manifest.source_outcome], ['游戏 / 版本', [manifest.labels?.game_id, manifest.labels?.game_version].filter(Boolean).join(' / ')], ['设备标签', manifest.labels?.device], ['证据来源声明', manifest.origin?.evidence_origin], ['关联任务', manifest.job_id || '无'], ['当前队列 / 恢复', record.current?.job?.record ? `${text(record.current.job.record.queue?.state)} / ${text(record.current.job.record.recovery?.status)}` : record.current?.job?.reason || '未取得当前任务记录']]); section.append(details);
-      section.append(link(`/dash/results#result=${encodeURIComponent(column.result_id)}`, '查看原结果与完整声明', target));
+      section.append(link(`/dash/datasets?evidence=1#result=${encodeURIComponent(column.result_id)}`, '查看原结果与完整声明', target));
       const notes = el('ul', null, 'result-notes'); for (const claim of manifest.claims || []) notes.append(el('li', `原声明：${claim}`)); for (const limit of manifest.limitations || []) notes.append(el('li', `局限：${limit}`)); section.append(notes);
       const observations = new Map((record.source_observations || []).map(item => [item.name, item])), current = new Map((record.current?.sources || []).map(item => [item.name, item])), sources = el('ul', null, 'source-list');
       for (const source of manifest.sources || []) sources.append(sourceItem(source, observations.get(source.name), current.get(source.name), target));
@@ -439,7 +438,7 @@
       const spec = comparisonSpec(), raw = JSON.stringify(spec, null, 2); $('compare-spec').textContent = raw; $('compare-spec-panel').hidden = false;
       if (share) {
         if (compareProblem()) throw new Error(compareProblem());
-        const url = new URL('/dash/results', location.origin); url.searchParams.set('expected_node_id', spec.node_id); url.searchParams.set('compare', JSON.stringify(spec));
+        const url = new URL('/dash/datasets?evidence=1', location.origin); url.searchParams.set('expected_node_id', spec.node_id); url.searchParams.set('compare', JSON.stringify(spec));
         $('compare-share-url').value = url.href; $('compare-share-link').href = url.href; $('compare-share-result').hidden = false; message('compare-message', '分享链接固定当前后台、基线、列、行和范围声明；只读重载，未包含凭据。');
       } else {
         const url = URL.createObjectURL(new Blob([raw + '\n'], {type: 'application/json'})), a = el('a'); a.href = url; a.download = compareMode === 'cross' ? 'result-cross-compare.json' : 'result-compare.json'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); message('compare-message', '选择 JSON 已导出；下方也保留可复制文本。它不包含新的测量或可比资格。');
@@ -493,7 +492,7 @@
     element.replaceChildren();
     const ids = operation === 'import' ? value.result_ids : [value.result_id];
     for (const id of ids) {
-      const a = link(`/dash/results#result=${encodeURIComponent(id)}`, `查看结果 ${id}`, target);
+      const a = link(`/dash/datasets?evidence=1#result=${encodeURIComponent(id)}`, `查看结果 ${id}`, target);
       a.addEventListener('click', event => { if (!HGTarget.problem(target)) { event.preventDefault(); selectResult(id); } }); element.append(a);
     }
     if (operation === 'import' && value.source_url) element.append(link(value.source_url, `导入原件 · ${value.size} bytes`, target));

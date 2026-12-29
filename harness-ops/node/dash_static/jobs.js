@@ -1874,8 +1874,8 @@
       renderInputPreparation(job);
       $('job-command').textContent = JSON.stringify({bin: job.bin, argv: job.argv || []}, null, 2);
       renderJobRuntime(job);
-      $('job-results-link').href = HGTarget.url(`/dash/results?job_id=${encodeURIComponent(job.id)}`);
-      $('job-register-result').href = HGTarget.url(`/dash/results#register=${encodeURIComponent(job.id)}`);
+      $('job-results-link').href = HGTarget.url(`/dash/datasets?job_id=${encodeURIComponent(job.id)}`);
+      $('job-register-result').href = HGTarget.url(`/dash/datasets?evidence=1#register=${encodeURIComponent(job.id)}`);
       renderExecution(job);
       $('detail-content').hidden = false;
       $('detail-placeholder').hidden = true;

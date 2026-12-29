@@ -172,3 +172,6 @@ input::placeholder { color: var(--muted); }
   tr, .m-shot, .m-kpi-grid, .m-flow { break-inside: avoid; }
   .m-gallery { grid-template-columns: 1fr 1fr; }
 }
+#channel-guide dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:1em; }
+#channel-guide dt { font-weight:650; }
+#channel-guide dd { margin:0; font-size:.93em; }

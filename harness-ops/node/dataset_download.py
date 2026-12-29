@@ -100,7 +100,10 @@ class Dataset:
                 if f["channel"] not in tiers[f["tier"]]:
                     tiers[f["tier"]].append(f["channel"])
                 found.setdefault(f"{f['tier']}/{f['channel']}", set()).add(os.path.splitext(f["file"])[1])
-        return {"result_id": self.rid, "frames": [{"name": name, "bytes": sum(f["bytes"] for f in files)}
+        # Only offer the viewer exact per-frame PNGs, even for mixed raw/compact archives.
+        png = {name: [f"{f['tier']}/{f['channel']}" for f in files if f["file"].lower().endswith(".png")]
+               for name, (_, files) in self.frames.items()}
+        return {"result_id": self.rid, "png": png, "frames": [{"name": name, "bytes": sum(f["bytes"] for f in files)}
                                                   for name, (_, files) in self.frames.items()],
                 "tiers": tiers, "extensions": {key: kinds.pop() for key, kinds in found.items() if len(kinds) == 1},
                 "files": sum(len(files) for _, files in self.frames.values()),

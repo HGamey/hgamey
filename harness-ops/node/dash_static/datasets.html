@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light dark">
-<title>数据集 · HGamey</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/dash/static/app.css"><link rel="stylesheet" href="/dash/static/jobs.css"><link rel="stylesheet" href="/dash/static/datasets.css">
+<title>数据集 · HGamey</title><link rel="icon" href="/dash/static/mark.svg"><link rel="stylesheet" href="/dash/static/app.css"><link rel="stylesheet" href="/dash/static/jobs.css"><link rel="stylesheet" href="/dash/static/datasets.css">
 <link rel="stylesheet" href="/dash/static/shell.css">
 </head>
 <body class="jobs-view datasets-view">
@@ -10,29 +10,33 @@
 <header class="top"><div class="top-right"><button id="refresh" class="ghost" type="button">刷新</button></div></header><script src="/dash/static/shell.js"></script>
 <main class="jobs-page datasets-page">
   <div class="page-heading">
-    <div><h1 id="datasets-heading" tabindex="-1">数据集交付与签审</h1>
-      <p class="note">交付前需通过三签与清单摘要校验。展开版本可查看审核记录、样图和存储状态。</p></div>
-    <nav aria-label="交付资料"><a href="/dash/meeting/tuesday">周二评审</a>
+    <div><h1 id="datasets-heading" tabindex="-1">数据资产</h1>
+</div>
+    <nav aria-label="交付资料"><a class="tech" href="/dash/datasets?evidence=1">登记与比较</a><a href="/dash/meeting/tuesday">周二评审</a>
       <a href="/dash/api/datasets/catalog.html" target="_blank" rel="noopener">交付总目录 ↗</a>
       <a href="/dash/research/report">交付报告总目录</a></nav>
   </div>
   <section id="ds-filter-bar" class="ds-filter-bar" aria-label="数据集筛选" hidden>
     <div class="ds-filter-pills" role="group" aria-label="签审状态"></div>
-    <div class="ds-filter-controls"></div>
+
     <input id="ds-search" type="search" placeholder="搜索数据集或拒收原因  /" aria-label="搜索数据集、游戏、设备或拒收原因" aria-keyshortcuts="/">
     <output id="ds-count" for="ds-search"></output>
   </section>
+  <section id="ds-coverage" aria-label="按游戏与系统筛选" hidden></section>
+  <div class="ds-filter-controls tech"></div>
   <p id="message" class="note" role="status" hidden></p>
   <div id="datasets" class="ds-scroll" hidden></div>
-  <section id="unreferenced-jobs" class="ds-unreferenced" aria-labelledby="unreferenced-heading" hidden></section>
+  <section id="unreferenced-jobs" class="ds-unreferenced tech" aria-labelledby="unreferenced-heading" hidden></section>
 </main>
 <dialog id="zoom" class="ds-zoom viewer" aria-labelledby="zoom-caption" closedby="any">
   <div class="viewer-bar">
     <span class="viewer-title" id="zoom-caption"></span>
     <span id="zoom-status" role="status"></span>
     <button id="zoom-toggle">1:1 原像素</button>
+    <button data-zoom="2">2×</button><button data-zoom="4">4×</button>
+    <button id="zoom-compare" hidden>同区对照</button>
     <button id="zoom-close" autofocus>关闭</button>
   </div>
-  <img alt="">
+  <div class="pixel-stage"><div tabindex="0"></div></div>
 </dialog>
-<script src="/dash/static/target.js"></script><script src="/dash/static/game-names.js"></script><script src="/dash/static/datasets.js"></script>
+<script src="/dash/static/target.js"></script><script src="/dash/static/game-names.js"></script><script src="/dash/static/catalog.js"></script><script src="/dash/static/datasets.js"></script>

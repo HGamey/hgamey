@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>渲染数据集出厂评审 · HGamey</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="/dash/static/mark.svg">
 <link rel="stylesheet" href="/dash/static/shell.css">
 <link rel="stylesheet" href="/dash/static/meeting-tuesday.css">
 </head>
 <body data-live-truth="1">
 <nav class="m-topbar" aria-label="评审导航">
   <div class="m-wrap m-topbar-inner">
-    <a class="m-back shell-brand" href="/dash" aria-label="返回 HGamey 总览"><span class="shell-mark">HG</span> HGamey</a>
+    <a class="m-back shell-brand" href="/dash" aria-label="返回 HGamey 总览"><img class="shell-mark" width="28" height="28" src="/dash/static/mark.svg" alt=""> HGamey</a>
     <div class="m-nav-links">
       <a href="#sec-defenses">四道防线</a>
       <a href="#sec-trace">缺陷追溯</a>
@@ -228,6 +228,20 @@ python3 -m pytest -q dataset/test_adversarial_audit.py dataset/test_delivery_aud
 python3 dataset/ci_cli_help.py</pre>
       <button class="m-copy-btn" type="button" data-copy-target="m-cli-cmds">复制命令</button>
     </details>
+  </section>
+
+  <section class="m-card" id="channel-guide">
+    <h2>通道速查</h2>
+    <dl>
+      <div><dt>成片</dt><dd>看原生边缘，纯三维画面无界面</dd></div>
+      <div><dt>光照 HDR</dt><dd>保留映射前亮部细节</dd></div>
+      <div><dt>深度</dt><dd>鸿蒙 GLES 已翻转，近亮远暗</dd></div>
+      <div><dt>运动矢量</dt><dd>原神全屏位移，异环动体位移</dd><dd>B=1 的亮块标出动体</dd></div>
+      <div><dt>本色</dt><dd>去光照颜色，分离透明度防黑块</dd></div>
+      <div><dt>法线</dt><dd>颜色表示表面朝向</dd></div>
+      <div><dt>材质</dt><dd>着色编号另存灰度副图</dd></div>
+      <div><dt>界面</dt><dd>黑白双底分离，纯三维采集不含</dd></div>
+    </dl>
   </section>
 
   <section class="m-card" id="m-gallery-card" hidden>

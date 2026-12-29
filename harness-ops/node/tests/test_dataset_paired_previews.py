@@ -74,7 +74,7 @@ class DatasetPairedPreviewTests(unittest.TestCase):
         self.register_datasets()
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1400, "height": 1000})
-            page.goto("http://%s:%d/dash/datasets" % self.address)
+            page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.click('tr[data-result="ds-paired"]')
             frames = page.locator('.ds-pairs .ds-pair-frame')
             frames.nth(3).wait_for()
