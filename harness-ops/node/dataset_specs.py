@@ -22,7 +22,7 @@ MANIFEST_SOURCE = "dataset-manifest"
 QC_SOURCE = "release-qc"
 MANIFEST_LIMIT = 64 << 20
 QC_LIMIT = 32 << 20
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 DEFAULT_SEGMENT_MAX_GAP_S = 0.5
 
 STANDARD_8_CHANNELS = (
@@ -124,20 +124,58 @@ def _safe_nonneg_int(val, default=0):
     return default
 
 
-def _extract_quality_annotations(manifest_doc, frames, legacy_frame_annotations=None):
+def _resolve_top_level_frame_note(extra, entry, idx, key, key_counts, scoped_counts, name_counts):
+    """Resolve optional top-level `frame_annotations` / `quality_flags` entry for frame `idx` without
+    ever cross-contaminating duplicate bare frame numbers across rows."""
+    if isinstance(extra, list):
+        return extra[idx] if idx < len(extra) else None
+    if not isinstance(extra, dict):
+        return None
+    # 1. Exact explicit frame name (when unique)
+    raw_name = entry.get("name")
+    if isinstance(raw_name, str) and raw_name and name_counts.get(raw_name, 0) == 1 and raw_name in extra:
+        return extra[raw_name]
+    # 2. Scoped `job:frame` identifier (when unique)
+    job = entry.get("job")
+    scoped = f"{job}:{key}" if isinstance(job, str) and job else None
+    if scoped and scoped_counts.get(scoped, 0) == 1 and scoped in extra:
+        return extra[scoped]
+    # 3. Canonical download-list fallback name `frame-XXXX` (inherently unique by 1-based row index)
+    canonical = f"frame-{idx + 1:04d}"
+    if canonical in extra:
+        return extra[canonical]
+    # 4. Bare frame number ONLY when globally unique across the entire manifest
+    if key_counts[key] == 1:
+        if key in extra:
+            return extra[key]
+        if ("f" + key) in extra:
+            return extra["f" + key]
+    return None
+
+
+def _extract_quality_annotations(manifest_doc, frames):
     """Extract structured `hgamey/quality-annotations@1` dataset & per-frame summary.
 
-    Tolerates malformed non-list/non-string `flags`/`gates` and reflects `#264` top-level
-    `frame_annotations` / `quality_flags` as well as legacy dataset-level `quality_annotations`.
+    Merges inline per-frame fields strictly by row index and only applies top-level
+    `frame_annotations` / `quality_flags` on exact/unique frame identity so duplicate
+    jobless frame numbers never cross-contaminate. Preserves explicit dataset-level
+    `flagged_frames: 0` even when dataset-level `passed` is `False`.
     """
     top_qa = manifest_doc.get("quality_annotations")
     has_top = isinstance(top_qa, dict)
     ds_level = top_qa.get("dataset") if (has_top and isinstance(top_qa.get("dataset"), dict)) else (top_qa if has_top else {})
-    legacy_list = [a for a in (legacy_frame_annotations or []) if isinstance(a, dict)]
-    legacy_by_frame = {str(a.get("frame")): a for a in legacy_list if a.get("frame") is not None}
+    extra = manifest_doc.get("frame_annotations") or manifest_doc.get("quality_flags")
 
     keys = [str(frame.get("frame", i + 1)) for i, frame in enumerate(frames)]
     key_counts = Counter(keys)
+    scoped_counts = Counter(
+        f"{frame.get('job')}:{k}" for frame, k in zip(frames, keys)
+        if isinstance(frame.get("job"), str) and frame.get("job")
+    )
+    name_counts = Counter(
+        frame.get("name") for frame in frames
+        if isinstance(frame.get("name"), str) and frame.get("name")
+    )
 
     annotated_frames = 0
     passed_frames = 0
@@ -153,22 +191,33 @@ def _extract_quality_annotations(manifest_doc, frames, legacy_frame_annotations=
         raw_reason = entry.get("quality_reason_zh")
         q_reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else ""
 
-        job = entry.get("job")
-        scoped = f"{job}:{key}" if job else None
-        legacy_key = scoped if (scoped and key_counts[key] > 1) else key
-        legacy_hit = legacy_by_frame.get(legacy_key)
+        note = _resolve_top_level_frame_note(extra, entry, idx, key, key_counts, scoped_counts, name_counts)
+        note_dict = note if isinstance(note, dict) else ({"quality_flags": note} if note is not None else {})
+        note_pass = note_dict.get("quality_pass")
+        note_flags = list(dict.fromkeys(
+            _norm_str_list(note_dict.get("quality_flags")) + _norm_str_list(note_dict.get("flags"))
+        ))
+        note_gates = list(dict.fromkeys(
+            _norm_str_list(note_dict.get("quality_failed_gates")) + _norm_str_list(note_dict.get("failed_gates"))
+        ))
+        note_reasons = list(dict.fromkeys(
+            _norm_str_list(note_dict.get("quality_reason_zh")) + _norm_str_list(note_dict.get("reason_zh"))
+        ))
+        note_reason = "、".join(note_reasons)
 
-        merged_flags = list(dict.fromkeys(q_flags + _norm_str_list((legacy_hit or {}).get("flags"))))
-        merged_gates = list(dict.fromkeys(q_gates + _norm_str_list((legacy_hit or {}).get("gates"))))
-        legacy_reason = str((legacy_hit or {}).get("reason") or "").strip() if legacy_hit else ""
-        merged_reason = q_reason or legacy_reason
+        merged_flags = list(dict.fromkeys(q_flags + note_flags))
+        merged_gates = list(dict.fromkeys(q_gates + note_gates))
+        merged_reason = q_reason or note_reason
 
-        has_inline_signal = (q_pass is not None) or bool(q_flags or q_gates or q_reason)
-        if not has_inline_signal and legacy_hit is None:
+        has_signal = (
+            (q_pass is not None) or (note_pass is not None)
+            or bool(merged_flags or merged_gates or merged_reason)
+        )
+        if not has_signal:
             continue
 
         annotated_frames += 1
-        is_flagged = (q_pass is False) or bool(merged_flags or merged_gates or merged_reason) or (legacy_hit is not None)
+        is_flagged = (q_pass is False) or (note_pass is False) or bool(merged_flags or merged_gates or merged_reason)
         if not is_flagged:
             passed_frames += 1
         else:
@@ -178,6 +227,7 @@ def _extract_quality_annotations(manifest_doc, frames, legacy_frame_annotations=
             for gt in merged_gates:
                 failed_gates_counts[gt] += 1
             if len(flagged_sample) < 20:
+                job = entry.get("job")
                 frame_val = entry.get("frame")
                 fname = f"{job[:8]}-{frame_val}" if isinstance(job, str) and frame_val is not None else f"frame-{idx + 1:04d}"
                 flagged_sample.append({
@@ -197,7 +247,7 @@ def _extract_quality_annotations(manifest_doc, frames, legacy_frame_annotations=
         for gt in top_gates:
             failed_gates_counts[gt] += 1
 
-    available = bool(has_top or annotated_frames > 0 or legacy_list)
+    available = bool(has_top or annotated_frames > 0)
     if not available:
         return {
             "available": False,
@@ -220,8 +270,6 @@ def _extract_quality_annotations(manifest_doc, frames, legacy_frame_annotations=
     ds_summary = ds_level.get("summary_zh") if (isinstance(ds_level, dict) and isinstance(ds_level.get("summary_zh"), str)) else None
     ds_passed_frames = _safe_nonneg_int(ds_level.get("passed_frames") if isinstance(ds_level, dict) else 0)
     ds_flagged_frames = _safe_nonneg_int(ds_level.get("flagged_frames") if isinstance(ds_level, dict) else 0)
-    if annotated_frames == 0 and ds_flagged_frames == 0 and (ds_passed is False or top_flags or top_tags or top_gates):
-        ds_flagged_frames = len(frames) if frames else 1
 
     return {
         "available": True,
@@ -506,6 +554,14 @@ def _annotations(doc, frames):
     extra = doc.get("frame_annotations") or doc.get("quality_flags") or {}
     keys = [str(frame.get("frame", i + 1)) for i, frame in enumerate(frames)]
     counts = Counter(keys)
+    scoped_counts = Counter(
+        f"{frame.get('job')}:{k}" for frame, k in zip(frames, keys)
+        if isinstance(frame.get("job"), str) and frame.get("job")
+    )
+    name_counts = Counter(
+        frame.get("name") for frame in frames
+        if isinstance(frame.get("name"), str) and frame.get("name")
+    )
 
     def labels(*values):
         result = {}
@@ -517,20 +573,15 @@ def _annotations(doc, frames):
 
     for i, (frame, key) in enumerate(zip(frames, keys)):
         job = frame.get("job")
-        scoped = f"{job}:{key}" if job else None
-        if isinstance(extra, dict):
-            note = extra.get(scoped)
-            # A bare frame number cannot identify a job in a combined capture.
-            if note is None and counts[key] == 1:
-                note = extra.get(key, extra.get("f" + key))
-        else:
-            note = extra[i] if isinstance(extra, list) and i < len(extra) else None
+        scoped = f"{job}:{key}" if isinstance(job, str) and job else None
+        note = _resolve_top_level_frame_note(extra, frame, i, key, counts, scoped_counts, name_counts)
         data = note if isinstance(note, dict) else {"quality_flags": note}
         tags = labels(frame.get("quality_flags"), data.get("quality_flags"), data.get("flags"))
         gates = labels(frame.get("quality_failed_gates"), data.get("quality_failed_gates"), data.get("failed_gates"))
         reason = labels(frame.get("quality_reason_zh"), data.get("quality_reason_zh"), data.get("reason_zh"))
         if tags or gates or reason or frame.get("quality_pass") is False or data.get("quality_pass") is False:
-            flags.append({"frame": scoped if scoped and counts[key] > 1 else key,
+            frame_id = scoped if (scoped and counts[key] > 1) else (f"frame-{i + 1:04d}" if counts[key] > 1 else key)
+            flags.append({"frame": frame_id,
                           "flags": tags, "gates": gates, "reason": "、".join(reason)})
     return flags
 
@@ -684,9 +735,7 @@ def compute_specs(manifest_doc, qc_doc=None):
         "extra_channels": sorted(extra_channels),
     }
     frame_annotations = _annotations(manifest_doc, frames)
-    quality_annotations = _extract_quality_annotations(
-        manifest_doc, frames, legacy_frame_annotations=frame_annotations,
-    )
+    quality_annotations = _extract_quality_annotations(manifest_doc, frames)
 
     qc_out = _compute_qc(frames, qc_doc)
     computed_from = [MANIFEST_SOURCE]

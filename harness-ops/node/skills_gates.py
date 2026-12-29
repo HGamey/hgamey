@@ -137,7 +137,7 @@ _HUMAN_ONLY_SHELL_WRAPPERS = frozenset({
     "sh", "bash", "ash", "dash", "su", "env", "exec", "nohup", "timeout", "toybox", "busybox",
 })
 _HUMAN_ONLY_RAW_INPUT_DEV_RE = re.compile(r"/dev/(?:input(?:/|\b)|uinput\b)", re.I)
-_HUMAN_ONLY_SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||[;\n|&`])")
+_HUMAN_ONLY_SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||[;\r\n|&`])")
 _HUMAN_ONLY_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 _HUMAN_ONLY_FORBIDDEN_PF_SUBCOMMANDS = frozenset({
@@ -198,6 +198,20 @@ def _check_shell_command_for_input(shell_text, depth=0):
             base = os.path.basename(tok.replace("\\", "/")).lower()
             if base in _HUMAN_ONLY_FORBIDDEN_SHELL_CMDS:
                 raise ValueError(f"capture_mode=human_only 禁止设备侧自动操控或触控注入命令 {base!r}")
+            if base == "eval":
+                if idx + 1 < len(tokens):
+                    _check_shell_command_for_input(" ".join(tokens[idx + 1:]), depth + 1)
+                break
+            if base == "cmd":
+                # Android `cmd <service> ...`: block `cmd input` / `cmd monkey`, allow read-only `cmd power`/`cmd window` etc.
+                j = idx + 1
+                while j < len(tokens) and tokens[j].startswith("-"):
+                    j += 1
+                if j < len(tokens):
+                    svc = os.path.basename(tokens[j].replace("\\", "/")).lower()
+                    if svc in _HUMAN_ONLY_FORBIDDEN_SHELL_CMDS:
+                        raise ValueError(f"capture_mode=human_only 禁止设备侧自动操控命令 'cmd {svc}'")
+                break
             if base in _HUMAN_ONLY_SHELL_WRAPPERS:
                 idx += 1
                 # Walk wrapper options (e.g., `sh -c '...'`, `su 0 ...`, `timeout 5 ...`, `env FOO=1 ...`)
@@ -539,32 +553,23 @@ def _short_summary(text, limit=24):
 
 
 def _script_declares_cli_flags(source_text, required_flags):
-    """Return True iff Python `source_text` declares every flag in `required_flags` via CLI option
-    declarations (e.g. `add_argument("--manual-entry", ...)`), ignoring comments and docstrings."""
+    """Return True iff valid Python `source_text` parses cleanly via `ast.parse` and declares every
+    flag in `required_flags` via CLI option declarations (e.g. `add_argument("--manual-entry", ...)`).
+    Syntax errors fail closed (False) without regex fallback."""
     needed = set(required_flags)
     found = set()
     try:
         tree = ast.parse(source_text)
-    except SyntaxError:
-        tree = None
-    if tree is not None:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                fn = node.func
-                attr = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
-                if attr in ("add_argument", "add_option", "option"):
-                    for arg in node.args:
-                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value in needed:
-                            found.add(arg.value)
-        return needed.issubset(found)
-
-    # Fallback when file contains non-standard syntax (e.g. replaced invalid UTF-8 bytes in a comment):
-    # strip `#` comments and match explicit `.add_argument(...)` / `.add_option(...)` string literals.
-    no_comments = "\n".join(line.split("#", 1)[0] for line in source_text.splitlines())
-    for fl in needed:
-        pat = re.compile(r"""\.add_(?:argument|option)\s*\([^)]{0,240}["']""" + re.escape(fl) + r"""["']""")
-        if pat.search(no_comments):
-            found.add(fl)
+    except (SyntaxError, ValueError):
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            attr = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            if attr in ("add_argument", "add_option", "option"):
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value in needed:
+                        found.add(arg.value)
     return needed.issubset(found)
 
 
@@ -620,8 +625,11 @@ class SkillsGatesService:
                             capture_output=True, timeout=3, check=False,
                         )
                         if show.returncode == 0:
-                            src_text = (show.stdout or b"").decode("utf-8", errors="replace")
-                            if _script_declares_cli_flags(src_text, ("--human-play", "--manual-entry")):
+                            try:
+                                src_text = (show.stdout or b"").decode("utf-8")
+                            except UnicodeDecodeError:
+                                src_text = None
+                            if src_text is not None and _script_declares_cli_flags(src_text, ("--human-play", "--manual-entry")):
                                 manual_entry_scripts.add(sc)
         except (OSError, subprocess.SubprocessError):
             head_sha, ls_ok, scripts, manual_entry_scripts = None, False, set(), set()

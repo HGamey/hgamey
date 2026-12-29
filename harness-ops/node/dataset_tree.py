@@ -201,7 +201,13 @@ def _add_leaf_to_rollup(rollup, leaf):
     else:
         rollup["pending_sets"] += 1
     qa = leaf.get("quality_annotations") or {}
-    if int(qa.get("flagged_frames") or 0) > 0 or qa.get("passed") is False or st in ("vetoed", "stale"):
+    has_qa_issue = (
+        int(qa.get("flagged_frames") or 0) > 0
+        or qa.get("passed") is False
+        or bool(qa.get("failed_gates_counts"))
+        or bool(qa.get("flags_counts"))
+    )
+    if has_qa_issue or st in ("vetoed", "stale"):
         rollup["flagged_sets"] += 1
     std = leaf.get("standard_channels") or {}
     for ch in STANDARD_8_CHANNELS:
@@ -298,11 +304,17 @@ def _empty_branch_reason(os_entry, game_name, filtered_counts=None):
             "filtered_raw_only",
             f"中心库已登记 {n} 套该系统「{game_name}」待审原始集，当前默认视图已筛除（传 include_raw=1 可查看）",
         )
-    if fc.get("superseded", 0) > 0:
-        n = fc["superseded"]
+    if fc.get("superseded_only", 0) > 0:
+        n = fc["superseded_only"]
         return (
             "filtered_superseded_only",
             f"中心库仅有 {n} 套该系统「{game_name}」已被替代的历史版本，默认视图已筛除（传 include_superseded=1 可查看）",
+        )
+    if fc.get("superseded_and_raw", 0) > 0:
+        n = fc["superseded_and_raw"]
+        return (
+            "filtered_superseded_and_raw",
+            f"中心库仅有 {n} 套该系统「{game_name}」已被替代的待审原始集，默认视图已筛除（需同时传 include_superseded=1 与 include_raw=1 可查看）",
         )
     devices = os_entry.get("devices") or []
     online = [d for d in devices if d.get("online") is True]
@@ -401,18 +413,23 @@ def build_dataset_tree(
         game_key, game_name, game_note = _normalize_game(labels.get("game_id"), names_map)
 
         is_superseded = bool(item.get("superseded_by") or item.get("superseded"))
-        if not include_superseded and is_superseded:
-            fc = filtered_by_os_game.setdefault((os_info["os_key"], game_key), {"raw_only": 0, "superseded": 0})
-            fc["superseded"] += 1
-            continue
         is_compact = bool((specs.get("storage") or {}).get("is_compact")) or rid.endswith("-compact")
-        if not include_raw and not is_compact:
-            # Keep non-compact items only if they are explicitly approved or vetoed so nothing disappears silently.
-            s_raw = (smap.get(rid) or {}).get("audit_status") or item.get("audit_status")
-            if s_raw not in ("approved", "vetoed", "quarantined"):
-                fc = filtered_by_os_game.setdefault((os_info["os_key"], game_key), {"raw_only": 0, "superseded": 0})
+        s_raw = (smap.get(rid) or {}).get("audit_status") or item.get("audit_status")
+        filtered_by_sup = (not include_superseded) and is_superseded
+        # Keep non-compact items only if they are explicitly approved or vetoed so nothing disappears silently.
+        filtered_by_raw = (not include_raw) and (not is_compact) and (s_raw not in ("approved", "vetoed", "quarantined"))
+        if filtered_by_sup or filtered_by_raw:
+            fc = filtered_by_os_game.setdefault(
+                (os_info["os_key"], game_key),
+                {"raw_only": 0, "superseded_only": 0, "superseded_and_raw": 0},
+            )
+            if filtered_by_sup and filtered_by_raw:
+                fc["superseded_and_raw"] += 1
+            elif filtered_by_raw:
                 fc["raw_only"] += 1
-                continue
+            else:
+                fc["superseded_only"] += 1
+            continue
 
         os_registry.setdefault(os_info["os_key"], {**os_info, "devices": []})
 

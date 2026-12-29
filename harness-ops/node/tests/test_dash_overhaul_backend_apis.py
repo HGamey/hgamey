@@ -284,7 +284,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertIn("UE4 Forward", roco_leaf["missing_channels"]["motion_vectors"])
 
             # 3. True lossless 1440p & 540p inline image serving + exact dimensions + #264 per-frame png + fail-closed 415
-            self.assertEqual(dataset_specs.CACHE_VERSION, 4)
+            self.assertEqual(dataset_specs.CACHE_VERSION, 5)
             self.assertEqual(dataset_specs.CHANNEL_NOTES_ZH["motion_vectors"], "屏幕空间运动矢量，异环B=1标动体")
             # Legacy composited `ui` must NOT count as independent transparent `ui_layer`!
             legacy_ui_specs = dataset_specs.compute_specs({
@@ -922,6 +922,173 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             # P2-10: human-driven-capture SKILL.md example includes --manual-entry
             skill_md = (Path(__file__).resolve().parents[2] / "skills" / "human-driven-capture" / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn("--human-play --manual-entry", skill_md)
+        finally:
+            self._drain_caches()
+
+    def test_r2_p1_cmd_input_eval_jobless_dup_frames_and_p2_strict_ast_combined_filter(self):
+        """Regression tests for R2 P1-1, P1-2 and P2-3, P2-4, P2-5, P2-6."""
+        try:
+            # R2 P1-1: cmd input / eval / newline separation blocked; cmd power sleep & dumpsys input allowed
+            for binname, argv in (
+                ("adb", ["shell", "cmd", "input", "tap", "1", "2"]),
+                ("adb", ["shell", "/system/bin/cmd", "input", "keyevent", "26"]),
+                ("adb", ["shell", "dumpsys battery\ncmd input tap 1 2"]),
+                ("adb", ["shell", "eval 'input tap 1 2'"]),
+                ("adb", ["shell", "eval 'cmd input tap 1 2'"]),
+                ("phonefarm", ["--serial", "TEST", "shell", "cmd input tap 1 2"]),
+                ("phonefarm", ["--serial", "TEST", "shell", "dumpsys battery\neval 'input tap 1 2'"]),
+            ):
+                with self.subTest(blocked=(binname, argv)):
+                    with self.assertRaises(ValueError):
+                        skills_gates.validate_human_only_command(binname, argv)
+
+            for binname, argv in (
+                ("adb", ["shell", "cmd", "power", "sleep"]),
+                ("adb", ["shell", "dumpsys", "input"]),
+                ("adb", ["shell", "eval 'dumpsys input'"]),
+                ("phonefarm", ["--serial", "TEST", "shell", "cmd power sleep"]),
+            ):
+                with self.subTest(allowed=(binname, argv)):
+                    skills_gates.validate_human_only_command(binname, argv)
+
+            # R2 P1-2: two jobless frames with same frame number (both row orders) must NOT cross-contaminate
+            f_fail = {"frame": 7, "quality_pass": False, "quality_flags": ["wall_clip"], "tiers": {}}
+            f_pass = {"frame": 7, "quality_pass": True, "tiers": {}}
+            for order_name, pair in (("fail_first", [f_fail, f_pass]), ("pass_first", [f_pass, f_fail])):
+                with self.subTest(order=order_name):
+                    sp = dataset_specs.compute_specs({"frames": pair})
+                    qa = sp["quality_annotations"]
+                    self.assertEqual(qa["annotated_frames"], 2)
+                    self.assertEqual(qa["passed_frames"], 1)
+                    self.assertEqual(qa["flagged_frames"], 1)
+                    self.assertEqual(qa["flags_counts"], {"wall_clip": 1})
+
+            # Exact `name` matches while ambiguous bare `"7"` is ignored on jobless duplicate frame numbers
+            sp_named = dataset_specs.compute_specs({
+                "frame_annotations": {
+                    "seg1/0007": {"flags": ["blur"]},
+                    "7": {"flags": ["ambiguous_must_ignore"]},
+                },
+                "frames": [
+                    {"name": "seg1/0007", "frame": 7, "tiers": {}},
+                    {"name": "seg2/0007", "frame": 7, "quality_pass": True, "tiers": {}},
+                ],
+            })
+            self.assertEqual(sp_named["quality_annotations"]["flagged_frames"], 1)
+            self.assertEqual(sp_named["quality_annotations"]["passed_frames"], 1)
+            self.assertEqual(sp_named["quality_annotations"]["flags_counts"], {"blur": 1})
+
+            # R2 P2-3: dataset-level passed=False with explicit flagged_frames=0 must NOT fabricate per-frame flags
+            sp_ds_fail = dataset_specs.compute_specs({
+                "quality_annotations": {
+                    "dataset": {
+                        "passed": False,
+                        "failed_gates": ["G-RT6"],
+                        "passed_frames": 2,
+                        "flagged_frames": 0,
+                    }
+                },
+                "frames": [{"frame": 1, "tiers": {}}, {"frame": 2, "tiers": {}}],
+            })
+            qa_ds = sp_ds_fail["quality_annotations"]
+            self.assertFalse(qa_ds["passed"])
+            self.assertEqual(qa_ds["passed_frames"], 2)
+            self.assertEqual(qa_ds["flagged_frames"], 0)
+            self.assertEqual(qa_ds["failed_gates_counts"], {"G-RT6": 1})
+            # Tree rollup still flags the dataset (flagged_sets=1) without fabricating per-frame defects
+            t_ds_fail = dataset_tree.build_dataset_tree(
+                [{"result_id": "gi-ds-fail-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"}, "dataset": {"name": "ds", "frames": 2}}],
+                {"gi-ds-fail-compact": sp_ds_fail},
+                {"gi-ds-fail-compact": {"audit_status": "approved", "manifest_matches": True}},
+            )
+            self.assertEqual(t_ds_fail["summary"]["flagged_sets"], 1)
+
+            # R2 P2-4: strict UTF-8 & ast.parse fail-closed on invalid UTF-8 bytes or SyntaxError
+            with tempfile.TemporaryDirectory() as td:
+                work = Path(td) / "work"
+                mirror = Path(td) / "experiments.git"
+                (work / "dataset").mkdir(parents=True)
+                subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, check=True)
+                subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=work, check=True)
+                subprocess.run(["git", "config", "user.name", "CI"], cwd=work, check=True)
+                subprocess.run(["git", "init", "--bare", "-q", str(mirror)], check=True)
+                svc = skills_gates.SkillsGatesService(
+                    jobs=type("J", (), {"experiment_mirror": str(mirror), "dispatch": None})(),
+                    redteam_signoff=None,
+                )
+
+                # Case A: real add_argument calls preceded by invalid UTF-8 byte in comment -> fail closed!
+                (work / "dataset" / "gi_replay.py").write_bytes(
+                    b"# \xff invalid utf8 comment\n"
+                    b"import argparse\np = argparse.ArgumentParser()\n"
+                    b"p.add_argument('--human-play', action='store_true')\n"
+                    b"p.add_argument('--manual-entry', action='store_true')\n"
+                )
+                subprocess.run(["git", "add", "."], cwd=work, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "bad-utf8-with-args"], cwd=work, check=True)
+                subprocess.run(["git", "--git-dir", str(mirror), "fetch", "-q", str(work), "refs/heads/main:refs/experiments/heads/main"], check=True)
+                gi_u = {r["recipe_id"]: r for r in svc.snapshot()["capture_recipes"]}["gi-android-vulkan"]
+                self.assertTrue(gi_u["available"])
+                self.assertFalse(gi_u["human_only_supported"])
+
+                # Case B: real add_argument calls + SyntaxError (unclosed paren) -> fail closed!
+                (work / "dataset" / "gi_replay.py").write_text(
+                    "import argparse\np = argparse.ArgumentParser()\n"
+                    "p.add_argument('--human-play', action='store_true')\n"
+                    "p.add_argument('--manual-entry', action='store_true')\n"
+                    "broken(\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(["git", "add", "."], cwd=work, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "syntax-error"], cwd=work, check=True)
+                subprocess.run(["git", "--git-dir", str(mirror), "fetch", "-q", str(work), "refs/heads/main:refs/experiments/heads/main"], check=True)
+                svc._exp_cache = None
+                gi_s = {r["recipe_id"]: r for r in svc.snapshot()["capture_recipes"]}["gi-android-vulkan"]
+                self.assertTrue(gi_s["available"])
+                self.assertFalse(gi_s["human_only_supported"])
+
+            # R2 P2-5: empty branch filtered by BOTH superseded AND raw mentions both query flags
+            t_combo = dataset_tree.build_dataset_tree(
+                [
+                    {"result_id": "gi-rm-compact", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"}, "dataset": {"name": "a", "frames": 1}},
+                    {"result_id": "gi-hm-raw-old", "superseded_by": "gi-hm-raw-new", "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "HUAWEI Mate 70 Pro (OpenHarmony 7.1)"}, "dataset": {"name": "b", "frames": 1}},
+                ],
+                {},
+                {},
+                fleet_devices=[{"model": "HUAWEI LMR-AL10", "transport": "hdc", "online": True}],
+            )
+            hm_node = {n["os_key"]: n for n in t_combo["tree"]}["openharmony-7.1"]
+            hm_gi = {g["game_key"]: g for g in hm_node["games"]}["genshin"]
+            self.assertEqual(hm_gi["empty_reason_code"], "filtered_superseded_and_raw")
+            self.assertIn("include_superseded=1", hm_gi["missing_reason_zh"])
+            self.assertIn("include_raw=1", hm_gi["missing_reason_zh"])
+
+            # R2 P2-6: stale v4 SQLite cache row is bypassed by CACHE_VERSION=5 and recomputed cleanly
+            jid_v5 = "f1f1f1f1f1f1"
+            png_ok = _make_png(64, 64)
+            exr_dummy = b"\x76\x2f\x31\x01" + b"\x00" * 16
+            self._register_dataset(
+                jid_v5, "gi-v4-stale-compact",
+                manifest_doc={
+                    "frames": [
+                        {"job": jid_v5, "frame": "1", "tiers": {"64x64": {"tonemapped": {"path": f"job:{jid_v5}:t.png", "bytes": len(png_ok)}, "mv": {"path": f"job:{jid_v5}:mv.exr", "bytes": len(exr_dummy)}}}},
+                        {"job": jid_v5, "frame": "2", "tiers": {"64x64": {"tonemapped": {"path": f"job:{jid_v5}:t.png", "bytes": len(png_ok)}, "motion_vectors": {"path": f"job:{jid_v5}:mv.exr", "bytes": len(exr_dummy)}}}},
+                    ]
+                },
+                png_files={"t.png": png_ok},
+                extra_files={"mv.exr": exr_dummy},
+            )
+            # Inject a stale v4 row with wrong mv frame count=1 into SQLite, clear mem cache, and verify recompute!
+            with self.jobs.dataset_specs._db(True) as db:
+                db.execute(
+                    "INSERT OR REPLACE INTO dataset_specs_cache (result_id, cache_version, manifest_sha256, qc_sha256, specs_json, computed_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    ("gi-v4-stale-compact", 4, "stale-sha", None, json.dumps({"frames": 2, "standard_channels": {"motion_vectors": {"frames": 1}}}), time.time()),
+                )
+            with self.jobs.dataset_specs._guard:
+                self.jobs.dataset_specs._mem.clear()
+                self.jobs.dataset_specs._mem_by_rid.clear()
+            reloaded = self.jobs.dataset_specs.all_datasets(result_ids=["gi-v4-stale-compact"])["items"]["gi-v4-stale-compact"]
+            self.assertEqual(reloaded["standard_channels"]["motion_vectors"]["frames"], 2)
         finally:
             self._drain_caches()
 
