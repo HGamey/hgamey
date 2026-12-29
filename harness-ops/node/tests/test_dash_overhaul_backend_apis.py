@@ -11,6 +11,8 @@
 import http.client
 import json
 import struct
+import subprocess
+import tempfile
 import time
 import unittest
 import zlib
@@ -280,9 +282,20 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertIn("dynamic_mask", roco_leaf["standard_coverage"]["extra_channels"])
             self.assertIn("UE4 Forward", roco_leaf["missing_channels"]["motion_vectors"])
 
-            # 3. True lossless 1440p & 540p inline image serving + exact dimensions + fail-closed 415
+            # 3. True lossless 1440p & 540p inline image serving + exact dimensions + #264 per-frame png + fail-closed 415
+            self.assertEqual(dataset_specs.CACHE_VERSION, 4)
+            self.assertEqual(dataset_specs.CHANNEL_NOTES_ZH["motion_vectors"], "屏幕空间运动矢量，异环B=1标动体")
+            # Legacy composited `ui` must NOT count as independent transparent `ui_layer`!
+            legacy_ui_specs = dataset_specs.compute_specs({
+                "frames": [{"frame": "1", "tiers": {"64x64": {"tonemapped": {"path": "job:aaaaaaaaaaaa:t.png", "bytes": 10}, "ui": {"path": "job:aaaaaaaaaaaa:u.png", "bytes": 10}}}}]
+            })
+            self.assertFalse(legacy_ui_specs["standard_channels"]["ui_layer"]["present"])
+            self.assertIn("ui", legacy_ui_specs["standard_coverage"]["extra_channels"])
+            self.assertIn("frame_annotations", legacy_ui_specs)
+
             code, listing = self.web("GET", "/results/gi-hm71-gles-burst-demo-compact/download?list=1", steer=False)
             self.assertEqual(code, 200, listing)
+            self.assertIn("png", listing)
             self.assertEqual(listing["tier_sizes"]["3184x1440"], {"width": 3184, "height": 1440})
             self.assertEqual(listing["tier_sizes"]["1194x540"], {"width": 1194, "height": 540})
             self.assertIn("tonemapped", listing["inline_channels"]["3184x1440"])
@@ -433,15 +446,54 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertGreaterEqual(sg["capture_modes"]["recent_job_counts"].get("human_only", 0), 1)
             self.assertEqual(len(sg["governance"]["lifecycle"]), 4)
 
-            # 5. Verify capture_recipes truth source & human_only zero-AI-input fail-closed guardrails!
+            # 5. Verify capture_recipes truth source & dynamic `--manual-entry` mirror inspection + human_only guardrails!
             recipes_by_id = {r["recipe_id"]: r for r in sg["capture_recipes"]}
             self.assertEqual(set(recipes_by_id), {"gi-android-vulkan", "gi-ohos-gles-csm4", "yh-vulkan-ue5", "roco-android-gles-ue4"})
-            self.assertTrue(recipes_by_id["gi-android-vulkan"]["human_only_supported"])
-            self.assertIn("--human-play", recipes_by_id["gi-android-vulkan"]["argv_templates"]["human_only"])
+            # Without a synced experiments mirror, human_only_supported MUST be False (never fake available!).
+            self.assertFalse(recipes_by_id["gi-android-vulkan"]["human_only_supported"])
+            self.assertNotIn("human_only", recipes_by_id["gi-android-vulkan"]["argv_templates"])
             self.assertFalse(recipes_by_id["yh-vulkan-ue5"]["human_only_supported"])
             self.assertTrue(recipes_by_id["yh-vulkan-ue5"]["human_only_unavailable_reason_zh"])
 
-            # Direct unit check on server-side zero-AI-input enforcement
+            # Test real bare mirror toggle: old gi_replay.py (no --manual-entry) -> False; upgraded -> True!
+            with tempfile.TemporaryDirectory() as td:
+                work = Path(td) / "work"
+                mirror = Path(td) / "experiments.git"
+                work.mkdir()
+                (work / "dataset").mkdir()
+                subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, check=True)
+                subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=work, check=True)
+                subprocess.run(["git", "config", "user.name", "CI"], cwd=work, check=True)
+                (work / "dataset" / "gi_replay.py").write_text("# old version with --human-play only\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=work, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "old"], cwd=work, check=True)
+                subprocess.run(["git", "init", "--bare", "-q", str(mirror)], check=True)
+                subprocess.run(["git", "--git-dir", str(mirror), "fetch", "-q", str(work), "refs/heads/main:refs/experiments/heads/main"], check=True)
+
+                svc_probe = skills_gates.SkillsGatesService(
+                    jobs=type("J", (), {"experiment_mirror": str(mirror), "dispatch": None})(),
+                    redteam_signoff=None,
+                )
+                snap_old = svc_probe.snapshot()
+                gi_old = {r["recipe_id"]: r for r in snap_old["capture_recipes"]}["gi-android-vulkan"]
+                self.assertTrue(gi_old["available"])
+                self.assertFalse(gi_old["human_only_supported"])
+                self.assertIn("--manual-entry", gi_old["human_only_unavailable_reason_zh"])
+                self.assertNotIn("human_only", gi_old["argv_templates"])
+
+                # Upgrade mirror commit to include --manual-entry
+                (work / "dataset" / "gi_replay.py").write_text("# new version with --human-play and --manual-entry\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=work, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "manual-entry"], cwd=work, check=True)
+                subprocess.run(["git", "--git-dir", str(mirror), "fetch", "-q", str(work), "refs/heads/main:refs/experiments/heads/main"], check=True)
+                svc_probe._exp_cache = None
+                snap_new = svc_probe.snapshot()
+                gi_new = {r["recipe_id"]: r for r in snap_new["capture_recipes"]}["gi-android-vulkan"]
+                self.assertTrue(gi_new["human_only_supported"])
+                self.assertIn("--manual-entry", gi_new["argv_templates"]["human_only"])
+                self.assertIn("--human-play", gi_new["argv_templates"]["human_only"])
+
+            # Direct unit check on server-side zero-AI-input enforcement (requires BOTH --human-play AND --manual-entry!)
             with self.assertRaises(ValueError):
                 skills_gates.validate_human_only_command("adb", ["shell", "input", "tap", "100", "200"])
             with self.assertRaises(ValueError):
@@ -450,10 +502,12 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
                 skills_gates.validate_human_only_command("experiment", ["dataset/gi_replay.py", "SER", "--burst", "30", "--burst-pan", "0.2"])
             with self.assertRaises(ValueError):
                 skills_gates.validate_human_only_command("experiment", ["dataset/yh_replay.py", "--frames", "10"])
-            # Valid human_only experiment command passes cleanly
+            with self.assertRaises(ValueError):
+                skills_gates.validate_human_only_command("experiment", ["dataset/gi_replay.py", "SER", "--so", "@layer", "--human-play"])
+            # Valid human_only experiment command with BOTH --human-play AND --manual-entry passes cleanly
             skills_gates.validate_human_only_command(
                 "experiment",
-                ["dataset/gi_replay.py", "SER", "--so", "@layer", "--human-play", "--play-seconds", "600", "--interval", "12"],
+                ["dataset/gi_replay.py", "SER", "--so", "@layer", "--human-play", "--manual-entry", "--play-seconds", "600", "--interval", "12"],
             )
         finally:
             self._drain_caches()

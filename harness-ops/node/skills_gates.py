@@ -50,7 +50,7 @@ CAPTURE_RECIPE_TEMPLATES = (
             ],
             "human_only": [
                 "dataset/gi_replay.py", "{serial}", "--so", "@layer", "--beauty", "--ui-layer",
-                "--heights", "540,720,1080,1440", "--human-play",
+                "--heights", "540,720,1080,1440", "--human-play", "--manual-entry",
                 "--play-seconds", "{play_seconds}", "--interval", "{interval}",
                 "--max-battery-c", "40", "--scene", "{scene}", "--out", "@out",
             ],
@@ -161,8 +161,8 @@ def validate_human_only_command(binname, argv):
             flag = tok.split("=", 1)[0].strip().lower()
             if flag in _HUMAN_ONLY_FORBIDDEN_EXP_FLAGS:
                 raise ValueError(f"capture_mode=human_only 禁止自动运镜/触控参数 {flag}")
-        if _REPLAY_SCRIPT_RE.search(script) and "--human-play" not in args[1:]:
-            raise ValueError("capture_mode=human_only 运行采集脚本时必须显式传入 --human-play，禁止自动操控")
+        if _REPLAY_SCRIPT_RE.search(script) and ("--human-play" not in args[1:] or "--manual-entry" not in args[1:]):
+            raise ValueError("capture_mode=human_only 运行采集脚本时必须同时显式传入 --human-play 与 --manual-entry，禁止自动操控")
 
 SKILL_SCAN_SUBDIRS = (
     ("harness-ops/skills", "platform"),
@@ -390,17 +390,18 @@ class SkillsGatesService:
         self._exp_cache = None  # (monotonic_ts, mirror_path, head_sha, scripts_set)
 
     def _experiments_snapshot(self, ttl_s=15.0):
-        """Read current `experiments` mirror HEAD SHA and existing `dataset/` scripts (non-blocking, cached)."""
+        """Read current `experiments` mirror HEAD SHA, existing `dataset/` scripts, and `--manual-entry` support."""
         mirror = getattr(self.jobs, "experiment_mirror", None) if self.jobs is not None else None
         if not mirror or not os.path.isdir(mirror):
-            return None, set()
+            return None, set(), set()
         now_m = time.monotonic()
         with self._lock:
             cached = self._exp_cache
         if cached and cached[1] == mirror and (now_m - cached[0]) < ttl_s:
-            return cached[2], set(cached[3])
+            return cached[2], set(cached[3]), set(cached[4])
         head_sha = None
         scripts = set()
+        manual_entry_scripts = set()
         try:
             res = subprocess.run(
                 ["git", "--git-dir", mirror, "rev-parse", "--verify", "refs/experiments/heads/main"],
@@ -414,14 +415,26 @@ class SkillsGatesService:
                 )
                 if ls.returncode == 0:
                     scripts = {ln.strip() for ln in ls.stdout.splitlines() if ln.strip()}
+                for tpl in CAPTURE_RECIPE_TEMPLATES:
+                    if not tpl.get("human_only_supported"):
+                        continue
+                    sc = tpl["script"]
+                    if scripts and sc not in scripts:
+                        continue
+                    show = subprocess.run(
+                        ["git", "--git-dir", mirror, "show", f"{head_sha}:{sc}"],
+                        capture_output=True, text=True, timeout=3, check=False,
+                    )
+                    if show.returncode == 0 and "--manual-entry" in show.stdout and "--human-play" in show.stdout:
+                        manual_entry_scripts.add(sc)
         except (OSError, subprocess.SubprocessError):
-            head_sha, scripts = None, set()
+            head_sha, scripts, manual_entry_scripts = None, set(), set()
         with self._lock:
-            self._exp_cache = (now_m, mirror, head_sha, frozenset(scripts))
-        return head_sha, scripts
+            self._exp_cache = (now_m, mirror, head_sha, frozenset(scripts), frozenset(manual_entry_scripts))
+        return head_sha, scripts, manual_entry_scripts
 
     def _capture_recipes(self):
-        head_sha, scripts = self._experiments_snapshot()
+        head_sha, scripts, manual_entry_scripts = self._experiments_snapshot()
         recipes = []
         for tpl in CAPTURE_RECIPE_TEMPLATES:
             script = tpl["script"]
@@ -434,8 +447,34 @@ class SkillsGatesService:
             else:
                 avail = True
                 reason = None
+
+            argv_templates = {k: list(v) for k, v in (tpl.get("argv_templates") or {}).items()}
+            if tpl.get("human_only_supported"):
+                if head_sha is not None and script in manual_entry_scripts:
+                    ho_supported = True
+                    ho_reason = None
+                    modes = ["auto", "human_only"]
+                else:
+                    ho_supported = False
+                    ho_reason = (
+                        "中心尚未同步实验脚本镜像，暂不可校验 --manual-entry 零点击支持"
+                        if head_sha is None
+                        else "当前 experiments 版本进世界仍含自动点击，待升级含 --manual-entry 版本后自动解锁"
+                    )
+                    modes = ["auto"]
+                    argv_templates.pop("human_only", None)
+            else:
+                ho_supported = False
+                ho_reason = tpl.get("human_only_unavailable_reason_zh")
+                modes = ["auto"]
+                argv_templates.pop("human_only", None)
+
             recipes.append({
                 **tpl,
+                "supported_modes": modes,
+                "human_only_supported": ho_supported,
+                "human_only_unavailable_reason_zh": ho_reason,
+                "argv_templates": argv_templates,
                 "available": avail,
                 "unavailable_reason_zh": reason,
             })
