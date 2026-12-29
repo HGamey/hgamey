@@ -2059,6 +2059,116 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             ew_8d = self.board._elsewhere()
         self.assertTrue(ew_8d[0]["phones"][0]["retired"])
 
+        # 3f. R5 entity-first grouping & order-independence across /phones, _elsewhere, and fleet_health:
+        # (a) devices=[] + last_seen={USB-B: 8d, USB-B-wifi: 4d} -> EXACTLY 1 retired (at 4d), NEVER 2!
+        snap_both_ret = {
+            "at": now_ts,
+            "fleet": {"stale": False, "devices": [],
+                      "last_seen": {"USB-B": now_ts - 8 * 86400, "USB-B-wifi": now_ts - 4 * 86400}},
+            "queue": {"items": [], "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                {"device_id": "dual-ret", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"},
+            ]}}},
+        }
+        ph_both_ret = job_selection.phones("node-r5", "host-r5", snap_both_ret, connected=True)
+        self.assertEqual(len(ph_both_ret), 1)
+        self.assertTrue(ph_both_ret[0]["retired"])
+        self.assertAlmostEqual(ph_both_ret[0]["last_seen"], now_ts - 4 * 86400, delta=1.0)
+        fh_both_ret = fleet_health.evaluate(
+            local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+            remote_nodes=[{"node_id": "node-r5", "name": "host-r5",
+                           "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": snap_both_ret}],
+            now=now_ts,
+        )
+        self.assertEqual(len(fh_both_ret["retired_devices"]), 1)
+        self.assertAlmostEqual(fh_both_ret["retired_devices"][0]["last_seen_at"], now_ts - 4 * 86400, delta=1.0)
+        self.assertEqual(fh_both_ret["alerts"], [])
+        with mock.patch.object(self.jobs.directory, "list", return_value=[{
+            "node_id": "node-r5", "name": "host-r5", "connection": {"status": "ready"}, "snapshot": snap_both_ret,
+        }]):
+            ew_both_ret = self.board._elsewhere()
+        self.assertEqual(len(ew_both_ret[0]["phones"]), 1)
+        self.assertTrue(ew_both_ret[0]["phones"][0]["retired"])
+
+        # (b) devices=[] + last_seen={USB-B: 4d, USB-B-wifi: 3h} -> 0 retired and AT MOST 1 device_offline alert (NEVER 2)!
+        snap_one_alert = {
+            "at": now_ts,
+            "fleet": {"stale": False, "devices": [],
+                      "last_seen": {"USB-B": now_ts - 4 * 86400, "USB-B-wifi": now_ts - 3 * 3600}},
+            "queue": {"items": [], "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                {"device_id": "dual-alert", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"},
+            ]}}},
+        }
+        fh_one_alert = fleet_health.evaluate(
+            local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+            remote_nodes=[{"node_id": "node-r5", "name": "host-r5",
+                           "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": snap_one_alert}],
+            now=now_ts,
+        )
+        self.assertEqual(fh_one_alert["retired_devices"], [])
+        off_alerts = [a for a in fh_one_alert["alerts"] if a["kind"] == "device_offline"]
+        self.assertEqual(len(off_alerts), 1)
+        self.assertAlmostEqual(off_alerts[0]["last_seen_at"], now_ts - 3 * 3600, delta=1.0)
+
+        # (c) Order-independence with last_seen={} across BOTH [A, B] and [B, A]:
+        row_a = {"serial": "USB-B", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400}
+        row_b_off = {"serial": "USB-B-wifi", "model": "NX809J", "online": False, "last_seen_at": now_ts - 3 * 3600}
+        row_b_on = {"serial": "USB-B-wifi", "model": "NX809J", "online": True, "last_seen_at": now_ts}
+        for order in ([row_a, row_b_off], [row_b_off, row_a]):
+            snap_ord = {
+                "at": now_ts,
+                "fleet": {"stale": False, "devices": order, "last_seen": {}},
+                "queue": {"items": [], "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                    {"device_id": "dual-ord", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"},
+                ]}}},
+            }
+            ph_o = job_selection.phones("node-ord", "host-ord", snap_ord, connected=True)
+            self.assertEqual(len(ph_o), 1)
+            self.assertFalse(ph_o[0]["retired"])
+            self.assertAlmostEqual(ph_o[0]["last_seen"], now_ts - 3 * 3600, delta=1.0)
+            fh_o = fleet_health.evaluate(
+                local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+                remote_nodes=[{"node_id": "node-ord", "name": "host-ord",
+                               "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": snap_ord}],
+                now=now_ts,
+            )
+            self.assertEqual(fh_o["retired_devices"], [])
+            self.assertEqual(len(fh_o["devices"]), 1)
+            self.assertFalse(fh_o["devices"][0]["online"])
+            with mock.patch.object(self.jobs.directory, "list", return_value=[{
+                "node_id": "node-ord", "name": "host-ord", "connection": {"status": "ready"}, "snapshot": snap_ord,
+            }]):
+                ew_o = self.board._elsewhere()
+            self.assertFalse(ew_o[0]["phones"][0]["retired"])
+            self.assertAlmostEqual(ew_o[0]["phones"][0]["last_seen"], now_ts - 3 * 3600, delta=1.0)
+
+        for order in ([row_a, row_b_on], [row_b_on, row_a]):
+            snap_on = {
+                "at": now_ts,
+                "fleet": {"stale": False, "devices": order, "last_seen": {}},
+                "queue": {"items": [], "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                    {"device_id": "dual-on", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"},
+                ]}}},
+            }
+            ph_on = job_selection.phones("node-on", "host-on", snap_on, connected=True)
+            self.assertEqual(len(ph_on), 1)
+            self.assertTrue(ph_on[0]["online"])
+            self.assertFalse(ph_on[0]["retired"])
+            fh_on = fleet_health.evaluate(
+                local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+                remote_nodes=[{"node_id": "node-on", "name": "host-on",
+                               "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": snap_on}],
+                now=now_ts,
+            )
+            self.assertEqual(fh_on["retired_devices"], [])
+            self.assertEqual(len(fh_on["devices"]), 1)
+            self.assertTrue(fh_on["devices"][0]["online"])
+            with mock.patch.object(self.jobs.directory, "list", return_value=[{
+                "node_id": "node-on", "name": "host-on", "connection": {"status": "ready"}, "snapshot": snap_on,
+            }]):
+                ew_on = self.board._elsewhere()
+            self.assertTrue(ew_on[0]["phones"][0]["connected"])
+            self.assertFalse(ew_on[0]["phones"][0]["retired"])
+
         # 4. G-RT6 no double-rounding (52/55 -> pass_pct == 94.5, NOT 94.6!) & Chinese skip_reason_zh
         svc = skills_gates.SkillsGatesService(jobs=self.jobs)
         with mock.patch.object(svc, "_gate_telemetry", return_value=(
@@ -2188,6 +2298,9 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             ("待补充", False),
             ("原因待补录", False),
             ("丢失", False),
+            ("文件丢失", False),
+            ("导出文件缺失，无法读回", False),
+            ("UI 通道缺失", False),
             ("管线未提供独立界面层，UI 已合成到成片", True),
             ("管线不提供独立界面层，UI 已合成到成片", True),
         ]

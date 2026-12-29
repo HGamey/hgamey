@@ -167,7 +167,7 @@ _PLACEHOLDER_EXACT_RE = re.compile(
 _DEFECT_MISSING_RE = re.compile(
     r"(?:原因待补录|待补录|待补充|待定|待核|缺少原因|缺失原因|原因缺失|缺原因|原因未知|原因不明|无原因|无说明"
     r"|未提供原因|未记录原因|未说明原因|原因未提供|原因未记录|原因未说明"
-    r"|丢失|损坏|丢帧|黑屏|失败|错误|异常|截断|崩溃|漏导|漏采"
+    r"|缺失|丢失|损坏|丢帧|黑屏|失败|错误|异常|截断|崩溃|漏导|漏采"
     r"|\bn/?a\b|\bnone\b|\bnull\b|\bunknown\b|\btodo\b|\btbd\b|\bmissing\b|\blost\b|\bdrop(?:ped)?\b"
     r"|defect|corrupt|broken|error|failed)",
     re.I,
