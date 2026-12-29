@@ -22,7 +22,7 @@ MANIFEST_SOURCE = "dataset-manifest"
 QC_SOURCE = "release-qc"
 MANIFEST_LIMIT = 64 << 20
 QC_LIMIT = 32 << 20
-CACHE_VERSION = 6
+CACHE_VERSION = 8
 DEFAULT_SEGMENT_MAX_GAP_S = 0.5
 
 STANDARD_8_CHANNELS = (
@@ -809,6 +809,24 @@ def compute_specs(manifest_doc, qc_doc=None):
          if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()}
         if isinstance(raw_missing, dict) else {}
     )
+    # Keep `missing_channels` strictly faithful to explicit manifest declarations (zero backend fabrication).
+    # Expose purely observational hints separately so UI copy never impersonates a manifest-declared reason.
+    missing_channel_hints = {}
+    has_gbuffer = all(standard_channels[c]["present"] for c in ("albedo", "normal", "material"))
+    has_dyn_mask = "dynamic_mask" in channel_info
+    has_legacy_ui = "ui" in channel_info
+    if has_dyn_mask and not has_gbuffer:
+        for ch in ("motion_vectors", "albedo", "normal", "material"):
+            if not standard_channels[ch]["present"] and ch not in missing_channels:
+                missing_channel_hints[ch] = "未见 G-Buffer 通道（清单含动体掩码）"
+    if standard_channels["tonemapped"]["present"] and standard_channels["depth"]["present"] and has_gbuffer:
+        if not standard_channels["lit_hdr"]["present"] and "lit_hdr" not in missing_channels:
+            missing_channel_hints["lit_hdr"] = "清单未列线性光照通道"
+    if (standard_channels["tonemapped"]["present"] and standard_channels["depth"]["present"]
+            and (has_gbuffer or has_dyn_mask)
+            and not standard_channels["ui_layer"]["present"] and not has_legacy_ui
+            and "ui_layer" not in missing_channels):
+        missing_channel_hints["ui_layer"] = "清单未列独立透明界面层"
 
     standard_coverage = {
         "present": len(STANDARD_8_CHANNELS) - len(missing_std),
@@ -836,6 +854,7 @@ def compute_specs(manifest_doc, qc_doc=None):
         "standard_channels": standard_channels,
         "standard_coverage": standard_coverage,
         "missing_channels": missing_channels,
+        "missing_channel_hints": missing_channel_hints,
         "frame_annotations": frame_annotations,
         "quality_annotations": quality_annotations,
         "scenes": {"count": len(scene_counts), "counts": dict(scene_counts.most_common(32))},

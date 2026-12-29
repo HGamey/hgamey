@@ -31,20 +31,28 @@ def job_kind(meta):
 
 
 class CommandModel:
-    def __init__(self, jobs, fleet, ttl=5.0):
+    def __init__(self, jobs, fleet, ttl=5.0, default_days=7, default_max_jobs=1500):
         self.jobs, self.fleet, self.ttl = jobs, fleet, ttl
+        self.default_days = default_days
+        self.default_max_jobs = default_max_jobs
         self._lock = threading.Lock()
-        self._cached = None
+        self._cached = {}    # (all_jobs, days) -> payload
         self._created = {}   # (kind, id) -> created_at; never changes
         self._done = {}      # job id -> compact job once it is finished and out of the queue
         self._queue = {}     # job id -> {"queued", "claimed", "waits": [{at, kind, blocking_jobs}]}
         self._stream, self._after = None, 0
 
-    def get(self):
+    def get(self, *, all_jobs=False, days=None):
+        eff_days = None if all_jobs else (self.default_days if days is None else max(1, min(365, int(days))))
+        key = (bool(all_jobs), eff_days)
         with self._lock:
-            if self._cached is None or time.time() - self._cached["at"] >= self.ttl:
-                self._cached = self._build()
-            return self._cached
+            hit = self._cached.get(key)
+            if hit is None or time.time() - hit["at"] >= self.ttl:
+                hit = self._build(all_jobs=bool(all_jobs), days=eff_days)
+                if len(self._cached) >= 6:
+                    self._cached.clear()
+                self._cached[key] = hit
+            return hit
 
     def _every(self, kind):
         research, items, query = self.jobs.research, [], {"limit": ["100"]}
@@ -100,7 +108,7 @@ class CommandModel:
             self._done[jid] = job
         return job
 
-    def _build(self):
+    def _build(self, *, all_jobs=False, days=None):
         now = time.time()
         tasks, dirs, notes = self._every("research"), self._every("direction"), self._every("note")
         # 我来当一次 Agent tours stay off the command view: their tasks, notes, runs and identities.
@@ -109,7 +117,11 @@ class CommandModel:
         self._fold_events()
         ids = {jid for jid in os.listdir(self.jobs.dir) if JOB_ID.fullmatch(jid)}
         ids |= {row["job_id"] for row in self.jobs.dispatch.queue.rows()}
-        jobs = []
+        all_list = []
+        by_research = {}
+        by_agent = {}
+        phone_jobs = 0
+        research_jobs = 0
         for jid in sorted(ids):
             try:
                 job = dict(self._job(jid))
@@ -119,7 +131,37 @@ class CommandModel:
                 continue
             facts = self._queue.get(jid, {})
             job.update(queued=facts.get("queued"), claimed=facts.get("claimed"), waits=facts.get("waits", []))
-            jobs.append(job)
+            all_list.append(job)
+            rid = job.get("research_id")
+            if rid:
+                research_jobs += 1
+                by_research[rid] = by_research.get(rid, 0) + 1
+            ag = job.get("agent")
+            if ag:
+                by_agent[ag] = by_agent.get(ag, 0) + 1
+            if job.get("phone"):
+                phone_jobs += 1
+
+        if all_jobs or days is None:
+            jobs = all_list
+        else:
+            cutoff = now - float(days) * 86400.0
+            active_jobs = []
+            recent_done = []
+            for job in all_list:
+                if job.get("state") != "finished":
+                    active_jobs.append(job)
+                    continue
+                ts = job.get("ended") or job.get("started") or job.get("queued") or 0
+                if isinstance(ts, (int, float)) and ts >= cutoff:
+                    recent_done.append(job)
+            if len(active_jobs) + len(recent_done) > self.default_max_jobs:
+                keep_done = max(0, self.default_max_jobs - len(active_jobs))
+                recent_done.sort(key=lambda j: j.get("ended") or j.get("started") or 0, reverse=True)
+                recent_done = recent_done[:keep_done]
+                recent_done.sort(key=lambda j: j["id"])
+            jobs = active_jobs + recent_done
+
         snapshot = self.fleet.snapshot() if self.fleet is not None and hasattr(self.fleet, "snapshot") else {}
         phones = [{"serial": d.get("serial"), "brand": d.get("brand"), "model": d.get("model"),
                    "temp_c": (d.get("battery") or {}).get("temp_c"), "soc_c": (d.get("thermal") or {}).get("soc_max_c"),
@@ -138,4 +180,15 @@ class CommandModel:
                        "decision": n.get("decision"), "reply_to": n.get("reply_to"), "text": (n.get("text") or "")[:140],
                        "at": n["updated_at"], "ask": bool(n.get("ask")), "open": bool(n.get("question_unanswered"))} for n in notes],
             "jobs": jobs,
+            "job_stats": {
+                "total_jobs": len(all_list),
+                "research_jobs": research_jobs,
+                "phone_jobs": phone_jobs,
+                "returned_jobs": len(jobs),
+                "window_days": None if all_jobs else days,
+                "truncated": len(jobs) < len(all_list),
+                "all_available": True,
+                "by_research": by_research,
+                "by_agent": by_agent,
+            },
         }

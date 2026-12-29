@@ -1,7 +1,9 @@
 """Choose a phone once from observations; the selected node owns admission and locks."""
 from urllib.parse import quote, unquote
+import time
 
 from device_scope import conflicts, device_access, serial_from_argv
+import fleet_health
 
 
 def phones(node_id, name, snapshot, connected):
@@ -10,36 +12,90 @@ def phones(node_id, name, snapshot, connected):
     fleet, queue = snapshot.get('fleet') or {}, snapshot.get('queue') or {}
     scopes = (queue.get('lease') or {}).get('device_scopes') or {}
     last_seen = fleet.get('last_seen') or {}
-    result = {}
+    norm_last_seen = {}
+    if isinstance(last_seen, dict):
+        for k, ts in last_seen.items():
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                nk = fleet_health.normalize_serial(k)
+                if nk and (nk not in norm_last_seen or float(ts) > norm_last_seen[nk]):
+                    norm_last_seen[nk] = float(ts)
     observed = list(fleet.get('devices') or [])
     seen = {phone['serial'] for phone in observed}
     for registered in scopes.get('devices', []):
         if not seen.intersection(registered.get('aliases', [])):
             observed.append({'serial': registered['aliases'][0], 'model': None})
+
+    def _own_seen(ph):
+        val = ph.get('last_seen_at')
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        val = ph.get('last_seen')
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        return None
+
+    # Group all alias observations by canonical device `reference` first so multi-alias devices
+    # are strictly order-independent (`online` wins over offline, newest `last_seen` wins across aliases).
+    grouped = {}
     for phone in observed:
         serial = phone['serial']
         registered = next((item for item in scopes.get('devices', [])
                            if serial == item['device_id'] or serial in item.get('aliases', [])), None)
         device_id = registered['device_id'] if registered else serial
         reference = node_id + '/' + quote(device_id, safe='')
+        grouped.setdefault(reference, (registered, device_id, []))[2].append(phone)
+
+    now = time.time()
+    result = {}
+    for reference, (registered, device_id, rows) in grouped.items():
+        primary_alias = (registered.get('aliases') or [None])[0] if registered else None
+
+        def _row_rank(ph):
+            os_ts = _own_seen(ph)
+            return (
+                1 if ph.get('online') else 0,
+                os_ts if os_ts is not None else -1.0,
+                1 if primary_alias and ph.get('serial') == primary_alias else 0,
+                str(ph.get('serial') or ''),
+            )
+
+        rep = max(rows, key=_row_rank)
+        serial = rep['serial']
+        aliases = registered.get('aliases', []) if registered else [serial]
+        any_online = any(bool(ph.get('online')) for ph in rows)
+        present = connected and any_online
         declared = {'scope': 'device', 'binding': {'device_id': device_id, 'serial': serial}}
         queued = any(conflicts(declared, row['device_scope']) for row in queue.get('items', []))
-        aliases = registered.get('aliases', []) if registered else [serial]
-        present = connected and bool(phone.get('online'))
         free = (present and not fleet.get('stale', True) and not queued and registered is not None
                 and registered.get('status') == 'clear' and (scopes.get('global') or {}).get('status') == 'clear')
-        result.setdefault(reference, {'ref': reference, 'node_id': node_id, 'node_name': name,
+
+        seen_candidates = [_own_seen(ph) for ph in rows]
+        all_aliases = {*(ph['serial'] for ph in rows), *aliases}
+        for alias in all_aliases:
+            if alias in last_seen and isinstance(last_seen[alias], (int, float)) and not isinstance(last_seen[alias], bool):
+                seen_candidates.append(float(last_seen[alias]))
+            na = fleet_health.normalize_serial(alias)
+            if na in norm_last_seen:
+                seen_candidates.append(norm_last_seen[na])
+        seen_at = fleet_health.latest_seen_at(*seen_candidates)
+        model_val = rep.get('model') or next((ph.get('model') for ph in sorted(rows, key=_row_rank, reverse=True) if ph.get('model')), None)
+        hw = fleet_health.describe_device_model(model_val or device_id)
+        is_retired = fleet_health.is_device_retired(online=present, seen_at=seen_at, now=now)
+        result[reference] = {'ref': reference, 'node_id': node_id, 'node_name': name,
             'device_id': device_id, 'serial': serial, 'aliases': aliases,
-            'model': phone.get('model'), 'connected': present, 'idle': free,
-            'last_seen': max((last_seen[alias] for alias in {serial, *aliases} if alias in last_seen), default=None),
+            'model': model_val,
+            **({'market_name': hw['market_name'], 'soc': hw['soc'], 'gpu': hw['gpu'],
+                'display_model': hw['display_model']} if hw else {}),
+            'connected': present, 'idle': free, 'retired': is_retired,
+            'last_seen': seen_at,
             'device_binding': ({'schema': 'phonefarm/device-binding@1', 'registry_revision': scopes['registry_revision'],
                                 'device_id': device_id, 'serial': serial}
                                if registered else None),
-            'online': present, 'root': phone.get('root'), 'os': phone.get('os'),
-            'platform': phone.get('platform'), 'layers': phone.get('layers', []),
+            'online': present, 'root': rep.get('root'), 'os': rep.get('os'),
+            'platform': rep.get('platform'), 'layers': rep.get('layers', []),
             'remote_actions': (((snapshot.get('remote') or {}).get('capabilities') or {}).get('actions', [])
-                               if phone.get('transport') == 'adb' else []),
-            'sampled_at': fleet.get('sampled_at'), 'stale': fleet.get('stale', True), 'observation': phone})
+                               if rep.get('transport') == 'adb' else []),
+            'sampled_at': fleet.get('sampled_at'), 'stale': fleet.get('stale', True), 'observation': rep}
     return list(result.values())
 
 

@@ -327,7 +327,7 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertIn("UE4 Forward", roco_leaf["missing_channels"]["motion_vectors"])
 
             # 3. True lossless 1440p & 540p inline image serving + exact dimensions + #264 per-frame png + fail-closed 415
-            self.assertEqual(dataset_specs.CACHE_VERSION, 6)
+            self.assertEqual(dataset_specs.CACHE_VERSION, 8)
             self.assertEqual(dataset_specs.CHANNEL_NOTES_ZH["motion_vectors"], "屏幕空间运动矢量，异环B=1标动体")
             # Legacy composited `ui` must NOT count as independent transparent `ui_layer`!
             legacy_ui_specs = dataset_specs.compute_specs({
@@ -478,7 +478,8 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
             self.assertNotIn("roco-android-gles-ue4-capture", matched_names)
             self.assertNotIn("gi-android-vulkan-capture", matched_names)
             self.assertIn("yh-vulkan-ue5-capture", unmatched_by_name)
-            self.assertIn("game", unmatched_by_name["yh-vulkan-ue5-capture"]["skip_reason_zh"])
+            self.assertIn("游戏", unmatched_by_name["yh-vulkan-ue5-capture"]["skip_reason_zh"])
+            self.assertIn("异环", unmatched_by_name["yh-vulkan-ue5-capture"]["skip_reason_zh"])
             self.assertIn("G-RT1", sg["simulation"]["activated_gates"])
 
             # Verify live SQLite gate telemetry (un-evaluated gates return pass_rate=None, never fake 0/1!)
@@ -1694,6 +1695,866 @@ class DashOverhaulBackendAPIsTests(unittest.TestCase):
         same_mod = tree_same["tree"][0]["games"][0]["modalities"][0]
         self.assertIn("10–20 帧", same_mod["difference_summary_zh"])
         self.assertNotIn("含 ", same_mod["difference_summary_zh"])
+
+    def test_blind_audit_blitz_performance_caching_truth_and_chinese_labels(self):
+        """Regression tests for Blind-Audit Backend Blitz:
+        1. dataset_compact._compact_jobs_for SQL filter skips unrelated jobs;
+        2. /dash/api/datasets/samples memory cache avoids rescanning on warm tab switches;
+        3. /dash/api/command default 7-day window + job_stats + ?all=1 opt-in + versioned command-*.js ES imports;
+        4. ?inline=1 lossless 1440p private max-age=86400 + 304, JSON source gzip + ETag + 304;
+        5. Ghost busy_devices excluded, G-RT6 pass_pct=94.5 (no double-rounding), task_counts & superseded_count;
+        6. Honest inferred missing_channels, Chinese skip_reason_zh, and public model/GPU metadata."""
+        import dash as dash_mod
+        import dash_command
+        import fleet_health
+
+        auth_cookie = self._dash_view_cookie()
+
+        def raw_req(path, headers=None):
+            conn = http.client.HTTPConnection(*self.address, timeout=10)
+            try:
+                hdrs = {"Cookie": auth_cookie, "X-Expected-Node-ID": self.node_id, **(headers or {})}
+                conn.request("GET", path, headers=hdrs)
+                resp = conn.getresponse()
+                body = resp.read()
+                return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+            finally:
+                conn.close()
+
+        # 1. Versioned ES imports in command.js & static fast-path shell.js/shell.css
+        st_cmdjs, hdr_cmdjs, body_cmdjs = raw_req(
+            f"/dash/static/command.js?v={dash_mod._asset_version('command.js')}",
+            {"Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_cmdjs, 200)
+        self.assertEqual(hdr_cmdjs.get("content-encoding"), "gzip")
+        cmdjs_text = gzip.decompress(body_cmdjs).decode("utf-8")
+        util_ver = dash_mod._asset_version("command-util.js")
+        self.assertIn(f"./command-util.js?v={util_ver}", cmdjs_text)
+        # Fast-path shell.js does not wake background sampling
+        self.board.last_view = 0
+        self.board.wake.clear()
+        st_sh, _, _ = raw_req("/dash/static/shell.js")
+        self.assertEqual(st_sh, 200)
+        self.assertEqual(self.board.last_view, 0)
+        self.assertFalse(self.board.wake.is_set())
+
+        # 2. /dash/api/command default 7-day window + job_stats + ?all=1 opt-in
+        now_ts = time.time()
+        old_jid, new_jid = "111111111111", "222222222222"
+        for jid, ts, phone_write in ((old_jid, now_ts - 30 * 86400, True), (new_jid, now_ts - 3600, False)):
+            out_dir = Path(self.jobs.path(jid, "out"))
+            out_dir.mkdir(parents=True, exist_ok=True)
+            self.jobs._write_meta(jid, {
+                "id": jid, "bin": "custom", "argv": ["run"], "actor_id": "tester",
+                "research_id": "sr-blitz", "started": ts, "ended": ts + 10, "exit": 0,
+                "state": "finished", "phase": "finished", "outcome": "succeeded",
+                "device_access": "write" if phone_write else "none",
+            })
+        self.assertEqual(self.web("POST", "/research-state/research/sr-blitz", core.CoreFlowTests.write(
+            "create-sr-blitz", {"title": "Blitz 测试", "objective": "窗口验证"}))[0], 201)
+        code_def, cmd_def = self.web("GET", "/command", steer=False)
+        self.assertEqual(code_def, 200, cmd_def)
+        def_ids = {j["id"] for j in cmd_def["jobs"]}
+        self.assertIn(new_jid, def_ids)
+        self.assertNotIn(old_jid, def_ids)
+        self.assertGreaterEqual(cmd_def["job_stats"]["total_jobs"], 2)
+        self.assertGreaterEqual(cmd_def["job_stats"]["phone_jobs"], 1)
+        self.assertEqual(cmd_def["job_stats"]["by_research"].get("sr-blitz"), 2)
+        self.assertTrue(cmd_def["job_stats"]["truncated"])
+        self.assertEqual(cmd_def["job_stats"]["window_days"], 7)
+        code_all, cmd_all = self.web("GET", "/command?all=1", steer=False)
+        self.assertEqual(code_all, 200, cmd_all)
+        all_ids = {j["id"] for j in cmd_all["jobs"]}
+        self.assertIn(old_jid, all_ids)
+        self.assertIn(new_jid, all_ids)
+        self.assertFalse(cmd_all["job_stats"]["truncated"])
+        # Invalid days queries -> strict 400 (empty, 0, negative, >365, duplicate, non-int)
+        for bad_q in ("days=abc", "days=", "days=0", "days=-1", "days=366", "days=1&days=2"):
+            self.assertEqual(self.web("GET", f"/command?{bad_q}", steer=False)[0], 400, bad_q)
+
+        # 3. /dash/api/datasets/samples memory cache + ?inline=1 max-age=86400 + 304 + JSON source gzip/304
+        png_1440 = _make_png(3184, 1440)
+        jid_ds = "333333333333"
+        manifest_doc = {
+            "notes_pad": "x" * 900,  # ensure dataset-manifest.json exceeds _GZIP_MIN_BYTES (512 B)
+            "frames": [{
+                "job": jid_ds, "frame": "1",
+                "tiers": {
+                    "3184x1440": {
+                        "tonemapped": {"path": f"job:{jid_ds}:t.png", "bytes": len(png_1440), "size": [3184, 1440]},
+                        "depth": {"path": f"job:{jid_ds}:d.exr", "bytes": 16},
+                        "albedo": {"path": f"job:{jid_ds}:a.png", "bytes": len(png_1440)},
+                        "normal": {"path": f"job:{jid_ds}:n.png", "bytes": len(png_1440)},
+                        "material": {"path": f"job:{jid_ds}:m.png", "bytes": len(png_1440)},
+                    },
+                },
+            }],
+        }
+        self._register_dataset(
+            jid_ds, "gi-blitz-inferred-compact",
+            game_id="com.miHoYo.Yuanshen", device="HUAWEI LMR-AL10",
+            manifest_doc=manifest_doc,
+            png_files={"t.png": png_1440, "a.png": png_1440, "n.png": png_1440, "m.png": png_1440},
+            extra_files={"d.exr": b"\x76\x2f\x31\x01" + b"\x00" * 12},
+        )
+        # Explicit missing_channels stays empty (zero backend fabrication); hints live separately
+        sp = self.web("GET", "/datasets/specs", steer=False)[1]["items"]["gi-blitz-inferred-compact"]
+        self.assertEqual(sp["missing_channels"], {})
+        self.assertIn("lit_hdr", sp["missing_channel_hints"])
+        self.assertIn("ui_layer", sp["missing_channel_hints"])
+        # Warm /datasets/samples uses real SQLite dataset_version_stamps() and caches cleanly
+        stamps_live = self.jobs.results.dataset_version_stamps()
+        self.assertIn("gi-blitz-inferred-compact", stamps_live)
+        self.assertIsNotNone(stamps_live["gi-blitz-inferred-compact"][1])
+        self.assertEqual(self.web("GET", "/datasets/samples", steer=False)[0], 200)
+        with mock.patch("dataset_samples.samples", side_effect=AssertionError("expected samples cache hit")):
+            self.assertEqual(self.web("GET", "/datasets/samples", steer=False)[0], 200)
+        # Changing dataset_version_stamps() invalidates the cache on the very next read
+        with mock.patch.object(self.jobs.results, "dataset_version_stamps",
+                               return_value={"gi-blitz-inferred-compact": (now_ts, "changed-digest")}), \
+                mock.patch("dataset_samples.samples", return_value=[]) as mocked_samples:
+            self.assertEqual(self.web("GET", "/datasets/samples", steer=False)[0], 200)
+            self.assertGreaterEqual(mocked_samples.call_count, 1)
+        # ?inline=1 lossless 1440p gets private, max-age=86400 + ETag + 304 (without Content-Length)
+        f0 = self.web("GET", "/results/gi-blitz-inferred-compact/download?list=1", steer=False)[1]["frames"][0]["name"]
+        in_url = f"/dash/api/results/gi-blitz-inferred-compact/download?frame={f0}&tier=3184x1440&channel=tonemapped&inline=1"
+        st_in, hin, bin_body = raw_req(in_url)
+        self.assertEqual(st_in, 200)
+        self.assertEqual(hin.get("cache-control"), "private, max-age=86400")
+        self.assertEqual(bin_body, png_1440)
+        st_in304, hin304, bin304 = raw_req(in_url, {"If-None-Match": hin["etag"]})
+        self.assertEqual(st_in304, 304)
+        self.assertNotIn("content-length", hin304)
+        self.assertEqual(bin304, b"")
+        # File-backed JSON source: distinct weak gzip ETag vs strong identity ETag (RFC 9110 §8.8.3.3 & §15.4.5)
+        src_url = "/dash/api/results/gi-blitz-inferred-compact/sources/dataset-manifest"
+        st_gz, h_gz, b_gz = raw_req(src_url, {"Accept-Encoding": "gzip"})
+        self.assertEqual(st_gz, 200)
+        self.assertEqual(h_gz.get("content-encoding"), "gzip")
+        self.assertEqual(h_gz.get("cache-control"), "private, max-age=3600")
+        self.assertIn("accept-encoding", (h_gz.get("vary") or "").lower())
+        self.assertTrue((h_gz.get("etag") or "").startswith('W/"'))
+        self.assertIn("frames", json.loads(gzip.decompress(b_gz).decode("utf-8")))
+        st_id, h_id, b_id = raw_req(src_url, {"Accept-Encoding": "identity"})
+        self.assertEqual(st_id, 200)
+        self.assertNotIn("content-encoding", h_id)
+        self.assertIn("accept-encoding", (h_id.get("vary") or "").lower())
+        self.assertTrue((h_id.get("etag") or "").startswith('"'))
+        self.assertNotEqual(h_gz["etag"], h_id["etag"])
+        # Cross-encoding If-Range with gzip ETag + identity Range MUST return full 200 raw JSON with JSON headers & Vary (GET + HEAD)!
+        for method in ("GET", "HEAD"):
+            conn = http.client.HTTPConnection(*self.address, timeout=10)
+            try:
+                conn.request(method, src_url, headers={
+                    "Cookie": auth_cookie, "X-Expected-Node-ID": self.node_id,
+                    "Accept-Encoding": "identity", "If-Range": h_gz["etag"], "Range": "bytes=1-18",
+                })
+                resp = conn.getresponse()
+                b_xr = resp.read()
+                h_xr = {k.lower(): v for k, v in resp.getheaders()}
+                self.assertEqual(resp.status, 200, method)
+                self.assertIn("application/json", h_xr.get("content-type") or "", method)
+                self.assertIn("accept-encoding", (h_xr.get("vary") or "").lower(), method)
+                self.assertEqual(h_xr.get("cache-control"), "private, max-age=3600", method)
+                self.assertEqual(h_xr.get("etag"), h_id["etag"], method)
+                self.assertEqual(b_xr, b"" if method == "HEAD" else b_id, method)
+            finally:
+                conn.close()
+        # Same-encoding gzip 304 retains Vary: Accept-Encoding and omits Content-Length
+        st_gz304, h_gz304, b_gz304 = raw_req(src_url, {"Accept-Encoding": "gzip", "If-None-Match": h_gz["etag"]})
+        self.assertEqual(st_gz304, 304)
+        self.assertIn("accept-encoding", (h_gz304.get("vary") or "").lower())
+        self.assertNotIn("content-length", h_gz304)
+        self.assertEqual(b_gz304, b"")
+        # Same-encoding identity 304 with Range evaluates If-None-Match first & retains Vary: Accept-Encoding
+        st_j304, h_j304, b_j304 = raw_req(src_url, {
+            "Accept-Encoding": "identity", "If-None-Match": h_id["etag"], "Range": "bytes=0-15",
+        })
+        self.assertEqual(st_j304, 304)
+        self.assertIn("accept-encoding", (h_j304.get("vary") or "").lower())
+        self.assertNotIn("content-length", h_j304)
+        self.assertEqual(b_j304, b"")
+
+        # 3b. dataset_compact._compact_jobs_for SQL LIKE pre-filter (safe against `_` wildcards & unrelated jobs)
+        import dataset_compact
+        qdb = self.jobs.dispatch.queue
+        with qdb._transaction() as db:
+            db.execute(
+                "INSERT INTO jobs(sequence, job_id, request_id, fingerprint, spec, resources, submitted_at, state) "
+                "VALUES (?, ?, ?, ?, ?, '[]', ?, 'done')",
+                (999901, "aaaaaaaaaaaa", "req-aaa", "fp-aaa",
+                 json.dumps({"bin": "custom", "argv": ["other_x_rid"]}), now_ts),
+            )
+            db.execute(
+                "INSERT INTO jobs(sequence, job_id, request_id, fingerprint, spec, resources, submitted_at, state) "
+                "VALUES (?, ?, ?, ?, ?, '[]', ?, 'done')",
+                (999902, "bbbbbbbbbbbb", "req-bbb", "fp-bbb", json.dumps({
+                    "bin": "dataset_compact",
+                    "argv": ["--source-result", "ds_a_b", "--target-result", "ds_a_b-compact"],
+                }), now_ts),
+            )
+            db.execute(
+                "INSERT INTO jobs(sequence, job_id, request_id, fingerprint, spec, resources, submitted_at, state) "
+                "VALUES (?, ?, ?, ?, ?, '[]', ?, 'done')",
+                (999903, "cccccccccccc", "req-ccc", "fp-ccc", json.dumps({
+                    "bin": "dataset_compact",
+                    "argv": ["--source-result", "dsXaXb", "--target-result", "dsXaXb-compact"],
+                }), now_ts),
+            )
+        dc_svc = self.jobs.dataset_compact or dataset_compact.DatasetCompact(self.jobs, self.jobs.results)
+        matched_dc = dc_svc._compact_jobs_for("ds_a_b")
+        self.assertEqual([item["job_id"] for item in matched_dc], ["bbbbbbbbbbbb"])
+
+        # 3c. Ghost claimed target rows on disconnected/unknown nodes are excluded from _remote_holders() and busy_devices
+        fake_ghost = {
+            "id": "dddddddddddd",
+            "execution_node_id": "dead-ghost-node-999",
+            "device_selection": {"ref": "dead-ghost-node-999/GHOSTSERIAL"},
+            "observation": {"queue": {"state": "claimed"}, "state": "running", "label": "ghost-job"},
+            "request": {"spec": {"actor_id": "old", "research_id": None}},
+        }
+        with mock.patch.object(self.jobs.center.targets, "active_rows", return_value=[fake_ghost]):
+            self.assertEqual(self.board._remote_holders(), {})
+            code_sum_g, sum_g = self.web("GET", "/summary?refresh=1", steer=False)
+            self.assertEqual(code_sum_g, 200)
+            self.assertEqual(sum_g["fleet_health"]["busy_devices"], 0)
+            self.assertEqual(sum_g["fleet_health"]["busy_device_refs"], [])
+
+        # 3d. job_selection.phones() retired flag aligns 100% with fleet_health 3-day threshold
+        import job_selection
+        ph_rows = job_selection.phones(
+            "node-remote-1", "remote-host",
+            {
+                "fleet": {
+                    "stale": False,
+                    "devices": [
+                        {"serial": "ONLINE1", "model": "NX809J", "online": True},
+                        {"serial": "hdc:simA", "model": "LMR-AL10", "online": False},
+                        {"serial": "OWNSEEN1", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400},
+                        {"serial": "MERGED1", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400},
+                        {"serial": "OBS_NOTS", "model": None, "online": False},
+                    ],
+                    "last_seen": {
+                        "ONLINE1": now_ts - 5, "OLD1": now_ts - 10 * 86400,
+                        "simA": now_ts - 4 * 86400, "MERGED1": now_ts - 60,
+                    },
+                },
+                "queue": {
+                    "items": [],
+                    "lease": {
+                        "device_scopes": {
+                            "registry_revision": 1,
+                            "global": {"status": "clear"},
+                            "devices": [
+                                {"device_id": "dev-online", "aliases": ["ONLINE1"], "status": "clear"},
+                                {"device_id": "dev-never", "aliases": ["NEVER1"], "status": "clear"},
+                                {"device_id": "dev-old", "aliases": ["OLD1"], "status": "clear"},
+                            ],
+                        },
+                    },
+                },
+            },
+            connected=True,
+        )
+        by_s = {p["serial"]: p for p in ph_rows}
+        self.assertFalse(by_s["ONLINE1"]["retired"])
+        self.assertEqual(by_s["ONLINE1"]["market_name"], "REDMAGIC 11 Pro")
+        # Registered device with NO historical last_seen cannot be proven >3d offline -> retired=False
+        self.assertFalse(by_s["NEVER1"]["retired"])
+        self.assertTrue(by_s["OLD1"]["retired"])
+        self.assertTrue(by_s["hdc:simA"]["retired"])
+        self.assertTrue(by_s["OWNSEEN1"]["retired"])
+        self.assertFalse(by_s["MERGED1"]["retired"])
+        self.assertFalse(by_s["OBS_NOTS"]["retired"])
+        # fleet_health agrees 100% with job_selection.phones on MERGED1 (last_seen_at=4d vs fleet.last_seen=60s)
+        fh_merged = fleet_health.evaluate(
+            local_node_id="node-local",
+            local_node_name="local",
+            local_fleet={
+                "stale": False,
+                "devices": [{"serial": "MERGED1", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400}],
+                "last_seen": {"MERGED1": now_ts - 60},
+            },
+            remote_nodes=[{
+                "node_id": "node-remote-1", "name": "remote-host",
+                "connection": {"status": "ready", "last_seen_at": now_ts},
+                "snapshot": {
+                    "at": now_ts,
+                    "fleet": {
+                        "stale": False,
+                        "devices": [{"serial": "MERGED1", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400}],
+                        "last_seen": {"MERGED1": now_ts - 60},
+                    },
+                },
+            }],
+            now=now_ts,
+        )
+        self.assertEqual(fh_merged["retired_devices"], [])
+        self.assertEqual(len(fh_merged["devices"]), 2)
+
+        # 3e. Cross-transport multi-alias parity (`USB-B` 4d + `USB-B-wifi` 3h, both with devices=[offline] and devices=[])
+        #     AND >7d missing-window decoupling (`devices=[]` + `USB-B` 8d -> retired in /phones, /summary, AND _elsewhere!)
+        for variant_devs in (
+            [{"serial": "USB-B", "model": "NX809J", "online": False}],
+            [],
+        ):
+            rem_snap_dual = {
+                "at": now_ts,
+                "fleet": {
+                    "stale": False,
+                    "devices": variant_devs,
+                    "last_seen": {"USB-B": now_ts - 4 * 86400, "USB-B-wifi": now_ts - 3 * 3600},
+                },
+                "queue": {
+                    "items": [],
+                    "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                        {"device_id": "dual-phone", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"},
+                    ]}},
+                },
+            }
+            ph_dual = job_selection.phones("node-dual", "dual-host", rem_snap_dual, connected=True)
+            self.assertEqual(len(ph_dual), 1)
+            self.assertFalse(ph_dual[0]["retired"])
+            fh_dual = fleet_health.evaluate(
+                local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+                remote_nodes=[{"node_id": "node-dual", "name": "dual-host",
+                               "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": rem_snap_dual}],
+                now=now_ts,
+            )
+            self.assertEqual(fh_dual["retired_devices"], [])
+            with mock.patch.object(self.jobs.directory, "list", return_value=[{
+                "node_id": "node-dual", "name": "dual-host",
+                "connection": {"status": "ready"}, "snapshot": rem_snap_dual,
+            }]):
+                ew_dual = self.board._elsewhere()
+            self.assertFalse(ew_dual[0]["phones"][0]["retired"])
+
+        # >7d unobserved device (`devices=[]` + `USB-B` 8d ago): retired in /phones, /summary (retired_devices), and _elsewhere!
+        rem_snap_8d = {
+            "at": now_ts,
+            "fleet": {"stale": False, "devices": [], "last_seen": {"USB-B": now_ts - 8 * 86400}},
+            "queue": {
+                "items": [],
+                "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                    {"device_id": "old-phone-8d", "aliases": ["USB-B"], "status": "clear"},
+                ]}},
+            },
+        }
+        ph_8d = job_selection.phones("node-8d", "host-8d", rem_snap_8d, connected=True)
+        self.assertEqual(len(ph_8d), 1)
+        self.assertTrue(ph_8d[0]["retired"])
+        fh_8d = fleet_health.evaluate(
+            local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+            remote_nodes=[{"node_id": "node-8d", "name": "host-8d",
+                           "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": rem_snap_8d}],
+            now=now_ts,
+        )
+        self.assertEqual([d["serial"] for d in fh_8d["retired_devices"]], ["USB-B"])
+        self.assertEqual(fh_8d["alerts"], [])
+        with mock.patch.object(self.jobs.directory, "list", return_value=[{
+            "node_id": "node-8d", "name": "host-8d",
+            "connection": {"status": "ready"}, "snapshot": rem_snap_8d,
+        }]):
+            ew_8d = self.board._elsewhere()
+        self.assertTrue(ew_8d[0]["phones"][0]["retired"])
+
+        # 3f. R5 entity-first grouping & order-independence across /phones, _elsewhere, and fleet_health:
+        # (a) devices=[] + last_seen={USB-B: 8d, USB-B-wifi: 4d} -> EXACTLY 1 retired (at 4d), NEVER 2!
+        snap_both_ret = {
+            "at": now_ts,
+            "fleet": {"stale": False, "devices": [],
+                      "last_seen": {"USB-B": now_ts - 8 * 86400, "USB-B-wifi": now_ts - 4 * 86400}},
+            "queue": {"items": [], "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                {"device_id": "dual-ret", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"},
+            ]}}},
+        }
+        ph_both_ret = job_selection.phones("node-r5", "host-r5", snap_both_ret, connected=True)
+        self.assertEqual(len(ph_both_ret), 1)
+        self.assertTrue(ph_both_ret[0]["retired"])
+        self.assertAlmostEqual(ph_both_ret[0]["last_seen"], now_ts - 4 * 86400, delta=1.0)
+        fh_both_ret = fleet_health.evaluate(
+            local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+            remote_nodes=[{"node_id": "node-r5", "name": "host-r5",
+                           "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": snap_both_ret}],
+            now=now_ts,
+        )
+        self.assertEqual(len(fh_both_ret["retired_devices"]), 1)
+        self.assertAlmostEqual(fh_both_ret["retired_devices"][0]["last_seen_at"], now_ts - 4 * 86400, delta=1.0)
+        self.assertEqual(fh_both_ret["alerts"], [])
+        with mock.patch.object(self.jobs.directory, "list", return_value=[{
+            "node_id": "node-r5", "name": "host-r5", "connection": {"status": "ready"}, "snapshot": snap_both_ret,
+        }]):
+            ew_both_ret = self.board._elsewhere()
+        self.assertEqual(len(ew_both_ret[0]["phones"]), 1)
+        self.assertTrue(ew_both_ret[0]["phones"][0]["retired"])
+
+        # (b) devices=[] + last_seen={USB-B: 4d, USB-B-wifi: 3h} -> 0 retired and AT MOST 1 device_offline alert (NEVER 2)!
+        snap_one_alert = {
+            "at": now_ts,
+            "fleet": {"stale": False, "devices": [],
+                      "last_seen": {"USB-B": now_ts - 4 * 86400, "USB-B-wifi": now_ts - 3 * 3600}},
+            "queue": {"items": [], "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                {"device_id": "dual-alert", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"},
+            ]}}},
+        }
+        fh_one_alert = fleet_health.evaluate(
+            local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+            remote_nodes=[{"node_id": "node-r5", "name": "host-r5",
+                           "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": snap_one_alert}],
+            now=now_ts,
+        )
+        self.assertEqual(fh_one_alert["retired_devices"], [])
+        off_alerts = [a for a in fh_one_alert["alerts"] if a["kind"] == "device_offline"]
+        self.assertEqual(len(off_alerts), 1)
+        self.assertAlmostEqual(off_alerts[0]["last_seen_at"], now_ts - 3 * 3600, delta=1.0)
+
+        # (c) Order-independence with last_seen={} across BOTH [A, B] and [B, A]:
+        row_a = {"serial": "USB-B", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400}
+        row_b_off = {"serial": "USB-B-wifi", "model": "NX809J", "online": False, "last_seen_at": now_ts - 3 * 3600}
+        row_b_on = {"serial": "USB-B-wifi", "model": "NX809J", "online": True, "last_seen_at": now_ts}
+        for order in ([row_a, row_b_off], [row_b_off, row_a]):
+            snap_ord = {
+                "at": now_ts,
+                "fleet": {"stale": False, "devices": order, "last_seen": {}},
+                "queue": {"items": [], "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                    {"device_id": "dual-ord", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"},
+                ]}}},
+            }
+            ph_o = job_selection.phones("node-ord", "host-ord", snap_ord, connected=True)
+            self.assertEqual(len(ph_o), 1)
+            self.assertFalse(ph_o[0]["retired"])
+            self.assertAlmostEqual(ph_o[0]["last_seen"], now_ts - 3 * 3600, delta=1.0)
+            fh_o = fleet_health.evaluate(
+                local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+                remote_nodes=[{"node_id": "node-ord", "name": "host-ord",
+                               "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": snap_ord}],
+                now=now_ts,
+            )
+            self.assertEqual(fh_o["retired_devices"], [])
+            self.assertEqual(len(fh_o["devices"]), 1)
+            self.assertFalse(fh_o["devices"][0]["online"])
+            with mock.patch.object(self.jobs.directory, "list", return_value=[{
+                "node_id": "node-ord", "name": "host-ord", "connection": {"status": "ready"}, "snapshot": snap_ord,
+            }]):
+                ew_o = self.board._elsewhere()
+            self.assertFalse(ew_o[0]["phones"][0]["retired"])
+            self.assertAlmostEqual(ew_o[0]["phones"][0]["last_seen"], now_ts - 3 * 3600, delta=1.0)
+
+        for order in ([row_a, row_b_on], [row_b_on, row_a]):
+            snap_on = {
+                "at": now_ts,
+                "fleet": {"stale": False, "devices": order, "last_seen": {}},
+                "queue": {"items": [], "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                    {"device_id": "dual-on", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"},
+                ]}}},
+            }
+            ph_on = job_selection.phones("node-on", "host-on", snap_on, connected=True)
+            self.assertEqual(len(ph_on), 1)
+            self.assertTrue(ph_on[0]["online"])
+            self.assertFalse(ph_on[0]["retired"])
+            fh_on = fleet_health.evaluate(
+                local_node_id="node-local", local_node_name="local", local_fleet={"stale": False, "devices": []},
+                remote_nodes=[{"node_id": "node-on", "name": "host-on",
+                               "connection": {"status": "ready", "last_seen_at": now_ts}, "snapshot": snap_on}],
+                now=now_ts,
+            )
+            self.assertEqual(fh_on["retired_devices"], [])
+            self.assertEqual(len(fh_on["devices"]), 1)
+            self.assertTrue(fh_on["devices"][0]["online"])
+            with mock.patch.object(self.jobs.directory, "list", return_value=[{
+                "node_id": "node-on", "name": "host-on", "connection": {"status": "ready"}, "snapshot": snap_on,
+            }]):
+                ew_on = self.board._elsewhere()
+            self.assertTrue(ew_on[0]["phones"][0]["connected"])
+            self.assertFalse(ew_on[0]["phones"][0]["retired"])
+
+        # 3g. R6: Local Dash.home() entity grouping across all 3 multi-alias combos (both orders) +
+        #     same-source normalize_serial collision ["USB-B", "hdc:USB-B"] (both orders).
+        local_reg_dual = {"devices": [{"device_id": "phone", "aliases": ["USB-B", "USB-B-wifi"]}]}
+        local_queue_dual = {"items": [], "lease": {"device_scopes": {
+            "registry_revision": 1, "global": {"status": "clear"},
+            "devices": [{"device_id": "phone", "aliases": ["USB-B", "USB-B-wifi"], "status": "clear"}],
+        }}}
+        loc_4d = {"serial": "USB-B", "model": "NX809J", "online": False, "last_seen_at": now_ts - 4 * 86400}
+        loc_on = {"serial": "USB-B-wifi", "model": "NX809J", "online": True, "last_seen_at": now_ts}
+        loc_3h = {"serial": "USB-B-wifi", "model": "NX809J", "online": False, "last_seen_at": now_ts - 3 * 3600}
+        loc_8d = {"serial": "USB-B-wifi", "model": "NX809J", "online": False, "last_seen_at": now_ts - 8 * 86400}
+        from types import SimpleNamespace
+        fake_goals = SimpleNamespace(list=lambda: [], harness_support=lambda: False)
+        for pair, exp_online, exp_retired, exp_active_cards in (
+            ((loc_4d, loc_on), True, False, 1),
+            ((loc_4d, loc_3h), False, False, 1),
+            ((loc_4d, loc_8d), False, True, 0),
+        ):
+            for order in ([pair[0], pair[1]], [pair[1], pair[0]]):
+                snap_loc = {"devices": order, "last_seen": {}, "stale": False, "lock": {"status": "free", "lease": local_queue_dual["lease"]}}
+                with mock.patch.object(self.board, "goals", getattr(self.board, "goals", fake_goals), create=True), \
+                        mock.patch.object(self.board, "shot_dir", getattr(self.board, "shot_dir", self.jobs.dir), create=True), \
+                        mock.patch.object(self.board.monitor, "snapshot", return_value=snap_loc), \
+                        mock.patch.object(self.jobs.fleet, "snapshot", return_value=snap_loc), \
+                        mock.patch.object(self.jobs.dispatch, "snapshot", return_value=local_queue_dual), \
+                        mock.patch("device_registry.DeviceRegistry.read", return_value=local_reg_dual):
+                    c_h, h_doc = self.web("GET", "/home", steer=False)
+                    c_s, s_doc = self.web("GET", "/summary?refresh=1", steer=False)
+                    c_p, p_doc = self.web("GET", "/phones", steer=False)
+                self.assertEqual((c_h, c_s, c_p), (200, 200, 200))
+                non_null_slots = [sl for sl in h_doc["slots"] if sl is not None]
+                self.assertEqual(len(non_null_slots), 1)
+                self.assertIs(bool(non_null_slots[0]["online"]), exp_online)
+                self.assertIs(non_null_slots[0]["retired"], exp_retired)
+                active_home_cards = [sl for sl in non_null_slots if not sl["retired"]]
+                self.assertEqual(len(active_home_cards), exp_active_cards)
+                self.assertEqual(len(p_doc["items"]), 1)
+                self.assertIs(p_doc["items"][0]["online"], exp_online)
+                self.assertIs(p_doc["items"][0]["retired"], exp_retired)
+                self.assertEqual(s_doc["fleet_health"]["online_devices"], 1 if exp_online else 0)
+                self.assertEqual(s_doc["fleet_health"]["retired_devices_count"], 1 if exp_retired else 0)
+                if exp_retired:
+                    self.assertEqual(non_null_slots[0]["serial"], s_doc["fleet_health"]["retired_devices"][0]["serial"])
+
+        # Same-source normalize_serial collision: ["USB-B", "hdc:USB-B"] in BOTH [a, b] and [b, a] order!
+        col_reg = {"devices": [{"device_id": "hdc-phone", "aliases": ["USB-B", "hdc:USB-B"]}]}
+        col_queue = {"items": [], "lease": {"device_scopes": {
+            "registry_revision": 1, "global": {"status": "clear"},
+            "devices": [{"device_id": "hdc-phone", "aliases": ["USB-B", "hdc:USB-B"], "status": "clear"}],
+        }}}
+        col_a = {"serial": "USB-B", "model": "LMR-AL10", "online": False, "last_seen_at": now_ts - 4 * 86400}
+        col_b_on = {"serial": "hdc:USB-B", "model": "LMR-AL10", "online": True, "last_seen_at": now_ts}
+        col_b_3h = {"serial": "hdc:USB-B", "model": "LMR-AL10", "online": False, "last_seen_at": now_ts - 3 * 3600}
+        for b_row, exp_on, exp_alerts in ((col_b_on, True, 0), (col_b_3h, False, 1)):
+            for order in ([col_a, b_row], [b_row, col_a]):
+                snap_col = {"at": now_ts, "devices": order, "last_seen": {}, "stale": False,
+                            "lock": {"status": "free", "lease": col_queue["lease"]}}
+                # Direct fleet_health check (local + remote)
+                fh_col = fleet_health.evaluate(
+                    local_node_id="node-local", local_node_name="local",
+                    local_fleet={"stale": False, "devices": order, "last_seen": {}},
+                    local_scopes_devices=col_queue["lease"]["device_scopes"]["devices"],
+                    now=now_ts,
+                )
+                self.assertEqual(sum(1 for d in fh_col["devices"] if d["online"]), 1 if exp_on else 0)
+                self.assertEqual(fh_col["retired_devices"], [])
+                self.assertEqual(len([a for a in fh_col["alerts"] if a["kind"] == "device_offline"]), exp_alerts)
+                # Remote /phones + _elsewhere + local /home + /summary all agree
+                rem_snap_col = {"at": now_ts, "fleet": {"stale": False, "devices": order, "last_seen": {}}, "queue": col_queue}
+                ph_col = job_selection.phones("node-col", "host-col", rem_snap_col, connected=True)
+                self.assertEqual(len(ph_col), 1)
+                self.assertIs(ph_col[0]["online"], exp_on)
+                self.assertFalse(ph_col[0]["retired"])
+                with mock.patch.object(self.board, "goals", getattr(self.board, "goals", fake_goals), create=True), \
+                        mock.patch.object(self.board, "shot_dir", getattr(self.board, "shot_dir", self.jobs.dir), create=True), \
+                        mock.patch.object(self.board.monitor, "snapshot", return_value=snap_col), \
+                        mock.patch.object(self.jobs.fleet, "snapshot", return_value=snap_col), \
+                        mock.patch.object(self.jobs.dispatch, "snapshot", return_value=col_queue), \
+                        mock.patch.object(self.jobs.directory, "list", return_value=[{
+                            "node_id": "node-col", "name": "host-col", "connection": {"status": "ready"}, "snapshot": rem_snap_col,
+                        }]), \
+                        mock.patch("device_registry.DeviceRegistry.read", return_value=col_reg):
+                    _, h_col = self.web("GET", "/home", steer=False)
+                non_null_c = [sl for sl in h_col["slots"] if sl is not None]
+                self.assertEqual(len(non_null_c), 1)
+                self.assertIs(bool(non_null_c[0]["online"]), exp_on)
+                self.assertFalse(non_null_c[0]["retired"])
+                self.assertIs(h_col["elsewhere"][0]["phones"][0]["connected"], exp_on)
+                self.assertFalse(h_col["elsewhere"][0]["phones"][0]["retired"])
+
+        # 4. G-RT6 no double-rounding (52/55 -> pass_pct == 94.5, NOT 94.6!) & Chinese skip_reason_zh
+        svc = skills_gates.SkillsGatesService(jobs=self.jobs)
+        with mock.patch.object(svc, "_gate_telemetry", return_value=(
+            {"G-RT6": {"pass": 52, "fail": 3, "skip": 0, "other": 0}},
+            {"approved": 60, "vetoed": 23, "total_audits": 180},
+        )):
+            snap = svc.snapshot(selected_tags=["game:gi", "os:android", "api:vulkan", "stage:capture"])
+        grt6 = [g for g in snap["gates"] if g["id"] == "G-RT6"][0]
+        self.assertEqual(grt6["stats"]["pass_pct"], 94.5)
+        self.assertAlmostEqual(grt6["stats"]["pass_rate"], 52 / 55, places=5)
+        unmatched_reasons = " ".join(u["skip_reason_zh"] for u in snap["simulation"]["unmatched_skills"])
+        self.assertIn("洛克王国", unmatched_reasons)
+        self.assertIn("纯血鸿蒙 7.1", unmatched_reasons)
+        for leaked in ("game 不匹配", "stage 不匹配", "research", "remote-ops", "optimize", "diagnose"):
+            self.assertNotIn(leaked, unmatched_reasons)
+
+        # 5. Public device model -> market name + SoC/GPU catalog (official Huawei codes + word boundaries)
+        hw_pro_plus = fleet_health.describe_device_model("HUAWEI LMR-AL10")
+        self.assertEqual(hw_pro_plus["market_name"], "HUAWEI Pura 80 Pro+")
+        self.assertEqual(hw_pro_plus["gpu"], "Maleoon 920")
+        hw_ultra = fleet_health.describe_device_model("HUAWEI LMU-AL10")
+        self.assertEqual(hw_ultra["market_name"], "HUAWEI Pura 80 Ultra")
+        self.assertEqual(fleet_health.describe_device_model("XLMR-AL100"), {})
+        self.assertEqual(fleet_health.describe_device_model("MYNX809J2"), {})
+        hw_rm = fleet_health.describe_device_model("NX809J")
+        self.assertEqual(hw_rm["market_name"], "REDMAGIC 11 Pro")
+        self.assertEqual(hw_rm["gpu"], "Adreno 840")
+        code_sum, summary = self.web("GET", "/summary?refresh=1", steer=False)
+        self.assertEqual(code_sum, 200, summary)
+        self.assertIn("superseded_count", summary["redteam"])
+        self.assertIn("vetoed_active", summary["redteam"])
+        self.assertIn("vetoed_superseded", summary["redteam"])
+        self.assertIn("busy_device_refs", summary["fleet_health"])
+        self.assertIn("busy_device_entries", summary["fleet_health"])
+        self.assertIn("task_counts", summary)
+        self.assertGreaterEqual(summary["task_counts"]["active_chains"], 1)
+
+        # 5b. superseded_count includes superseded vetoed sets too (approved 1/2 + vetoed 1/2 -> superseded_count=2)
+        fake_rt_items = [
+            {"result_id": "r-app-1", "dataset": {"frames": 10}, "superseded_by": None},
+            {"result_id": "r-app-old", "dataset": {"frames": 10}, "superseded_by": "r-app-1"},
+            {"result_id": "r-veto-1", "dataset": {"frames": 10}, "superseded_by": None},
+            {"result_id": "r-veto-old", "dataset": {"frames": 10}, "superseded_by": "r-app-1"},
+        ]
+        fake_rt_smap = {
+            "r-app-1": {"audit_status": "approved"},
+            "r-app-old": {"audit_status": "approved"},
+            "r-veto-1": {"audit_status": "vetoed"},
+            "r-veto-old": {"audit_status": "vetoed"},
+        }
+        with mock.patch.object(self.jobs.results, "list", return_value={"items": fake_rt_items, "next_cursor": None}), \
+                mock.patch.object(self.jobs.redteam_signoff, "status_summary_map", return_value=fake_rt_smap):
+            code_ss, sum_ss = self.web("GET", "/summary?refresh=1", steer=False)
+        self.assertEqual(code_ss, 200, sum_ss)
+        self.assertEqual(sum_ss["redteam"]["vetoed"], 2)
+        self.assertEqual(sum_ss["redteam"]["vetoed_active"], 1)
+        self.assertEqual(sum_ss["redteam"]["vetoed_superseded"], 1)
+        self.assertEqual(sum_ss["redteam"]["superseded_count"], 2)
+
+        # 6. Strict `channel_contract` on /dash/api/datasets/tree leaves & rollups (zero fabrication)
+        def _std_full(present_keys):
+            return {
+                ch: {"present": ch in present_keys, "coverage_state": "full" if ch in present_keys else "missing",
+                     "frames": 10 if ch in present_keys else 0, "total_frames": 10}
+                for ch in dataset_tree.STANDARD_8_CHANNELS
+            }
+
+        cc_gi_ok = dataset_tree._evaluate_channel_contract(
+            "genshin",
+            _std_full({"tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"}),
+            {"extra_channels": []},
+            {"lit_hdr": "本管线精简采集未导出线性光照", "ui_layer": "本批纯 3D 场景无独立界面层"},
+            10,
+        )
+        self.assertTrue(cc_gi_ok["met"])
+        self.assertEqual(cc_gi_ok["required"], ["tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"])
+        # P1-1 counterexample: dynamic_mask with missing G-Buffer MUST NOT downgrade genshin/yh or promote unknown!
+        for bad_game, exp_met in (("genshin", False), ("yh", False), ("unknown_game", None)):
+            spec_dm = dataset_specs.compute_specs({
+                "frames": [{"frame": "0", "tiers": {"1080p": {
+                    "tonemapped": {"path": "t.png", "bytes": 10},
+                    "lit_hdr": {"path": "l.exr", "bytes": 10},
+                    "depth": {"path": "d.exr", "bytes": 10},
+                    "dynamic_mask": {"path": "dm.png", "bytes": 10},
+                }}}],
+            })
+            self.assertEqual(spec_dm["missing_channels"], {})
+            tree_dm = dataset_tree.build_dataset_tree(
+                result_items=[{
+                    "result_id": f"{bad_game}-dm-compact",
+                    "dataset": {"name": bad_game, "version": "compact", "frames": 1},
+                    "labels": {"game_id": {"genshin": "com.miHoYo.Yuanshen", "yh": "异环"}.get(bad_game, "com.example.unk"),
+                               "device": "REDMAGIC NX809J"},
+                }],
+                specs_by_id={f"{bad_game}-dm-compact": spec_dm},
+                signoff_map={},
+                game_names_map={"com.miHoYo.Yuanshen": "原神", "异环": "异环"},
+            )
+            lf_dm = tree_dm["tree"][0]["games"][0]["modalities"][0]["datasets"][0]
+            self.assertIs(lf_dm["channel_contract"]["met"], exp_met, bad_game)
+            self.assertEqual(tree_dm["summary"]["contract_met_sets"], 0, bad_game)
+            self.assertEqual(tree_dm["summary"]["contract_evaluated_sets"], 0 if exp_met is None else 1, bad_game)
+        # Missing a required channel (motion_vectors) MUST yield met=False even when missing_channels text exists!
+        cc_gi_missing_req = dataset_tree._evaluate_channel_contract(
+            "genshin",
+            _std_full({"tonemapped", "depth", "albedo", "normal", "material"}),
+            {"extra_channels": []},
+            {"motion_vectors": "未导出", "lit_hdr": "本管线未导出", "ui_layer": "纯 3D 无 HUD"},
+            10,
+        )
+        self.assertFalse(cc_gi_missing_req["met"])
+        # Unexplained or placeholder/defect non-required missing channel yields met=False on BOTH leaf & summary,
+        # while genuine technical explanations containing "未提供" / "不提供" yield met=True on BOTH leaf & summary!
+        reason_cases = [
+            ("", False),
+            ("—", False),
+            ("。", False),
+            ("a", False),
+            ("无", False),
+            ("未提供", False),
+            ("未记录", False),
+            ("缺少原因", False),
+            ("待定", False),
+            ("未说明", False),
+            ("N/A", False),
+            ("unknown", False),
+            ("待补充", False),
+            ("原因待补录", False),
+            ("丢失", False),
+            ("文件丢失", False),
+            ("导出文件缺失，无法读回", False),
+            ("UI 通道缺失", False),
+            ("管线未提供独立界面层，UI 已合成到成片", True),
+            ("管线不提供独立界面层，UI 已合成到成片", True),
+        ]
+        for ui_reason, expected_met in reason_cases:
+            spec_ph = dataset_specs.compute_specs({
+                "missing_channels": {
+                    "lit_hdr": "本管线精简采集未导出线性光照",
+                    **({"ui_layer": ui_reason} if ui_reason else {}),
+                },
+                "frames": [{"frame": "0", "tiers": {"1080p": {
+                    "tonemapped": {"path": "t.png", "bytes": 10},
+                    "depth": {"path": "d.exr", "bytes": 10},
+                    "motion_vectors": {"path": "mv.exr", "bytes": 10},
+                    "albedo": {"path": "a.png", "bytes": 10},
+                    "normal": {"path": "n.png", "bytes": 10},
+                    "material": {"path": "m.png", "bytes": 10},
+                }}}],
+            })
+            tree_ph = dataset_tree.build_dataset_tree(
+                result_items=[{
+                    "result_id": "gi-ph-compact",
+                    "dataset": {"name": "原神测试", "version": "compact", "frames": 1},
+                    "labels": {"game_id": "com.miHoYo.Yuanshen", "device": "REDMAGIC NX809J"},
+                }],
+                specs_by_id={"gi-ph-compact": spec_ph},
+                signoff_map={},
+                game_names_map={"com.miHoYo.Yuanshen": "原神"},
+            )
+            lf_ph = tree_ph["tree"][0]["games"][0]["modalities"][0]["datasets"][0]
+            self.assertIs(lf_ph["channel_contract"]["met"], expected_met, repr(ui_reason))
+            self.assertEqual(tree_ph["summary"]["contract_met_sets"], 1 if expected_met else 0, repr(ui_reason))
+            self.assertEqual(tree_ph["summary"]["contract_evaluated_sets"], 1, repr(ui_reason))
+        # UE4 Forward (roco) 3 core channels -> met=True when non-required channels explicitly explained
+        cc_roco = dataset_tree._evaluate_channel_contract(
+            "roco",
+            _std_full({"tonemapped", "lit_hdr", "depth"}),
+            {"extra_channels": ["dynamic_mask"]},
+            {
+                "motion_vectors": "前向渲染管线无 G-Buffer，改配动体掩码",
+                "albedo": "前向渲染管线无 G-Buffer，改配动体掩码",
+                "normal": "前向渲染管线无 G-Buffer，改配动体掩码",
+                "material": "前向渲染管线无 G-Buffer，改配动体掩码",
+                "ui_layer": "本批纯 3D 场景无独立界面层",
+            },
+            20,
+        )
+        self.assertTrue(cc_roco["met"])
+        self.assertEqual(cc_roco["required"], ["tonemapped", "lit_hdr", "depth"])
+        # UE5 Deferred (yh) 7 core channels -> met=True
+        cc_yh = dataset_tree._evaluate_channel_contract(
+            "yh",
+            _std_full({"tonemapped", "lit_hdr", "depth", "motion_vectors", "albedo", "normal", "material"}),
+            {"extra_channels": []},
+            {"ui_layer": "本批纯 3D 场景无独立界面层"},
+            15,
+        )
+        self.assertTrue(cc_yh["met"])
+        self.assertEqual(len(cc_yh["required"]), 7)
+        # Unknown pipeline -> met=None, required=[]
+        cc_unk = dataset_tree._evaluate_channel_contract("custom_app", _std_full({"tonemapped"}), {}, {}, 5)
+        self.assertIsNone(cc_unk["met"])
+        self.assertEqual(cc_unk["required"], [])
+        self.assertEqual(cc_unk["profile_zh"], "管线待核")
+        # Live /dash/api/datasets/tree exposes leaf channel_contract and rollup/summary counters
+        code_tr, tree_doc = self.web("GET", "/datasets/tree?include_raw=1", steer=False)
+        self.assertEqual(code_tr, 200, tree_doc)
+        self.assertIn("contract_met_sets", tree_doc["summary"])
+        self.assertIn("contract_evaluated_sets", tree_doc["summary"])
+        blitz_leaves = [
+            lf for osn in tree_doc["tree"] for gn in osn["games"] for mn in gn["modalities"] for lf in mn["datasets"]
+            if lf["result_id"] == "gi-blitz-inferred-compact"
+        ]
+        self.assertEqual(len(blitz_leaves), 1)
+        # gi-blitz-inferred-compact had 5 channels (missing motion_vectors) -> strictly met=False!
+        self.assertFalse(blitz_leaves[0]["channel_contract"]["met"])
+
+        # 7. Canonical `busy_device_refs` & `busy_device_entries` deduplicate aliases, match exact `/phones` refs,
+        #    exclude disappeared devices on ready remote nodes, and fail closed when directory.list() raises OSError.
+        fake_reg = {"devices": [
+            {"device_id": "RM11Pro", "serial": "LOCALSER1", "aliases": ["LOCALSER1", "LOCALALIAS2"]},
+            {"device_id": "HMReg", "serial": "simA", "aliases": ["simA"]},
+        ]}
+        fake_fh = {
+            "ok": True,
+            "nodes": [
+                {"node_id": self.node_id, "name": "local", "local": True, "status": "ready"},
+                {"node_id": "remote-node-1", "name": "remote-1", "local": False, "status": "ready"},
+            ],
+            "devices": [
+                {"node_id": self.node_id, "serial": "LOCALSER1", "online": True},
+                {"node_id": self.node_id, "serial": "LOCALALIAS2", "online": True},
+                {"node_id": self.node_id, "serial": "hdc:simA", "online": True},
+                {"node_id": "remote-node-1", "serial": "REMSER1", "online": True},
+            ],
+            "retired_nodes": [], "retired_devices": [], "alerts": [],
+        }
+        fake_remote_nodes = [{
+            "node_id": "remote-node-1", "name": "remote-1",
+            "connection": {"status": "ready"},
+            "snapshot": {
+                "fleet": {"stale": False, "devices": [{"serial": "REMSER1", "model": "LMU-AL10", "online": True}]},
+                "queue": {"items": [], "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                    {"device_id": "HM71-Pura80Ultra", "aliases": ["REMSER1"], "status": "clear"},
+                ]}}},
+            },
+        }]
+        fake_pw = {
+            "now": now_ts,
+            "local": {
+                "LOCALSER1": {"job_id": "222222222222", "label": "capture-gi"},
+                "LOCALALIAS2": {"job_id": "222222222222", "label": "capture-gi"},
+                "hdc:simA": {"job_id": "444444444444", "label": "capture-hdc"},
+            },
+            "remote": {
+                "remote-node-1/HM71-Pura80Ultra": {"job_id": "333333333333", "label": "capture-hm71"},
+                "remote-node-1/old-device": {"job_id": "555555555555", "label": "stale-device"},
+            },
+        }
+        fake_local_queue = {
+            "items": [],
+            "lease": {"device_scopes": {"registry_revision": 1, "global": {"status": "clear"}, "devices": [
+                {"device_id": "RM11Pro", "aliases": ["LOCALSER1", "LOCALALIAS2"], "status": "clear"},
+                {"device_id": "HMReg", "aliases": ["simA"], "status": "clear"},
+            ]}},
+        }
+        with mock.patch("dash.fleet_health.evaluate", return_value=fake_fh), \
+                mock.patch.object(self.board, "_phone_work", return_value=fake_pw), \
+                mock.patch.object(self.jobs.dispatch, "snapshot", return_value=fake_local_queue), \
+                mock.patch.object(self.jobs.directory, "list", return_value=fake_remote_nodes), \
+                mock.patch("device_registry.DeviceRegistry.read", return_value=fake_reg):
+            code_sb, sum_busy = self.web("GET", "/summary?refresh=1", steer=False)
+        self.assertEqual(code_sb, 200, sum_busy)
+        expected_local_ref = f"{self.node_id}/RM11Pro"
+        expected_hdc_ref = f"{self.node_id}/hdc%3AsimA"
+        expected_remote_ref = "remote-node-1/HM71-Pura80Ultra"
+        self.assertEqual(sum_busy["fleet_health"]["busy_devices"], 3)
+        self.assertEqual(sum_busy["fleet_health"]["busy_device_refs"],
+                         [expected_local_ref, expected_hdc_ref, expected_remote_ref])
+        entries_by_ref = {e["ref"]: e for e in sum_busy["fleet_health"]["busy_device_entries"]}
+        self.assertEqual(entries_by_ref[expected_local_ref]["device_id"], "RM11Pro")
+        self.assertTrue(entries_by_ref[expected_local_ref]["local"])
+        self.assertEqual(entries_by_ref[expected_hdc_ref]["device_id"], "hdc:simA")
+        self.assertEqual(entries_by_ref[expected_remote_ref]["device_id"], "HM71-Pura80Ultra")
+        self.assertEqual(entries_by_ref[expected_remote_ref]["serial"], "REMSER1")
+        self.assertFalse(entries_by_ref[expected_remote_ref]["local"])
+        # When lease is unknown (no device_scopes), summary busy_device_refs matches `/phones` fallback `/simA` (NOT `/sim-A`)
+        fake_fh_unk = {
+            "ok": True,
+            "nodes": [{"node_id": self.node_id, "name": "local", "local": True, "status": "ready"}],
+            "devices": [{"node_id": self.node_id, "serial": "simA", "online": True}],
+            "retired_nodes": [], "retired_devices": [], "alerts": [],
+        }
+        fake_pw_unk = {"now": now_ts, "local": {"simA": {"job_id": "666666666666", "label": "unknown-lease"}}, "remote": {}}
+        with mock.patch("dash.fleet_health.evaluate", return_value=fake_fh_unk), \
+                mock.patch.object(self.board, "_phone_work", return_value=fake_pw_unk), \
+                mock.patch.object(self.jobs.dispatch, "snapshot", return_value={"items": [], "lease": {"status": "unknown"}}), \
+                mock.patch("device_registry.DeviceRegistry.read", return_value={"devices": [{"device_id": "sim-A", "aliases": ["simA"]}]}):
+            code_su, sum_unk = self.web("GET", "/summary?refresh=1", steer=False)
+        self.assertEqual(code_su, 200, sum_unk)
+        self.assertEqual(sum_unk["fleet_health"]["busy_device_refs"], [f"{self.node_id}/simA"])
+        # Fail-closed when directory.list() raises OSError
+        with mock.patch.object(self.jobs.directory, "list", side_effect=OSError("dir unavailable")), \
+                mock.patch.object(self.jobs.center.targets, "active_rows", return_value=[fake_ghost]):
+            self.assertEqual(self.board._remote_holders(), {})
 
 
 if __name__ == "__main__":

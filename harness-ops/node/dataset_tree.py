@@ -16,6 +16,7 @@ import re
 
 import dataset_catalog
 import dataset_specs
+import fleet_health
 
 STANDARD_8_CHANNELS = dataset_specs.STANDARD_8_CHANNELS
 CHANNEL_LABELS = dataset_specs.CHANNEL_LABELS
@@ -155,6 +156,85 @@ def _leaf_channel_state(ch_info):
     return "missing"
 
 
+_NON_WORD_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_EDGE_PUNCT_RE = re.compile(r"^[\s\W_]+|[\s\W_]+$", re.UNICODE)
+_PLACEHOLDER_EXACT_RE = re.compile(
+    r"^(?:无|暂无|待定|待核|待补充|待补录|原因待补录|未知|原因未知|原因不明|无原因|无说明|未说明|未提供|未记录"
+    r"|缺少原因|缺失原因|原因缺失|缺原因|未提供原因|未记录原因|未说明原因|原因未提供|原因未记录|原因未说明"
+    r"|n/?a|none|null|unknown|todo|tbd|missing|not\s+provided|no\s+reason)$",
+    re.I | re.UNICODE,
+)
+_DEFECT_MISSING_RE = re.compile(
+    r"(?:原因待补录|待补录|待补充|待定|待核|缺少原因|缺失原因|原因缺失|缺原因|原因未知|原因不明|无原因|无说明"
+    r"|未提供原因|未记录原因|未说明原因|原因未提供|原因未记录|原因未说明"
+    r"|缺失|丢失|损坏|丢帧|黑屏|失败|错误|异常|截断|崩溃|漏导|漏采"
+    r"|\bn/?a\b|\bnone\b|\bnull\b|\bunknown\b|\btodo\b|\btbd\b|\bmissing\b|\blost\b|\bdrop(?:ped)?\b"
+    r"|defect|corrupt|broken|error|failed)",
+    re.I,
+)
+
+
+def _is_valid_missing_reason(reason):
+    """True only when a manifest-declared missing-channel reason is a substantive technical explanation."""
+    txt = str(reason or "").strip()
+    if not txt:
+        return False
+    core = _EDGE_PUNCT_RE.sub("", txt)
+    if not core or _PLACEHOLDER_EXACT_RE.match(core):
+        return False
+    if len(_NON_WORD_RE.sub("", core)) < 2:
+        return False
+    if _DEFECT_MISSING_RE.search(txt):
+        return False
+    return True
+
+
+def _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames):
+    """Strictly evaluate channel completeness against known game pipeline contracts (zero fabrication).
+
+    Returns `{"met": True | False | None, "required": [...], "profile_zh": "..."}`.
+    - Known game pipelines are matched strictly by `game_key` (`genshin` / `yh` / `roco`) and can NEVER
+      be downgraded by auxiliary channels like `dynamic_mask`.
+    - Unknown game pipelines always stay `{"met": None, "required": [], "profile_zh": "管线待核"}`.
+    - `met` is `True` only when `frames > 0`, every required channel has `coverage_state == "full"`,
+      and every non-required standard channel is either `full` or carries an explicit, non-placeholder,
+      non-defect explanation in `missing_channels`.
+    """
+    if game_key == "genshin":
+        required = ["tonemapped", "depth", "motion_vectors", "albedo", "normal", "material"]
+        profile_zh = "Unity 延迟渲染 · 6 核心通道"
+    elif game_key == "yh":
+        required = ["tonemapped", "lit_hdr", "depth", "motion_vectors", "albedo", "normal", "material"]
+        profile_zh = "UE5 延迟渲染 Vulkan · 7 核心通道"
+    elif game_key == "roco":
+        required = ["tonemapped", "lit_hdr", "depth"]
+        profile_zh = "UE4 前向渲染 · 3 核心通道"
+    else:
+        return {"met": None, "required": [], "profile_zh": "管线待核"}
+
+    if int(frames or 0) <= 0:
+        return {"met": False, "required": required, "profile_zh": profile_zh}
+
+    for ch in required:
+        if _leaf_channel_state((std_ch or {}).get(ch)) != "full":
+            return {"met": False, "required": required, "profile_zh": profile_zh}
+
+    req_set = set(required)
+    missing_map = missing_ch if isinstance(missing_ch, dict) else {}
+    for ch in STANDARD_8_CHANNELS:
+        if ch in req_set:
+            continue
+        st = _leaf_channel_state((std_ch or {}).get(ch))
+        if st == "full":
+            continue
+        if st == "partial":
+            return {"met": False, "required": required, "profile_zh": profile_zh}
+        if not _is_valid_missing_reason(missing_map.get(ch)):
+            return {"met": False, "required": required, "profile_zh": profile_zh}
+
+    return {"met": True, "required": required, "profile_zh": profile_zh}
+
+
 def _rollup_empty():
     return {
         "total_sets": 0,
@@ -164,6 +244,8 @@ def _rollup_empty():
         "pending_sets": 0,
         "total_frames": 0,
         "approved_frames": 0,
+        "contract_met_sets": 0,
+        "contract_evaluated_sets": 0,
         "channel_present_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
         "channel_full_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
         "channel_partial_sets": {ch: 0 for ch in STANDARD_8_CHANNELS},
@@ -181,6 +263,11 @@ def _add_leaf_to_rollup(rollup, leaf):
         rollup["vetoed_sets"] += 1
     else:
         rollup["pending_sets"] += 1
+    cc = leaf.get("channel_contract") or {}
+    if cc.get("met") is not None:
+        rollup["contract_evaluated_sets"] += 1
+        if cc.get("met") is True:
+            rollup["contract_met_sets"] += 1
     qa = leaf.get("quality_annotations") or {}
     has_qa_issue = (
         int(qa.get("flagged_frames") or 0) > 0
@@ -480,8 +567,12 @@ def build_dataset_tree(
             online_flag = False
         else:
             online_flag = None
+        mdl_str = dev.get("model") or obs.get("model") or "未知机型"
+        hw = fleet_health.describe_device_model(mdl_str)
         bucket["devices"].append({
-            "model": dev.get("model") or obs.get("model") or "未知机型",
+            "model": mdl_str,
+            **({"market_name": hw["market_name"], "soc": hw["soc"], "gpu": hw["gpu"],
+                "display_model": hw["display_model"]} if hw else {}),
             "brand": obs.get("brand"),
             "os": dev.get("os") or obs.get("os") or info["os_label"],
             "transport": dev.get("transport") or obs.get("transport") or "adb",
@@ -580,12 +671,16 @@ def build_dataset_tree(
         missing_ch = specs.get("missing_channels") or {}
         qa = specs.get("quality_annotations") or {"available": False, "flagged_frames": 0}
 
+        hw_leaf = fleet_health.describe_device_model(dev_label)
+        channel_contract = _evaluate_channel_contract(game_key, std_ch, std_cov, missing_ch, frames)
         leaf = {
             "result_id": rid,
             "name": ds.get("name") or rid,
             "version": ds.get("version"),
             "purpose": ds.get("purpose"),
             "device": dev_label or None,
+            **({"market_name": hw_leaf["market_name"], "soc": hw_leaf["soc"], "gpu": hw_leaf["gpu"],
+                "display_model": hw_leaf["display_model"]} if hw_leaf else {}),
             "os_key": os_info["os_key"],
             "os_label": os_info["os_label"],
             "os_detail": os_info["os_detail"],
@@ -605,6 +700,7 @@ def build_dataset_tree(
             "tiers": specs.get("tiers") or [],
             "standard_channels": std_ch,
             "standard_coverage": std_cov,
+            "channel_contract": channel_contract,
             "missing_channels": missing_ch,
             "quality_annotations": qa,
             "native_preview_list_url": f"/dash/api/results/{rid}/download?list=1",

@@ -525,6 +525,21 @@ class NodeResults:
         cursor = encode_cursor([self.node_id, filters, upper, rows[limit - 1]["sequence"]]) if len(rows) > limit else None
         return {"schema_version": 1, "node_id": self.node_id, "items": items, "next_cursor": cursor}
 
+    def dataset_version_stamps(self):
+        """Batch-read `(registered_at, sha256(manifest+observations))` per dataset in one SQLite query."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT result_id, registered_at, manifest, observations FROM results "
+                "WHERE json_extract(manifest, '$.dataset') IS NOT NULL"
+            ).fetchall()
+        stamps = {}
+        for row in rows:
+            digest = hashlib.sha256(
+                (str(row["manifest"] or "") + "\n" + str(row["observations"] or "")).encode("utf-8")
+            ).hexdigest()[:16]
+            stamps[row["result_id"]] = (row["registered_at"], digest)
+        return stamps
+
     def _open_source(self, source):
         if source["kind"] == "attachment":
             root = SafeRoot(self.jobs.data_root)
@@ -621,7 +636,7 @@ class NodeResults:
         receipt = json.loads(row["receipt"])
         return (row["content"], {"size": receipt["size"], "sha256": receipt["sha256"], "kind": "json"}) if source else receipt
 
-    def source(self, rid, name, *, media_kind=None):
+    def source(self, rid, name, *, media_kind=None, include_source_path=False):
         row = self._row(rid)
         sources, observations = json.loads(row["manifest"])["sources"], json.loads(row["observations"])
         pair = next(((s, o) for s, o in zip(sources, observations) if s["name"] == name), None)
@@ -648,7 +663,15 @@ class NodeResults:
                 raise ResultError(409, "result_source_changed", "source changed before the download snapshot was prepared")
             if observation.get("sha256") and info["sha256"] != observation["sha256"]:
                 raise ResultError(409, "result_source_changed", "source bytes no longer match the registered JSON")
-            return stream, {"kind": "file", **info, **({"media": media} if media is not None else {})}
+            extra_meta = {}
+            if media is not None:
+                extra_meta["media"] = media
+            if include_source_path:
+                src_path = source.get("path") if source.get("kind") == "job_output" else (
+                    source.get("filename") or source.get("name") or ""
+                )
+                extra_meta["_source_path"] = str(src_path or "")
+            return stream, {"kind": "file", **info, **extra_meta}
         except BaseException:
             stream.close()
             raise
