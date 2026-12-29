@@ -59,6 +59,97 @@ class DashSlimPR2Tests(unittest.TestCase):
             if sc is not None and hasattr(sc, "close"):
                 sc.close(timeout=5.0)
 
+    def test_blitz_home_discloses_alerts_storage_and_active_counts_and_retries_reads_only(self):
+        summary = {"redteam": {"approved": 0, "vetoed": 9, "vetoed_active": 2, "vetoed_superseded": 7},
+                   "fleet_health": {"online_devices": 1, "total_devices": 1, "busy_devices": 1,
+                                    "busy_device_refs": ["node/one"],
+                                    "alerts": [{"detail": "需要检查设备供电和采样记录" * 6 + "尾部信息"}]},
+                   "storage": {"disks": [{"name": "中心", "id": "center", "free_bytes": 1024}]}}
+        home = {"tasks": [], "now": 123, "slots": [], "agents": [], "questions": [], "reviews": [],
+                "elsewhere": [{"name": "测试节点", "connected": True, "phones": [
+                    {"serial": "one", "ref": "node/one", "connected": True, "model": "Phone", "idle": True}]}],
+                "task_counts": {"active_chains": 3, "delivered_chains": 19, "delivered_tasks": 35}}
+        attempts = []
+
+        def flaky(route):
+            attempts.append(route.request.method)
+            if len(attempts) == 1:
+                route.fulfill(status=503)
+            else:
+                route.fulfill(json=summary)
+
+        with self._browser_page() as page:
+            page.route("**/api/summary", flaky)
+            page.route("**/api/home", lambda route: route.fulfill(json=home))
+            page.goto("http://%s:%d/dash" % self.address)
+            page.wait_for_selector("#kpi-fleet-sub summary")
+            self.assertEqual(attempts, ["GET", "GET"])
+            self.assertIn("VETO 2", page.inner_text("#kpi-redteam-sub"))
+            self.assertIn("19 条主线 · 35 份报告", page.inner_text("#reports-count"))
+            self.assertIn("使用中", page.inner_text(".phone-card"))
+            page.click("#kpi-fleet-sub summary")
+            self.assertIn("尾部信息", page.inner_text("#kpi-fleet-sub"))
+            page.click("#disk-open")
+            self.assertIn("1.0 KB", page.inner_text("#storage-space"))
+            page.keyboard.press("Escape")
+            page.route("**/api/not-sent", flaky)
+            attempts.clear()
+            status = page.evaluate("async () => (await HGTarget.fetch('/dash/api/not-sent',{method:'POST'})).status")
+            self.assertEqual(status, 503)
+            self.assertEqual(attempts, ["POST"])
+        self._drain_caches()
+
+    def test_catalog_closed_samples_long_purpose_and_read_only_tabs(self):
+        """Real four-line copy stays above the version. No reads per tab, or media for a closed branch."""
+        from test_dataset_download import png
+        jid = "c71000000001"
+        root = Path(self.jobs.path(jid, "out"))
+        root.mkdir(parents=True, exist_ok=True)
+        self.jobs._write_meta(jid, {"id": jid, "bin": "custom", "argv": ["capture"], "started": 1, "exit": 0})
+        (root / "preview.png").write_bytes(png((210, 94), (15, 40, 72)))
+        (root / "dataset-manifest.json").write_text(json.dumps({"frames": []}))
+        copy = ("纯血鸿蒙 7.1 GLES 原神枫丹陆地连续帧采集，沿水道从石桥走向花园，记录半透明水面、树叶和远坡阴影。"
+                "同一条路线保持相机高度不变，逐帧对照台阶边缘的阴影过渡和掠射角下的深度精度。已保留角色转身、移步时的全屏运动矢量，"
+                "便于按地面纹理与远景轮廓复核深度翻转后的重投影。近景重点查看树梢、衣摆及草叶，远景检查桥栏和树冠是否出现细碎闪烁。"
+                "逐档检查同一帧的边缘、透明界面和角色前景边界，比较角色静止和运动时的实际效果。")
+        register = self.cli
+
+        def with_copy(method, path, body):
+            body["dataset"]["purpose"] = copy
+            return register(method, path, body)
+
+        with mock.patch.object(self, "cli", side_effect=with_copy):
+            for i in range(10):
+                self._reg_ds(jid, f"fixture-burst-{i}-compact", device="OpenHarmony 7.1 GLES")
+        urls = []
+        with self._browser_page() as page:
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.on("request", lambda req: urls.append(req.url))
+            page.goto("http://%s:%d/dash/datasets?status=pending" % self.address, wait_until="networkidle")
+            page.wait_for_selector(".ds-sample img", state="attached")
+            self.assertEqual(page.locator(".ds-sample img[src]").count(), 0)
+            self.assertFalse(any("thumb=1" in u for u in urls))
+            for status in ("approved", "vetoed", "archived", "pending"):
+                page.click(f'[data-filter-status="{status}"]')
+            page.wait_for_selector(".ds-sample img", state="attached")
+            for name in ("samples", "specs", "storage"):
+                self.assertEqual(sum("/api/datasets/" + name in u for u in urls), 1, name)
+            page.click('.coverage-cell[aria-label^="纯血鸿蒙 7.1 原神"]')
+            page.wait_for_selector(".ds-sample img[src]")
+            self.assertEqual(page.locator(".ds-sample img").first.get_attribute("loading"), "lazy")
+            self.assertEqual(page.locator(".ds-sample img").first.get_attribute("decoding"), "async")
+            for width in (1440, 390):
+                page.set_viewport_size({"width": width, "height": 900})
+                page.wait_for_selector(".ds-version:visible")
+                lines, gap = page.locator(".ds-purpose:visible").first.evaluate("""e => [
+                    e.offsetHeight / parseFloat(getComputedStyle(e).lineHeight),
+                    e.closest('tbody').querySelector('.ds-version').getBoundingClientRect().top - e.getBoundingClientRect().bottom]""")
+                self.assertGreaterEqual(lines, 3.9)
+                self.assertGreaterEqual(gap, 8)
+                self.assertEqual(page.evaluate("document.documentElement.scrollWidth - innerWidth"), 0)
+        self._drain_caches()
+
+
     def test_catalog_all_branches_annotations_and_pixel_comparison(self):
         """Walk an empty branch and a tagged, mixed-resolution frame through the real download handler."""
         from test_dataset_download import png
@@ -88,7 +179,7 @@ class DashSlimPR2Tests(unittest.TestCase):
                 page.wait_for_selector(".level-os")
                 self.assertTrue(page.locator('[data-filter-status=approved]').get_attribute("aria-pressed") == "true")
                 self.assertIsNone(page.evaluate("""() => HGCatalog.channel({channels:[{key:"ui"}]}, "ui_layer")"""))
-                self.assertIn("待补录", page.evaluate("""() => HGCatalog.reason({channels:[]}, "ui_layer",
+                self.assertIn("未列该通道", page.evaluate("""() => HGCatalog.reason({channels:[]}, "ui_layer",
                     {os:"纯血鸿蒙 7.1",api:"GLES"})"""))
                 self.assertNotIn("B", page.evaluate("""() => HGCatalog.explain("motion_vectors",{game:"原神"})"""))
                 self.assertIn("B=1", page.evaluate("""() => HGCatalog.explain("motion_vectors",{game:"异环"})"""))
@@ -106,6 +197,11 @@ class DashSlimPR2Tests(unittest.TestCase):
                 page.click('.coverage-cell[aria-label^="纯血鸿蒙 7.1 原神"]')
                 page.click("button.ds-open")
                 page.wait_for_selector(".frame-notes")
+                notes = page.locator(".level-type:visible .channel-summary button")
+                self.assertIn("线性光照 lit_hdr", notes.nth(1).get_attribute("title"))
+                notes.nth(1).click()
+                self.assertIn("全帧齐全", notes.nth(1).inner_text())
+                self.assertNotIn("缺 ·", page.inner_text(".channel-panel"))
                 self.assertIn("1/2 帧带标签", page.inner_text(".frame-notes"))
                 self.assertIn("· scene-1816 前景遮挡", page.inner_text(".frame-notes"))
                 self.assertIn("只采三维场景", page.inner_text(".channel-list"))
@@ -113,13 +209,19 @@ class DashSlimPR2Tests(unittest.TestCase):
                 self.assertEqual(requests, [])
                 page.evaluate("Object.defineProperty(window,'devicePixelRatio',{get:()=>2})")
                 page.locator(".originals button").first.click()
+                page.wait_for_selector("#zoom-toggle:enabled")
+                self.assertTrue(page.eval_on_selector("#zoom img", "i=>i.width <= i.parentNode.clientWidth && i.height <= i.parentNode.clientHeight"))
+                page.click("#zoom-toggle")
                 page.wait_for_selector("#zoom img.ds-original")
                 self.assertIn("3212 × 1440", page.inner_text("#zoom-status"))
                 self.assertEqual(page.locator("#zoom img").evaluate("i => i.offsetWidth"), 1606)
                 page.click("#zoom-compare")
                 page.wait_for_selector(".pixel-stage > div:nth-child(2) img")
                 page.click('[data-zoom="4"]')
-                self.assertEqual(page.locator("#zoom img").evaluate_all("a=>a.map(i=>i.offsetWidth)"), [6424, 2408])
+                self.assertEqual(page.locator("#zoom img").evaluate_all("a=>a.map(i=>i.offsetWidth)"), [6424, 6424])
+                page.locator(".pixel-stage > div").first.evaluate("e=>e.scrollTo(480,720)")
+                page.wait_for_function("() => document.querySelector('.pixel-stage > div:last-child').scrollTop === 720")
+                self.assertEqual(page.locator(".pixel-stage > div").last.evaluate("e=>e.scrollLeft"), 480)
                 self.assertEqual(len(requests), 2)
                 self.assertTrue(all("thumb" not in url and "channel=tonemapped" in url and "inline=1" in url for url in requests))
                 page.keyboard.press("Escape")
@@ -333,6 +435,10 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertEqual(page.get_attribute("a.m-back", "href"), "/dash")
             self.assertEqual(page.locator("#m-defect-table tbody tr").count(), 14)
             self.assertIn("G-RT11", page.text_content("#sec-extend"))
+            self.assertFalse(page.is_visible("#m-cli-cmds"))
+            self.assertFalse(page.is_visible("#m-defect-table th:nth-child(3)"))
+            page.check("#m-versions")
+            self.assertTrue(page.is_visible("#m-defect-table th:nth-child(3)"))
             self.assertIn("632043c", page.text_content("#m-defect-table"))
 
             self.assertIn("20/20", page.text_content("#m-defect-table"))

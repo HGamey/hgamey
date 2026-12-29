@@ -70,6 +70,40 @@ class DatasetPairedPreviewTests(unittest.TestCase):
         self.dataset("ds-named", "named-tiers", [out(f"s{i}", "a4a4a4a4a4a4", rel) for i, rel in enumerate(named)])
         self.dataset("ds-flat", "plain-frames", [out("frame", "a4a4a4a4a4a4", "shots/frame_0001.png")])
 
+    def test_display_planes_only_use_one_approved_frame_and_thumbnail_urls(self):
+        self.register_datasets()
+        leaf = {"result_id": "ds-paired", "status_bucket": "approved", "manifest_matches": True,
+                "os_label": "Android", "game_name": "示例", "standard_channels": {},
+                "channel_contract": {"met": True, "profile_zh": "前向渲染"}}
+        tree = {"standard_channels": [], "tree": [{"games": [{"modalities": [{"datasets": [leaf]}]}]}]}
+        with self._browser_page() as page:
+            def summary(route):
+                value = route.fetch().json()
+                value["redteam"]["approved"] = 1
+                route.fulfill(json=value)
+            page.route("**/api/summary", summary)
+            page.route("**/api/datasets/tree", lambda route: route.fulfill(json=tree))
+            page.goto("http://%s:%d/dash/command" % self.address)
+            page.wait_for_function("() => document.querySelectorAll('.plane img').length === 2", timeout=6000)
+            images = page.locator(".plane img").evaluate_all("nodes => nodes.map(img=>img.src)")
+            self.assertEqual(len(images), 2)
+            self.assertTrue(all("thumb=1" in url and "%2Ff1%2F" in url and "detail" not in url for url in images))
+            self.assertNotIn("示意", page.inner_text("#channel-note"))
+            page.click('[data-channel="3"]')
+            self.assertIn("清单示意", page.inner_text("#channel-note"))
+            page.keyboard.press("3")
+            self.assertIn("1 / 1 套达标", page.inner_text("#title"))
+            self.assertIn("前向渲染", page.inner_text("#lead"))
+            # Named pictures use registered result URLs. Convert only available sources
+            # to the thumbnail API, and never fetch a full image into the display stack.
+            leaf["result_id"] = "ds-named"
+            page.goto("http://%s:%d/dash/showcase" % self.address)
+            page.wait_for_selector(".plane img", timeout=6000)
+            images = page.locator(".plane img").evaluate_all("nodes => nodes.map(img=>img.src)")
+            self.assertEqual(len(images), 1)
+            self.assertIn("thumb=1", images[0])
+            self.assertIn("%2Fg1%2F", images[0])
+
     def test_a_multi_tier_dataset_opens_as_frames_with_tiers_side_by_side(self):
         self.register_datasets()
         with self._browser_page() as page:
@@ -93,7 +127,7 @@ class DatasetPairedPreviewTests(unittest.TestCase):
             self.assertTrue(first.locator(".ds-pair-row").evaluate(
                 "row => new Set([...row.children].map(c => Math.round(c.getBoundingClientRect().top))).size === 1"), "tiers side by side")
 
-            self.assertEqual(page.locator(".ds-pairs .ds-pair-choice").nth(0).locator("button").all_text_contents(), ["成品画面", "深度"])
+            self.assertEqual(page.locator(".ds-pairs .ds-pair-choice").nth(0).locator("button").all_text_contents(), ["成片", "深度"])
             page.click('.ds-pairs .ds-pair-choice button:has-text("深度")')
             page.wait_for_function("() => [...document.querySelectorAll('.ds-pair-frame')][0].querySelectorAll('img[alt$=\".depth.png\"]').length === 3")
             page.click('.ds-pairs .ds-pair-choice button:has-text("细节")')

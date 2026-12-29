@@ -15,7 +15,7 @@ window.HGPhoneState = (() => {
     const seen = item.observation || {}, read = seen.online != null;
     const state = !item.connected ? 'off' : item.stale ? 'old' : 'on';
     return {state, online: state !== 'off', read: read && item.sampled_at, seen: read, last: item.last_seen,
-            title: seen.brand && seen.model ? `${seen.brand} ${seen.model}` : item.model || item.device_id,
+            title: item.display_model || (seen.brand && seen.model ? `${seen.brand} ${seen.model}` : item.model || item.device_id),
             os: os(seen.os), root: read ? !!seen.root : null, transport: seen.transport};
   }
   const lastSeen = phone => phone.state === 'off' && phone.last ? `最后在线 ${age(phone.last)}` : '';

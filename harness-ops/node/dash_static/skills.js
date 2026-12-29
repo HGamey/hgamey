@@ -28,8 +28,39 @@ window.HGSkills = (() => {
   }
   const fetchTags = tags => api('skills-gates?' + new URLSearchParams({tags:tags.join(',')}));
   const picks = ['os:android','game:gi','api:vulkan','stage:capture'];
-  function controls(groups) {
-    for (const [group, title] of Object.entries({os:'系统',game:'游戏',api:'图形接口',stage:'阶段',mode:'操控',engine:'引擎',gpu:'架构'})) {
+  const groupsZh = {os:'系统',game:'游戏',api:'图形接口',stage:'阶段',mode:'操控',engine:'引擎',gpu:'架构'};
+  // Mirror match_skills for the diagram only. Scheduling still verifies against the node.
+  function simulate(skills, tags) {
+    const matched = [], skipped = [], activated = new Set();
+    const selected = new Map(tags.map(tag => [tag.split(':')[0],tag]));
+    for (const item of skills) {
+      const declared = item.tags || [];
+      const global = item.layer === 'universal' && declared.includes('scope:all-games');
+      const shared = declared.filter(tag => tags.includes(tag)).sort();
+      let why = '';
+      for (const [group, title] of Object.entries(groupsZh)) {
+        if (group === 'stage' && global) continue;
+        const accepts = declared.filter(t => t.startsWith(group + ':'));
+        if (!accepts.length) continue;
+        const picked = selected.get(group);
+        if (group === 'mode' && !picked) why = '需要明确选择操控模式';
+        if (picked && !accepts.includes(picked)) {
+          why = title + '限定为' + accepts.map(label).join('或') + '，当前选择' + label(picked);
+          break;
+        }
+      }
+      if (!tags.length || why || (!global && !shared.length)) {
+        skipped.push({name:item.name,skip_reason_zh:why || '未匹配所选标签'});
+        continue;
+      }
+      matched.push({...item,matched_tags:shared.length ? shared : ['scope:all-games']});
+      for (const id of item.gates) activated.add(id);
+    }
+    return {selected_tags:tags, matched_skills:matched, unmatched_skills:skipped, activated_gates:[...activated]};
+  }
+  function controls(data) {
+    const groups = data.tags_by_group;
+    for (const [group, title] of Object.entries(groupsZh)) {
       if (!groups[group]?.length) continue;
       const field = el('fieldset');
       field.append(el('legend', title));
@@ -43,7 +74,9 @@ window.HGSkills = (() => {
     }
     $('tag-picks').onchange = ({target}) => {
       for (const input of target.closest('fieldset').querySelectorAll('input')) if (input !== target) input.checked = false;
-      update([...$('tag-picks').querySelectorAll(':checked')].map(i => i.value));
+      const tags = [...$('tag-picks').querySelectorAll(':checked')].map(i => i.value);
+      render({...data, simulation:simulate(data.skills,tags)});
+      connect();
     };
   }
   const gateLabels = {SPATIAL_FENCE:'空间围栏',CHANNEL_BASELINE:'8通道标注',REDTEAM_SIGNOFF_HARD_LOCK:'三签锁'};
@@ -66,7 +99,7 @@ window.HGSkills = (() => {
     if (meta.gates.length) row.append(el('small',meta.gates.map(gateLabel).join(' · ')));
     return row;
   }
-  const rate = x => (100 * x).toFixed(1).replace(/\.0$/,'') + '%';
+  const rate = x => (100 * x).toFixed(1) + '%';
   function gate(item, active) {
     const row = el('article', null, active ? 'is-active' : '');
     const id = gateLabel(item.id);
@@ -76,16 +109,16 @@ window.HGSkills = (() => {
     row.append(el('small',(required ? '交付必检 · ' : active ? '✓ ' : '') + id),
       el('h3',item.name_zh.replace(/^#\d+\s*/,'')),el('p',item.summary_20zh));
     const s = item.stats;
-    if (s?.pass_rate != null) {
+    if (s?.evaluated && s.pass_rate != null) {
       const bar = el('progress');
       bar.max = 1;
       bar.value = s.pass_rate;
       bar.setAttribute('aria-label','门禁通过率');
-      row.append(bar,el('small', rate(s.pass_rate) + ' 通过 · ' + s.fail + ' 异常 · ' + s.skip + ' 跳过'));
-    }
+      row.append(bar,el('small', `${(s.pass_pct ?? 100 * s.pass / s.evaluated).toFixed(1)}% 通过 · ${s.pass}/${s.evaluated} 次 · ${s.fail} 异常 · ${s.skip} 跳过`));
+    } else row.append(el('small', s?.skip ? `尚未评估 · ${s.skip} 跳过` : '尚无评估记录'));
     return row;
   }
-  // Each line connects a checked dimension to one server-reported match.
+  // Each line connects a checked dimension to one matching registry entry.
   const routes = $('routes');
   function connect() {
     const box = routes.getBoundingClientRect();
@@ -109,9 +142,25 @@ window.HGSkills = (() => {
       });
       line.setAttribute('d',paths.join(' '));
       routes.append(line);
+      const dots = [];
       const highlight = () => {
-        line.classList.toggle('traced',row.matches(':hover,:focus-within'));
+        const active = row.matches(':hover,:focus-within');
+        line.classList.toggle('traced',active);
+        dots.splice(0).forEach(dot => dot.remove());
+        if (!active || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        for (const path of paths.filter(Boolean)) {
+          const dot = document.createElementNS(routes.namespaceURI,'circle');
+          dot.setAttribute('r','3');
+          const travel = document.createElementNS(routes.namespaceURI,'animateMotion');
+          travel.setAttribute('path',path);
+          travel.setAttribute('dur','1.7s');
+          travel.setAttribute('repeatCount','indefinite');
+          dot.append(travel);
+          routes.append(dot);
+          dots.push(dot);
+        }
       };
+      highlight();
       row.onmouseenter = row.onmouseleave = highlight;
       const summary = row.querySelector('summary');
       summary.onfocus = summary.onblur = highlight;
@@ -138,33 +187,9 @@ window.HGSkills = (() => {
     $('skipped').querySelector('div').replaceChildren(...skipped.map(i => skill(i,meta.get(i.name),false)));
     $('gate-list').replaceChildren(...gates.map(item => gate(item,sim.activated_gates.includes(item.id))));
   }
-  let revision = 0;
-  async function update(tags) {
-    const token = ++revision;
-    $('simulation').setAttribute('aria-busy','true');
-    routes.replaceChildren();
-    $('match-status').textContent = '正在匹配…';
-    try {
-      const data = await fetchTags(tags);
-      if (token !== revision) return;
-      render(data);
-    } catch (e) {
-      if (token !== revision) return;
-      $('matched-count').textContent = '本次匹配未完成';
-      $('matched').replaceChildren();
-      $('gate-list').replaceChildren();
-      $('skipped').hidden = true;
-      $('match-status').textContent = e.message;
-    } finally {
-      if (token === revision) {
-        $('simulation').removeAttribute('aria-busy');
-        connect();
-      }
-    }
-  }
   const ready = fetchTags(picks).then(data => {
-    controls(data.tags_by_group);
-    render(data);
+    controls(data);
+    render({...data, simulation:simulate(data.skills,picks)});
     const policy = data.governance;
     for (const step of policy.lifecycle) {
       const li = el('li');

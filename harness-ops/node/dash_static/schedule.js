@@ -241,13 +241,13 @@
   await checkAccess();
   try {
     const [fleet, versions] = await Promise.all([api('phones'),api('gray-layers')]);
-    phones = fleet.items;
+    phones = fleet.items.filter(p => p.connected && !p.stale && !p.retired);
     layers = versions.items;
     const counts = new Map();
-    const phoneName = p => [p.node_name,p.model].filter(Boolean).join(' · ');
+    const phoneName = p => [p.node_name,p.display_model || p.model].filter(Boolean).join(' · ');
     for (const p of phones) counts.set(phoneName(p),(counts.get(phoneName(p)) || 0) + 1);
-    options('device',phones.length ? '选择在线手机' : '暂无手机接入',phones.map(p => [p.ref,
-      [phoneName(p),counts.get(phoneName(p)) > 1 ? p.device_id : '',!p.connected ? '离线' : p.stale ? '快照过期' : ''].filter(Boolean).join(' · '),!p.connected || p.stale]));
+    options('device',phones.length ? '选择在线手机' : '暂无在线手机',phones.map(p => [p.ref,
+      [phoneName(p),counts.get(phoneName(p)) > 1 ? p.device_id : ''].filter(Boolean).join(' · '),false]));
     const link = new URLSearchParams(location.search).get('phone');
     if (phones.some(p => p.ref === link && p.connected && !p.stale)) $('device').value = link;
     devices();

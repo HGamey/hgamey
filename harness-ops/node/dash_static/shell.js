@@ -224,12 +224,16 @@ if (globalThis.crypto && typeof crypto.randomUUID !== "function") {
     edges();
     tabs.addEventListener("scroll", edges, {passive: true});
     addEventListener("resize", edges);
-    fetch("/dash/api/node").then(r => r.ok ? r.json() : null).then(d => {
+    // target.js starts one identity check for all page reads, including the shell.
+    const identity = () => window.HGTarget ? HGTarget.ready() : fetch("/dash/api/node").then(r => r.ok ? r.json() : null);
+    const showNode = () => identity().then(d => {
       if (!d || !d.host) return;
       nameEl.textContent = d.host.hostname;
       nodeTitle(nodeBtn);
       try { localStorage.setItem(NAME_KEY, d.host.hostname); } catch (_) { /* private mode: just no head start next time */ }
     }).catch(() => {});
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", showNode, {once:true});
+    else showNode();
     // target.js 生成执行目标框时会发 hgamey-target-change；框一出现就接上（同一任务内，不会先露出来）
     let wired = false;
     const attach = () => { if (!wired && document.getElementById("connection-target")) { wired = true; wire(nodeBtn); } };

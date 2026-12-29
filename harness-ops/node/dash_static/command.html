@@ -19,6 +19,10 @@
       <div class="status" id="status" role="status"></div>
       <div class="seg" id="src" role="group" aria-label="数据" hidden><button type="button" data-src="live" title="本节点的实时数据">本节点</button><button type="button" data-src="snapshot" title="展示用的只读快照">快照</button></div>
     </section>
+    <section class="block map-key"><span>● 成功</span>　○ 失败或中止
+      <div>圆环显示最近 180 次结果。专题合并接续任务。</div>
+      <div id="job-scope"></div><a href="/dash/command?view=map&amp;all=1" id="full-history" hidden>载入全部实验轨迹</a>
+    </section>
     <section class="block"><h2>执行者<span id="agents-n"></span></h2><ul class="roster" id="roster"></ul></section>
     <section class="block asks-block" hidden><h2>等你回复<span id="asks-n"></span></h2><ul class="asks" id="asks"></ul></section>
     <section class="block"><h2>手机<span id="phones-n"></span></h2><ul class="phones" id="phones"></ul><div class="queue" id="queue" hidden></div></section>
@@ -79,6 +83,7 @@
   </dl>
   <form method="dialog"><button>知道了</button></form>
 </dialog>
+<script data-display src="/dash/static/target.js"></script>
 <script type="module" src="/dash/static/command.js"></script>
 </body>
 </html>

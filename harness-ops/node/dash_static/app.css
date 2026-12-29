@@ -372,3 +372,19 @@ details.gm pre { margin: 8px 0 0; background: var(--panel); border-radius: 10px;
 @media (max-width: 600px) { .connection-target { padding: 12px; } .target-facts { grid-template-columns: 64px minmax(0,1fr); gap: 6px 8px; } }
 /* target.js 注入的目标卡：在网格布局里占满整行 */
 .grid > #connection-target { grid-column: 1 / -1; }
+
+/* Shared fleet canvas. The neutral surface follows the shell theme. */
+.hg-canvas {
+  --z0:#1f5fbf; --z1:#159a74; --z2:#b5771e; --z3:#8a5530;
+  background-image:radial-gradient(color-mix(in srgb,var(--ink) 13%,transparent) 1px,transparent 1px);
+  background-size:22px 22px;
+}
+.hg-canvas .hg-zone {
+  background:color-mix(in srgb,var(--zone,var(--z0)) 7%,var(--card) 85%);
+  border:1px solid color-mix(in srgb,var(--zone,var(--z0)) 30%,var(--grid));
+  border-radius:18px;
+}
+.hg-zone > summary strong::before, .hg-zone > h2::before {
+  content:""; display:inline-block; width:9px; height:9px; border-radius:50%;
+  background:var(--zone,var(--z0)); margin-right:9px;
+}

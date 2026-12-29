@@ -9,7 +9,7 @@ import {Overlay} from './command-overlay.js';
 
 const Q = new URLSearchParams(location.search);
 const app = $('app'), stage = $('stage'), empty = $('empty');
-const SOURCES = {live: '/dash/api/command', snapshot: '/dash/api/showcase'};
+const SOURCES = {live: '/dash/api/command' + (Q.get('all') === '1' ? '?all=1' : ''), snapshot: '/dash/api/showcase'};
 const POLL_MS = 10000, IDLE_AFTER = 2 * 3600, SPEEDS = [1, 60, 300, 900, 3600];
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -17,7 +17,7 @@ const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 function showEmpty(html) { empty.innerHTML = html; empty.hidden = !html; }
 const slow = setTimeout(() => showEmpty('<div><div class="spinner"></div>读取中…</div>'), 300);
 async function fetchModel(src) {
-  const r = await fetch(SOURCES[src], {credentials: 'same-origin', cache: 'no-store'});
+  const r = await readDisplay(SOURCES[src], {credentials: 'same-origin', cache: 'no-store'});
   if (r.status === 401) { location.href = '/dash/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash); throw new Error('需要登录'); }
   if (!r.ok) { let msg = `HTTP ${r.status}`; try { msg = (await r.json()).error || msg; } catch (_) {} const e = new Error(msg); e.status = r.status; throw e; }
   return r.json();
@@ -44,7 +44,7 @@ function normalize(raw, src) {
   const onTree = x => rootOf.has(x.research_id), lift = x => ({...x, research_id: rootOf.get(x.research_id)});
   const jobs = (raw.jobs || []).filter(onTree).map(lift);
   const agents = [...new Set([...(raw.agents || []), ...jobs.map(j => j.agent).filter(Boolean)])];
-  return {src, at: raw.at, source: raw.source, history: raw.history || null, agents, tasks, jobs,
+  return {src, stats:raw.job_stats, at: raw.at, source: raw.source, history: raw.history || null, agents, tasks, jobs,
     dirs: (raw.directions || []).filter(onTree).map(d => ({...lift(d), task_id: d.research_id})), notes: (raw.notes || []).filter(n => onTree(n) && n.at).map(lift),
     phones: (raw.phones || []).map(p => ({...p, key: phoneKey(p.brand)})), phonesAt: raw.phones_sampled_at || raw.at};
 }
@@ -122,14 +122,16 @@ function setPlaying(on) {
   if (on) setFollow(true);   // pressing play hands the camera back to the record; manual moves still take it away
   status();
 }
-function setLive(on) {
+function setLive(on, fresh = false) {
   if (on && S.src !== 'live') return;
   if (S.live === on) return;
   S.live = on; $('t-live').setAttribute('aria-pressed', String(on));
   if (!on) setPlaying(false);   // leaving live holds the moment; play replays forward from there
   if (on) {
     S.T1 = Math.max(S.T1, wallNow()); if (S.range === 'custom') { S.range = 'all'; $('t-range').value = 'all'; }
-    timeline.setRange(...rangeBounds(S.range)); seek(S.T1); setPlaying(true); setFollow(true); poll(true);
+    timeline.setRange(...rangeBounds(S.range)); seek(S.T1); setPlaying(true); setFollow(true);
+    if (fresh) pollTimer = setTimeout(poll, POLL_MS);
+    else poll(true);
   }
   status();
 }
@@ -186,12 +188,17 @@ function rosterRows() {
   rosterHeat();
 }
 function roster() {
+  let visible = 0;
   for (const li of $('roster').children) {
     const a = li.dataset.agent, n = S.M.jobs.filter(j => j.agent === a && j.ended && j.ended <= S.now).length;
+    li.hidden = !n && !S.doing?.has(a);
+    if (!li.hidden) visible++;
     li.querySelector('.who span').textContent = S.doing?.get(a) || '待命';
     li.querySelector('.n').firstChild.textContent = n;
     li.classList.toggle('busy', S.doing?.has(a));
   }
+  $('agents-n').textContent = visible + ' 个';
+  $('roster').parentElement.hidden = !visible;
   if (Math.abs((S.heatAt || 0) - S.now) > (timeline.d1 - timeline.d0) / 48) rosterHeat();
 }
 function rosterHeat() {
@@ -299,10 +306,14 @@ function clock() {
 // ── Top bar
 function counts(out) {
   const M = S.M, t = S.now, shown = M.tasks.filter(x => x.created_at <= t), state = shown.map(x => taskAt(x, t)), n = s => state.filter(x => x === s).length;
-  const runs = M.jobs.filter(j => j.ended && j.ended <= t).length;
+  const aggregate = S.live && Number.isFinite(M.stats?.research_jobs);
+  const runs = aggregate ? M.stats.research_jobs : M.jobs.filter(j => j.ended && j.ended <= t).length;
+  const windowed = M.stats?.truncated && M.stats.window_days;
+  $('job-scope').textContent = windowed ? `近 ${windowed} 天及活跃作业，返回 ${M.stats.returned_jobs} 条。` : '';
+  $('full-history').hidden = !windowed || !M.stats.all_available;
   const wait = (S.waiting || []).length, ask = (S.asks || []).length;
-  const items = [['tasks', '任务', shown.length, '#8aa1b5'], ['active', '进行中', n('active'), '#5ccfc0'], ['done', '已交付', n('delivered'), '#f0c36e'],
-    ...(n('closed') ? [['closed', '已关闭', n('closed'), '#8aa1b5']] : []), ['runs', '实验', runs, '#e3eaf0'],
+  const items = [['tasks', '专题链', shown.length, '#8aa1b5'], ['active', '进行中', n('active'), '#5ccfc0'], ['done', '已交付', n('delivered'), '#f0c36e'],
+    ...(n('closed') ? [['closed', '已关闭', n('closed'), '#8aa1b5']] : []), ['runs', aggregate ? '全部研究作业' : '已结束实验', runs, '#e3eaf0'],
     ...(wait ? [['wait', '等手机', wait, '#8db4f5']] : []), ...(ask ? [['ask', '等你回复', ask, '#f0c36e']] : [])];
   const html = items.map(([key, k, v, c]) => `<span data-k="${key}" class="${key === 'wait' || key === 'ask' ? 'alert' : ''}" style="--c:${c}"><i></i>${k}<b>${v}</b></span>`).join('');
   if ($('counts').innerHTML !== html) $('counts').innerHTML = html;
@@ -451,11 +462,12 @@ function panelWins() {
   const M = S.M, t = S.now, done = M.tasks.flatMap(r => (r.steps || [r]).filter(s => taskAt(s, t) === 'delivered').map(s => ({...s, tree: r.id})))
     .sort((a, b) => b.updated_at - a.updated_at);
   const key = `wins|${S.idx}`; if ($('panel-body').dataset.key === key) return; $('panel-body').dataset.key = key;
-  const phone = M.jobs.filter(j => j.phone && j.ended && j.ended <= t).length, humans = M.notes.filter(n => n.who === 'human' && n.at <= t).length;
+  const allPhones = S.live && Number.isFinite(M.stats?.phone_jobs);
+  const phone = allPhones ? M.stats.phone_jobs : M.jobs.filter(j => j.phone && j.ended && j.ended <= t).length, humans = M.notes.filter(n => n.who === 'human' && n.at <= t).length;
   const adopted = M.notes.filter(n => n.decision === 'adopt' && n.at <= t).length, verified = M.dirs.filter(d => d.state === 'verified' && d.updated_at <= t).length, h = M.history;
   $('panel-title').textContent = `成果 · 截至 ${stamp(t)}`;
-  $('panel-body').innerHTML = `<div class="hero"><b>${done.length}</b><span>份交付报告</span></div>
-    <h3>过程</h3><div class="stats"><div class="gold"><b>${verified}</b><span>验证有效的方向</span></div><div><b>${phone}</b><span>次真机实验</span></div>
+  $('panel-body').innerHTML = `<div class="hero"><b>${done.length}</b><span>份交付报告（含接续任务）</span></div>
+    <h3>过程</h3><div class="stats"><div class="gold"><b>${verified}</b><span>验证有效的方向</span></div><div><b>${phone}</b><span>${allPhones ? '全部真机作业' : '回放范围内已结束真机实验'}</span></div>
       <div><b>${humans}</b><span>次人的回复</span></div><div><b>${adopted}</b><span>条采纳记录</span></div></div>
     ${done.length ? `<h3>交付<span>${done.length}</span></h3><ul class="list">${done.map(r => `<li data-tree="${esc(r.tree)}"><a href="#" data-tree="${esc(r.tree)}">${esc(short(r.title, 44))}</a><span class="state">${md(r.updated_at)}</span></li>`).join('')}</ul>` : ''}
     ${h ? `<h3>来历<span>${h.since ? `自 ${esc(h.since)}` : ''}</span></h3><div class="stats"><div><b>${Object.values(h.commits || {}).reduce((a, b) => a + b, 0).toLocaleString('en-US')}</b><span>次提交</span></div>
@@ -577,7 +589,7 @@ async function poll(now) {
     const raw = await fetchModel('live');
     S.skew = Date.now() / 1000 - raw.at; S.lastOk = Date.now(); S.misses = 0; S.error = null;
     // What can change on screen: the agents, how many of each record, and the times runs and records moved.
-    const sig = JSON.stringify([raw.agents, raw.research?.length, raw.directions?.length, raw.notes?.length, raw.jobs?.length, raw.jobs?.map(j => [j.ended, j.claimed, j.queued]).flat().reduce((a, b) => a + (b || 0), 0), raw.research?.map(r => r.updated_at).reduce((a, b) => a + b, 0), raw.directions?.map(r => r.updated_at).reduce((a, b) => a + b, 0)]);
+    const sig = JSON.stringify([raw.job_stats?.research_jobs, raw.job_stats?.phone_jobs, raw.agents, raw.research?.length, raw.directions?.length, raw.notes?.length, raw.jobs?.length, raw.jobs?.map(j => [j.ended, j.claimed, j.queued]).flat().reduce((a, b) => a + (b || 0), 0), raw.research?.map(r => r.updated_at).reduce((a, b) => a + b, 0), raw.directions?.map(r => r.updated_at).reduce((a, b) => a + b, 0)]);
     if (sig !== S.sig && S.src === 'live') { S.sig = sig; adopt(raw, 'live', true); if (S.live) { S.T1 = wallNow(); refresh(true); } else refresh(false); }
     else if (S.src === 'live') { S.M.phones = normalize(raw, 'live').phones; }
     pollTimer = setTimeout(poll, POLL_MS);
@@ -595,7 +607,7 @@ async function switchSource(src) {
     if (src === 'live') { S.skew = Date.now() / 1000 - raw.at; S.lastOk = Date.now(); }
     S.idx = -1; S.feedIdx = null; S.focus = null; closePanel(); adopt(raw, src, false);
     S.range = 'all'; $('t-range').value = 'all'; timeline.setRange(S.T0, S.T1);
-    if (src === 'live') setLive(true); else { seek(S.T0); setPlaying(true); }
+    if (src === 'live') setLive(true, true); else { seek(S.T0); setPlaying(true); }
     fitAll(0); syncUrl();
   } catch (err) { S.error = `读取失败：${err.message}`; status(); }
 }
@@ -679,14 +691,14 @@ async function onEnd() {
   timeline.setRange(...rangeBounds(S.range));
   const at = Number(Q.get('t') || 0);
   if (at) { seek(at); setPlaying(false); }
-  else if (pick === 'live' && !Q.get('kiosk')) { S.now = S.T1; refresh(false); setLive(true); }
+  else if (pick === 'live' && !Q.get('kiosk')) { S.now = S.T1; refresh(false); setLive(true, true); }
   else { seek(timeline.d0); setPlaying(Q.get('paused') !== '1'); }
   S.focus ||= lastTreeBefore(S.idx) || S.events.find(e => e.type === 'task')?.tree;   // a replay opens on its first task
   const task = S.lay.trees.has(Q.get('task')) ? Q.get('task') : null;
   if (task) select(task, {fly: false}); else if (Q.get('panel') === 'wins') openPanel('wins');
   await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));   // the panel has taken its width
   if (task) frameTree(task, 0); else if (Q.get('view') === 'all' || !S.focus) fitAll(0); else frameTree(S.focus, 0);
-  if (S.src === 'live' && !S.live) poll();
+  if (S.src === 'live' && !S.live) pollTimer = setTimeout(poll, POLL_MS);
   status(); followButton(); syncUrl();
   requestAnimationFrame(frame);
   setTimeout(() => { window.__ready = true; }, 300);

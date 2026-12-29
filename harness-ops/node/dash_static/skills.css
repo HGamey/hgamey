@@ -14,7 +14,7 @@
 .govern small { font-size:13px; color:var(--ink2); }
 .sg-heading,.sg-heading nav { display:flex; align-items:center; justify-content:space-between; gap:12px 22px; flex-wrap:wrap; }
 .sg-heading { margin-bottom:18px; }
-.sg-board,.sg-policy { display:grid; grid-template-columns:1fr 1fr; background:var(--card); }
+.sg-board,.sg-policy { display:grid; grid-template-columns:1fr 1fr; background-color:var(--card); }
 .sg-board > *,.sg-policy > * { padding:clamp(18px,2vw,30px); }
 .sg-board > * + *,.sg-policy > * + * { border-inline-start:1px solid var(--line); }
 .govern fieldset { margin:8px 0 0; border:0; padding:0; display:flex; flex-wrap:wrap; gap:6px; }
@@ -61,9 +61,8 @@
 #tag-picks fieldset:has(:checked) legend { font-weight:600; color:var(--blue-ink); }
 @media (min-width:960px) {
   #simulation { position:relative; column-gap:8%; }
-  #simulation > div { border:0; }
   #routes { display:block; position:absolute; inset:0; padding:0; border:0; width:100%; height:100%; pointer-events:none; }
-  #routes path { stroke:var(--blue-ink); stroke-width:1.5; fill:none; opacity:.38; }
+  #routes path { stroke:var(--blue-ink); stroke-width:1.25; fill:none; opacity:.3; }
   #routes path.traced { opacity:1; stroke-width:2.5; }
   #matched .skill-branch { border-left-color:transparent; }
   #matched .skill-branch::before { background:var(--blue-ink); border-radius:50%; width:6px; height:6px; top:19px; left:-4px; }
@@ -81,3 +80,10 @@
 }
 .skill-branch ul { margin:6px 0 14px; padding-left:1.5em; color:var(--ink2); }
 .skill-branch li + li { margin-top:6px; }
+
+#simulation { background-color:transparent; padding:12px 0; row-gap:14px; }
+#simulation .hg-zone:last-child { --zone:var(--z1); }
+#gate-list article > small:first-child { white-space:nowrap; }
+#gate-list article > small:last-child { font-variant-numeric:tabular-nums; }
+#routes path.traced { filter:drop-shadow(0 0 4px var(--acc-soft)); stroke:var(--teal-ink); }
+#routes circle { fill:var(--teal-ink); }

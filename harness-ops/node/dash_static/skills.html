@@ -20,21 +20,21 @@
     <nav aria-label="本页目录"><a href="#simulation">匹配模拟</a><a href="#rules">门禁覆盖</a><a href="#cycle">纠偏流程</a><a href="#schedule">安排采集 →</a></nav>
   </div>
   <p id="registry-message" role="status">正在读取已注册的能力与门禁…</p>
-  <section id="simulation" class="sg-board">
-    <div><h2>模拟匹配</h2><p>修改条件只更新预览，不会下发任务。</p><div id="tag-picks"></div></div>
+  <section id="simulation" class="sg-board hg-canvas">
+    <div class="hg-zone"><h2>模拟匹配</h2><p>修改条件只更新预览，不会下发任务。</p><div id="tag-picks"></div></div>
     <svg id="routes" aria-hidden="true"></svg>
-    <div><h2 id="matched-count" aria-live="polite">匹配结果</h2><p id="match-status"></p>
+    <div class="hg-zone"><h2 id="matched-count" aria-live="polite">匹配结果</h2><p id="match-status"></p>
       <div id="matched"></div>
       <details id="skipped"><summary></summary><div></div></details>
     </div>
   </section>
   <section id="rules">
     <h2>门禁覆盖</h2>
-    <p>绿色标出本次匹配的门禁。通过率不计跳过项。</p>
+    <p>模拟选择只改变绿色高亮。通过率统计全部历史评估，分母不含跳过项。</p>
     <div id="gate-list"></div>
   </section>
   <section id="cycle">
-    <h2>Skill 复核与修订</h2>
+    <h2 title="Skill 是按系统、游戏和阶段选择的操作规程。">Skill 复核与修订</h2>
     <ol id="lifecycle"></ol>
     <div class="sg-policy"><div><h3>发现与纠偏</h3><ol id="feedback"></ol></div>
     <div><h3>样本留存</h3><p id="priority"></p>
@@ -63,7 +63,7 @@
       <div>
         <h3>下发前核对</h3><div id="plan"></div>
         <form id="access-form" hidden>
-          <label id="access-pw">操作口令<input type="password" id="password" placeholder="向管理员要" autocomplete="current-password"></label>
+          <label id="access-pw">操作口令<input type="password" id="password" placeholder="请输入操作授权口令" autocomplete="current-password"></label>
           <button id="access-action" class="ghost">解锁操作</button>
         </form>
         <p id="access-state" role="status"></p>

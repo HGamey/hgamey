@@ -344,3 +344,32 @@ details.gm pre { font-size: 14px; }
 .home-view .phone-group > .phone-card + .phone-card { border-top: 1px solid var(--grid); }
 .home-view .phone-computer { margin: 0; padding: 12px 14px 0; font-size: var(--fs-sm); font-weight: 600; color: var(--ink2); display: flex; gap: 8px; align-items: baseline; }
 .home-view .phone-computer span { font-weight: 400; color: var(--muted); }
+
+html:not(.show-tech) .home-view .shell-node-name { display:none; }
+html:not(.show-tech) .home-view .shell-node::after { content:"连接详情"; }
+.ov-kpi-grid { padding-block:10px; }
+#kpi-fleet { --zone:var(--z1); }
+#kpi-jobs { --zone:var(--z2); }
+#kpi-storage { --zone:var(--z3); }
+#kpi-redteam { --ink:#fff; --ink2:#d9eaff; --blue-ink:#dbebff; --good-ink:#8cf5d4; background:#143551; color:var(--ink); }
+#kpi-redteam .ov-muted { color:var(--ink2); }
+#kpi-redteam .ov-bad { color:#ffd1cb; background:#592e3c; }
+#kpi-redteam .ov-warn { color:#ffe1a4; background:#514125; }
+#kpi-redteam .ov-pill { text-decoration:none; }
+#kpi-redteam .ov-pill:hover { text-decoration:underline; }
+#kpi-fleet-sub details { position:relative; z-index:2; min-width:0; max-width:100%; }
+#kpi-fleet-sub summary { color:var(--bad-ink); cursor:pointer; }
+#kpi-fleet-sub p { margin:6px 0; }
+#storage-space { padding:22px; }
+#disk-list { overflow-wrap:anywhere; }
+#summary-warning { color:var(--bad-ink); }
+
+#delivery-groups { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr)); gap:14px; margin-bottom:14px; }
+#delivery-groups a { display:flex; align-items:center; gap:12px; text-decoration:none; color:var(--ink); font-size:14px; }
+#delivery-groups a:hover { color:var(--blue-ink); }
+#delivery-groups img { width:42%; max-width:152px; aspect-ratio:2/1; object-fit:cover; border-radius:6px; }
+#delivery-groups b { display:block; color:var(--teal-ink); }
+
+html:not(.show-tech) .home-view .stats:has(.pstat):not(:has(.pstat:not(.none))) { display:none; }
+.home-view .sec-head { flex-wrap:wrap; }
+#delivery-groups span { overflow-wrap:anywhere; }

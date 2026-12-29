@@ -51,6 +51,8 @@ class SkillPageTests(unittest.TestCase):
             page.route("**/api/gray-layers", lambda route: route.fulfill(
                 json={"items": [{"layer_id": "test-vulkan", "api": "vulkan", "blob_present": True}]}))
             page.route("**/api/jobs", send)
+            reads = []
+            page.on("request", lambda req: reads.append(req.url) if "/api/skills-gates" in req.url else None)
             page.goto("http://%s:%d/dash/skills" % self.address)
             page.wait_for_selector("#matched .skill-branch")
             page.wait_for_selector("#routes path", state="attached")
@@ -68,6 +70,8 @@ class SkillPageTests(unittest.TestCase):
             page.click('label:has(input[value="game:yh"])')
             page.wait_for_selector('#match-status:has-text("异环")')
             self.assertNotIn("原神", page.inner_text("#matched"))
+            self.assertEqual(len(reads), 1)
+            self.assertNotIn("离线", page.inner_text("#device"))
             page.wait_for_selector('#device option:nth-child(2)', state='attached')
             page.select_option("#device", fleet.BLUE + "/RM1")
             self.assertTrue(page.locator('#recipe option[value="roco-android-gles-ue4"]').evaluate("option => option.disabled"))
