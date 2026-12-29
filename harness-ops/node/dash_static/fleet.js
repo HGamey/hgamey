@@ -390,9 +390,21 @@
     accessBusy = true; renderManagement();
     try { access = await json('/dash/api/access'); accessError = ''; }
     catch (error) { access = null; accessError = error.message; }
-    finally { accessBusy = false; renderManagement(); }
+    finally { accessBusy = false; renderManagement(); document.dispatchEvent(new CustomEvent('fleet-access', {detail:access})); }
   }
-  function closeUnlock() { $('unlock-form').hidden = true; $('steer-password').value = ''; }
+  // Zone editing and directory management use the same permission and password form.
+  function closeUnlock() {
+    $('unlock-form').hidden = true;
+    $('steer-password').value = '';
+    message('unlock-message', '');
+  }
+  function openUnlock(slot) {
+    closeUnlock();
+    if (slot) slot.append($('unlock-form'));
+    else $('access-toggle').parentElement.after($('unlock-form'));
+    $('unlock-form').hidden = false;
+    $('steer-password').focus();
+  }
   async function setAccess(unlock) {
     if (accessBusy || writing) return;
     const body = unlock ? {pw: $('steer-password').value} : {};
@@ -782,7 +794,10 @@
     busy(false);
     refreshNote();
   }
-  $('refresh-fleet').addEventListener('click', () => refresh(true, false, true));
+  $('refresh-fleet').addEventListener('click', async () => {
+    await refresh(true, false, true);
+    document.dispatchEvent(new Event('fleet-refresh'));
+  });
   $('refresh-runtime').addEventListener('click', refreshRuntime);
   $('device-registry-refresh').addEventListener('click', readDeviceRegistry);
   $('device-registry-create').addEventListener('click', () => openDeviceEditor());
@@ -807,7 +822,12 @@
   $('join-open').addEventListener('click', () => { if (!$('join-open').disabled) { $('join-form').hidden = false; message('join-message', ''); $('join-code').focus(); } });
   $('join-close').addEventListener('click', () => { if (!joining) $('join-form').hidden = true; });
   $('join-form').addEventListener('submit', event => { event.preventDefault(); joinCenter(); });
-  $('access-toggle').addEventListener('click', () => { if (access?.steer) setAccess(false); else { $('unlock-form').hidden = false; $('steer-password').focus(); } });
+  $('access-toggle').addEventListener('click', () => access?.steer ? setAccess(false) : openUnlock());
+  $('zone-edit').addEventListener('click', () => openUnlock($('edit-unlock')));
+  $('zone-unlock').addEventListener('click', () => openUnlock($('zone-reauth')));
+  $('zone-dialog').addEventListener('close', () => {
+    if ($('zone-reauth').contains($('unlock-form'))) closeUnlock();
+  });
   $('unlock-form').addEventListener('submit', event => { event.preventDefault(); setAccess(true); });
   $('unlock-close').addEventListener('click', closeUnlock);
   $('auto-refresh').addEventListener('change', schedule);

@@ -9,10 +9,11 @@
 <link rel="stylesheet" href="/dash/static/app.css">
 <link rel="stylesheet" href="/dash/static/jobs.css">
 <link rel="stylesheet" href="/dash/static/fleet.css">
+<link rel="stylesheet" href="/dash/static/structure.css">
 <link rel="stylesheet" href="/dash/static/shell.css">
 </head>
 <body class="jobs-view fleet-view">
-<a class="skip-link" href="#devices-heading">跳到设备快照</a>
+<a class="skip-link" href="#structure-heading">跳到设备结构</a>
 <header class="top">
   <div class="brand-row">
     <a class="logo" href="/dash" aria-label="HGamey 首页">HG</a>
@@ -24,21 +25,40 @@
     <form method="post" action="/dash/logout"><button class="ghost" type="submit">退出</button></form>
   </div>
 </header><script src="/dash/static/shell.js"></script>
-<main class="jobs-page fleet-page">
+<main class="jobs-page fleet-page structure-page">
   <div class="page-heading">
-    <div><h1>节点与设备</h1></div>
+    <div><h1 id="structure-heading" tabindex="-1">节点与设备</h1></div>
     <div class="selected-node-links"><a class="workspace-link" href="/dash/skills#schedule">安排采集 →</a><a id="node-jobs-link" class="workspace-link tech" href="/dash/jobs">所选节点任务 →</a><a id="node-games-link" class="workspace-link tech" href="/dash/games">所选节点游戏与资源 →</a><a id="node-control-link" class="workspace-link tech" href="/dash/control">所选节点远程控制 →</a></div>
   </div>
-  <section id="all-phones" data-layout="tree" class="directory-panel all-phones" aria-labelledby="all-phones-heading">
+  <section id="all-phones" data-layout="tree" class="all-phones" aria-labelledby="all-phones-heading">
     <div class="section-heading"><h2 id="all-phones-heading">全部手机</h2><span id="all-phones-count" class="count-label"></span>
+      <p id="facts" class="st-facts"></p>
+      <div class="st-heading-actions"><button id="archived-agents" class="ghost" type="button" hidden></button><button id="zone-edit" class="ghost" type="button" hidden>修改区域</button><button id="relayout" class="ghost" type="button" disabled>重排</button></div>
       <div class="layout-choice" role="group" aria-label="设备布局">
-        <button type="button" data-layout-choice="tree" aria-pressed="true">节点树</button>
+        <button type="button" data-layout-choice="tree" aria-pressed="true">结构图</button>
         <button type="button" data-layout-choice="list" aria-pressed="false">平铺列表</button>
       </div></div>
-    <div class="phone-row phone-head" aria-hidden="true"><span>手机</span><span>节点</span><span>状态</span><span>在做</span><span>系统</span><span>root</span><span>远程能做</span><span></span></div>
-    <div id="all-phones-list"></div>
+    <div id="edit-unlock"></div>
     <p id="all-phones-message" class="note" role="status">正在读取…</p>
+    <div class="phone-row phone-head" aria-hidden="true"><span>手机</span><span>节点</span><span>状态</span><span>在做</span><span>系统</span><span>root</span><span>远程能做</span><span></span></div>
+    <div id="all-phones-list">
+      <div id="stage" class="st-stage" hidden>
+        <div id="world" class="st-world" role="group" aria-label="结构图">
+          <svg id="zones" class="st-layer" aria-hidden="true"></svg>
+          <svg id="links" class="st-layer" aria-hidden="true"><g id="links-quiet"></g><g id="links-busy"></g></svg>
+        </div>
+      </div>
+    </div>
   </section>
+  <dialog id="zone-dialog" class="st-zone-dialog" aria-labelledby="zone-heading">
+    <form id="zone-form" method="dialog">
+      <h2 id="zone-heading">修改区域</h2>
+      <fieldset id="zone-choices" class="st-zone-choices"><legend>区域</legend></fieldset>
+      <p id="zone-message" class="note" role="status"></p>
+      <div class="st-zone-actions"><button id="zone-unlock" class="ghost" type="button" hidden>重新解锁</button><button id="zone-cancel" class="ghost" type="button">取消</button><button id="zone-save" class="ghost primary" type="submit">保存</button></div>
+    </form>
+    <div id="zone-reauth"></div>
+  </dialog>
   <details id="host-tools"><summary>节点管理与设备诊断</summary>
   <section id="phone-tethering" class="directory-panel phone-tethering" aria-labelledby="tethering-heading" hidden>
     <div class="section-heading">
@@ -183,9 +203,11 @@
 <footer class="foot">加入的电脑主动连到这里，约每 30 秒上传一次快照；手机采样需明确请求。</footer>
 <script src="/dash/static/target.js"></script>
 <script src="/dash/static/game-names.js"></script>
-<script src="/dash/static/fleet.js"></script>
 <script src="/dash/static/phone-state.js"></script>
+<script src="/dash/static/job-state.js"></script>
 <script src="/dash/static/fleet-phones.js"></script>
+<script src="/dash/static/structure.js"></script>
+<script src="/dash/static/fleet.js"></script>
 <script src="/dash/static/fleet-tethering.js"></script>
 </body>
 </html>

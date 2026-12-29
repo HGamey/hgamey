@@ -565,7 +565,7 @@ class Dash:
             return self._send(h, 200, self._phone_work())
         if sub == ["api", "tasks", "now"]:
             return self._task_now(h, parse_qs(query))
-        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("doctor.js", "doctor.css", "target.js", "job-state.js", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "catalog.js", "skills.js", "skills.css", "schedule.js", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "meeting-tuesday.js", "meeting-tuesday.css", "app.css"):
+        if len(sub) == 2 and sub[0] == "static" and sub[1] in ("doctor.js", "doctor.css", "target.js", "job-state.js", "research.js", "research-plans.json", "research-evaluation.js", "research-criteria.js", "research-task.js", "research-compare.js", "research.css", "results.js", "results.css", "catalog.js", "skills.js", "skills.css", "schedule.js", "datasets.js", "datasets.css", "requirements.js", "requirements.css", "jobs.js", "jobs.css", "fleet.js", "fleet.css", "fleet-tethering.js", "structure.css", "structure.js", "fleet-phones.js", "phone-state.js", "game-names.js", "games.js", "games-upload.js", "games-deploy.js", "games-layers.js", "games.css", "meeting-tuesday.js", "meeting-tuesday.css", "app.css"):
             return self._static(h, sub[1], query)
         self.last_view = _now()
         self.wake.set()
