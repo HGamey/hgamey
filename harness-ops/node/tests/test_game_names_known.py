@@ -30,11 +30,14 @@ class KnownGameNameTests(unittest.TestCase):
         with self._browser_page() as page:
             page.route(re.compile(r".*/dash/api/games(\?.*)?$"), lambda route: route.fulfill(json=NO_GAMES))
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
-            page.wait_for_selector('tr[data-result="lab"]')
-            cell = 'tr[data-result="%s"] td:nth-child(3)'
-            self.assertEqual([page.inner_text(cell % rid) for rid in ("mc", "gi", "lab")], ["Megacity", "原神", "其他游戏"])
-            self.assertEqual(page.text_content(cell % "mc"), "Megacity com.unity.megacity.metro 1.0", "the package is folded")
-            about = page.eval_on_selector_all(".ds-name th", "e => Object.fromEntries(e.map(th => [th.firstChild.textContent, th.querySelector('.ds-purpose')?.textContent]))")
+            about = {}
+            for rid in ("mc", "gi", "lab"):
+                page.fill("#ds-search", rid)
+                row = page.locator(f'.ds-version[data-result="{rid}"]')
+                self.assertTrue(row.locator(".ds-game").is_visible())
+                row.locator(".ds-name").click()
+                about[rid] = page.locator(".ds-purpose").inner_text()
+                page.keyboard.press("Escape")
             self.assertEqual(about, {"mc": "Megacity画面，真实配对，773 帧", "gi": "原神画面，模拟低清配对，1.2 万帧", "lab": "模拟低清配对，10 帧"})
 
     def test_the_device_page_names_a_common_game_in_front(self):

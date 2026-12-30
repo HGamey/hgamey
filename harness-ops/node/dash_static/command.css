@@ -31,6 +31,8 @@ button:disabled { opacity: .45; cursor: default; }
 .rail { grid-area: rail; display: flex; flex-direction: column; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; border-right: 1px solid var(--line); background: var(--bg2); }
 .rail-head { display: flex; align-items: center; gap: 10px; height: var(--top-h); padding: 0 12px 0 14px; border-bottom: 1px solid var(--line); flex: none; }
 .rail-head .back { display: inline-flex; align-items: center; gap: 4px; color: var(--ink2); text-decoration: none; font-size: 13px; padding: 4px 6px; border-radius: 6px; }
+#rail-toggle { color:var(--ink); border:1px solid var(--line); background:var(--raise); min-width:32px; }
+#rail-toggle:focus-visible, #rail-toggle:hover { border-color:var(--gold); }
 .rail-head .back:hover { color: var(--ink); background: var(--raise); }
 .rail-head .back span { font-size: 18px; line-height: 1; }
 .rail-head .mark { margin-left: auto; width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; font: 800 11px/1 var(--mono); color: #1b1407; background: var(--gold); }
@@ -347,3 +349,9 @@ button.follow[aria-pressed="true"] { color: var(--teal); background: rgba(92, 20
   .mode { justify-self:end; }
   .actions { grid-column:1/-1; width:100%; justify-content:space-between; }
 }
+
+/* Compensate for the map's camera scale before the tiny marker-only view. */
+.world:not(.tiny) .chip .t span { font-size:clamp(13px,calc(12px * var(--inv)),24px); }
+.world:not(.tiny) .chip .t small { font-size:clamp(11px,calc(10px * var(--inv)),17px); margin-top:0; color:var(--ink2); }
+.world.far .chip .t small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.world.far .chip { gap:6px; padding-inline:8px; }

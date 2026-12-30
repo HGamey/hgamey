@@ -1,6 +1,6 @@
 """A preview reads the center's small copy of a picture, about 480 px on the long side, made the first time it is asked
 for and kept on disk; opening the preview reads the original, and a download is the original as before. A picture that
-is that small already, a GIF, or a center without Pillow sends the original."""
+is already lightweight, a GIF, or a center without Pillow sends the original."""
 import http.client
 import io
 import sys
@@ -71,6 +71,23 @@ class SmallThumbTests(unittest.TestCase):
         self.assertEqual(self.get(url("anim.gif"))[1], pictures.GIF)
         with mock.patch.dict(sys.modules, {"PIL": None}):
             self.assertEqual(self.get(url("fresh.png")), ("image/png", files["fresh.png"]))
+
+    def test_dense_png_crops_save_bytes_without_resizing_or_losing_alpha(self):
+        crop = Image.effect_noise((320, 288), 80).convert("RGB")
+        files = {}
+        for key in ("opaque.png", "clear.png"):
+            stream = io.BytesIO()
+            crop.save(stream, "PNG")
+            files[key] = stream.getvalue()
+            crop.putalpha(128)
+        self.outputs(files)
+        url = f"/dash/api/jobs/{JOB}/out?path="
+        kind, small = self.get(url + "opaque.png&thumb=1")
+        self.assertEqual(kind, "image/jpeg")
+        self.assertEqual(Image.open(io.BytesIO(small)).size, (320, 288))
+        self.assertLess(len(small), len(files["opaque.png"]))
+        self.assertEqual(self.get(url + "opaque.png")[1], files["opaque.png"])
+        self.assertEqual(self.get(url + "clear.png&thumb=1")[1], files["clear.png"])
 
     def test_an_attached_picture_comes_small_too(self):
         self.assertEqual(self.web("POST", "/research-state/research/sr-small", self.write(

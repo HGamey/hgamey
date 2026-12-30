@@ -77,7 +77,7 @@ class DatasetSupersedesManyTests(unittest.TestCase):
         self.assertEqual(self.listed()["old-version"]["superseded_by"], "new-version")
         self.assertEqual(self.cli("GET", "/results/new-version")[1]["supersedes"], ["old-version"])
 
-    def test_the_datasets_page_folds_what_was_replaced(self):
+    def test_the_datasets_page_links_replaced_versions(self):
         self.register("gi-seq-inland-20261113", "gi-seq-inland")
         self.register("gi-seq-sea-20261113", "gi-seq-sea")
         self.register("genshin-sr-20261101", "genshin-sr")
@@ -86,24 +86,19 @@ class DatasetSupersedesManyTests(unittest.TestCase):
         with self._browser_page() as page:
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
             page.wait_for_selector(".ds-version")
-            names = page.eval_on_selector_all(".ds-name th", "e => e.map(t => t.firstChild.textContent)")
-            self.assertEqual(names, ["gi-route", "genshin-sr", "gi-seq-sea", "gi-seq-inland"])
-            replaced = page.locator(".ds-replaced")
-            self.assertEqual(replaced.count(), 2)
-            self.assertEqual(page.text_content(".ds-replaced .ds-replaced-by"), "已被 gi-route 取代")
-            self.assertTrue(page.is_hidden('tr[data-result="gi-seq-sea-20261113"]'))
-            self.assertEqual(page.locator(".ds-replaced .ds-samples").count(), 0)
-            page.click('.ds-fold:has-text("gi-seq-sea")')
-            self.assertTrue(page.is_visible('tr[data-result="gi-seq-sea-20261113"]'))
-            self.assertEqual(page.get_attribute('.ds-fold:has-text("gi-seq-sea")', "aria-expanded"), "true")
-            self.assertTrue(page.is_hidden('tr[data-result="gi-seq-inland-20261113"]'))
-            self.assertIn("ds-superseded", page.get_attribute('tr[data-result="genshin-sr-20261101"]', "class"))
-            self.assertNotIn("ds-superseded", page.get_attribute('tr[data-result="genshin-sr-20261110"]', "class"))
-            self.assertEqual(page.evaluate("getComputedStyle(document.querySelector('tr[data-result=\"genshin-sr-20261101\"]')).opacity"),
-                             "0.55")
-            page.click("#refresh")
-            page.wait_for_selector('.ds-fold[aria-expanded="true"]')
-            self.assertTrue(page.is_visible('tr[data-result="gi-seq-sea-20261113"]'), "an unfolded dataset stays open")
+            self.assertEqual(page.locator(".ds-name").all_text_contents(),
+                             ["gi-route", "genshin-sr", "genshin-sr", "gi-seq-sea", "gi-seq-inland"])
+            self.assertEqual(page.locator(".ds-replaced-by", has_text="已被 gi-route 取代").count(), 2)
+            page.click('[data-result="genshin-sr-20261110"] .ds-open')
+            versions = page.locator(".ds-versions .ds-version-option")
+            self.assertEqual(versions.count(), 2)
+            versions.last.click()
+            self.assertEqual(page.get_attribute("#ds-drawer", "data-result"), "genshin-sr-20261101")
+            page.reload()
+            page.wait_for_selector('#ds-drawer[open][data-result="genshin-sr-20261101"]')
+            page.keyboard.press("Escape")
+            page.click('[data-filter-status="archived"]')
+            self.assertEqual(page.locator('.ds-version[data-status="archived"]').count(), 3)
 
 
 if __name__ == "__main__":

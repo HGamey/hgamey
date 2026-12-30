@@ -117,7 +117,7 @@ class StructureZoneTests(unittest.TestCase):
         with self._browser_page() as page:
             self.open(page, 1280)
             # A viewer sees no way to change anything: no zone buttons on the cards, one 修改区域 that asks to unlock.
-            page.wait_for_selector("#zone-edit:not([hidden])")
+            page.wait_for_selector("#unlock-zones:not([hidden])")
             self.assertGreater(page.locator(".st-zone-btn").count(), 0)
             self.assertEqual(page.locator(".st-zone-btn:visible").count(), 0)
             # The APIs themselves refuse without it.
@@ -128,12 +128,12 @@ class StructureZoneTests(unittest.TestCase):
             # Unlocked from 修改区域, the cards get their zone buttons and it saves. (The unlock route counts wrong passwords
             # and sets its cookie as on plain LAN HTTP; Dash.__init__ is skipped here.)
             self.board.fails, self.board._lan_plain = collections.defaultdict(list), True
-            page.click("#zone-edit")
+            page.click("#unlock-zones")
             self.assertEqual(page.locator('input[type="password"]').count(), 1)
             page.fill("#edit-unlock #steer-password", core.STEER)
             page.click("#edit-unlock button[type=submit]")
             page.wait_for_selector(f'.st-card[data-id="{office}"] .st-zone-btn', state="visible")
-            self.assertTrue(page.is_hidden("#zone-edit"))
+            self.assertTrue(page.is_hidden("#unlock-zones"))
             self.choose(page, office, "成都公网")
             self.assertTrue(page.is_hidden("#zone-unlock"))
             page.click("#zone-save")

@@ -59,6 +59,19 @@ class DashSlimPR2Tests(unittest.TestCase):
             if sc is not None and hasattr(sc, "close"):
                 sc.close(timeout=5.0)
 
+    def test_disconnected_hosts_last_phone_snapshot_does_not_inflate_the_online_total(self):
+        from test_all_phones import AllPhonesTests
+        from fleet_fixture_helpers import CHENGDU
+        AllPhonesTests.fixture(self)
+        self.board.monitor = self.jobs.fleet
+        self.board.monitor.snapshot.return_value["lock"] = {"status": "free"}
+        try:
+            fh = self.web("GET", "/summary")[1]["fleet_health"]
+            self.assertTrue(any(d["node_id"] == CHENGDU and d["online"] for d in fh["devices"]))
+            self.assertEqual(fh["online_devices"], 2, fh)
+        finally:
+            self._drain_caches()
+
     def test_blitz_home_discloses_alerts_storage_and_active_counts_and_retries_reads_only(self):
         summary = {"redteam": {"approved": 0, "vetoed": 9, "vetoed_active": 2, "vetoed_superseded": 7},
                    "fleet_health": {"online_devices": 1, "total_devices": 1, "busy_devices": 1,
@@ -67,7 +80,9 @@ class DashSlimPR2Tests(unittest.TestCase):
                                     "busy_device_refs": ["node/one"],
                                     "busy_device_entries": [{"node_id": "node", "ref": "node/one", "serial": "serial",
                                                              "job_id": "dca123abdf12", "label": "核验深度与动体"}],
-                                    "alerts": [{"detail": "需要检查设备供电和采样记录" * 6 + "尾部信息"}]},
+                                    "alerts": [{"detail": "需要检查设备供电和采样记录" * 6 + "尾部信息"},
+                                               {"serial": "TESTSERIAL000002", "device_id": "HONOR",
+                                                "detail": "已登记设备 HONOR (TESTSERIAL000002) 离线"}]},
                    "storage": {"disks": [{"name": "中心", "id": "center", "free_bytes": 1024}]}}
         home = {"tasks": [], "now": 123, "slots": [], "agents": [], "questions": [], "reviews": [],
                 "elsewhere": [{"name": "测试节点", "connected": True, "phones": [
@@ -92,10 +107,12 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertIn("19 条主线 · 35 份报告", page.inner_text("#reports-count"))
             self.assertIn("使用中", page.inner_text(".phone-card"))
             self.assertIn("核验深度与动体", page.inner_text(".phone-card"))
-            self.assertEqual(page.inner_text(".phone-card .name"), "Phone")
-            self.assertEqual(page.inner_text(".phone-card .hardware"), "Alpha · GPU A")
+            self.assertEqual(page.inner_text(".phone-card .name"), "Alpha (Phone · GPU A)")
+            self.assertEqual(page.locator(".phone-card .hardware").count(), 0)
             page.click("#kpi-fleet-sub summary")
             self.assertIn("尾部信息", page.inner_text("#kpi-fleet-sub"))
+            self.assertIn("HONOR", page.inner_text("#kpi-fleet-sub"))
+            self.assertNotIn("TESTSERIAL", page.inner_text("#kpi-fleet-sub"))
             page.click("#disk-open")
             self.assertIn("1.0 KB", page.inner_text("#storage-space"))
             page.keyboard.press("Escape")
@@ -137,8 +154,8 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertIn("等待那台电脑受理", page.inner_text(".submission-history"))
         self._drain_caches()
 
-    def test_catalog_closed_samples_long_purpose_and_read_only_tabs(self):
-        """Real four-line copy stays above the version. No reads per tab, or media for a closed branch."""
+    def test_catalog_lazy_samples_long_purpose_and_read_only_tabs(self):
+        """Long copy stays above the viewer. Tabs reuse the catalog and images load near the viewport."""
         from test_dataset_download import png
         jid = "c71000000001"
         root = Path(self.jobs.path(jid, "out"))
@@ -165,11 +182,13 @@ class DashSlimPR2Tests(unittest.TestCase):
             page.on("request", lambda req: urls.append(req.url))
             page.goto("http://%s:%d/dash/datasets?status=pending" % self.address, wait_until="networkidle")
             page.wait_for_selector(".ds-sample img", state="attached")
-            self.assertEqual(page.locator(".ds-sample img[src]").count(), 0)
-            self.assertFalse(any("thumb=1" in u for u in urls))
+            self.assertGreater(page.locator(".ds-sample img[src]").count(), 0)
+            self.assertLess(page.locator(".ds-sample img[src]").count(), 10)
+            self.assertTrue(any("thumb=1" in u for u in urls))
+            page.click('.ds-overview')
             for status in ("approved", "vetoed", "archived", "pending"):
                 page.click(f'[data-filter-status="{status}"]')
-            page.wait_for_selector(".ds-sample img", state="attached")
+            self.assertEqual(page.locator(".ds-sample img").count(), 0)
             self.assertFalse(any("/api/results?" in u for u in urls))
             for name in ("tree", "samples", "specs", "storage"):
                 self.assertEqual(sum("/api/datasets/" + name in u for u in urls), 1, name)
@@ -177,12 +196,13 @@ class DashSlimPR2Tests(unittest.TestCase):
             page.wait_for_selector(".ds-sample img[src]")
             self.assertEqual(page.locator(".ds-sample img").first.get_attribute("loading"), "lazy")
             self.assertEqual(page.locator(".ds-sample img").first.get_attribute("decoding"), "async")
+            page.locator('.ds-open').first.click()
             for width in (1440, 390):
                 page.set_viewport_size({"width": width, "height": 900})
                 page.wait_for_selector(".ds-version:visible")
                 lines, gap = page.locator(".ds-purpose:visible").first.evaluate("""e => [
                     e.offsetHeight / parseFloat(getComputedStyle(e).lineHeight),
-                    e.closest('tbody').querySelector('.ds-version').getBoundingClientRect().top - e.getBoundingClientRect().bottom]""")
+                    e.nextElementSibling.getBoundingClientRect().top - e.getBoundingClientRect().bottom]""")
                 self.assertGreaterEqual(lines, 3.9)
                 self.assertGreaterEqual(gap, 8)
                 self.assertEqual(page.evaluate("document.documentElement.scrollWidth - innerWidth"), 0)
@@ -225,30 +245,28 @@ class DashSlimPR2Tests(unittest.TestCase):
                 self.assertNotIn("B", page.evaluate("""() => HGCatalog.explain("motion_vectors",{game:"原神"})"""))
                 self.assertIn("B=1", page.evaluate("""() => HGCatalog.explain("motion_vectors",{game:"异环"})"""))
                 self.assertEqual(page.locator(".ds-version").count(), 0)
-                self.assertGreaterEqual(page.locator(".level-type").count(), 3 * 4 * 6)
-                page.click('.game-label:text-is("原神")')
-                page.click('.system-label:text-is("纯血鸿蒙 7.1")')
-                self.assertEqual(page.locator(".level-os:visible").count(), 1)
-                self.assertEqual(page.locator(".level-game:visible").count(), 1)
-                page.click('.coverage-top button')
-                self.assertGreater(page.locator(".level-os:visible").count(), 1)
+                self.assertEqual(page.locator(".level-os").count(), 3)
+                self.assertGreaterEqual(page.locator(".level-game").count(), 12)
+                self.assertEqual(page.locator(".level-type").count(), 7)
+                self.assertEqual(page.locator("#datasets details").count(), 0)
+                page.click('.ds-overview')
                 page.click('.coverage-cell[aria-label^="纯血鸿蒙 7.1 PUBG"]')
                 self.assertIn("尚无此组合", page.locator(".branch-note:visible").first.inner_text())
                 page.click('[data-filter-status=pending]')
-                page.click('.coverage-cell[aria-label^="纯血鸿蒙 7.1 原神"]')
-                page.click("button.ds-open")
-                page.wait_for_selector(".frame-notes")
-                notes = page.locator(".level-type:visible .channel-summary button")
+                page.click('[data-system="纯血鸿蒙 7.1"] [data-game="原神"]')
+                notes = page.locator(".channel-track i")
                 self.assertIn("线性光照 lit_hdr", notes.nth(1).get_attribute("title"))
-                notes.nth(1).click()
-                self.assertIn("全帧齐全", notes.nth(1).inner_text())
-                self.assertNotIn("缺 ·", page.inner_text(".channel-panel"))
+                page.wait_for_selector('.channel-track i[title*="全帧齐全"]')
+                page.click("button.ds-open")
+                page.click("#channels-tab")
+                page.wait_for_selector(".frame-notes")
                 self.assertIn("1/2 帧带标签", page.inner_text(".frame-notes"))
-                self.assertIn("· scene-1816 前景遮挡", page.inner_text(".frame-notes"))
+                self.assertIn("scene-1816 前景遮挡", page.inner_text(".frame-notes"))
                 self.assertIn("只采三维场景", page.inner_text(".channel-list"))
                 self.assertEqual(page.locator(".channel-list > div").count(), 8)
                 self.assertEqual(requests, [])
                 page.evaluate("Object.defineProperty(window,'devicePixelRatio',{get:()=>2})")
+                page.click("#images-tab")
                 page.locator(".originals button").first.click()
                 page.wait_for_selector("#zoom-toggle:enabled")
                 self.assertTrue(page.eval_on_selector("#zoom img", "i=>i.width <= i.parentNode.clientWidth && i.height <= i.parentNode.clientHeight"))
@@ -273,6 +291,14 @@ class DashSlimPR2Tests(unittest.TestCase):
                 self.assertIn("3212 × 1440", page.inner_text("#zoom-status"))
                 self.assertEqual(len(lists), 1)
                 self.assertEqual(len(requests), 2)
+                page.click("#zoom-compare")
+                page.wait_for_selector(".pixel-stage > div:nth-child(2) img")
+                self.assertEqual(len(requests), 2, "both decoded originals are reused")
+                page.keyboard.press("Escape")
+                page.reload()
+                page.locator(".originals button").first.click()
+                page.wait_for_selector("#zoom-compare:visible")
+                self.assertEqual(len(requests), 3)
                 # The headers arrived, but the first comparison body was interrupted.
                 page.evaluate("""() => {
                     const blob = Response.prototype.blob;
@@ -286,7 +312,7 @@ class DashSlimPR2Tests(unittest.TestCase):
                 }""")
                 page.click("#zoom-compare")
                 page.wait_for_selector(".pixel-stage > div:nth-child(2) img")
-                self.assertEqual(len(requests), 4)
+                self.assertEqual(len(requests), 5)
                 page.keyboard.press("Escape")
         finally:
             self._drain_caches()
@@ -391,18 +417,18 @@ class DashSlimPR2Tests(unittest.TestCase):
             card = page.locator("#kpi-redteam").bounding_box()
             page.mouse.click(card["x"] + 24, card["y"] + 55)
             page.wait_for_url(base + "/dash/datasets*")
-            page.wait_for_selector('tr.ds-version[data-result="gi-set1-compact"] .ds-rt-badge')
-            self.assertIn("已三签可交付", page.text_content('tr.ds-version[data-result="gi-set1-compact"] .ds-rt-badge'))
-            self.assertEqual(page.locator('tr.ds-version[data-audit=vetoed]').count(), 0)
+            page.wait_for_selector('.ds-version[data-result="gi-set1-compact"] .ds-rt-badge')
+            self.assertIn("已三签可交付", page.text_content('.ds-version[data-result="gi-set1-compact"] .ds-rt-badge'))
+            self.assertEqual(page.locator('.ds-version[data-audit=vetoed]').count(), 0)
             page.click('button[data-filter-status="all"]')
-            self.assertIn("带问题标签", page.text_content('tr.ds-version[data-result="gi-set2-compact"] .ds-rt-badge'))
-            self.assertEqual("待红队签审", page.text_content('tr.ds-version[data-result="gi-set3-compact"] .ds-rt-badge'))
-            reason = page.locator(".ds-reason:visible")
+            self.assertIn("带问题标签", page.text_content('.ds-version[data-result="gi-set2-compact"] .ds-rt-badge'))
+            self.assertEqual("待红队签审", page.text_content('.ds-version[data-result="gi-set3-compact"] .ds-rt-badge'))
+            reason = page.locator(".ds-version .ds-reason:visible")
             self.assertEqual(reason.count(), 1)
             self.assertEqual(reason.inner_text(), "不行原因（G-RT4 · G-RT9）：" + veto["reject_reason"])
-            self.assertFalse(page.is_visible(".ds-detail"))
+            self.assertFalse(page.is_visible("#ds-drawer"))
 
-            self.assertIn("SHA-256 一致", page.inner_text('tr[data-result="gi-set1-compact"]'))
+            self.assertIn("SHA-256 一致", page.inner_text('.ds-version[data-result="gi-set1-compact"]'))
             page.keyboard.press("/")
             self.assertTrue(page.evaluate("document.activeElement.id === 'ds-search'"))
             page.keyboard.type("gi-set1")
@@ -410,7 +436,7 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertEqual(reason.count(), 0)
             page.fill("#ds-search", "贴墙")
             self.assertEqual(page.inner_text("#ds-count"), "显示 1 项")
-            self.assertTrue(page.is_visible('tr.ds-version[data-result="gi-set2-compact"]'))
+            self.assertTrue(page.is_visible('.ds-version[data-result="gi-set2-compact"]'))
             self.assertEqual(reason.count(), 1)
             page.keyboard.press("Escape")
             self.assertEqual(page.input_value("#ds-search"), "")
@@ -418,23 +444,24 @@ class DashSlimPR2Tests(unittest.TestCase):
             # Raw versions stay in archive or explicit all. Engineer controls may fold them.
             page.click('.shell-mode')
             page.locator('.ds-filter-check:has-text("显示原始 raw") input').uncheck()
-            self.assertEqual(page.locator('tr.ds-version[data-result="gi-raw-capture-1"]').count(), 0)
+            self.assertEqual(page.locator('.ds-version[data-result="gi-raw-capture-1"]').count(), 0)
             # Clicking approved filter shows only approved rows
             page.click('button[data-filter-status="approved"]')
-            self.assertEqual(page.locator('tr.ds-version[data-result="gi-set1-compact"]').count(), 1)
-            self.assertEqual(page.locator('tr.ds-version[data-result="gi-set2-compact"]').count(), 0)
+            self.assertEqual(page.locator('.ds-version[data-result="gi-set1-compact"]').count(), 1)
+            self.assertEqual(page.locator('.ds-version[data-result="gi-set2-compact"]').count(), 0)
             # Clicking vetoed filter shows only vetoed row
             page.click('button[data-filter-status="vetoed"]')
-            self.assertEqual(page.locator('tr.ds-version[data-result="gi-set2-compact"]').count(), 1)
-            self.assertEqual(page.locator('tr.ds-version[data-result="gi-set1-compact"]').count(), 0)
+            self.assertEqual(page.locator('.ds-version[data-result="gi-set2-compact"]').count(), 1)
+            self.assertEqual(page.locator('.ds-version[data-result="gi-set1-compact"]').count(), 0)
             # Switching back to all + toggling show raw reveals gi-raw-capture-1
             page.click('button[data-filter-status="all"]')
             page.locator('.ds-filter-check:has-text("显示原始 raw") input').check()
-            self.assertEqual(page.locator('tr.ds-version[data-result="gi-raw-capture-1"]').count(), 1)
+            self.assertEqual(page.locator('.ds-version[data-result="gi-raw-capture-1"]').count(), 1)
 
             # Expanding detail drawer displays #258 redteam signoff row
-            page.click('tr.ds-version[data-result="gi-set2-compact"]')
-            detail = page.locator('tr.ds-version[data-result="gi-set2-compact"] + tr.ds-detail .ds-rt-detail')
+            page.click('.ds-version[data-result="gi-set2-compact"] .ds-open')
+            page.click("#downloads-tab")
+            detail = page.locator('#ds-drawer .ds-rt-detail')
             detail.wait_for(state="visible", timeout=10000)
             self.assertIn("wall clip", detail.text_content())
             self.assertEqual(reason.count(), 1)
@@ -443,12 +470,13 @@ class DashSlimPR2Tests(unittest.TestCase):
             self.assertIn("manifest_sha256 一致", detail.inner_text())
             detail.get_by_text("门禁版本", exact=False).wait_for()
             self.assertEqual(detail.locator(".ds-reason").inner_text(), "不行原因（G-RT4 · G-RT9）：" + veto["reject_reason"])
+            page.keyboard.press("Escape")
             page.fill("#ds-search", "gi-set1")
             self.assertFalse(detail.is_visible())
             self.assertEqual(reason.count(), 0)
             page.goto(base + "/dash/datasets?status=vetoed")
             page.wait_for_selector('button[data-filter-status="vetoed"][aria-pressed="true"]')
-            self.assertEqual(page.locator("tr.ds-version").count(), 1)
+            self.assertEqual(page.locator(".ds-version").count(), 1)
             page.wait_for_load_state("networkidle")
 
             self.assertEqual(errors, [], f"unexpected page errors: {errors}")
@@ -793,11 +821,11 @@ class DashSlimPR2Tests(unittest.TestCase):
                 page.goto(base + "/dash/datasets?status=all")
                 page.wait_for_selector("#ds-search")
                 page.fill("#ds-search", "gi-batch")
-                page.wait_for_selector('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge')
-                self.assertIn("摘要漂移", page.text_content('tr.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge'))
-                self.assertIn("不行原因（摘要漂移）", page.inner_text(".ds-reason-row"))
-                self.assertIn("SHA-256", page.inner_text(".ds-reason-row"))
-                self.assertIn("已三签可交付", page.text_content('tr.ds-version[data-result="gi-batch-01-compact"] .ds-rt-badge'))
+                page.wait_for_selector('.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge')
+                self.assertIn("摘要漂移", page.text_content('.ds-version[data-result="gi-batch-00-compact"] .ds-rt-badge'))
+                self.assertIn("不行原因（摘要漂移）", page.inner_text(".ds-reason"))
+                self.assertIn("SHA-256", page.inner_text(".ds-reason"))
+                self.assertIn("已三签可交付", page.text_content('.ds-version[data-result="gi-batch-01-compact"] .ds-rt-badge'))
                 page.wait_for_load_state("networkidle")
         finally:
             self._drain_caches()

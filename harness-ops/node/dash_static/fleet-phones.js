@@ -35,12 +35,13 @@ window.HGFleetPhones = (() => {
     const phone = HGPhoneState.of(item), note = HGPhoneState.note(phone);
     const name = el('div', null, 'phone-name');
     const topology = view.dataset.layout === 'tree';
-    const full = item.display_model || phone.title;
-    const label = el('strong', topology ? full : phone.title, topology ? 'st-title' : '');
+    const full = HGPhoneState.name(item);
+    const label = el('strong', full, topology ? 'st-title' : '');
     label.title = full;
-    name.append(label, el('span', item.serial, 'phone-serial'));
+    name.append(label, el('span', item.serial, 'phone-serial tech'));
     const state = el('span', null, 'phone-state');
-    state.append(el('i', null, 'phone-dot'), el('span', STATE[phone.state]));
+    const status = item.observation?.state === 'unauthorized' ? '设备待授权' : STATE[phone.state];
+    state.append(el('i', null, 'phone-dot'), el('span', status));
     const when = phone.state === 'old' ? note || '暂无读数' : HGPhoneState.lastSeen(phone);
     if (when) state.append(el('span', when, 'phone-note'));
     if (view.dataset.layout === 'tree') {
@@ -51,6 +52,10 @@ window.HGFleetPhones = (() => {
     const cleanup = HGPhoneState.cleaned(item.observation);
     if (cleanup) { const tag = el('span', cleanup.text, 'task-state warn phone-cleaned'); tag.title = cleanup.title; state.append(tag); }
     const task = doing(holder, phone);
+    if (phone.state === 'on' && HGPhoneState.unregistered(item) && !holder && !running) {
+      task.textContent = '未登记';
+      task.classList.remove('is-idle');
+    }
     if (!workKnown && !running && phone.online && (phone.state === 'on' || view.dataset.layout === 'list')) {
       task.textContent = '占用待核实';
       task.classList.remove('is-idle');
@@ -72,7 +77,7 @@ window.HGFleetPhones = (() => {
     if (phone.online) go.append(link('派作业', `/dash/jobs?phone=${encodeURIComponent(item.ref)}`));
     const os = el('span', phone.os || '—', 'phone-os'), root = el('span', phone.root == null ? '—' : phone.root ? 'root' : '无 root', 'phone-root');
     li.append(name, host, state, task, phone.os ? os : unknown(os), phone.root == null ? unknown(root) : root,
-      el('span', actions.length ? actions.join(' · ') : '不可远程', 'phone-actions'), go);
+      el('span', phone.online && actions.length ? actions.join(' · ') : '不可远程', 'phone-actions'), go);
     return li;
   }
 

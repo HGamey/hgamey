@@ -30,7 +30,7 @@ class HomePhoneWarningTests(unittest.TestCase):
             page.wait_for_selector('.phone-card[data-ref] .name')
             cards = page.eval_on_selector_all(".phone-card", "e => e.map(c => [c.querySelector('.name').textContent, [...c.querySelectorAll('.phone-head .tag.warn')].map(t => t.textContent)])")
             self.assertEqual([[name, [tag for tag in tags if tag.startswith(("电量低", "过热"))]] for name, tags in cards],
-                             [["HONOR AAP-AN00", ["电量低 3%", "过热 51 °C"]], ["OnePlus PLC110", []], ["OnePlus PHK110", []], ["REDMAGIC NX809J", ["电量低 8%"]]])
+                             [["HONOR Win (AAP-AN00 · Adreno 840)", ["电量低 3%", "过热 51 °C"]], ["OnePlus Ace 5 Ultra (PLC110 · Immortalis-G925)", []], ["OnePlus Ace 2 (PHK110 · Adreno 730)", []], ["REDMAGIC NX809J", ["电量低 8%"]]])
 
 
 if __name__ == "__main__":

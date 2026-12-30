@@ -17,13 +17,14 @@
 <script src="/dash/static/shell.js"></script>
 <main class="govern">
   <div class="sg-heading"><h1>门禁与 Skill</h1>
-    <nav aria-label="本页目录"><a href="#simulation">匹配模拟</a><a href="#rules">门禁覆盖</a><a href="#cycle">纠偏流程</a><a href="#schedule">安排采集 →</a></nav>
+    <nav aria-label="本页目录"><a href="#simulation">匹配模拟</a><a href="#rules">门禁覆盖</a><a href="#cycle">纠偏流程</a><a href="#schedule">安排采集 →</a><a href="#schedule" id="manual-link">人工操作 · 仅采集</a></nav>
   </div>
   <p id="registry-message" role="status">正在读取已注册的能力与门禁…</p>
   <section id="simulation" class="sg-board hg-canvas">
-    <div class="hg-zone"><h2>模拟匹配</h2><p>修改条件只更新预览，不会下发任务。</p><div id="tag-picks"></div></div>
+    <div class="hg-zone"><h2>模拟匹配</h2><p>预览命中规则，不下发任务。</p><div id="tag-picks"></div></div>
     <svg id="routes" aria-hidden="true"></svg>
     <div class="hg-zone"><h2 id="matched-count" aria-live="polite">匹配结果</h2><p id="match-status"></p>
+      <div id="active-gates"></div>
       <div id="matched"></div>
       <details id="skipped"><summary></summary><div></div></details>
     </div>

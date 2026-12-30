@@ -88,7 +88,7 @@
       <button class="m-stage" data-layer="出厂门禁" aria-pressed="false" aria-controls="sec-trace">
         <span><svg viewBox="0 0 24 24"><path d="M5 3h14v18H5zM9 3v3h6V3M8 13l3 3 5-6"/></svg> LAYER 03</span>
         <strong>出厂门禁</strong>G-RT1..G-RT10 与跨集查重
-        <b>历史回测 · 53 套零误杀</b>
+        <b id="m-live-gate">签审库核对中</b>
       </button>
       <svg class="m-arrow" viewBox="0 0 32 16" aria-hidden="true"><path d="M1 8h29m-6-6 6 6-6 6"/></svg>
       <button class="m-stage" data-layer="平台强锁" aria-pressed="false" aria-controls="sec-trace">
@@ -98,7 +98,7 @@
       </button>
     </div>
     <details class="m-baseline">
-      <summary>工程基线与验证明细 <time>2026-12-28</time></summary>
+      <summary>工程验证记录</summary>
       <table class="m-table">
         <thead><tr><th>防线</th><th>代码仓与修复版本</th><th>默认约束</th><th>验证范围</th></tr></thead>
         <tbody>
@@ -118,7 +118,7 @@
             <td><strong>出厂门禁</strong></td>
             <td>HGamey/experiments<br><code>#135@7358677</code> <code>#139@2546cca</code> <code>#140@2fa5cb4</code> <code>#141@332db7a</code> <code>#143@a1b62fdd</code></td>
             <td>目录与归档执行同一组 10 道硬闸。检测 UE4 1px 棋盘格淡出，用 3D 相机空间邻近度围栏识别同景重拍。缺证据返回 <code>INCOMPLETE</code>。</td>
-            <td><span class="tech"><code>dataset/test_*.py</code> </span>数据集测试全量 py3.10 / py3.12 双绿。围栏历史回测 <strong>53 套 0 误杀</strong>。</td>
+            <td><span class="tech"><code>dataset/test_*.py</code> </span>数据集测试全量 py3.10 / py3.12 双绿。围栏回测未误拦历史样本。</td>
           </tr>
           <tr>
             <td><strong>平台强锁</strong></td>
@@ -157,13 +157,13 @@
           <tr data-tags="平台强锁"><td>10</td><td><strong>交付看板扫描超时与状态源漂移</strong></td><td><code>hgamey#259@632043c7</code> <code>#260@7ca13d92</code> <code>#261@6e938b8d</code></td><td>SQLite 倒序分页索引与快照缓存。首屏独立读取签审摘要，冷启动也计入远程设备。</td><td>概览直接读取 <code>/dash/api/summary</code>，不等待任务列表。</td></tr>
           <tr data-tags="出厂门禁"><td>11</td><td><strong>UE4 近距相机淡出产生 1px 棋盘格重影</strong></td><td><code>experiments#141@332db7a</code></td><td>出厂检查识别近距淡出时的单像素交错图案，纳入数据集回归测试。</td><td>交付前拦截棋盘格残影。</td></tr>
           <tr data-tags="灰层采集 打包导出 深度几何"><td>12</td><td><strong>Android TBDR 回放丢失 G-Buffer 通道</strong></td><td><code>internal#43@ea7c418f</code> <code>experiments#142@db6faed7</code></td><td>回放强制 <code>force_store=1</code>，防止 <code>storeOp=DONT_CARE</code> 丢弃分块缓存。导出覆盖 EXR / D24S8 / D32F 全路径。</td><td>单向采集，导出时复核通道完整性。</td></tr>
-          <tr data-tags="出厂门禁 查重空间"><td>13</td><td><strong>跨集同景重拍漏检</strong></td><td><code>experiments#143@a1b62fdd</code></td><td>增加 3D 相机空间邻近度围栏，在不同数据集间比较相机位置，补充图像查重。</td><td>实盘 <strong>0.14s</strong> 拦截同景重拍，历史回测 53 套 0 误杀。</td></tr>
+          <tr data-tags="出厂门禁 查重空间"><td>13</td><td><strong>跨集同景重拍漏检</strong></td><td><code>experiments#143@a1b62fdd</code></td><td>增加 3D 相机空间邻近度围栏，在不同数据集间比较相机位置，补充图像查重。</td><td>实盘 <strong>0.14s</strong> 拦截同景重拍。</td></tr>
           <tr data-tags="灰层采集 阴影渲染"><td>14</td><td><strong>CSM 4× 远坡掠射角出现 D16 阴影粉刺</strong></td><td><code>internal#44@4511322</code></td><td>按 OpenGL ES 3.2 §13.7.2 修正 <code>glPolygonOffset</code> 常量 <code>units</code> 误缩，保留原斜率和常量偏移。</td><td>修复已合入 <code>gray-layer</code>，OHOS 交叉编译通过。<code class="tech">gles-ohos-4511322</code> 已注册为非默认金丝雀灰层。</td></tr>
         </tbody>
       </table>
     </div>
     <div id="m-empty" hidden>没有匹配的缺陷。<button id="m-reset">重置筛选</button></div>
-    <p class="m-note">现网交付数以页首签审库为准。历史隔离区的 60 套旧集不计入交付。</p>
+    <p class="m-note">现网交付数以页首签审库为准。隔离区旧集不计入交付。</p>
   </section>
 
   <section class="m-card" id="sec-boundary">

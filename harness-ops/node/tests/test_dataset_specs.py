@@ -308,7 +308,7 @@ class DatasetSpecsApiAndUiTests(unittest.TestCase):
             page.set_viewport_size({"width": 1400, "height": 900})
             page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
             page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
-            row = page.locator('tr.ds-version[data-result="ds-seq"]')
+            row = page.locator('.ds-version[data-result="ds-seq"]')
             row.locator(".ds-row-specs").wait_for(state="visible", timeout=10000)
             row_summary = row.locator(".ds-row-specs").inner_text()
             self.assertIn("540p/1440p", row_summary)
@@ -317,11 +317,12 @@ class DatasetSpecsApiAndUiTests(unittest.TestCase):
             self.assertIn("含时间戳", row_summary)
             self.assertIn("QC 通过 (3/4)", row_summary)
             # Manifest-computed frames (3) & scenes (2) populate the table columns even though hand-filled was null.
-            self.assertEqual(row.locator("td:nth-child(6)").inner_text().strip(), "3")
-            self.assertEqual(row.locator("td:nth-child(7)").inner_text().strip(), "2")
+            self.assertEqual(row.locator(".ds-frames").inner_text(), "3 帧")
+            self.assertEqual(row.locator(".ds-scenes").inner_text(), "2 个场景")
 
-            row.click()
-            detail = page.locator('tr.ds-version[data-result="ds-seq"] + tr.ds-detail .ds-specs-grid')
+            row.locator(".ds-open").click()
+            page.click("#downloads-tab")
+            detail = page.locator('#ds-drawer[data-result="ds-seq"] .ds-specs-grid')
             detail.wait_for(state="visible", timeout=10000)
             spec_text = detail.inner_text()
             for expected in ("540p (1194x540)", "1440p (3184x1440)", "彩色 [PNG]", "HDR [EXR]", "运动矢量 [EXR]",
@@ -331,11 +332,13 @@ class DatasetSpecsApiAndUiTests(unittest.TestCase):
                 self.assertIn(expected, spec_text)
 
             # Paused sequence displays <=0.5 s segments by default on the row and both definitions in detail.
-            paused_row = page.locator('tr.ds-version[data-result="ds-paused"]')
+            paused_row = page.locator('.ds-version[data-result="ds-paused"]')
             paused_row.locator(".ds-row-specs").wait_for(state="visible", timeout=10000)
             self.assertIn("2 连续段", paused_row.locator(".ds-row-specs").inner_text())
-            paused_row.click()
-            paused_detail = page.locator('tr.ds-version[data-result="ds-paused"] + tr.ds-detail .ds-specs-grid')
+            page.keyboard.press("Escape")
+            paused_row.locator(".ds-open").click()
+            page.click("#downloads-tab")
+            paused_detail = page.locator('#ds-drawer[data-result="ds-paused"] .ds-specs-grid')
             paused_detail.wait_for(state="visible", timeout=10000)
             paused_text = paused_detail.inner_text()
             self.assertIn("2 段（最长连续 2 帧，间隔 ≤ 0.5 s）", paused_text)

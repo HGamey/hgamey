@@ -65,7 +65,7 @@ class PhoneCleanupShownTests(unittest.TestCase):
                 page.goto("http://%s:%d/dash" % self.address)
                 page.wait_for_selector('.phone-card[data-ref] .cleaned')
                 lines = page.eval_on_selector_all(".phone-card", "cards => cards.map(c => [c.querySelector('.name').textContent, c.querySelector('.cleaned')?.textContent || null])")
-                self.assertEqual(lines, [["HONOR AAP-AN00", "清理了 2 个残留进程"], ["OnePlus PLC110", None], ["REDMAGIC NX809J", "清理了 2 个残留进程"]])
+                self.assertEqual(lines, [["HONOR Win (AAP-AN00 · Adreno 840)", "清理了 2 个残留进程"], ["OnePlus Ace 5 Ultra (PLC110 · Immortalis-G925)", None], ["REDMAGIC NX809J", "清理了 2 个残留进程"]])
                 self.assertEqual(page.get_attribute(".phone-card .cleaned", "title"), TITLE)
                 self.assertNotEqual(page.eval_on_selector(".phone-card .cleaned", "e => getComputedStyle(e).color"),
                                     page.eval_on_selector(".phone-card .name", "e => getComputedStyle(e).color"), "amber")

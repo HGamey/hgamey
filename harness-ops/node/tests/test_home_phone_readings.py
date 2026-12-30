@@ -38,9 +38,9 @@ class HomePhoneReadingTests(unittest.TestCase):
             cards = page.eval_on_selector_all(".phone-card", READ)
             chip, battery, level = "这台手机没有给出芯片温度", "这台手机没有给出电池温度", "这台手机没有给出电量"
             self.assertEqual(cards, [
-                ["REDMAGIC NX809J", [["40°", "芯片", ""], ["35°", "电池", ""], ["36%", "电量", ""]]],
-                ["OnePlus PLC110", [["—", "芯片", chip], ["34°", "电池", ""], ["84%", "电量", ""]]],
-                ["OnePlus PKG110", []],
+                ["REDMAGIC 11 Pro (NX809J · Adreno 840)", [["40°", "芯片", ""], ["35°", "电池", ""], ["36%", "电量", ""]]],
+                ["OnePlus Ace 5 Ultra (PLC110 · Immortalis-G925)", [["—", "芯片", chip], ["34°", "电池", ""], ["84%", "电量", ""]]],
+                ["OnePlus Ace 5 (PKG110 · Adreno 750)", []],
                 ["HONOR AAP-AN00", [["—", "芯片", chip], ["—", "电池", battery], ["50%", "电量", ""]]]])
             self.assertTrue(level)
 

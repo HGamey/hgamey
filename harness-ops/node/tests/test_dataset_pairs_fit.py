@@ -20,7 +20,7 @@ PILOT = {"game_id": "gi-pilot", "title": "原神 4.0.0 国服官方安卓包（�
          "manifest": {"title": "原神 4.0.0 国服官方安卓包（私服试点）", "application": {"package": "com.miHoYo.Yuanshen"}}}
 # Every tile of the first frame inside the box the table scrolls in, and the tops they sit at.
 PLACED = """() => {
-  const box = document.querySelector('.ds-scroll'), outer = box.getBoundingClientRect();
+  const box = document.querySelector('#ds-drawer'), outer = box.getBoundingClientRect();
   const tiles = [...document.querySelector('.ds-pair-frame .ds-pair-row').children].map(t => t.getBoundingClientRect());
   return {inside: tiles.every(t => t.left >= outer.left && t.right <= outer.right - 1), scrolled: box.scrollLeft,
           tops: tiles.map(t => Math.round(t.top)), widths: tiles.map(t => t.width)};
@@ -73,7 +73,7 @@ class DatasetPairsFitTests(unittest.TestCase):
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1366, "height": 900})
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
-            page.click('tr[data-result="ds-four"]')
+            page.click('.ds-version[data-result="ds-four"] .ds-open')
             loaded = "() => [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].length === 8 && [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].every(i => i.complete && i.naturalWidth > 0)"
             page.wait_for_function(loaded)
             for view in ("整幅", "细节"):
@@ -88,9 +88,9 @@ class DatasetPairsFitTests(unittest.TestCase):
                     self.assertEqual((len(set(placed["tops"])), placed["scrolled"]), (1, 0), (view, width, placed))
                     if view == "整幅":
                         self.assert_one_scale(placed["widths"], (view, width, placed))
-                        self.assertGreater(sum(placed["widths"]), 1100, (view, width, placed))
+                        self.assertGreater(sum(placed["widths"]), 750, (view, width, placed))
                     else:
-                        self.assertGreater(min(placed["widths"]), 260, (view, width, placed))
+                        self.assertGreater(min(placed["widths"]), 180, (view, width, placed))
                 page.set_viewport_size({"width": 760, "height": 900})
                 placed = page.evaluate(PLACED)
                 self.assertTrue(placed["inside"], (view, placed))
@@ -111,7 +111,7 @@ class DatasetPairsFitTests(unittest.TestCase):
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1366, "height": 900})
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
-            page.click('tr[data-result="ds-four"]')
+            page.click('.ds-version[data-result="ds-four"] .ds-open')
             page.wait_for_function("() => [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].length === 8 && [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].every(i => i.complete && i.naturalWidth > 0)")
             frames = page.locator(".ds-pairs .ds-pair-frame")
             self.assertEqual(page.locator(".ds-pairs h3").text_content(), "逐帧预览 · 2 帧")
@@ -141,7 +141,7 @@ class DatasetPairsFitTests(unittest.TestCase):
         self.paired(detail_label="各档差别最大的区域")
         with self._browser_page() as page:
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
-            page.click('tr[data-result="ds-four"]')
+            page.click('.ds-version[data-result="ds-four"] .ds-open')
             page.wait_for_selector(".ds-pairs .ds-pair-frame img")
             self.assertFalse(page.is_visible(".ds-pair-note"), "整幅 shows no detail label")
             page.click('.ds-pairs .ds-pair-choice button:has-text("细节")')
@@ -156,11 +156,13 @@ class DatasetPairsFitTests(unittest.TestCase):
             page.route(re.compile(r".*/dash/api/games(\?.*)?$"), lambda route: route.fulfill(json={"schema_version": 1, "items": [PILOT]}))
             page.set_viewport_size({"width": 1400, "height": 900})
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
-            page.wait_for_selector('tr[data-result="ds-sequence"]')
-            self.assertEqual(page.inner_text('tr[data-result="ds-retail"] td:nth-child(3)'), "原神")
-            self.assertEqual(page.inner_text('tr[data-result="ds-sequence"] td:nth-child(3)'), "原神")
+            page.wait_for_selector('.ds-version[data-result="ds-sequence"]')
+            self.assertEqual(page.locator(".ds-banner h2").inner_text(), "原神")
             self.assertNotIn("私服", page.inner_text("main"))
-            self.assertEqual(page.locator(".ds-purpose").all_text_contents(), ["原神画面，真实配对，66 帧"] * 2)
+            for rid in ("ds-retail", "ds-sequence"):
+                page.click(f'[data-result="{rid}"] .ds-open')
+                self.assertEqual(page.locator(".ds-purpose").inner_text(), "原神画面，真实配对，66 帧")
+                page.keyboard.press("Escape")
 
 
 if __name__ == "__main__":

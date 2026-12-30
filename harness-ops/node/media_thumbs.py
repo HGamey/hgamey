@@ -17,7 +17,7 @@ def small(data_root, blob, info, sha_cache=None, cache_lock=None):
     """Open the small copy of `blob` (described by `info`), making it on first use, as (file, info, mime).
 
     None means show the original: Pillow is not installed, the bytes are not a PNG, JPEG or WebP picture,
-    the picture is no larger than SIDE already, or the copy could not be written."""
+    the picture is already small and lightweight, or the copy could not be written."""
     try:
         from PIL import Image
     except ImportError:
@@ -30,7 +30,7 @@ def small(data_root, blob, info, sha_cache=None, cache_lock=None):
                 return _opened(root, base + extension, mime, sha_cache=sha_cache, cache_lock=cache_lock)
             except FileNotFoundError:
                 pass
-        made = _shrink(Image, blob)
+        made = _shrink(Image, blob, info["size"])
         if made is None:
             return None
         data, (extension, mime) = made
@@ -69,19 +69,30 @@ def _has_transparency(picture):
     return False
 
 
-def _shrink(Image, blob):
+def _shrink(Image, blob, length):
     blob.seek(0)
     try:
         with Image.open(blob) as picture:
-            if picture.format not in ("PNG", "JPEG", "WEBP") or max(picture.size) <= SIDE:
+            if picture.format not in ("PNG", "JPEG", "WEBP"):
                 return None
-            picture.thumbnail((SIDE, SIDE))
+            # Detail crops can be smaller than SIDE but still cost 180 KB as PNG.
+            # Preserve tiny originals, already compressed formats and transparency.
+            crop = max(picture.size) <= SIDE
+            if crop:
+                if picture.format != "PNG" or length <= 24 * 1024:
+                    return None
+            else:
+                picture.thumbnail((SIDE, SIDE))
             clear = _has_transparency(picture)
+            if crop and clear:
+                return None
             out = io.BytesIO()
             if clear:
                 picture.convert("RGBA").save(out, "PNG", optimize=True)
             else:
                 picture.convert("RGB").save(out, "JPEG", quality=82, optimize=True)
+            if crop and out.tell() >= length:
+                return None
             return out.getvalue(), KINDS[1] if clear else KINDS[0]
     except Exception:  # noqa: BLE001 — anything Pillow cannot read is shown as the original
         return None

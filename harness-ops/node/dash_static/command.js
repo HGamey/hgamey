@@ -10,6 +10,7 @@ import {Overlay} from './command-overlay.js';
 const Q = new URLSearchParams(location.search);
 const app = $('app'), stage = $('stage'), empty = $('empty');
 const SOURCES = {live: '/dash/api/command' + (Q.get('all') === '1' ? '?all=1' : ''), snapshot: '/dash/api/showcase'};
+const agentCount = n => n + ' 个' + (Q.get('all') === '1' ? ' · 全部' : ' · 近 7 天');
 const POLL_MS = 10000, IDLE_AFTER = 2 * 3600, SPEEDS = [1, 60, 300, 900, 3600];
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -180,7 +181,7 @@ function onScreen(id) { const tr = S.lay.trees.get(id); return tr ? cam.seen(tre
 // ── Rail
 function rosterRows() {
   const box = $('roster'); box.innerHTML = '';
-  $('agents-n').textContent = `${S.M.agents.length} 个`;
+  $('agents-n').textContent = agentCount(S.M.agents.length);
   for (const name of S.M.agents) {
     const m = agentMeta(name), li = el('li', '', `<span class="av">${esc(m.s)}</span><div class="who"><b>${esc(m.n)}</b><span>待命</span></div><span class="n">0<small>次实验</small></span><div class="heat">${'<i></i>'.repeat(48)}</div>`);
     li.style.setProperty('--c', m.c); li.dataset.agent = name; box.append(li);
@@ -197,7 +198,7 @@ function roster() {
     li.querySelector('.n').firstChild.textContent = n;
     li.classList.toggle('busy', S.doing?.has(a));
   }
-  $('agents-n').textContent = visible + ' 个';
+  $('agents-n').textContent = agentCount(visible);
   $('roster').parentElement.hidden = !visible;
   if (Math.abs((S.heatAt || 0) - S.now) > (timeline.d1 - timeline.d0) / 48) rosterHeat();
 }
@@ -228,7 +229,7 @@ function phoneCards() {
   $('phones-n').textContent = `本机 ${S.M.phones.length} 台`;
   for (const [index, p] of S.M.phones.entries()) {
     const brand = BRAND[phoneKey(p.brand)] || p.brand;
-    const name = p.display_model || p.market_name || [brand, p.model].filter(Boolean).join(' ') || p.device_id || p.serial || '本机设备';
+    const name = HGPhoneState.name({...p, brand});
     const li = el('li', '', `<b>${esc(name)}</b><span class="temp"></span><span class="doing"></span><span class="bar"><i></i></span>`);
     li.dataset.key = index; box.append(li);
   }
@@ -248,7 +249,7 @@ function phones() {
     li.classList.toggle('old', fresh && old);
     li.classList.toggle('warm', fresh && !offline && temp >= 40);
     li.classList.toggle('busy', !!job); if (job) busy++;
-    const status = offline ? '离线' : old ? '状态已过期' : '空闲';
+    const status = p.state === 'unauthorized' ? '设备待授权' : offline ? '离线' : old ? '状态已过期' : '空闲';
     li.querySelector('.doing').textContent = job ? `${agentName(job.agent)} · ${job.kind}` : status;
     li.querySelector('.bar i').style.width = job?.ended ? clamp((t - begun(job)) / (job.ended - begun(job)) * 100, 0, 100) + '%' : job ? '100%' : '0';
     li.title = job ? `${agentName(job.agent)} · ${job.kind} · 从 ${hm(begun(job))} 开始` : status;
@@ -559,6 +560,7 @@ function toggleRail(open = app.classList.contains('rail-collapsed')) {
   app.classList.toggle('rail-collapsed', !open);
   $('rail-open').setAttribute('aria-expanded', String(open));
   $('rail-toggle').setAttribute('aria-expanded', String(open)); $('rail-toggle').textContent = open ? '⟨' : '⟩';
+  $('rail-toggle').title = (open ? '收起' : '展开') + '侧栏（[）';
   $('rail-toggle').setAttribute('aria-label', open ? '收起侧栏' : '展开侧栏');
 }
 addEventListener('keydown', e => {

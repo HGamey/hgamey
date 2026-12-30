@@ -1,6 +1,4 @@
-/* Datasets: results registered with a `dataset` field, a name's versions together, newest first. How the low-res side
-   was made shows on every row: a simulated pairing must never read as a real one. A row opens in place, and only then
-   are its previews, manifest and QA report read. */
+/* The directory, matrix and cards share a single snapshot. Open one result at a time. */
 (() => {
   'use strict';
   const $ = id => document.getElementById(id), API = '/dash/api', DASH = '—';
@@ -14,10 +12,8 @@
     pending_vlm: ['待视觉复核', 'warn'],
     pending_redteam: ['待红队签审', 'warn'],
   };
-  const COLUMNS = [['版本'], ['配对'], ['游戏'], ['设备', 'ds-dev'], ['采集方法', 'tech ds-method'], ['帧数', 'num'], ['场景', 'num'], ['训练 / 验证 / 测试', 'num'], ['大小', 'num']];
   const PREVIEW = /\.(png|jpe?g|webp|gif|avif)$/i, MIME = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif'};
   const REPORTS = ['qa_report.json', 'manifest.json', 'split.json'], FIRST_PREVIEWS = 8, TEXT_LIMIT = 1 << 20;
-  const opened = new Set(), unfolded = new Set();   // result IDs and replaced dataset names open across a refresh
   if (location.hash.startsWith('#register=')) {
     const url = new URL(location.href);
     url.searchParams.set('evidence', '1');
@@ -26,13 +22,12 @@
   }
   const requested = new URLSearchParams(location.search).get('status');
   const status = ['approved', 'vetoed', 'pending', 'archived', 'all'].includes(requested) ? requested : 'approved';
-  const filterState = {status, game: 'all', os: 'all', showRaw: true, showSuperseded: status === 'vetoed'};
+  const filterState = {status, showRaw:true};
   let allLoadedItems = [];
   let hashResult = (() => {
     const m = /^#result=([^&]+)/.exec(location.hash || '');
-    return m ? decodeURIComponent(m[1]) : null;
+    try { return m ? decodeURIComponent(m[1]) : null; } catch { return null; }
   })();
-  if (hashResult) opened.add(hashResult);
   let computers = new Map(), models = new Map(), games = new Map(), specsById = new Map();   // node ID → name; phone serial or alias → model; package → game; result_id → computed manifest specs
   let currentItems = [], currentTable = null, stalePoll = null;
   const deferredPolls = new Map();
@@ -103,7 +98,7 @@
   const fileName = source => base(source.path || source.name);
 
   async function read(path, init) {
-    const response = await HGTarget.fetch(API + path, {credentials: 'same-origin', cache: /[?&](?:list|inline)=1(?:&|$)|\/sources\//.test(path) ? 'default' : 'no-store', ...init});
+    const response = await HGTarget.fetch(API + path, {credentials: 'same-origin', cache: /^\/datasets\/(tree|specs|samples)\b|[?&](?:list|inline)=1(?:&|$)|\/sources\//.test(path) ? 'default' : 'no-store', ...init});
     if (response.ok) return response;
     const body = await response.json().catch(() => null), reason = typeof body?.error === 'string' ? body.error : body?.error?.message;
     const err = new Error(reason || `HTTP ${response.status}`);
@@ -177,102 +172,148 @@
     return ['archived','approved'].includes(key) ? key : ['vetoed', 'stale'].includes(key) ? 'vetoed' : 'pending';
   };
   const catalog = window.HGCatalog;
-  const leafIndex = new Map(), gapIndex = new Map(), modDiffIndex = new Map();
+  const leafIndex = new Map(), gapIndex = new Map();
   function indexBranches(tree) {
     leafIndex.clear();
     gapIndex.clear();
-    modDiffIndex.clear();
     for (const os of tree || []) {
       const osName = catalog.branchName(os);
       for (const game of os.games) {
         if (game.missing_reason_zh) gapIndex.set(osName + '/' + game.game_name, game.missing_reason_zh);
         for (const type of game.modalities) {
           const modLabel = type.modality_key === 'general' ? '通用场景' : type.modality_label;
-          if (type.difference_summary_zh) modDiffIndex.set(osName + '/' + game.game_name + '/' + modLabel, {
-            text:type.difference_summary_zh, ids:new Set(type.datasets.map(d => d.result_id))
-          });
-          for (const leaf of type.datasets) leafIndex.set(leaf.result_id, leaf);
+          for (const leaf of type.datasets) leafIndex.set(leaf.result_id, {...leaf,modality_label:modLabel});
         }
       }
     }
   }
-  const coverage = $('ds-coverage');
-  let branches = [], matrixButtons = [];
-  function fits(item) {
-    const c = item.catalog;
-    return ['game', 'os'].every(k => filterState[k] === 'all' || filterState[k] === c[k]);
+  const directory = $('ds-directory'), canvas = $('ds-canvas'), drawer = $('ds-drawer');
+  const overview = document.querySelector('.ds-overview');
+  const links = document.querySelector('.ds-links-bar');
+  const narrow = matchMedia('(max-width: 899px)');
+  function placeLinks() { (narrow.matches ? canvas : $('ds-path').parentElement).append(links); }
+  narrow.addEventListener('change',placeLinks);
+  placeLinks();
+  let dims, readings, sampleObserver, specsReady;
+  const position = {os: null, game: null, type: null};
+  const button = (text, cls, action) => {
+    const b = el('button', text, cls);
+    b.type = 'button';
+    b.onclick = action;
+    return b;
+  };
+  const inGroup = (it, os, game, type) => (!os || it.catalog.os === os) &&
+    (!game || it.catalog.game === game) && (!type || it.catalog.type === type);
+  const inStatus = it => filterState.status === 'all'
+    ? it.superseded_by || filterState.showRaw || isCompactItem(it)
+    : statusGroup(it) === filterState.status;
+  const pipelines = items => [...new Set(items.map(it => it.catalog.api).filter(Boolean))].join(' / ');
+  const shortType = type => type === '角色与皮肤特写' ? '角色特写' : type || '全部';
+  function navigate(os = null, game = null, type = null) {
+    drawer.close();
+    search.value = '';
+    Object.assign(position, {os, game, type});
+    applySearch();
   }
+  overview.onclick = () => navigate();
+  function crumbs(nav, {os, game, type}, api, total, query) {
+    nav.dataset.system = os || '';
+    nav.replaceChildren();
+    function step(label, cls, go) {
+      if (nav.childElementCount) nav.append(el('span', '›'));
+      nav.append(button(label, cls, go));
+    }
+    step('覆盖总览', 'ds-root', () => navigate());
+    if (query) step('全库搜索 · ' + total + ' 套', 'ds-type', () => { canvas.scrollTop = 0; search.focus(); });
+    else if (os) {
+      step(os, 'ds-system', () => navigate(os));
+      if (game) {
+        step([game,api].filter(Boolean).join(' · '), 'ds-game', () => navigate(os,game));
+        step(shortType(type) + (total == null ? '' : ' · ' + total + ' 套'), 'ds-type', () => navigate(os,game,type));
+      }
+    }
+    nav.lastElementChild.setAttribute('aria-current','page');
+  }
+  function drawDirectory(visible, query) {
+    const {os,game} = position;
+    overview.setAttribute('aria-pressed', String(!os && !query));
+    const groups = [];
+    for (const system of dims.systems) {
+      const group = el('section', null, 'level-os');
+      group.dataset.system = system;
+      const title = button(system, 'system-label', () => navigate(system));
+      title.append(el('small', visible.filter(it => inGroup(it,system)).length + ' 套'));
+      group.append(title);
+      for (const name of dims.games) {
+        const all = allLoadedItems.filter(it => inGroup(it,system,name));
+        const rows = visible.filter(it => inGroup(it,system,name));
+        const link = button(name, 'level-game', () => navigate(system,name));
+        link.dataset.game = name;
+        const api = pipelines(rows.length ? rows : all);
+        if (api) link.append(el('span', api, 'pipeline'));
+        const figures = el('span',null,'ds-totals');
+        const issues = all.filter(it => statusGroup(it) === 'vetoed').length;
+        if (issues) {
+          const alert = el('small','! ' + issues,'is-issue');
+          alert.title = issues + ' 套带问题标签';
+          figures.append(alert);
+        }
+        figures.append(el('b',all.length ? rows.length : '未采'));
+        link.append(figures);
+        link.classList.toggle('is-gap', !all.length);
+        if (!query && os === system && game === name) link.setAttribute('aria-current','page');
+        group.append(link);
+      }
+      groups.push(group);
+    }
+    directory.replaceChildren(...groups);
+  }
+  function matrix(os) {
+    const box = el('section',null,'ds-matrix');
+    box.id = 'ds-coverage';
+    const systems = os ? [os] : dims.systems;
+    const head = el('header');
+    head.append(el('h2', os ? os + ' · 游戏覆盖' : '覆盖总览'),
+      el('span', systems.length + ' 个系统  /  ' + dims.games.length + ' 款游戏'));
+    box.append(head);
+    const columns = el('div',null,'coverage-grid');
+    for (const system of systems) {
+      const col = el('section',null,'ds-column');
+      col.dataset.system = system;
+      const label = button(system,'system-label',() => navigate(system));
+      const sets = allLoadedItems.filter(it => inGroup(it,system));
+      label.append(el('small',sets.filter(inStatus).length + ' 套'));
+      col.append(label);
+      for (const name of dims.games) {
+        const rows = sets.filter(it => inGroup(it,system,name));
+        const n = countByStatus(rows);
+        const cell = button(null,'coverage-cell',() => navigate(system,name));
+        cell.setAttribute('aria-label', system + ' ' + name + '，交付 ' + n.approved + '，问题 ' + n.vetoed + '，待审 ' + n.pending + '，归档 ' + n.archived);
+        const line = el('span');
+        line.append(el('strong',name),el('b',rows.length ? rows.filter(inStatus).length + ' 套' : '未采集'));
+        cell.append(line);
+        if (rows.length) {
+          const stats = el('span',null,'ds-stats');
+          for (const [key,text] of [['approved','交付'],['vetoed','问题'],['pending','待审'],['archived','归档']]) {
+            if (n[key]) stats.append(el('small',text + ' ' + n[key],key));
+          }
+          cell.append(stats);
+        } else {
+          cell.classList.add('is-gap');
+          cell.append(el('small',gapIndex.get(system + '/' + name) || '尚无采集登记'));
+        }
+        col.append(cell);
+      }
+      columns.append(col);
+    }
+    box.append(columns);
+    return box;
+  }
+
   function countByStatus(items) {
     const counts = {all: items.length, approved: 0, vetoed: 0, pending: 0, archived: 0};
     for (const item of items) counts[statusGroup(item)]++;
     return counts;
-  }
-  function selectGroup(os, game) {
-    filterState.os = os;
-    filterState.game = game;
-    applySearch();
-  }
-  let showQuiet = false;
-  function drawMap(dims) {
-    const active = new Set(allLoadedItems.filter(it => ['approved','vetoed'].includes(statusGroup(it))).map(it => it.catalog.game));
-    const busy = dims.games.filter(g => active.has(g));
-    const folded = dims.games.length - busy.length;
-    const columns = showQuiet || !busy.length ? dims.games : busy;
-    matrixButtons = [];
-    const grid = el('div', null, 'coverage-grid');
-    grid.style.setProperty('--cols', columns.length);
-    function choice(label, os, game, style) {
-      const btn = el('button', label, style);
-      btn.type = 'button';
-      btn.onclick = () => {
-        if (os === 'all' && game === 'all') search.value = '';
-        const reset = btn.getAttribute('aria-pressed') === 'true';
-        selectGroup(os == null ? filterState.os : reset ? 'all' : os,
-          game == null ? filterState.game : reset ? 'all' : game);
-      };
-      matrixButtons.push({btn, os, game});
-      return btn;
-    }
-    const top = el('div', null, 'coverage-top');
-    top.append(el('h2', '游戏与系统覆盖'), el('span', '✓ 三签交付', 'is-ready'), el('span', '! 问题标签', 'is-issue'),
-      choice('清除筛选', 'all', 'all', 'ghost'));
-    if (folded && busy.length) {
-      const toggle = el('button', showQuiet ? '收起其他项目' : '展开其他项目（' + folded + '）', 'ghost toggle-games');
-      toggle.setAttribute('aria-expanded', String(showQuiet));
-      toggle.onclick = () => {
-        showQuiet = !showQuiet;
-        if (!showQuiet && !active.has(filterState.game)) filterState.game = 'all';
-        drawMap(dims);
-        applySearch();
-        coverage.querySelector('.toggle-games').focus({preventScroll:true});
-      };
-      top.append(toggle);
-    }
-    const map = el('div', null, 'coverage-map');
-    grid.append(el('span', '系统 / 游戏'));
-    for (const game of columns) grid.append(choice(game, null, game, 'game-label'));
-    for (const os of dims.systems) {
-      grid.append(choice(os, os, null, 'system-label'));
-      for (const game of columns) {
-        const subset = allLoadedItems.filter(it => it.catalog.os === os && it.catalog.game === game);
-        const n = countByStatus(subset);
-        const cell = choice('', os, game, 'coverage-cell');
-        cell.setAttribute('aria-label', os + ' ' + game + '，交付 ' + n.approved + '，问题 ' + n.vetoed + '，待审 ' + n.pending + '，归档 ' + n.archived);
-        cell.append(el('span', '✓ ' + n.approved, n.approved ? 'is-ready' : ''), el('span', '! ' + n.vetoed, n.vetoed ? 'is-issue' : ''));
-        cell.dataset.game = game;
-        cell.title = cell.getAttribute('aria-label');
-        if (!n.approved && !n.vetoed) {
-          cell.classList.add('no-sets');
-          cell.replaceChildren(el('span', n.pending ? '待审 ' + n.pending : n.archived ? '归档 ' + n.archived : '未采集'));
-        }
-        grid.append(cell);
-      }
-    }
-    // Wrap wide catalogs by system on narrow screens instead of losing game columns.
-    grid.classList.toggle('many-games', columns.length > 3);
-    map.append(grid);
-    coverage.replaceChildren(top, map, el('small','浅色格显示交付和问题数，空白底标明其余状态。','coverage-key'));
-    coverage.hidden = false;
   }
   function track(items) {
     const strip = el('span', null, 'channel-track');
@@ -302,25 +343,6 @@
     strip.setAttribute('aria-label', summary.join('，'));
     return strip;
   }
-  // Touch and keyboard users can also inspect all eight channel counts on expansion.
-  function channelSummary(b) {
-    const track = b.meter.querySelector('.channel-track');
-    if (!track || !b.node.open || b.node.hidden) { b.legend.replaceChildren(); return; }
-    b.legend.replaceChildren(...[...track.children].map((tick,i) => {
-      const text = tick.title.split('：')[1];
-      const note = el('button', catalog.standard[catalog.keys[i]] + ' ' + tick.dataset.short, tick.className);
-      note.title = tick.title;
-      note.type = 'button';
-      note.setAttribute('aria-label', tick.title);
-      note.onclick = () => {
-        const open = note.getAttribute('aria-expanded') === 'true';
-        note.setAttribute('aria-expanded',String(!open));
-        note.textContent = catalog.standard[catalog.keys[i]] + ' ' + (open ? tick.dataset.short : text);
-      };
-      note.setAttribute('aria-expanded','false');
-      return note;
-    }));
-  }
   function checkChannels(item) {
     const box = el('section', null, 'channel-panel');
     box.dataset.rid = item.result_id;
@@ -335,161 +357,215 @@
             const result = await json('/results/' + encodeURIComponent(item.result_id) + '/specs');
             if (box.isConnected && result.specs) {
               specsById.set(item.result_id, result.specs);
-              box.closest('tr').previousElementSibling.querySelector('.version-track').replaceChildren(track([item]));
+              showSpecs(currentTable);
             }
           } catch { /* Keep a retry available. */ }
-          finally { if (box.isConnected) { box.replaceWith(checkChannels(item)); applySearch(); } }
+          finally { if (box.isConnected) { box.replaceWith(checkChannels(item)); } }
         };
         box.append(retry);
       }
       return box;
     }
     const list = el('div', null, 'channel-list');
-    const extras = (s?.channels || []).map(ch => ch.key).filter(k => k.endsWith('_alpha') || k === 'dynamic_mask');
+    const extras = (s?.channels || []).map(ch => ch.key).filter(k => !catalog.keys.includes(k));
     for (const key of [...catalog.keys,...extras]) {
       const reason = catalog.reason(s,key);
       const partial = !!catalog.channel(s,key);
       const node = el('div', null, reason ? (partial ? 'partial' : 'unlisted') : 'complete');
-      node.append(el('strong', (reason ? (partial ? '部分 · ' : '未列 · ') : '✓ ') + (catalog.standard[key] || (key === 'dynamic_mask' ? '动态掩码' : '灰度副图'))),
-        el('code', key, 'tech'), el('span', reason || catalog.explain(key,c,s)));
+      node.append(el('strong', (reason ? (partial ? '部分 · ' : '未列 · ') : '✓ ') + (catalog.standard[key] || (key === 'dynamic_mask' ? '动态掩码' : key.endsWith('_alpha') ? '灰度副图' : key))),
+        el('code', key), el('span', reason || catalog.explain(key,c,s)));
       list.append(node);
     }
     const contract = leafIndex.get(item.result_id)?.channel_contract || s.channel_contract;
     const status = contract?.met === true ? ' · 核心通道齐全' : contract?.met === false ? ' · 核心管线待复核' : '';
     box.append(el('h3', '通道核对' + status), list);
-    if (contract?.missing_notes_complete === false) box.append(el('small', '可选通道缺失说明待补'));
+
     const qa = s?.quality_annotations;
     const annotations = s?.frame_annotations?.length ? s.frame_annotations : qa?.flagged_frames_sample?.map(f =>
       ({frame:f.frame,reason:f.reason_zh,flags:f.flags || [],gates:f.failed_gates || []}));
     if (annotations?.length) {
-      const note = el('details', null, 'frame-notes');
-      const lines = annotations.map(f => (/^\d+$/.test(f.frame) ? 'f' : '') + f.frame + ' ' + [f.reason, ...f.flags, ...f.gates].filter(Boolean).join(' · '));
-      note.append(el('summary', Math.max(lines.length,qa?.flagged_frames || 0) + '/' + s.frames + ' 帧带标签 · ' + lines[0]));
-      for (const line of lines.slice(1)) note.append(el('div', line));
+      const note = el('div', null, 'frame-notes');
+      const lines = annotations.map(f => (/^\d+$/.test(f.frame) ? 'f' : '') + f.frame + ' ' + [f.reason, ...(f.flags || []), ...(f.gates || [])].filter(Boolean).join(' · '));
+      note.append(el('h3', Math.max(lines.length,qa?.flagged_frames || 0) + '/' + s.frames + ' 帧带标签'));
+      for (const line of lines) note.append(el('div', line));
       box.append(note);
     }
     if (!annotations?.length && qa?.summary_zh && qa.flagged_frames) box.append(el('p',qa.summary_zh));
     return box;
   }
-  function drawTree(root, items, visibleItems, dims) {
-    const previous = new Map(branches.filter(b => b.status === filterState.status && (b.rows.length || b.node.open))
-      .map(b => [b.key, b.node.open]));
-    branches = [];
-    const short = visibleItems.length <= 8 && new Set(visibleItems.map(it => it.catalog.os)).size <= 3;
-    const selected = new Set(visibleItems);
-    const step = (parent, field, value, path, group) => {
-      const key = JSON.stringify([...path, value]);
-      const subset = group.filter(it => it.catalog[field] === value);
-      const rows = subset.filter(it => selected.has(it));
-      const node = el('details', null, 'catalog-branch level-' + field);
-      const title = el('summary'), meter = el('span', null, 'branch-meter');
-      title.append(el('strong', value));
-      if (field === 'game' && subset.length) {
-        const apis = [...new Set(subset.map(it => it.catalog.api).filter(Boolean))];
-        if (apis.length) title.append(el('span', apis.join(' / '), 'pipeline'));
-        title.append(el('span', subset[0].catalog.hint, 'branch-hint'));
-      }
-      if (field === 'os') { node.dataset.system = value; node.classList.add('hg-zone'); }
-      const difference = el('span', null, 'branch-hint difference');
-      if (field === 'type') title.append(difference);
-      const msg = el('div', '', 'branch-note');
-      msg.hidden = true;
-      title.append(meter);
-      const body = el('div', null, 'branch-body');
-      const legend = el('div', null, 'channel-summary');
-      node.append(title, msg, legend, body);
-      parent.append(node);
-      node.open = rows.some(it => opened.has(it.result_id)) || (previous.get(key) ?? (short && !!rows.length));
-      const b = {node, key, status:filterState.status, meter, rows, subset, msg, legend, difference, path:[...path,value], field};
-      node.ontoggle = () => channelSummary(b);
-      branches.push(b);
-      if (field === 'type') {
-        if (rows.length) {
-          b.more = el('button', '', 'ghost group-more');
-          b.more.onclick = () => { b.expanded = !b.expanded; applySearch(); };
-          b.table = versions(rows, items);
-          body.append(b.table, b.more);
-        } else {
-          const empty = el('div', null, 'absent-channels');
-          for (const label of Object.values(catalog.standard)) empty.append(el('span', label));
-          body.append(empty);
-        }
-      } else {
-        const next = field === 'os' ? 'game' : 'type';
-        const names = field === 'os' ? dims.games : dims.types;
-        for (const name of names.slice().sort((a,b) => Number(rows.some(it => it.catalog[next] === b)) - Number(rows.some(it => it.catalog[next] === a)))) {
-          step(body, next, name, [...path,value], subset);
-        }
-      }
-    };
-    for (const os of dims.systems) step(root, 'os', os, [], items);
+  function channelChips(item) {
+    const s = specsById.get(item.result_id) || leafIndex.get(item.result_id);
+    const box = el('div',null,'ds-chips');
+    const extras = (s?.channels || []).filter(c => c.key === 'dynamic_mask').map(c => c.key);
+    for (const key of [...catalog.keys,...extras]) {
+      const present = catalog.channel(s,key);
+      const reason = catalog.reason(s,key);
+      const known = s?.frames > 0 && (s.standard_channels || s.channels);
+      const state = !known ? 'unknown' : !reason ? 'full' : present ? 'part' : 'absent';
+      const chip = el('span', {full:'✓ ',part:'◐ ',unknown:'? ',absent:'— '}[state] + (catalog.standard[key] || '动态掩码'), state);
+      chip.title = known ? reason || catalog.explain(key,item.catalog,s) : '通道清单待核对';
+      box.append(chip);
+    }
+    return box;
   }
-  let specsReady = false;
-  function applySearch() {
-    if (!currentTable) return;
-    const query = search.value.trim().toLowerCase();
-    const selected = allLoadedItems.filter(it => fits(it) && (!query || it.searchText.includes(query)));
-    const counts = countByStatus(selected);
-    if (filterState.status === 'all') counts.all = selected.filter(it => it.superseded_by || filterState.showRaw || isCompactItem(it)).length;
-    const matches = new Set(selected.map(it => it.result_id));
-    const single = filterState.os !== 'all' && filterState.game !== 'all';
-    for (const btn of pills.children) {
-      const key = btn.dataset.filterStatus;
-      btn.setAttribute('aria-pressed', String(key === filterState.status));
-      btn.lastChild.textContent = counts[key];
-    }
-    for (const {btn, game, os} of matrixButtons) {
-      if (game === 'all' && os === 'all') {
-        btn.disabled = !query && filterState.os === 'all' && filterState.game === 'all';
-      } else btn.setAttribute('aria-pressed', String((!game || filterState.game === game) && (!os || filterState.os === os)));
-    }
-    for (const b of branches) {
-      const rows = b.rows.filter(it => matches.has(it.result_id));
-      const [os, game] = b.path;
-      b.node.hidden = (filterState.os !== 'all' && filterState.os !== os) ||
-        (game && filterState.game !== 'all' && filterState.game !== game) || (!!query && !rows.length);
-      if (b.node.hidden) continue;
-      if (query || (single && (rows.length || b.field !== 'type')) || (filterState.os !== 'all' && b.field === 'os')) b.node.open = true;
-      if (b.field === 'type') {
-        b.difference.textContent = catalog.difference(rows, modDiffIndex.get(b.path.join('/')));
-        b.difference.hidden = !b.difference.textContent;
+  function friendlyDevice(item) {
+    const leaf = leafIndex.get(item.result_id);
+    const label = item.labels?.device;
+    const friendly = leaf?.display_model || models.get(label);
+    if (friendly) {
+      const phone = el('span',friendly,'ds-device');
+      if (catalog.clean(leaf?.os_detail) && leaf.os_detail !== item.catalog.os && !friendly.includes(leaf.os_detail)) {
+        phone.title = leaf.os_detail;
       }
-      const issues = b.subset.filter(it => matches.has(it.result_id) && statusGroup(it) === 'vetoed').length;
-      const emptyReason = b.subset.some(fits) ? '此筛选下无匹配，切至全部核对版本' : gapIndex.get(os + '/' + game) || '尚无此组合的采集登记';
-      b.meter.replaceChildren(el('span', rows.length ? rows.length + ' 套' : b.subset.some(fits) ? '其他分区' : '未采集'));
-      if (issues && !['vetoed','archived'].includes(filterState.status)) b.meter.append(el('span', (filterState.status === 'all' ? '含问题 ' : '另有问题 ') + issues, 'is-issue'));
-      if (rows.length) b.meter.append(track(rows));
-      channelSummary(b);
-      b.msg.hidden = !!rows.length;
-      if (!rows.length) b.msg.textContent = emptyReason;
-      if (!b.table) continue;
-      let n = 0;
-      for (const group of b.table.tBodies) {
-        let found = false;
-        for (const row of group.querySelectorAll('.ds-version')) {
-          const match = matches.has(row.dataset.result);
-          if (match) n++;
-          row.hidden = !match || (n > 8 && !query && !single && !b.expanded && !opened.has(row.dataset.result));
-          if (!row.hidden) found = true;
-        }
-        group.hidden = !found;
-      }
-      b.more.hidden = !!query || single || n <= 8;
-      b.more.textContent = b.expanded ? '收起其余版本' : '展开其余 ' + (n - 8) + ' 套';
+      if (label && !friendly.includes(label) && SERIAL.test(label)) phone.append(el('span',' ' + label,'tech'));
+      return phone;
     }
-    $('ds-count').textContent = '显示 ' + counts[filterState.status] + ' 项';
-    const none = !counts[filterState.status];
-    showMessage(none ? (allLoadedItems.length ? '当前条件没有匹配数据。' : '还没有登记过数据集。') : '');
-    if (none && allLoadedItems.length) {
-      const reset = el('button', '查看全部', 'ghost');
-      reset.onclick = () => { search.value = ''; selectGroup('all','all'); pills.querySelector('[data-filter-status=all]').click(); };
-      $('message').append(reset);
+    return catalog.clean(label) ? device(label) : null;
+  }
+  function card(item, searching) {
+    const d = item.dataset, c = item.catalog, rid = item.result_id;
+    const node = el('article',null,'ds-version');
+    Object.assign(node.dataset, {result:rid, pairing:d.pairing, audit:auditKey(item), status:statusGroup(item), system:c.os});
+    const photos = el('div',null,'ds-samples');
+    photos.hidden = true;
+    photos.dataset.rid = rid;
+    const info = el('div',null,'ds-info');
+    const title = el('h3');
+    const open = () => openDrawer(item);
+    const name = button(nameOf(item),'ds-name',open);
+    name.setAttribute('aria-haspopup','dialog');
+    title.append(name);
+    info.append(title);
+    const reason = rejectionText(item);
+    if (reason) info.append(el('div',reason,'ds-reason'));
+    const tags = el('div',null,'ds-tags');
+    if (searching) tags.append(button(c.os,'ds-system',() => navigate(c.os)),button(c.game,'ds-game',() => navigate(c.os,c.game)));
+    tags.append(auditBadge(item));
+    if (!item.superseded_by && (item.audit_status === 'approved' || item.verdict)) {
+      const match = item.manifest_matches === true;
+      tags.append(el('span', match ? 'SHA-256 一致' : 'SHA-256 未通过', 'ds-digest ' + (match ? 'match' : 'mismatch')));
     }
+    const [word,tone] = PAIRING[d.pairing] || [];
+    if (word) tags.append(el('span',word,'ds-pairing ' + tone));
+    tags.append(el('span',shortType(c.type),'ds-kind'));
+    const meta = el('div',null,'ds-meta');
+    const qty = el('span',d.frames != null ? frames(d.frames) : '','ds-frames');
+    meta.append(qty);
+    if (d.size_bytes != null) meta.append(el('span',size(d.size_bytes)));
+    const phone = friendlyDevice(item);
+    if (phone) meta.append(phone);
+    if (catalog.clean(d.version)) meta.append(el('span',d.version,'ds-ver'));
+    info.append(tags,meta);
+    if (item.superseded_by) {
+      const by = allLoadedItems.find(it => it.result_id === item.superseded_by);
+      info.append(el('small','已被 ' + (by ? nameOf(by) : item.superseded_by) + ' 取代','ds-replaced-by'));
+    }
+    const tech = el('div',null,'ds-facts tech');
+    const gameLabel = game(item.labels);
+    if (gameLabel instanceof Node) gameLabel.className = 'ds-game-label';
+    tech.append(gameLabel,el('span',d.scenes ? d.scenes + ' 个场景' : '','ds-scenes'),el('span',d.capture_method,'ds-method'),el('span',d.splits ? splits(d.splits) : ''),
+      el('span',null,'ds-row-specs'),el('span',null,'ds-disk'));
+    info.append(tech);
+    const footer = el('footer'), actions = el('div',null,'ds-actions');
+    const compare = button('原图对照','ds-compare',async () => {
+      const list = await fileList(rid);
+      if (!node.isConnected || drawer.open) return;
+      const frame = list?.frames.find(f => list.png?.[f.name]?.some(k => k.endsWith('/tonemapped')));
+      const pics = frame && pngs(rid,list,frame.name,'tonemapped');
+      if (!pics?.length) return open();
+      await compareOriginals(pics);
+    });
+    actions.append(compare,button('查看详情 →','ds-open',open));
+    footer.append(channelChips(item),actions);
+    node.append(photos,info,footer);
+    return node;
   }
 
+  function workspace(rows, all) {
+    const {os,game,type} = position;
+    const banner = el('header',null,'ds-banner');
+    banner.dataset.system = os;
+    const title = el('div');
+    const line = el('div',null,'ds-title-line');
+    line.append(el('span',os,'ds-system'),el('h2',game));
+    const api = pipelines(rows.length ? rows : all);
+    if (api) line.append(el('span',api,'pipeline'));
+    title.append(line);
+    const example = rows[0] || all[0];
+    if (example) title.append(el('p',example.catalog.hint));
+    banner.append(title);
+    if (rows.length) banner.append(track(rows));
+    const tabs = el('div',null,'ds-modalities');
+    tabs.setAttribute('role','group');
+    tabs.setAttribute('aria-label','数据集模态');
+    for (const name of [null,...dims.types]) {
+      const subset = rows.filter(it => !name || it.catalog.type === name);
+      const tab = button(shortType(name),'level-type',() => navigate(os,game,name));
+      tab.append(el('span',subset.length));
+      tab.classList.toggle('is-gap', !subset.length);
+      tab.setAttribute('aria-pressed',String(name === type));
+      tabs.append(tab);
+    }
+    currentTable.append(banner,tabs);
+    const selected = rows.filter(it => !type || it.catalog.type === type);
+    if (!selected.length) {
+      const filtered = all.some(it => !type || it.catalog.type === type);
+      const reason = filtered ? '当前签审条件下没有数据集。' :
+        gapIndex.get(os + '/' + game) || (type ? game + ' 尚未登记「' + type + '」数据集。' : '尚无此组合的采集登记。');
+      const msg = el('div',reason,'branch-note');
+      if (filtered) msg.append(button('查看全部状态','ghost',() => pills.querySelector('[data-filter-status=all]').click()));
+      else if (type) msg.append(button('查看其他模态','ghost',() => navigate(os,game)));
+      currentTable.append(msg);
+    }
+    return selected;
+  }
+  function applySearch() {
+    if (!readings) return;
+    const query = search.value.trim().toLowerCase();
+    const candidates = allLoadedItems.filter(it => !query || it.searchText.includes(query));
+    const counts = countByStatus(candidates);
+    for (const btn of pills.children) {
+      const key = btn.dataset.filterStatus;
+      btn.setAttribute('aria-pressed',String(filterState.status === key));
+      btn.lastChild.textContent = counts[key];
+    }
+    const visible = candidates.filter(inStatus);
+    controls.hidden = filterState.status !== 'all';
+    drawDirectory(visible,query);
+    const {os,game} = position;
+    const all = allLoadedItems.filter(it => inGroup(it,os,game));
+    const rows = visible.filter(it => query || inGroup(it,os,game));
+    currentTable = el('div', null, 'ds-content');
+    let selected = [];
+    if (query) {
+      currentTable.append(el('h2','搜索结果 · ' + visible.length + ' 套'));
+      selected = visible;
+      if (!visible.length) {
+        const empty = el('div',counts.all ? '其他签审状态下有匹配结果。' : '没有匹配的数据集。','branch-note');
+        empty.append(counts.all ? button('查看全部状态','ghost',() => pills.querySelector('[data-filter-status=all]').click()) :
+          button('清空搜索','ghost',() => { search.value = ''; applySearch(); }));
+        currentTable.append(empty);
+      }
+    } else if (!game) currentTable.append(matrix(os));
+    else selected = workspace(rows,all);
+    $('ds-count').textContent = '显示 ' + (game || query ? selected.length : rows.length) + ' 项';
+    crumbs($('ds-path'),position,pipelines(rows.length ? rows : all),selected.length,query);
+    if (filterState.status === 'vetoed' && selected.length) currentTable.append(el('p','整组保留，异常帧单独打标。签审未通过前禁止交付。','catalog-policy'));
+    for (const [,list] of grouped(selected)) {
+      for (const item of list) currentTable.append(card(item,!!query));
+    }
+    sampleObserver?.disconnect();
+    $('datasets').replaceChildren(currentTable);
+    canvas.scrollTop = 0;
+    const active = currentTable.querySelector('.level-type[aria-pressed=true]');
+    if (active) active.parentNode.scrollLeft = active.offsetLeft - active.parentNode.clientWidth / 2;
+    showSamples(currentTable);
+    showSpecs(currentTable);
+    showStorage(currentTable,allLoadedItems,false,true);
+  }
   search.oninput = applySearch;
   document.addEventListener('keydown', event => {
-    if (bar.hidden || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]')) return;
+    if (search.disabled || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]')) return;
     if (event.key === '/' && !event.target.matches('input, textarea, select, [contenteditable]')) {
       event.preventDefault();
       search.focus();
@@ -509,22 +585,42 @@
     btn.onclick = () => {
       if (key === filterState.status) return;
       filterState.status = key;
-      const url = new URL(location.href);
-      url.searchParams.set('status', key);
-      url.hash = '';
-      history.replaceState(history.state, '', url);
-      render(allLoadedItems);
+
+      if (!search.value.trim() && position.game && !allLoadedItems.some(it => inStatus(it) && inGroup(it,position.os,position.game))) {
+        firstGroup();
+      }
+      syncUrl(null);
+      applySearch();
     };
     pills.append(btn);
   }
-  function renderFilterBar(items) {
-    bar.hidden = false;
-    if (items === allLoadedItems) return;
-    const firstLoad = !allLoadedItems.length;
-    // A compact job can turn the version being inspected into a predecessor
-    // between polls. Keep that panel in reach without overriding later folds.
-    const inspected = new Set(allLoadedItems.filter(it => !it.superseded_by && opened.has(it.result_id))
-      .map(it => it.result_id));
+  function firstGroup() {
+    const visible = allLoadedItems.filter(inStatus);
+    const pool = visible.length ? visible : allLoadedItems;
+    const os = dims.systems.find(s => pool.some(it => inGroup(it,s)));
+    const game = dims.games.find(g => pool.some(it => inGroup(it,os,g)));
+    Object.assign(position,{os,game,type:null});
+  }
+  function render(items, forceRefresh) {
+    const first = !readings;
+    const linked = items.find(it => it.result_id === (hashResult || drawer.dataset.result));
+    if (hashResult && !linked) {
+      const url = new URL(location.href);
+      url.searchParams.set('evidence','1');
+      location.replace(url);
+      return;
+    }
+    hashResult = null;
+    if (readings) for (const img of readings.images.values()) URL.revokeObjectURL(img.src);
+    readings = {lists:new Map(),images:new Map(),forceRefresh};
+    specsById.clear();
+    specsReady = false;
+    currentItems = items;
+    bar.removeAttribute('aria-busy');
+    search.disabled = false;
+    document.querySelector('.ds-workspace').hidden = false;
+    showMessage(items.length ? '' : '还没有登记过数据集。');
+    const wasEmpty = !allLoadedItems.length;
     allLoadedItems = items;
     for (const it of items) {
       const l = it.labels || {};
@@ -533,188 +629,30 @@
       it.searchText = [nameOf(it), it.result_id, it.dataset.version, it.dataset.purpose, l.game_id, l.device,
         models.get(l.device), leaf?.display_model, leaf?.gpu, leaf?.os_detail, rejectionText(it), ...Object.values(it.catalog)].join(' ').toLowerCase();
     }
-    drawMap(catalog.dimensions(items));
-    const current = items.filter(it => !it.superseded_by);
-    const compactCount = current.filter(isCompactItem).length;
-    const rawCount = current.length - compactCount;
-    const supersededCount = items.length - current.length;
-    if (!compactCount || !rawCount) filterState.showRaw = true;
-    // Mixed groups have always shown their older versions alongside the current one.
-    // Fully superseded names start collapsed but can still be opened individually.
-    const currentNames = new Set(current.map(nameOf));
-    for (const item of items) {
-      if (!item.superseded_by) continue;
-      const name = nameOf(item);
-      if (filterState.showSuperseded || inspected.has(item.result_id) ||
-          (firstLoad && status === 'all' && currentNames.has(name))) unfolded.add(name);
-    }
-    const linked = items.find(it => it.result_id === hashResult);
-    if (linked) {
-      if (linked.superseded_by) unfolded.add(nameOf(linked));
-      else if (!isCompactItem(linked)) filterState.showRaw = true;
-      if (filterState.status !== statusGroup(linked)) filterState.status = 'all';
+
+    dims = catalog.dimensions(items);
+    if (first || wasEmpty || (position.os && !dims.systems.includes(position.os))) firstGroup();
+    if (linked && first) {
+      if (!inStatus(linked)) filterState.status = 'all';
+      const {os,game,type} = linked.catalog;
+      Object.assign(position,{os,game,type});
     }
     controls.replaceChildren();
-    function toggle(key, text) {
-      const label = el('label', null, 'ds-filter-check'), cb = el('input');
-      cb.type = 'checkbox';
-      cb.checked = filterState[key];
-      cb.onchange = () => {
-        filterState[key] = cb.checked;
-        if (key === 'showSuperseded') {
-          unfolded.clear();
-          if (cb.checked) for (const item of items) if (item.superseded_by) unfolded.add(nameOf(item));
-        }
-        render(allLoadedItems);
-      };
-      label.append(cb, text);
-      controls.append(label);
-    }
-    if (rawCount && compactCount) toggle('showRaw', '显示原始 raw (' + rawCount + ')');
-    if (supersededCount) toggle('showSuperseded', '展开已替代旧版 (' + supersededCount + ')');
-  }
-
-  function row(item) {
-    const d = item.dataset, tr = el('tr', null, 'ds-version'), [word, tone] = PAIRING[d.pairing] || [d.pairing, 'warn'], open = el('button', (catalog.clean(d.version) && String(d.version).length < 25 ? d.version : '查看样本'), 'ds-open');
-    const panel = el('tr', null, 'ds-detail');
-    panel.hidden = true;
-    open.type = 'button'; open.setAttribute('aria-expanded', 'false');
-    tr.dataset.result = item.result_id; tr.dataset.pairing = d.pairing; tr.dataset.audit = auditKey(item);
-    if (item.superseded_by) tr.classList.add('ds-superseded');
-    const verBox = el('div', null, 'ds-ver-cell');
-    verBox.append(open, auditBadge(item));
-    if (!item.superseded_by && (item.audit_status === 'approved' || item.verdict)) {
-      const match = item.manifest_matches === true;
-      const digest = el('span', match ? 'SHA-256 一致' : 'SHA-256 未通过', 'ds-digest ' + (match ? 'match' : 'mismatch'));
-      digest.title = 'manifest_sha256 · 当前清单与签审快照' + (match ? '一致' : '未能匹配');
-      verBox.append(digest);
-    }
-    const c = item.catalog;
-    const cells = [verBox, el('span', word, `tag ${tone} ds-pairing`), game(item.labels), device(item.labels?.device),
-      d.capture_method || DASH, count(d.frames), count(d.scenes), splits(d.splits), size(d.size_bytes)];
-    cells.forEach((value, i) => { const td = el('td', value instanceof Node ? null : value, COLUMNS[i][1]); if (value instanceof Node) td.append(value); tr.append(td); });
-    for (const [i,cell] of [...tr.children].entries()) {
-      if (!catalog.clean(cell.textContent)) cell.replaceChildren();
-      if (i === 5 || i === 6) cell.dataset.unit = i === 5 ? ' 帧' : ' 个场景';
-      if (i === 7 || i === 8) cell.classList.add('tech');
-    }
-    const trackCell = el('td', null, 'version-track');
-    trackCell.append(track([item]));
-    tr.append(trackCell);
-    const proof = el('td', null, 'version-proof');
-    const deviceText = String(item.labels?.device || '');
-    const leaf = leafIndex.get(item.result_id);
-    const osDetail = leaf?.os_detail;
-    if (leaf?.display_model && !tr.children[3].textContent.includes(leaf.display_model)) proof.append(el('span',leaf.display_model));
-    if (catalog.clean(osDetail) && osDetail !== c.os && !deviceText.includes(osDetail)) proof.append(el('span',osDetail));
-    const context = [tr.children[2].textContent ? '' : c.game, deviceText ? '' : c.os,
-      deviceText.toLowerCase().includes(c.api?.toLowerCase()) ? '' : c.api].filter(Boolean);
-    if (context.length) proof.append(el('span', context.join(' · ')));
-    proof.append(el('span', c.training ? '核心训练集' : '功能样本集'), el('span', c.proof));
-    tr.append(proof);
-    let built = false;
-    const toggle = () => {
-      panel.hidden = !panel.hidden; open.setAttribute('aria-expanded', String(!panel.hidden));
-      if (panel.hidden) opened.delete(item.result_id); else opened.add(item.result_id);
-      if (!panel.hidden && !built) {
-        built = true;
-        const cached = readings.details.get(item.result_id);
-        const cell = cached || el('td');
-        panel.append(cell);
-        if (!cached) {
-          cell.colSpan = COLUMNS.length + 2;
-          readings.details.set(item.result_id, cell);
-          detail(cell,item);
-        }
-      }
-    };
-    tr.addEventListener('click', toggle);
-    if (opened.has(item.result_id)) { opened.delete(item.result_id); toggle(); }
-    const reason = rejectionText(item);
-    if (!reason) return [tr, panel];
-    // Keep the detail panel adjacent to its version. When collapsed it takes no space.
-    const summary = el('tr', null, 'ds-reason-row'), td = el('td');
-    td.colSpan = COLUMNS.length + 2;
-    const line = el('div', reason, 'ds-reason');
-    line.id = 'ds-reason-' + item.result_id;
-    open.setAttribute('aria-describedby', line.id);
-    td.append(line);
-    summary.append(td);
-    return [tr, panel, summary];
-  }
-  // A refresh starts a new read snapshot. Tab changes reuse even in-flight batches.
-  let readings, sampleObserver;
-  function render(items, forceRefresh = false) {
-    sampleObserver?.disconnect();
-    if (items !== allLoadedItems) {
-      if (readings) for (const url of readings.urls) URL.revokeObjectURL(url);
-      readings = {details:new Map(),lists:new Map(),urls:new Set()};
-      specsById.clear();
-      specsReady = false;
-    }
-    renderFilterBar(items);
-    controls.hidden = filterState.status !== 'all';
-    const box = $('datasets');
-    const visibleItems = items.filter(item => {
-      if (filterState.status !== 'all') return statusGroup(item) === filterState.status;
-      return item.superseded_by || filterState.showRaw || isCompactItem(item);
-    });
-    const tree = el('div', null, 'catalog-tree hg-canvas');
-    const note = el('p', '整组保留，异常帧单独打标。签审未通过前禁止交付。', 'catalog-policy');
-    note.hidden = filterState.status !== 'vetoed';
-    const intro = el('div', null, 'tree-key');
-    intro.append(el('h2', '按系统浏览'), el('span','8 通道'), el('span','全帧齐全','key-ready'), el('span','部分','key-part'), el('span','未列或待核','key-empty'));
-    tree.append(intro, note);
-    drawTree(tree, items, visibleItems, catalog.dimensions(items));
-    currentItems = items;
-    currentTable = tree;
-    box.replaceChildren(tree);
-    box.hidden = false;
+    const rawCount = items.filter(it => !it.superseded_by && !isCompactItem(it)).length;
+    if (rawCount && items.some(isCompactItem)) {
+      const toggle = el('label',null,'ds-filter-check'), input = el('input');
+      input.type = 'checkbox';
+      input.checked = filterState.showRaw;
+      input.onchange = () => { filterState.showRaw = input.checked; applySearch(); };
+      toggle.append(input,'显示原始 raw (' + rawCount + ')');
+      controls.append(toggle);
+    } else filterState.showRaw = true;
+    controls.append(accessBar());
     applySearch();
-    if (hashResult) {
-      const target = [...tree.querySelectorAll('tr.ds-version')].find(r => r.dataset.result === hashResult);
-      hashResult = null;
-      if (target) target.scrollIntoView({block: 'center'});
-      else {
-        const url = new URL(location.href);
-        url.searchParams.set('evidence', '1');
-        location.replace(url);
-        return;
-      }
+    if (linked) {
+      currentTable.querySelector('[data-result="' + CSS.escape(linked.result_id) + '"]')?.scrollIntoView({block:'center'});
+      openDrawer(linked, tabs.find(t => t.getAttribute('aria-selected') === 'true'));
     }
-    showSamples(tree, forceRefresh);
-    showSpecs(tree);
-    showStorage(tree, items, forceRefresh, true);
-  }
-  function versions(visibleItems, items) {
-    const table = el('table', null, 'ds-table'), head = el('tr');
-    head.append(...COLUMNS.map(([label, kind]) => el('th', label, kind)));
-    const thead = el('thead'); thead.append(head); table.append(thead);
-    const byId = new Map(items.map(item => [item.result_id, item]));
-    for (const [name, list] of grouped(visibleItems)) {
-      const body = el('tbody', null, 'ds-group'), title = el('tr', null, 'ds-name'), th = el('th'); th.colSpan = COLUMNS.length + 2; th.scope = 'rowgroup';
-      const gone = replaced(list);
-      if (gone && filterState.status === 'all') {   // folded and grey, named by what replaced it
-        const fold = el('button', name, 'ds-fold'), by = [...new Set(list.map(item => byId.has(item.superseded_by) ? nameOf(byId.get(item.superseded_by)) : item.superseded_by))];
-        const show = open => { body.classList.toggle('open', open); fold.setAttribute('aria-expanded', String(open)); if (open) unfolded.add(name); else unfolded.delete(name); };
-        fold.type = 'button'; fold.addEventListener('click', () => { show(!body.classList.contains('open')); applySearch(); });
-        body.classList.add('ds-replaced'); show(unfolded.has(name));
-        th.append(fold, el('small', `${list.length} 个版本`), el('small', `已被 ${by.join('、')} 取代`, 'ds-replaced-by'));
-      } else th.append(el('span', name, /[a-z0-9_-]{20,}/i.test(name) ? 'tech' : ''), el('small', `${list.length} 个版本`, 'tech'));
-      const purpose = list.find(item => catalog.clean(item.dataset.purpose))?.dataset.purpose || about(list[0]);   // the newest version that says it
-      if (purpose) th.append(el('span', purpose, 'ds-purpose'));
-      if (!gone) {
-        const samples = el('span', null, 'ds-samples'); samples.hidden = true; samples.dataset.results = list.map(item => item.result_id).join(' ');
-        th.append(samples);
-      }
-      title.append(th); body.append(title);
-      for (const item of list) {
-        if (filterState.status === 'all' && !gone && item.superseded_by && !unfolded.has(name)) continue;
-        body.append(...row(item));
-      }
-      table.append(body);
-    }
-    return table;
   }
   const isReplicaPresent = t => !!(t?.can_delete && (t.status === 'synced' || t.status === 'moved' || (t.status === 'failed' && t.mode === 'delete')));
   const isReplicaDeleting = t => !!(t?.status === 'running' && t.mode === 'delete');
@@ -841,7 +779,7 @@
     if (stalePoll) { clearTimeout(stalePoll); stalePoll = null; }
     let found;
     if (!table.isConnected) return;
-    if (!reuse || !readings.storage) readings.storage = json(forceRefresh ? '/datasets/storage?refresh=1' : '/datasets/storage');
+    if (!reuse || !readings.storage) readings.storage = json((forceRefresh || reuse && readings.forceRefresh) ? '/datasets/storage?refresh=1' : '/datasets/storage');
     try { found = await readings.storage; } catch (_) { return; }
     if (!table.isConnected) return;
     const byRid = found.items || {};
@@ -859,10 +797,10 @@
     const byId = new Map(items.map(it => [it.result_id, it]));
     for (const item of items) {
       const locs = byRid[item.result_id] || [];
-      const tr = table.querySelector(`tr.ds-version[data-result="${CSS.escape(item.result_id)}"]`);
-      const firstCell = tr?.children[0];
+      const tr = table.querySelector(`.ds-version[data-result="${CSS.escape(item.result_id)}"]`);
+      const firstCell = tr?.querySelector('.ds-facts');
       if (tr && centerByRid[item.result_id]) {
-        renderRowSize(tr.children[8], centerByRid[item.result_id], !!item.superseded_by);
+        renderRowSize(tr.querySelector('.ds-disk'), centerByRid[item.result_id], !!item.superseded_by);
       }
       if (!item.superseded_by) {
         for (const t of locs) {
@@ -898,11 +836,6 @@
           const specsEl = firstCell.querySelector('.ds-row-specs');
           if (specsEl) firstCell.insertBefore(tag, specsEl); else firstCell.append(tag);
         }
-      }
-      const groupBody = tr?.closest('tbody.ds-group.ds-replaced');
-      const groupTh = groupBody?.querySelector('tr.ds-name th');
-      if (groupTh && !groupTh.querySelector('.ds-stale-tag')) {
-        groupTh.append(el('span', '有旧副本待清理', 'tag warn ds-stale-tag'));
       }
     }
 
@@ -977,7 +910,7 @@
           line.append(jbtn);
         }
       } else if (t.available) {
-        const delBtn = el('button', `从${t.name}删除`, 'ds-button ds-danger');
+        const delBtn = writeButton(`从${t.name}删除`, 'ds-button ds-danger');
         delBtn.type = 'button';
         delBtn.onclick = () => {
           const key = `${rid}::${t.id}`;
@@ -994,7 +927,7 @@
               ? `只删除该版本在${t.name}中未被其他版本引用的帧文件并解除登记，被其他冷存储版本或中心缺盘版本共享的文件会自动保留，不影响中心数据与副本。`
               : `只删除该版本在${t.name}上的独立目录，不影响其他版本和中心数据。`)));
           const actions = el('div', null, 'ds-purge-actions');
-          const okBtn = el('button', `确认从${t.name}删除`, 'ds-button ds-danger'); okBtn.type = 'button';
+          const okBtn = writeButton(`确认从${t.name}删除`, 'ds-button ds-danger'); okBtn.type = 'button';
           const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
           cancelBtn.onclick = () => box.remove();
           const doDelete = async () => {
@@ -1049,40 +982,35 @@
     if (!specsReady) {
       for (const [id, spec] of Object.entries(found)) specsById.set(id, spec);
       specsReady = true;
-      applySearch();
     }
     const byId = new Map(currentItems.map(it => [it.result_id, it]));
-    for (const box of table.querySelectorAll('.channel-panel')) box.replaceWith(checkChannels(byId.get(box.dataset.rid)));
-    for (const tr of table.querySelectorAll('tr.ds-version')) {
-      const rid = tr.dataset.result, s = specsById.get(rid);
-      tr.querySelector('.version-track').replaceChildren(track([byId.get(rid)]));
-      if (!s) continue;
-      // Frame count and scene count on the row reflect the manifest directly (not hand-filled).
-      if (tr.children[5]) tr.children[5].textContent = count(s.frames);
-      if (tr.children[6]) tr.children[6].textContent = s.scenes?.count ? count(s.scenes.count) : '';
-      const firstCell = tr.children[0];
-      if (firstCell && !firstCell.querySelector('.ds-row-specs')) {
-        firstCell.append(el('div', specRowText(s), 'ds-row-specs tech'));
-      }
+    for (const box of drawer.querySelectorAll('.channel-panel')) box.replaceWith(checkChannels(byId.get(box.dataset.rid)));
+    const meter = table.querySelector('.channel-track');
+    if (meter) meter.replaceWith(track(currentItems.filter(it => inStatus(it) && inGroup(it,position.os,position.game))));
+    for (const node of table.querySelectorAll('.ds-version')) {
+      const item = byId.get(node.dataset.result);
+      const s = specsById.get(item.result_id);
+      node.querySelector('.ds-chips').replaceWith(channelChips(item));
+      if (s?.frames != null) node.querySelector('.ds-frames').textContent = frames(s.frames);
+      if (s?.scenes?.count) node.querySelector('.ds-scenes').textContent = s.scenes.count + ' 个场景';
+      if (s) node.querySelector('.ds-row-specs').textContent = specRowText(s);
     }
   }
-  // Under each name, a sample from its newest version that has one: a low-res / high-res pair, or one picture, from
-  // files the center holds. A picture that does not load is left out.
-  async function showSamples(table, forceRefresh) {
+  async function showSamples(table) {
     let found;
-    try { found = (await (readings.samples ??= json(forceRefresh ? '/datasets/samples?refresh=1' : '/datasets/samples'))).items || {}; } catch (_) { return; }
+    try { found = (await (readings.samples ??= json(readings.forceRefresh ? '/datasets/samples?refresh=1' : '/datasets/samples'))).items || {}; } catch (_) { return; }
     if (!table.isConnected) return;
     sampleObserver = new IntersectionObserver((entries, observer) => {
       for (const {target, isIntersecting} of entries) {
-        if (!isIntersecting || !target.isConnected || target.closest('details:not([open]),[hidden]')) continue;
+        if (!isIntersecting || !target.isConnected || target.closest('[hidden]')) continue;
         observer.unobserve(target);
         target.src = target.dataset.src;
       }
-    }, {rootMargin:'480px 0px'});
+    }, {root:canvas,rootMargin:'480px 0px'});
     for (const box of table.querySelectorAll('.ds-samples')) {
-      const rid = box.dataset.results.split(' ').find(id => found[id]?.length);
+      const rid = box.dataset.rid;
       const chosen = found[rid];
-      if (!chosen) continue;
+      if (!chosen?.length) continue;
       for (const sample of chosen) {
         const figure = el('figure', null, 'ds-sample'), image = el('img');
         const src = catalog.thumbnail(sample.url);
@@ -1096,11 +1024,11 @@
         preview.onclick = () => sampleZoom(image, sample, rid);
         preview.append(image);
         const caption = el('figcaption', sample.label);
-        if (!box.childElementCount) caption.dataset.hint = '轻载缩略图';
+        caption.title = '轻载缩略图';
         figure.append(preview, caption);
         box.append(figure);
       }
-      box.hidden = false;
+      box.hidden = !box.children.length;
     }
   }
   function showMessage(text, retry) {
@@ -1113,6 +1041,7 @@
       const node = await HGTarget.ready();
       if (!node.capabilities?.includes('results.index-v1')) return showMessage('这个节点读不了数据集。');
       const [items] = await Promise.all([readCatalog(),
+        json('/access').then(value => { access = value; }, () => { access = null; }),
         json('/nodes').then(value => { computers = new Map((value.items || []).map(item => [item.node_id, item.name])); }, () => {}),
         json('/phones').then(value => {
           models = new Map();
@@ -1354,8 +1283,8 @@
           : '已选 0 项';
         const allOffloadable = list.length > 0 && list.every(it => it.can_offload) && !!chosenCold();
         const allDiscardable = list.length > 0 && list.every(it => it.can_discard);
-        batchOffloadBtn.disabled = discardBlocked || !allOffloadable;
-        batchDiscardBtn.disabled = discardBlocked || !allDiscardable;
+        batchOffloadBtn.disabled = !access?.steer || !HGTarget.canWrite() || discardBlocked || !allOffloadable;
+        batchDiscardBtn.disabled = !access?.steer || !HGTarget.canWrite() || discardBlocked || !allDiscardable;
         selAll.checked = items.length > 0 && list.length === items.length;
       };
 
@@ -1560,7 +1489,7 @@
         const actTd = el('td');
         const actWrap = el('div', null, 'ds-storage-row');
         if (item.can_offload && item.job_id) {
-          const offBtn = el('button', '迁冷存储', 'ds-button'); offBtn.type = 'button';
+          const offBtn = writeButton('迁冷存储', 'ds-button'); offBtn.type = 'button';
           if (discardBlocked) offBtn.disabled = true;
           offBtn.onclick = () => {
             if (discardBlocked) return;
@@ -1578,7 +1507,7 @@
             noteInput.type = 'text'; noteInput.maxLength = 500;
             noteInput.placeholder = '说明（可选）';
             const actions = el('div', null, 'ds-purge-actions');
-            const okBtn = el('button', `确认迁到${cold.name}`, 'ds-button primary'); okBtn.type = 'button';
+            const okBtn = writeButton(`确认迁到${cold.name}`, 'ds-button primary'); okBtn.type = 'button';
             const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
             cancelBtn.onclick = () => cbox.remove();
             const doOffload = async () => {
@@ -1607,7 +1536,7 @@
           const isCold = item.category === 'offloaded_job';
           const isLeftover = item.category === 'purged_capture_leftover';
           const isResume = isCold && (item.discard_status === 'partial_failed' || item.discard_status === 'unverified_deleted');
-          const delBtn = el('button', isResume ? '继续丢弃冷副本' : (isCold ? '丢弃冷副本' : (isLeftover ? '丢弃残留' : '丢弃')), 'ds-button ds-danger'); delBtn.type = 'button';
+          const delBtn = writeButton(isResume ? '继续丢弃冷副本' : (isCold ? '丢弃冷副本' : (isLeftover ? '丢弃残留' : '丢弃')), 'ds-button ds-danger'); delBtn.type = 'button';
           if (discardBlocked) {
             delBtn.disabled = true;
             delBtn.title = '存在引用未知的已登记结果，暂时不可丢弃';
@@ -1643,7 +1572,7 @@
             noteInput.type = 'text'; noteInput.maxLength = 500;
             noteInput.placeholder = isCold ? '说明（可选，例如：用户批准释放冷存储空间）' : (isLeftover ? '说明（可选，例如：清理已精简采集拒收残留）' : '说明（可选，例如：采集异常重采）');
             const actions = el('div', null, 'ds-purge-actions');
-            const okBtn = el('button', `确认丢弃 ${item.job_id}`, 'ds-button ds-danger'); okBtn.type = 'button';
+            const okBtn = writeButton(`确认丢弃 ${item.job_id}`, 'ds-button ds-danger'); okBtn.type = 'button';
             const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
             cancelBtn.onclick = () => cbox.remove();
             const doDiscard = async () => {
@@ -1672,7 +1601,7 @@
         }
 
         if (item.can_discard && item.tree_name) {
-          const delBtn = el('button', '丢弃', 'ds-button ds-danger'); delBtn.type = 'button';
+          const delBtn = writeButton('丢弃', 'ds-button ds-danger'); delBtn.type = 'button';
           if (discardBlocked) delBtn.disabled = true;
           delBtn.onclick = () => {
             if (discardBlocked) return;
@@ -1688,7 +1617,7 @@
             noteInput.type = 'text'; noteInput.maxLength = 500;
             noteInput.placeholder = '说明（可选，例如：清理旧手工硬链接树）';
             const actions = el('div', null, 'ds-purge-actions');
-            const okBtn = el('button', `确认丢弃 ${item.tree_name}`, 'ds-button ds-danger'); okBtn.type = 'button';
+            const okBtn = writeButton(`确认丢弃 ${item.tree_name}`, 'ds-button ds-danger'); okBtn.type = 'button';
             const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
             cancelBtn.onclick = () => cbox.remove();
             const doTreeDiscard = async () => {
@@ -1803,7 +1732,6 @@
     box.hidden = false;
   }
 
-  // ── An opened row
   function section(title) { const box = el('section', null, 'ds-section'); box.append(el('h3', title)); return box; }
   function signoffRow(rs) {
     const latest = rs.latest || rs;
@@ -1825,39 +1753,169 @@
     return rtRow;
   }
 
-  async function detail(cell, item) {
-    // Keep the evidence in view even while the manifest or storage is unavailable.
-    const evidence = item.reject_reason ? el('div') : null;
-    if (evidence) evidence.append(signoffRow(item));
-    const show = (...nodes) => cell.replaceChildren(...(evidence ? [evidence] : []), ...nodes);
-    show(el('p', '正在读取…', 'note'));
-    let value;
-    try { value = await json(`/results/${encodeURIComponent(item.result_id)}`); }
-    catch (error) {
-      const line = el('p', `没读出来：${error.message} `, 'task-error'), again = el('button', '重试', 'ghost');
-      again.type = 'button'; again.onclick = () => detail(cell, item); line.append(again); show(line); return;
+  const tabs = [...$('ds-tabs').children];
+  function switchTab(tab) {
+    for (const b of tabs) {
+      const active = b === tab;
+      b.setAttribute('aria-selected',String(active));
+      b.tabIndex = active ? 0 : -1;
+      $(b.getAttribute('aria-controls')).hidden = !active;
     }
+    if (tab.id === 'downloads-tab') startReport();
+    drawer.scrollTop = 0;
+  }
+  tabs.forEach((b,i) => {
+    b.onclick = () => switchTab(b);
+    b.onkeydown = e => {
+      const next = {ArrowLeft:(i+2)%3,ArrowRight:(i+1)%3,Home:0,End:2}[e.key];
+      if (next == null) return;
+      e.preventDefault();
+      tabs[next].focus();
+      switchTab(tabs[next]);
+    };
+  });
+  function syncUrl(item) {
+    const url = new URL(location.href);
+    url.hash = item ? 'result=' + encodeURIComponent(item.result_id) : '';
+    if (url.searchParams.has('status') || filterState.status !== 'approved') url.searchParams.set('status',filterState.status);
+    history.replaceState(history.state,'',url);
+  }
+  if (!('closedBy' in drawer)) {
+    let pressed;
+    const outside = e => e.clientX < drawer.getBoundingClientRect().left;
+    drawer.onpointerdown = e => { pressed = outside(e); };
+    drawer.onpointerup = e => { if (pressed && outside(e)) drawer.close(); };
+  }
+  drawer.onclose = () => {
+    if (drawer.open) return;
+    syncUrl(null);
+    detailController?.abort();
+    delete drawer.dataset.result;
+    for (const panel of drawer.querySelectorAll('[role=tabpanel]')) panel.replaceChildren();
+  };
+  let detailController;
+  function openDrawer(item, tab = tabs[0]) {
+    detailController?.abort();
+    detailController = new AbortController();
+    const c = item.catalog;
+    drawer.dataset.result = item.result_id;
+    syncUrl(item);
+    crumbs(drawer.querySelector('nav'),c,c.api);
+    $('ds-title').textContent = nameOf(item);
+    const row = drawer.querySelector('.ds-versions');
+    const versions = allLoadedItems.filter(it => inGroup(it,c.os,c.game) && nameOf(it) === nameOf(item));
+    row.replaceChildren(auditBadge(item));
+    if (versions.length > 1) {
+      for (const version of grouped(versions)[0][1]) {
+        const btn = button(version.dataset.version || version.result_id,'ds-version-option',() =>
+          openDrawer(version,tabs.find(t => t.getAttribute('aria-selected') === 'true')));
+        btn.setAttribute('aria-pressed',String(version === item));
+        btn.title = REDTEAM_BADGE[auditKey(version)]?.[0] || '待审';
+        row.append(btn);
+      }
+    } else if (catalog.clean(item.dataset.version)) row.append(el('span',item.dataset.version));
+    for (const panel of drawer.querySelectorAll('[role=tabpanel]')) panel.replaceChildren();
+    const images = el('div'), downloads = el('div');
+    $('ds-images').append(images);
+    $('ds-downloads').append(downloads);
+    $('ds-channels').append(checkChannels(item));
+    switchTab(tab);
+    if (!drawer.open) drawer.showModal();
+    else row.querySelector('[aria-pressed=true]')?.focus({preventScroll:true});
+    detail(images,downloads,item);
+  }
+
+  async function detail(images, downloads, item) {
+    const evidence = el('div');
+    evidence.append(signoffRow(item));
+    downloads.replaceChildren(evidence);
+    images.replaceChildren(el('p','正在读取…','note'));
+    let value;
+    try { value = await json('/results/' + encodeURIComponent(item.result_id)); }
+    catch (error) {
+      for (const box of [images,downloads]) {
+        const line = el('p','读取失败 · ' + error.message,'task-error');
+        line.append(button('重试','ghost',() => detail(images,downloads,item)));
+        box.replaceChildren(...(box === downloads ? [evidence] : []),line);
+      }
+      return;
+    }
+    if (!images.isConnected) return;
     const m = value.manifest, sources = m.sources || [], current = new Map((value.current?.sources || []).map(s => [s.name, s]));
-    const pictures = sources.filter(s => PREVIEW.test(fileName(s))), reports = REPORTS.map(file => [file, sources.find(s => fileName(s) === file)]);
+    const pictures = sources.filter(s => PREVIEW.test(fileName(s)));
+    const reports = REPORTS.map(file => [file, sources.find(s => fileName(s) === file)]);
+    const manifest = sources.find(s => s.name === MANIFEST);
+    if (manifest) reports.push(['dataset-manifest.json',manifest]);
     const index = sources.find(s => fileName(s) === INDEX && s.kind === 'job_output');
     const others = sources.filter(s => !pictures.includes(s) && !reports.some(([, r]) => r === s));
     const head = el('p', null, 'ds-record'), ran = value.provenance?.execution_node_id;
     head.append(el('span', m.title), el('span', new Date(value.registered_at * 1000).toLocaleString()));
-    if (ran && ran !== value.node_id) head.append(el('span', `在 ${computers.get(ran) || `电脑 ${ran.slice(0, 8)}`} 上采集`));
-    const get = {rid: item.result_id, list: sources.some(s => s.name === MANIFEST)
-      ? fileList(item.result_id)
-      : Promise.resolve(null)};
-    const getBar = getting(get, current.get(MANIFEST));
-    getBar.append(specsPanel(item.result_id), compactPanel(item.result_id, current), storagePanel(item.result_id, evidence));
-    head.classList.add('tech');
-    show(head, checkChannels(item), originals(get), getBar);
+    if (ran && ran !== value.node_id) head.append(el('span', '采集于 ' + (computers.get(ran) || ran)));
+    const get = {rid: item.result_id, list: sources.some(s => s.name === MANIFEST) ? fileList(item.result_id) : Promise.resolve(null)};
+    const d = item.dataset;
+    images.replaceChildren(el('p',catalog.clean(d.purpose) ? d.purpose : about(item),'ds-purpose'), originals(get));
     const named = shots(pictures.map(source => ({path: source.path || source.filename || source.name, url: current.get(source.name)?.url})));
-    if (index) cell.append(indexed(index, current.get(index.name), pictures, current, get));
-    else if (named) cell.append(pairs(named, get));
-    else if (pictures.length) cell.append(previews(pictures, current));
-    const tech = el('details', null, 'ds-tech');
-    tech.append(el('summary', '技术细节'), el('p', item.result_id, 'mono ds-rid'), whereFrom(item, value, sources, others, current), files(reports, current));
-    cell.append(tech);
+    if (index) images.append(indexed(index, current.get(index.name), pictures, current, get));
+    else if (named) images.append(pairs(named, get));
+    else if (pictures.length) images.append(previews(pictures, current));
+    const tech = el('section',null,'ds-tech');
+    tech.append(head,el('p',item.result_id,'mono ds-rid'),whereFrom(item,value,sources,others,current),files(reports,current));
+    downloads.prepend(getting(get,current.get(MANIFEST)));
+    downloads.append(accessBar(),storagePanel(item.result_id,evidence),compactPanel(item.result_id,current),specsPanel(item.result_id),tech);
+    if (!$('ds-downloads').hidden) startReport();
+  }
+
+  // Steer is independent of node binding. Unknown permissions are read-only.
+  let access;
+  function updateAccess() {
+    const allowed = HGTarget.canWrite() && access?.steer;
+    for (const b of document.querySelectorAll('[data-write]')) {
+      if (!allowed && !b.disabled) {
+        b.disabled = true;
+        b.dataset.locked = '1';
+        b.title = '只读，请先解锁操作';
+      } else if (allowed && b.dataset.locked) {
+        b.disabled = false;
+        delete b.dataset.locked;
+        b.removeAttribute('title');
+      }
+    }
+    for (const bar of document.querySelectorAll('.ds-access')) {
+      bar.hidden = !!allowed;
+      bar.querySelector('form').hidden = !access?.steer_configured || !HGTarget.canWrite();
+    }
+  }
+  document.addEventListener('hgamey-target-change', updateAccess);
+  let updatingAccess = false;
+  function writeButton(label, cls) {
+    const b = el('button',label,cls);
+    b.dataset.write = '';
+    if (!updatingAccess) {
+      updatingAccess = true;
+      queueMicrotask(() => { updatingAccess = false; updateAccess(); });
+    }
+    return b;
+  }
+  function accessBar() {
+    const bar = el('div',null,'ds-access'), form = el('form'), input = el('input');
+    input.type = 'password';
+    input.placeholder = '操作口令';
+    input.autocomplete = 'off';
+    input.required = true;
+    const note = el('span','只读模式');
+    form.append(input,el('button','解锁操作','ds-button'));
+    form.onsubmit = async e => {
+      e.preventDefault();
+      try {
+        await postJson('/steer/unlock',{pw:input.value});
+        access = await json('/access');
+        updateAccess();
+      } catch (err) { note.textContent = err.message; }
+      finally { input.value = ''; }
+    };
+    bar.append(note,form);
+    queueMicrotask(updateAccess);
+    return bar;
   }
   // ── Downloads (GET /results/<id>/download, from the dataset manifest): the whole version and its manifest here, a
   // frame beside its title, a tier's original picture and its file under it: raw, or a lossless .png / .exr.
@@ -1868,7 +1926,7 @@
   }
   const downloadUrl = (rid, query) => `${API}/results/${encodeURIComponent(rid)}/download${query ? `?${new URLSearchParams(query)}` : ''}`;
   function getting(get, manifest) {
-    const bar = el('p', null, 'ds-get');
+    const bar = el('div', null, 'ds-get');
     if (manifest?.url) bar.append(fileLink('下载清单', API + manifest.url, `${get.rid}-dataset-manifest.json`, 'ds-button'));
     get.list.then(found => {
       if (found) bar.prepend(fileLink(`下载全部（${size(found.archive_bytes)}）`, downloadUrl(get.rid), found.filename, 'ds-button primary'));
@@ -1878,7 +1936,7 @@
 
   // ── Computed dataset specifications (from dataset-manifest.json & release-qc.json; never hand-filled) ──
   function specsPanel(rid) {
-    const slot = el('div', null, 'ds-specs tech');
+    const slot = el('div', null, 'ds-specs');
     function draw(s) {
       if (!s) return;
       const dl = el('dl', null, 'ds-specs-grid');
@@ -2044,7 +2102,7 @@
           bar.append(jbtn);
           scheduleVisiblePoll(`compact:${rid}`, () => { if (slot.isConnected) refresh(true); }, 6000, t => { poll = t; });
         } else if (info.can_compact) {
-          const btn = el('button', info.resumable ? '继续精简（断点续跑）' : '生成精简版', 'ds-button');
+          const btn = writeButton(info.resumable ? '继续精简（断点续跑）' : '生成精简版', 'ds-button');
           btn.type = 'button';
           const runCompact = async () => {
             btn.disabled = true; setMsg('正在提交精简作业…');
@@ -2068,7 +2126,7 @@
 
         const purge = info.purge;
         if (purge?.eligible) {
-          const delBtn = el('button', `删除原始帧（可释放 ${size(purge.deletable_bytes)}）`, 'ds-button ds-danger');
+          const delBtn = writeButton(`删除原始帧（可释放 ${size(purge.deletable_bytes)}）`, 'ds-button ds-danger');
           delBtn.type = 'button';
           delBtn.onclick = () => {
             let box = slot.querySelector('.ds-purge-confirm');
@@ -2081,7 +2139,7 @@
             if (purge.protected_files > 0) desc.push(`另有 ${count(purge.protected_files)} 个文件仍被其他未替代版本引用，将保留。`);
             box.append(el('p', desc.join(' ')));
             const actions = el('div', null, 'ds-purge-actions');
-            const confirmBtn = el('button', '确认删除原始帧', 'ds-button ds-danger'); confirmBtn.type = 'button';
+            const confirmBtn = writeButton('确认删除原始帧', 'ds-button ds-danger'); confirmBtn.type = 'button';
             const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
             cancelBtn.onclick = () => box.remove();
             const doPurge = async () => {
@@ -2299,7 +2357,7 @@
         const canMove = t.available && t.status !== 'running' && t.modes?.includes('move')
           && (t.can_move ?? (info.center?.status === 'present'));
         if (canSync && t.modes?.includes('sync')) {
-          const syncBtn = el('button', (t.verified && t.status !== 'deleted') ? `重新同步到${t.name}` : `同步到${t.name}`, 'ds-button');
+          const syncBtn = writeButton((t.verified && t.status !== 'deleted') ? `重新同步到${t.name}` : `同步到${t.name}`, 'ds-button');
           syncBtn.type = 'button';
           const doSync = async () => {
             syncBtn.disabled = true; setMsg(`正在提交同步到${t.name}的作业…`);
@@ -2320,7 +2378,7 @@
 
         if (canMove) {
           const alreadyOnTarget = t.move_already_on_target_files || 0;
-          const moveBtn = el('button', alreadyOnTarget > 0 ? `补完挪动到${t.name}` : `挪动到${t.name}`, 'ds-button ds-danger');
+          const moveBtn = writeButton(alreadyOnTarget > 0 ? `补完挪动到${t.name}` : `挪动到${t.name}`, 'ds-button ds-danger');
           moveBtn.type = 'button';
           moveBtn.onclick = () => {
             let box = slot.querySelector(`.ds-move-confirm[data-target="${CSS.escape(t.id)}"]`);
@@ -2335,7 +2393,7 @@
               moveLead
               + '系统会先完整复制并核对全部文件数和字节数，校验通过后才清理中心源文件；被其他尚未挪动到该目标的已登记版本（含已取代旧版）引用的共享文件会自动保留。'));
             const actions = el('div', null, 'ds-purge-actions');
-            const okBtn = el('button', `确认挪动到${t.name}`, 'ds-button ds-danger'); okBtn.type = 'button';
+            const okBtn = writeButton(`确认挪动到${t.name}`, 'ds-button ds-danger'); okBtn.type = 'button';
             const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
             cancelBtn.onclick = () => box.remove();
             const doMove = async () => {
@@ -2363,7 +2421,7 @@
         const canDelete = t.available && t.status !== 'running' && t.can_delete
           && (t.status === 'synced' || t.status === 'moved' || t.status === 'failed');
         if (canDelete) {
-          const delBtn = el('button', `从${t.name}删除`, 'ds-button ds-danger');
+          const delBtn = writeButton(`从${t.name}删除`, 'ds-button ds-danger');
           delBtn.type = 'button';
           delBtn.onclick = () => {
             let box = slot.querySelector(`.ds-delete-confirm[data-target="${CSS.escape(t.id)}"]`);
@@ -2379,7 +2437,7 @@
                 ? `只删除该版本在${t.name}中未被其他版本引用的帧文件并解除登记，被其他冷存储版本或中心缺盘版本共享的文件会自动保留，不影响中心数据与副本。`
                 : `只删除该版本在${t.name}上的独立目录，不影响其他版本和中心数据。`)));
             const actions = el('div', null, 'ds-purge-actions');
-            const okBtn = el('button', `确认从${t.name}删除`, 'ds-button ds-danger'); okBtn.type = 'button';
+            const okBtn = writeButton(`确认从${t.name}删除`, 'ds-button ds-danger'); okBtn.type = 'button';
             const cancelBtn = el('button', '取消', 'ds-button'); cancelBtn.type = 'button';
             cancelBtn.onclick = () => box.remove();
             const doDelete = async () => {
@@ -2452,10 +2510,10 @@
       }
     }
     const onExternalChange = ev => {
-      if (!slot.isConnected) { document.removeEventListener('hg-storage-changed', onExternalChange); return; }
+      if (!slot.isConnected) return;
       if (ev.detail?.rid === rid) refresh();
     };
-    document.addEventListener('hg-storage-changed', onExternalChange);
+    document.addEventListener('hg-storage-changed', onExternalChange, {signal:detailController.signal});
     refresh();
     return slot;
   }
@@ -2474,6 +2532,7 @@
       try {
         if (!state?.url) throw new Error('原件读不到');
         const list = await (await read(state.url, {signal: AbortSignal.timeout(60000)})).json();
+        if (!box.isConnected) return;
         const entries = catalog.indexEntries(source, list);
         const found = shots(entries, (Array.isArray(list.frames) ? list.frames : []).filter(f => typeof f?.key === 'string'));
         if (found && Array.isArray(list.channels)) found.channels.sort((a, b) => (list.channels.indexOf(a) + 1 || 99) - (list.channels.indexOf(b) + 1 || 99));
@@ -2511,17 +2570,17 @@
     if (bar.children.length) box.append(bar);
     let shown = 0;
     const more = el('button', '', 'ghost'); more.type = 'button';
-    const queue = [], snapshot = readings;
+    const queue = [], signal = detailController.signal;
     let active = 0;
     async function imageUrl(url) {
       if (active >= 4) await new Promise(resolve => queue.push(resolve));
       active++;
       try {
-        const res = await read(url, {signal:AbortSignal.timeout(60000)});
+        const res = await read(url, {signal:AbortSignal.any([signal,AbortSignal.timeout(60000)])});
         const blob = await res.blob();
-        if (snapshot !== readings) throw new Error('已刷新');
+        if (signal.aborted) throw new Error('已刷新');
         const local = URL.createObjectURL(blob);
-        snapshot.urls.add(local);
+        signal.addEventListener('abort', () => URL.revokeObjectURL(local), {once:true});
         return local;
       } finally {
         active--;
@@ -2614,19 +2673,19 @@
     tile.classList.remove('failed'); tile.textContent = ''; tile.onclick = null;
     if (!state?.url) { tile.textContent = '原件读不到'; tile.classList.add('failed'); return; }
     try {
-      const snapshot = readings;
+      const signal = detailController.signal;
       const bytes = await (await read(state.url, {signal: AbortSignal.timeout(60000)})).arrayBuffer();
-      if (snapshot !== readings) return;
+      if (signal.aborted) return;
       const image = el('img'); image.alt = source.name;
       image.src = URL.createObjectURL(new Blob([bytes], {type: MIME[fileName(source).split('.').pop().toLowerCase()]}));
-      snapshot.urls.add(image.src);
+      signal.addEventListener('abort', () => URL.revokeObjectURL(image.src), {once:true});
       tile.append(image);
       tile.onclick = () => enlarge(image.src, source.name);
     } catch (_) { tile.textContent = '没读到，点这里重试'; tile.classList.add('failed'); tile.onclick = () => picture(tile, source, state); }
   }
   function whereFrom(item, value, sources, others, current) {
     const box = section('原件和来源'), d = item.dataset, labels = value.manifest.labels || {}, links = el('p', null, 'ds-links');
-    box.append(el('p', d.location || '没有写原件放在哪', d.location ? 'ds-location' : 'note'));
+    if (catalog.clean(d.location)) box.append(el('p', d.location, 'ds-location'));
     const add = (label, text, href) => { const a = el('a', text); a.href = HGTarget.url(href); links.append(el('span', label, 'note'), a); };
     if (labels.research_id) add('研究', labels.research_id, `/dash/research?kind=research&id=${encodeURIComponent(labels.research_id)}`);
     if (labels.direction_id) add('方向', labels.direction_id, `/dash/research?kind=direction&id=${encodeURIComponent(labels.direction_id)}`);
@@ -2640,16 +2699,28 @@
     box.append(links);
     return box;
   }
-  function files(reports, current) {
-    const box = section('清单和 QA 报告');
-    reports.forEach(([file, source], i) => {
-      if (!source) return box.append(el('p', `${file}：没有登记`, 'note ds-missing'));
-      const fold = el('details', null, 'ds-file'), pre = el('pre', null, 'command-box'); fold.append(el('summary', file), pre);
-      let loaded = false;
-      fold.addEventListener('toggle', () => { if (fold.open && !loaded) { loaded = true; report(pre, current.get(source.name)); } });
-      if (i === 0) fold.open = true;
-      box.append(fold);
-    });
+
+  function startReport() {
+    const reports = $('ds-downloads').querySelector('[data-reports]');
+    if (!reports) return;
+    delete reports.dataset.reports;
+    reports.querySelector('button').click();
+  }
+  function files(reports,current) {
+    const box = section('清单和 QA 报告'), tabs = el('div',null,'ds-versions'), content = el('div',null,'ds-file');
+    for (const [file,source] of reports) {
+      if (!source) continue;
+      const pre = el('pre',null,'command-box');
+      const btn = button(file,'ds-version-option',() => {
+        for (const b of tabs.children) b.setAttribute('aria-pressed',String(b === btn));
+        if (!pre.hasChildNodes()) report(pre,current.get(source.name));
+        content.replaceChildren(pre);
+      });
+      tabs.append(btn);
+    }
+    if (!tabs.childElementCount) return el('span');
+    box.append(tabs,content);
+    box.dataset.reports = '';
     return box;
   }
   // A file too long to show stops at the limit, with the way to the whole of it.
@@ -2676,7 +2747,7 @@
     const entries = listing?.png?.[frame] || [];
     return entries.filter(entry => entry.endsWith('/' + channel)).map(entry => {
       const tier = entry.split('/')[0];
-      const height = specsById.get(rid)?.tiers.find(t => t.tier === tier)?.height || Number(tier.match(/(?:x|^)(\d+)p?$/)?.[1]);
+      const height = specsById.get(rid)?.tiers?.find(t => t.tier === tier)?.height || Number(tier.match(/(?:x|^)(\d+)p?$/)?.[1]);
       return {height, tier, path: '第 ' + (listing.frames.findIndex(f => f.name === frame) + 1) + ' 帧 · ' + (catalog.standard[channel] || channel), url: downloadUrl(rid,{frame,tier,channel,inline:1}).slice(API.length)};
     }).sort((a,b) => b.height - a.height);
   }
@@ -2685,6 +2756,12 @@
     if (!source) return null;
     const compare = list.find(it => it.height === (source.height === 540 ? 1440 : 540));
     return {...source, compare};
+  }
+  async function compareOriginals(shots) {
+    const main = shots.find(p => p.height === 1440) || shots[0];
+    if (zoom.open) return;
+    await enlarge('',main.path,false,originalAt(shots,main.tier));
+    if (zoom.open && !compare.hidden) compare.click();
   }
   function originals(get) {
     const line = el('div', null, 'originals');
@@ -2696,8 +2773,10 @@
       const channels = el('select');
       channels.setAttribute('aria-label', '原图通道');
       const buttons = el('div');
+      const sideBySide = button('同区对照','ghost',() => compareOriginals(pngs(get.rid,list,frame.value,channels.value)));
       function tiers() {
         const shots = pngs(get.rid, list, frame.value, channels.value);
+        sideBySide.hidden = !shots.some(p => p.height === 540) || !shots.some(p => p.height === 1440);
         buttons.replaceChildren();
         if (!shots.length) buttons.textContent = '此帧无无损 PNG，请下载原始文件。';
         for (const shot of shots) {
@@ -2715,7 +2794,7 @@
         tiers();
       };
       channels.onchange = tiers;
-      line.append(frame, channels, buttons);
+      line.append(frame, channels, buttons, sideBySide);
       frame.onchange();
     });
     return line;
@@ -2803,6 +2882,24 @@
     pan = null;
   };
   window.addEventListener('resize', () => { if (zoom.open) setPixels(scale); });
+  // One comparison pair per snapshot. Reuse either side even when the user
+  // opens the other thumbnail first. Drop the oldest decoded image on eviction.
+  async function originalImage(source, request) {
+    const {images} = readings;
+    const img = images.get(source.url) || await decode(source, request);
+    if (!img || zooming !== request) return;
+    if (images === readings.images) {
+      images.delete(source.url);
+      images.set(source.url,img);
+      request.urls = request.urls.filter(url => url !== img.src);
+      if (images.size > 2) {
+        const oldest = images.keys().next().value;
+        URL.revokeObjectURL(images.get(oldest).src);
+        images.delete(oldest);
+      }
+    }
+    return img;
+  }
   async function decode(source, request) {
     const {signal} = request.controller;
     const timer = setTimeout(() => request.controller.abort(), 120000);
@@ -2848,7 +2945,7 @@
     }
     compare.disabled = true;
     try {
-      const img = await decode(request.compare, request);
+      const img = await originalImage(request.compare, request);
       if (!img) return;
       const box = el('div');
       img.alt = request.compare.path;
@@ -2872,7 +2969,6 @@
   }, true);
   async function enlarge(src, alt, pixels, original) {
     if (zoom.open) return;
-    const snapshot = readings;
     const wanted = zooming = {urls:[], controller:new AbortController(), compare:original?.compare};
 
     $('zoom-caption').textContent = alt;
@@ -2886,23 +2982,10 @@
     scale = 0;
     let full;
     if (original?.url) {
-      // Keep just the last primary image decoded. A new snapshot releases its URL.
-      if (snapshot.last?.url === original.url) full = snapshot.last.image;
-      else {
-        try { full = await decode(original, wanted); }
-        catch (error) {
-          if (zooming !== wanted) return;
-          if (!src) { $('zoom-status').textContent = imageError(error); return; }
-        }
-        if (full && snapshot === readings) {
-          if (snapshot.last) {
-            snapshot.urls.delete(snapshot.last.image.src);
-            URL.revokeObjectURL(snapshot.last.image.src);
-          }
-          snapshot.last = {url:original.url, image:full};
-          snapshot.urls.add(full.src);
-          wanted.urls = wanted.urls.filter(url => url !== full.src);
-        }
+      try { full = await originalImage(original, wanted); }
+      catch (error) {
+        if (zooming !== wanted) return;
+        if (!src) { $('zoom-status').textContent = imageError(error); return; }
       }
     }
     if (zooming !== wanted) return;

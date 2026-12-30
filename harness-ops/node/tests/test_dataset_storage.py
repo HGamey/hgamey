@@ -766,10 +766,11 @@ class DatasetStorageTests(unittest.TestCase):
             }])
             page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
             page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
-            row = page.locator('tr.ds-version[data-result="ds-store-ui"]')
+            row = page.locator('.ds-version[data-result="ds-store-ui"]')
             row.wait_for(state="visible", timeout=10000)
-            row.click()
-            detail = page.locator('tr.ds-version[data-result="ds-store-ui"] + tr.ds-detail')
+            row.locator(".ds-open").click()
+            page.click("#downloads-tab")
+            detail = page.locator('#ds-drawer[data-result="ds-store-ui"]')
 
             # Sync to 局域网副本 via UI button and wait for verified tag.
             sync_btn = detail.locator("button", has_text="同步到局域网副本")
@@ -994,7 +995,7 @@ class DatasetStorageTests(unittest.TestCase):
             self.assertIn("局域网副本", banner_text)
             self.assertNotIn("ds-v2\n", banner_text)
 
-            v1_row = page.locator('tr.ds-version[data-result="ds-v1"]')
+            v1_row = page.locator('.ds-version[data-result="ds-v1"]')
             v1_row.locator(".ds-stale-tag", has_text="仍在 局域网副本").wait_for(state="visible", timeout=10000)
 
             # Delete superseded ds-v1 from the top banner with explicit confirmation.
@@ -1010,16 +1011,19 @@ class DatasetStorageTests(unittest.TestCase):
             self.assertTrue((self.archive / "frames" / NAMES[0] / "8x4" / "tonemapped.png").is_file())
 
             # Expanded ds-v1 storage panel shows deleted state and audit history.
-            v1_row.click()
-            v1_detail = page.locator('tr.ds-version[data-result="ds-v1"] + tr.ds-detail')
+            v1_row.locator(".ds-open").click()
+            page.click("#downloads-tab")
+            v1_detail = page.locator('#ds-drawer[data-result="ds-v1"]')
             v1_detail.get_by_text("局域网副本 · 已从目标删除").wait_for(state="visible", timeout=10000)
             v1_detail.locator(".ds-storage-history").wait_for(state="visible", timeout=10000)
             self.assertIn("删除 @ 局域网副本", v1_detail.locator(".ds-storage-history").inner_text())
 
             # Expanded ds-v2 panel also supports deleting from replica with inline confirmation.
-            v2_row = page.locator('tr.ds-version[data-result="ds-v2"]')
-            v2_row.click()
-            v2_detail = page.locator('tr.ds-version[data-result="ds-v2"] + tr.ds-detail')
+            v2_row = page.locator('.ds-version[data-result="ds-v2"]')
+            page.keyboard.press("Escape")
+            v2_row.locator(".ds-open").click()
+            page.click("#downloads-tab")
+            v2_detail = page.locator('#ds-drawer[data-result="ds-v2"]')
             v2_detail.locator("button", has_text="从局域网副本删除").wait_for(state="visible", timeout=10000)
             v2_detail.locator("button", has_text="从局域网副本删除").click()
             v2_detail.locator(".ds-delete-confirm button", has_text="确认从局域网副本删除").click()
@@ -1283,14 +1287,15 @@ class DatasetStorageTests(unittest.TestCase):
             self.assertIn("中心归档真实占用（去重）", stext)
             self.assertIn("表观累加", stext)
 
-            new_row = page.locator('tr.ds-version[data-result="ds-ui-new"]')
+            new_row = page.locator('.ds-version[data-result="ds-ui-new"]')
             new_row.wait_for(state="visible", timeout=10000)
             new_row.locator(".ds-size-primary", has_text="独占").wait_for(state="visible", timeout=10000)
             new_row.locator(".ds-size-apparent", has_text="表观").wait_for(state="visible", timeout=10000)
 
-            old_row = page.locator('tr.ds-version[data-result="ds-ui-old"]')
-            old_row.click()
-            old_detail = page.locator('tr.ds-version[data-result="ds-ui-old"] + tr.ds-detail')
+            old_row = page.locator('.ds-version[data-result="ds-ui-old"]')
+            old_row.locator(".ds-open").click()
+            page.click("#downloads-tab")
+            old_detail = page.locator('#ds-drawer[data-result="ds-ui-old"]')
             old_detail.get_by_text("表观").wait_for(state="visible", timeout=10000)
             move_btn = old_detail.locator("button", has_text="补完挪动到冷存储")
             move_btn.wait_for(state="visible", timeout=10000)
@@ -1419,10 +1424,11 @@ class DatasetAutoSyncTests(unittest.TestCase):
         with self._browser_page() as page:
             page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
             page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
-            row = page.locator('tr.ds-version[data-result="ds-auto-1"]')
+            row = page.locator('.ds-version[data-result="ds-auto-1"]')
             row.wait_for(state="visible", timeout=10000)
-            row.click()
-            detail = page.locator('tr.ds-version[data-result="ds-auto-1"] + tr.ds-detail')
+            row.locator(".ds-open").click()
+            page.click("#downloads-tab")
+            detail = page.locator('#ds-drawer[data-result="ds-auto-1"]')
             detail.get_by_text("自动副本 · 已自动同步并核对").wait_for(state="visible", timeout=10000)
             hist_text = detail.locator(".ds-storage-history").inner_text()
             self.assertIn("auto 同步 @ 自动副本", hist_text)
@@ -1523,11 +1529,12 @@ class DatasetAutoSyncTests(unittest.TestCase):
         with self._browser_page() as page:
             page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
             page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
-            row = page.locator('tr.ds-version[data-result="ds-auto-fail"]')
+            row = page.locator('.ds-version[data-result="ds-auto-fail"]')
             row.wait_for(state="visible", timeout=10000)
             row.locator(".ds-autosync-tag", has_text="自动同步失败 · 自动副本").wait_for(state="visible", timeout=10000)
-            row.click()
-            detail = page.locator('tr.ds-version[data-result="ds-auto-fail"] + tr.ds-detail')
+            row.locator(".ds-open").click()
+            page.click("#downloads-tab")
+            detail = page.locator('#ds-drawer[data-result="ds-auto-fail"]')
             detail.get_by_text("自动副本 · 自动同步失败").wait_for(state="visible", timeout=10000)
             self.assertIn("未挂载或不可写", detail.inner_text())
 
@@ -1911,11 +1918,12 @@ class DatasetStorageTargetSpaceTests(unittest.TestCase):
                 self.assertIn("60.0 GB", tbar_text)
                 self.assertIn("2 个版本空间不足，未同步", tbar_text)
 
-                row = page.locator('tr.ds-version[data-result="ds-def-1"]')
+                row = page.locator('.ds-version[data-result="ds-def-1"]')
                 row.wait_for(state="visible", timeout=10000)
                 row.locator(".ds-autosync-tag", has_text="空间不足，未同步 · 办公室副本").wait_for(state="visible", timeout=10000)
-                row.click()
-                detail = page.locator('tr.ds-version[data-result="ds-def-1"] + tr.ds-detail')
+                row.locator(".ds-open").click()
+                page.click("#downloads-tab")
+                detail = page.locator('#ds-drawer[data-result="ds-def-1"]')
                 detail.get_by_text("办公室副本 · 空间不足，未同步", exact=True).wait_for(state="visible", timeout=10000)
                 self.assertIn("保底 60.0 GB", detail.inner_text())
 
@@ -2810,18 +2818,20 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
             }])
             page.add_init_script("localStorage.setItem('hgamey-tech', '1')")
             page.goto(f"http://{self.address[0]}:{self.address[1]}/dash/datasets?status=all")
-            page.locator('tr.ds-version[data-result="ui-cold-old"]').wait_for(state="visible", timeout=10000)
+            page.locator('.ds-version[data-result="ui-cold-old"]').wait_for(state="visible", timeout=10000)
             # Wait for /datasets/storage to finish rendering #ds-storage-targets.
             page.locator("#ds-storage-targets").wait_for(state="visible", timeout=10000)
             self.assertEqual(page.locator("#ds-stale-replicas").count(), 0)
 
-            old_row = page.locator('tr.ds-version[data-result="ui-cold-old"]')
-            old_row.click()
-            old_detail = page.locator('tr.ds-version[data-result="ui-cold-old"] + tr.ds-detail')
+            old_row = page.locator('.ds-version[data-result="ui-cold-old"]')
+            old_row.locator(".ds-open").click()
+            page.click("#downloads-tab")
+            old_detail = page.locator('#ds-drawer[data-result="ui-cold-old"]')
             old_detail.locator(".ds-cold-delete-blocked").wait_for(state="visible", timeout=10000)
             self.assertIn("ui-cold-new", old_detail.locator(".ds-cold-delete-blocked").inner_text())
             self.assertEqual(old_detail.locator("button", has_text="从冷存储删除").count(), 0)
 
+            page.keyboard.press("Escape")
             # 2. Sync ui-cold-new to lan-replica -> reload page -> cold stale banner & delete button appear!
             self._run_storage("ui-cold-new", "sync", "lan-replica")
             page.reload()
@@ -2842,9 +2852,10 @@ class DatasetColdSupersededDeleteTests(unittest.TestCase):
             self.assertTrue((self.archive / "frames" / f"{CAPTURE[:8]}-f0040" / "8x4" / "tonemapped.png").is_file())
 
             # Expanded panel reflects deleted state + audit history.
-            old_row = page.locator('tr.ds-version[data-result="ui-cold-old"]')
-            old_row.click()
-            old_detail = page.locator('tr.ds-version[data-result="ui-cold-old"] + tr.ds-detail')
+            old_row = page.locator('.ds-version[data-result="ui-cold-old"]')
+            old_row.locator(".ds-open").click()
+            page.click("#downloads-tab")
+            old_detail = page.locator('#ds-drawer[data-result="ui-cold-old"]')
             old_detail.get_by_text("冷存储 · 已从目标删除").wait_for(state="visible", timeout=10000)
             old_detail.locator(".ds-storage-history").wait_for(state="visible", timeout=10000)
             self.assertIn("删除 @ 冷存储", old_detail.locator(".ds-storage-history").inner_text())

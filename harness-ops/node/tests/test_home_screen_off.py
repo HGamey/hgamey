@@ -27,8 +27,8 @@ class HomeScreenOffTests(unittest.TestCase):
             page.wait_for_selector(".phone-card .phone-detail")
             cards = page.eval_on_selector_all(".phone-card", """cards => cards.map(c => [c.querySelector('.name').textContent,
                 !!c.querySelector('img, .thumb'), c.querySelector('.asleep')?.innerText || ''])""")
-            self.assertEqual(cards, [["HONOR AAP-AN00", False, "息屏"], ["REDMAGIC NX809J", False, ""], ["OnePlus PLC110", False, ""],
-                                     ["OnePlus PKG110", False, "息屏"]])
+            self.assertEqual(cards, [["HONOR Win (AAP-AN00 · Adreno 840)", False, "息屏"], ["REDMAGIC 11 Pro (NX809J · Adreno 840)", False, ""], ["OnePlus Ace 5 Ultra (PLC110 · Immortalis-G925)", False, ""],
+                                     ["OnePlus Ace 5 (PKG110 · Adreno 750)", False, "息屏"]])
 
 
 if __name__ == "__main__":

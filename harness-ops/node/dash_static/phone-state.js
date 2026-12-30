@@ -11,6 +11,16 @@ window.HGPhoneState = (() => {
     if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
     return `${Math.floor(s / 86400)} 天前`;
   }
+  // Device aliases are useful. Hardware serials belong in technical details.
+  function name(item) {
+    const seen = item.observation || item, id = item.device_id || item.serial;
+    const model = seen.model || item.model;
+    const brand = seen.brand && model && !model.toLowerCase().startsWith(seen.brand.toLowerCase()) ? seen.brand : '';
+    const alias = [item.label, id].find(s => s && !/^(?:hdc:|adb:)?(?=.*\d)[A-Za-z0-9]{9,}$/i.test(s));
+    const friendly = item.display_model || item.market_name || [brand, model].filter(Boolean).join(' ');
+    return friendly && friendly !== item.serial ? friendly : alias || (item.node_name ? item.node_name + ' 设备' : '设备');
+  }
+  const unregistered = p => p.registered === false || p.device_binding === null;
   function of(item) {
     const seen = item.observation || {}, read = seen.online != null;
     const state = !item.connected ? 'off' : item.stale ? 'old' : 'on';
@@ -38,5 +48,5 @@ window.HGPhoneState = (() => {
     return processes.length ? {text: `清理了 ${processes.length} 个残留进程`,
       title: processes.map(p => `${p.name}（PID ${p.pid}，跑了 ${ran(p.elapsed_s)}）`).join('\n')} : null;
   }
-  return {of, note, lastSeen, age, os, warnings, cleaned};
+  return {of, name, unregistered, note, lastSeen, age, os, warnings, cleaned};
 })();

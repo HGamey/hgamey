@@ -161,3 +161,14 @@ h1 { margin: .55em 0 0; font-size: clamp(2.4rem, -.5rem + 3.75vw, 4rem); line-he
   .check-rule { padding:3px; font-size:12px; }
   .rule-wall { gap:3px 9px; }
 }
+
+/* Keep full model names readable on portrait screens. */
+@media (max-width:700px) {
+  .device-space { display:grid; gap:6px; perspective:none; width:100%; }
+  .device-space .handset { transform:none; width:100%; max-width:none; aspect-ratio:auto; min-height:42px;
+    display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 12px; justify-items:start; text-align:left;
+    border:1px solid var(--grid); border-left:3px solid currentColor; border-radius:6px; box-shadow:none;
+    background:var(--tile); padding:8px 12px; font-size:13px; }
+  .device-space .handset i { display:none; }
+  .device-space .handset strong { margin:0; font-weight:500; }
+}
