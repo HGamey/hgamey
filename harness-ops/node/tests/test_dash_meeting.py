@@ -155,10 +155,31 @@ class DashMeetingTests(unittest.TestCase):
         self.assertEqual(h_png.get("Cache-Control"), "private, max-age=3600")
         self.assertEqual(body_png, b"\x89PNG\r\n\x1a\nfake")
 
-        # Requirements page exposes entry link to /dash/meeting/
+        # Requirements, home, and datasets pages expose evergreen entry links to /dash/meeting/
         st_req, _, body_req = self.req("GET", "/dash/requirements", headers=hdrs_auth)
         self.assertEqual(st_req, 200)
         self.assertIn(b'href="/dash/meeting/"', body_req)
+
+        st_home, _, body_home = self.req("GET", "/dash", headers=hdrs_auth)
+        self.assertEqual(st_home, 200)
+        self.assertIn('<a href="/dash/meeting/">出厂评审 ↗</a>'.encode("utf-8"), body_home)
+        self.assertNotIn("周二".encode("utf-8"), body_home)
+        self.assertNotIn(b"/dash/meeting/tuesday", body_home)
+
+        st_ds, _, body_ds = self.req("GET", "/dash/datasets", headers=hdrs_auth)
+        self.assertEqual(st_ds, 200)
+        self.assertIn('<a href="/dash/meeting/">出厂评审</a>'.encode("utf-8"), body_ds)
+        self.assertNotIn("周二".encode("utf-8"), body_ds)
+        self.assertNotIn(b"/dash/meeting/tuesday", body_ds)
+
+        # Static HTML/JS under dash_static must contain no stale weekday meeting copy
+        static_dir = Path(__file__).resolve().parents[1] / "dash_static"
+        for asset in sorted(static_dir.iterdir()):
+            if asset.suffix not in (".html", ".js"):
+                continue
+            text = asset.read_text(encoding="utf-8")
+            for forbidden in ("周二", "审评", "/dash/meeting/tuesday"):
+                self.assertNotIn(forbidden, text, f"stale wording {forbidden!r} in {asset.name}")
 
         # Traversal, symlink escape, disallowed extension, and missing files all fail closed with 404
         bad_paths = [
