@@ -31,7 +31,7 @@ DEFAULT_SERVICE = "gnirehtet-relay.service"
 DEFAULT_PORT = 31416
 CLIENT_PACKAGE = "com.genymobile.gnirehtet"
 OPLUS_ELSA_CONFIG_PATH = "/data/oplus/os/bpm/sys_elsa_config_list.xml"
-PACKAGE_RE = re.compile(r"[A-Za-z0-9._]{1,256}\Z")
+PACKAGE_RE = re.compile(r"(?=.{1,256}\Z)[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\Z")
 SERIAL_RE = re.compile(r"[A-Za-z0-9._:@-]{1,128}\Z")
 INET_RE = re.compile(r"\binet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+)")
 PROBE_TIMEOUT_S = 3.0
@@ -284,8 +284,9 @@ def _upsert_oplus_hans_whitelist_xml(xml_text, package=CLIENT_PACKAGE):
     def _in_comment(pos):
         return any(s <= pos < e for s, e in comment_spans)
 
+    attrs_src = r"""(?:"[^"]*"|'[^']*'|[^>"'])*"""
     root_open = next(
-        (m for m in re.finditer(r"<filter-conf\b[^>]*>", xml_text) if not _in_comment(m.start())),
+        (m for m in re.finditer(rf"<filter-conf\b({attrs_src})>", xml_text) if not _in_comment(m.start())),
         None,
     )
     root_closes = [
@@ -298,7 +299,7 @@ def _upsert_oplus_hans_whitelist_xml(xml_text, package=CLIENT_PACKAGE):
     if root_close_start < root_open_end:
         return None, "invalid_xml"
 
-    tag_re = re.compile(r"<whitePkg\b([^>]*?)(/?)>")
+    tag_re = re.compile(rf"<whitePkg\b({attrs_src}?)(/?)>")
     name_re = re.compile(r"""\bname\s*=\s*(?:"([^"]*)"|'([^']*)')""")
     cat_re = re.compile(r"""\bcategory\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 
@@ -309,10 +310,10 @@ def _upsert_oplus_hans_whitelist_xml(xml_text, package=CLIENT_PACKAGE):
             return False
         if root_after.tag != "filter-conf":
             return False
-        return any(
-            c.tag == "whitePkg" and c.attrib.get("name") == package and c.attrib.get("category") == "100"
-            for c in root_after
-        )
+        pkg_children = [
+            c for c in root_after if c.tag == "whitePkg" and c.attrib.get("name") == package
+        ]
+        return len(pkg_children) == 1 and pkg_children[0].attrib.get("category") == "100"
 
     first_white_pos = None
     for m in tag_re.finditer(xml_text, root_open_end, root_close_start):
@@ -342,6 +343,10 @@ def _upsert_oplus_hans_whitelist_xml(xml_text, package=CLIENT_PACKAGE):
         if _verify_candidate(candidate):
             return candidate, "updated"
 
+    # Never append a duplicate <whitePkg> if ET.fromstring() already found a direct child for package.
+    if has_direct_pkg:
+        return None, "unmatched_existing"
+
     def _insert_before(anchor_pos, default_indent):
         line_start = xml_text.rfind("\n", root_open_end, anchor_pos)
         if line_start >= root_open_end and xml_text[line_start + 1 : anchor_pos].strip() == "":
@@ -363,20 +368,42 @@ def _upsert_oplus_hans_whitelist_xml(xml_text, package=CLIENT_PACKAGE):
     return None, "invalid_xml"
 
 
-def _build_oplus_hans_write_cmd(target_path, dev_tmp, dev_bak, expected_bytes):
-    """Build POSIX shell script for verified, backup-and-rollback in-place XML update."""
+def _build_oplus_hans_write_cmd(target_path, dev_tmp, dev_bak, expected_bytes, orig_sha256, expected_sha256):
+    """Build POSIX shell script for SHA-256 verified, backup-and-rollback in-place XML update.
+    Only deletes `dev_bak` after verifying target SHA-256 matches `expected_sha256` or `orig_sha256`."""
     qtgt = shlex.quote(target_path)
     qtmp = shlex.quote(dev_tmp)
     qbak = shlex.quote(dev_bak)
     return (
-        f"if [ ! -f {qtgt} ] || [ -L {qtgt} ]; then exit 11; fi; "
+        'h() { set -- $(sha256sum "$1" 2>/dev/null); printf "%s" "$1"; }; '
+        f"if [ ! -f {qtgt} ] || [ -L {qtgt} ]; then rm -f {qtmp}; exit 11; fi; "
         f'sz=$(wc -c < {qtmp} 2>/dev/null | tr -d "[:space:]"); '
-        f'if [ "$sz" != "{int(expected_bytes)}" ]; then exit 12; fi; '
-        f"if ! cp {qtgt} {qbak} || ! cmp -s {qtgt} {qbak}; then exit 13; fi; "
-        f"if cat {qtmp} > {qtgt} && cmp -s {qtmp} {qtgt}; then rm -f {qtmp} {qbak}; exit 0; fi; "
-        f"cat {qbak} > {qtgt} 2>/dev/null; "
-        f"rm -f {qtmp} {qbak}; "
-        f"exit 14"
+        f'if [ "$sz" != "{int(expected_bytes)}" ] || [ "$(h {qtmp})" != "{expected_sha256}" ]; then rm -f {qtmp}; exit 12; fi; '
+        f'if [ "$(h {qtgt})" != "{orig_sha256}" ]; then rm -f {qtmp}; exit 15; fi; '
+        f'if ! cp {qtgt} {qbak} || [ "$(h {qbak})" != "{orig_sha256}" ]; then rm -f {qtmp} {qbak}; exit 13; fi; '
+        f'if cat {qtmp} > {qtgt} && [ "$(h {qtgt})" = "{expected_sha256}" ]; then rm -f {qtmp} {qbak}; exit 0; fi; '
+        f'if cat {qbak} > {qtgt} 2>/dev/null && [ "$(h {qtgt})" = "{orig_sha256}" ]; then rm -f {qtmp} {qbak}; exit 14; fi; '
+        f"rm -f {qtmp}; "
+        f"exit 16"
+    )
+
+
+def _build_oplus_hans_cleanup_cmd(target_path, dev_tmp, dev_bak, orig_sha256, expected_sha256):
+    """Build POSIX shell script to clean `dev_tmp`, verify or recover `target_path` from `dev_bak`,
+    and ONLY delete `dev_bak` once `target_path` is SHA-256 verified intact."""
+    qtgt = shlex.quote(target_path)
+    qtmp = shlex.quote(dev_tmp)
+    qbak = shlex.quote(dev_bak)
+    return (
+        'h() { set -- $(sha256sum "$1" 2>/dev/null); printf "%s" "$1"; }; '
+        f"rm -f {qtmp}; "
+        f"if [ ! -e {qbak} ]; then exit 0; fi; "
+        f"th=$(h {qtgt}); "
+        f'if [ "$th" = "{expected_sha256}" ] || [ "$th" = "{orig_sha256}" ]; then rm -f {qbak}; exit 0; fi; '
+        f'if [ "$(h {qbak})" = "{orig_sha256}" ]; then '
+        f'if cat {qbak} > {qtgt} 2>/dev/null && [ "$(h {qtgt})" = "{orig_sha256}" ]; then rm -f {qbak}; exit 0; fi; '
+        f"exit 20; fi; "
+        f"exit 21"
     )
 
 
@@ -392,14 +419,17 @@ def _ensure_oplus_hans_whitelist(
 ):
     """On ColorOS / Oplus devices with Hans freezer enabled (`sys.hans.enable == true`),
     ensure `package` has a `category="100"` (forcewhite) entry in `sys_elsa_config_list.xml`
-    via a verified backup-and-rollback in-place write (`cat tmp > target`) so inode/SELinux
+    via a SHA-256 verified backup-and-rollback in-place write (`cat tmp > target`) so inode/SELinux
     context are preserved and `OplusHansManager`'s FileObserver hot-reloads and removes the
     UID from its freezer state machine. Gracefully no-ops on non-Oplus, non-root, or I/O error."""
     if not isinstance(package, str) or not PACKAGE_RE.fullmatch(package):
         return {"applicable": False, "exempt": False, "updated": False}
+    result = {"applicable": True, "exempt": False, "updated": False}
     local_tmp = None
     remote_staged = False
     write_succeeded = False
+    orig_sha256 = ""
+    expected_sha256 = ""
     token = f"{os.getpid()}-{secrets.token_hex(6)}"
     dev_tmp = f"/data/local/tmp/pf-elsa-{token}.xml"
     dev_bak = f"/data/local/tmp/pf-elsa-{token}.bak"
@@ -418,15 +448,18 @@ def _ensure_oplus_hans_whitelist(
             timeout=ACTION_TIMEOUT_S,
         )
         if rc_rd != 0 or not (out_rd or "").strip():
-            return {"applicable": True, "exempt": False, "updated": False}
+            return result
         new_xml, status = _upsert_oplus_hans_whitelist_xml(out_rd, package=package)
         if status == "already_exempt":
-            return {"applicable": True, "exempt": True, "updated": False}
+            result["exempt"] = True
+            return result
         if new_xml is None:
             print(f"[warn] skipping Hans whitelist update: unexpected {target_path} format ({status})", flush=True)
-            return {"applicable": True, "exempt": False, "updated": False}
+            return result
 
+        orig_sha256 = hashlib.sha256(out_rd.encode("utf-8")).hexdigest()
         new_bytes = new_xml.encode("utf-8")
+        expected_sha256 = hashlib.sha256(new_bytes).hexdigest()
         fd, local_tmp = tempfile.mkstemp(prefix="pf-elsa-", suffix=".xml")
         try:
             fh = os.fdopen(fd, "wb")
@@ -444,26 +477,27 @@ def _ensure_oplus_hans_whitelist(
         if rc_push != 0:
             msg = (err_push or out_push or f"exit {rc_push}").strip()
             print(f"[warn] push Hans whitelist staging file failed (exit {rc_push}): {msg}", flush=True)
-            return {"applicable": True, "exempt": False, "updated": False}
-
-        write_cmd = _build_oplus_hans_write_cmd(target_path, dev_tmp, dev_bak, len(new_bytes))
-        rc_wr, out_wr, err_wr = runner(
-            _with_devlock(
-                [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(write_cmd)}"],
-                devlock_bin, owner, serial,
-            ),
-            timeout=ACTION_TIMEOUT_S,
-        )
-        if rc_wr != 0:
-            msg = (err_wr or out_wr or f"exit {rc_wr}").strip()
-            print(f"[warn] update {target_path} failed (exit {rc_wr}): {msg}", flush=True)
-            return {"applicable": True, "exempt": False, "updated": False}
-        write_succeeded = True
-        print(f"[info] updated {target_path} ({status} {package} category=100)", flush=True)
-        return {"applicable": True, "exempt": True, "updated": True}
+        else:
+            write_cmd = _build_oplus_hans_write_cmd(
+                target_path, dev_tmp, dev_bak, len(new_bytes), orig_sha256, expected_sha256
+            )
+            rc_wr, out_wr, err_wr = runner(
+                _with_devlock(
+                    [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(write_cmd)}"],
+                    devlock_bin, owner, serial,
+                ),
+                timeout=ACTION_TIMEOUT_S,
+            )
+            if rc_wr != 0:
+                msg = (err_wr or out_wr or f"exit {rc_wr}").strip()
+                print(f"[warn] update {target_path} failed (exit {rc_wr}): {msg}", flush=True)
+            else:
+                write_succeeded = True
+                result["exempt"] = True
+                result["updated"] = True
+                print(f"[info] updated {target_path} ({status} {package} category=100)", flush=True)
     except (OSError, UnicodeError) as exc:
         print(f"[warn] Hans whitelist update skipped due to I/O or decode error: {exc}", flush=True)
-        return {"applicable": True, "exempt": False, "updated": False}
     finally:
         if local_tmp:
             try:
@@ -471,25 +505,39 @@ def _ensure_oplus_hans_whitelist(
             except OSError:
                 pass
         if remote_staged and not write_succeeded:
-            rm_inner = f"rm -f {shlex.quote(dev_tmp)} {shlex.quote(dev_bak)}"
+            cleanup_cmd = _build_oplus_hans_cleanup_cmd(
+                target_path, dev_tmp, dev_bak, orig_sha256, expected_sha256
+            )
             try:
                 rc_rm, _, _ = runner(
                     _with_devlock(
-                        [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(rm_inner)}"],
+                        [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(cleanup_cmd)}"],
                         devlock_bin, owner, serial,
                     ),
-                    timeout=PROBE_TIMEOUT_S,
+                    timeout=ACTION_TIMEOUT_S,
                 )
                 if rc_rm != 0:
-                    runner(
-                        _with_devlock(
-                            [adb_bin, "-s", serial, "shell", "rm", "-f", dev_tmp, dev_bak],
-                            devlock_bin, owner, serial,
-                        ),
-                        timeout=PROBE_TIMEOUT_S,
+                    if rc_rm not in (20, 21):
+                        # Only remove disposable staging file on su failure; never blindly remove dev_bak
+                        runner(
+                            _with_devlock(
+                                [adb_bin, "-s", serial, "shell", "rm", "-f", dev_tmp],
+                                devlock_bin, owner, serial,
+                            ),
+                            timeout=PROBE_TIMEOUT_S,
+                        )
+                    result["backup_preserved"] = dev_bak
+                    print(
+                        f"[warn] Hans whitelist rollback incomplete (rc={rc_rm}); backup_preserved={dev_bak}",
+                        flush=True,
                     )
             except (OSError, UnicodeError):
-                pass
+                result["backup_preserved"] = dev_bak
+                print(
+                    f"[warn] Hans whitelist cleanup errored; backup_preserved={dev_bak}",
+                    flush=True,
+                )
+    return result
 
 
 def validate_tethering_argv(argv):

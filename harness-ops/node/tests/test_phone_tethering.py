@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -416,7 +417,26 @@ class TetheringParserTests(unittest.TestCase):
             )
             self.assertEqual(st_co, "added")
             self.assertIn('\n    <whitePkg name="com.genymobile.gnirehtet" category="100"/>\n    <whitePkg name="com.other.app"', comment_only)
-            # 5. Reject malformed / truncated / double-root XML & invalid package names
+            # 5. Quoted '>' inside attributes updates existing tag in-place (no duplicate);
+            #    numeric character entity in package name fails closed instead of adding duplicate
+            quoted_gt, st_gt = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                '<filter-conf><whitePkg note="A > B" name="com.genymobile.gnirehtet" category="1"/></filter-conf>'
+            )
+            self.assertEqual(st_gt, "updated")
+            root_gt = ET.fromstring(quoted_gt)
+            gt_matches = [
+                c for c in root_gt if c.tag == "whitePkg" and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE
+            ]
+            self.assertEqual(len(gt_matches), 1)
+            self.assertEqual(gt_matches[0].attrib.get("category"), "100")
+            self.assertEqual(gt_matches[0].attrib.get("note"), "A > B")
+            self.assertEqual(
+                phone_tethering._upsert_oplus_hans_whitelist_xml(
+                    '<filter-conf><whitePkg name="com&#46;genymobile&#46;gnirehtet" category="1"/></filter-conf>'
+                ),
+                (None, "unmatched_existing"),
+            )
+            # 6. Reject malformed / truncated / double-root XML & invalid Android Application IDs
             for bad_xml in (
                 "not xml",
                 "<filter-conf><section></filter-conf>",
@@ -425,7 +445,7 @@ class TetheringParserTests(unittest.TestCase):
                 "WARNING: su noise\n<filter-conf></filter-conf>",
             ):
                 self.assertEqual(phone_tethering._upsert_oplus_hans_whitelist_xml(bad_xml), (None, "invalid_xml"))
-            for bad_pkg in ("", 'com.bad"pkg', "com.bad;rm", "com.bad pkg"):
+            for bad_pkg in ("", 'com.bad"pkg', "com.bad;rm", "com.bad pkg", "com..demo", "...", "123", "com.123.app", "single"):
                 self.assertEqual(
                     phone_tethering._upsert_oplus_hans_whitelist_xml("<filter-conf></filter-conf>", package=bad_pkg),
                     (None, "invalid_package"),
@@ -526,10 +546,12 @@ class TetheringParserTests(unittest.TestCase):
     def test_oplus_hans_whitelist_real_file_faults_and_rollback(self):
         """Real filesystem + POSIX sh tests for `_ensure_oplus_hans_whitelist`:
         - Normal update preserves inode, updates XML cleanly, cleans temp/backup, uses ACTION_TIMEOUT_S;
-        - Empty (0B) & truncated (12B) staging files are rejected before truncating target;
+        - Empty (0B), truncated (12B), and same-length corrupted (flipped first byte / 100->101) staging
+          files are rejected by SHA-256 before truncating target;
         - Source read failure & partial 7B write failure roll back to exact 69B original;
-        - Symlink target is rejected untouched;
-        - Rejected/timed-out write command still cleans remote staging files in `finally`;
+        - Mid-write timeout after 7B written recovers exact 69B original via `finally` without blindly deleting `.bak`;
+        - Double failure (7B write fails AND rollback fails) preserves intact 69B `.bak` and reports `backup_preserved`;
+        - Symlink target is rejected untouched; pre-start write timeout still cleans remote staging files;
         - Host ENOSPC during staging write leaves no host temp file and does not crash `enable`."""
         orig_xml = (
             '<filter-conf>\n    <whitePkg name="com.other" category="1"/>\n</filter-conf>\n'
@@ -553,7 +575,7 @@ class TetheringParserTests(unittest.TestCase):
                 shim_dir = tmp_path / "shim_bin"
                 shim_dir.mkdir()
                 real_cat = shutil.which("cat")
-                if mode in ("read_error", "partial_7b"):
+                if mode in ("read_error", "partial_7b", "mid_write_timeout", "double_fail_rollback"):
                     flag_file = tmp_path / "cat_fail_once.flag"
                     flag_file.write_text("1", encoding="utf-8")
                     cat_shim = shim_dir / "cat"
@@ -571,16 +593,46 @@ class TetheringParserTests(unittest.TestCase):
                             f'exec {shlex.quote(real_cat)} "$@"\n',
                             encoding="utf-8",
                         )
-                    else:
+                    elif mode == "partial_7b":
                         cat_shim.write_text(
                             f"#!/bin/sh\n"
                             f'case "$1" in\n'
                             f"  {dev_tmp_dir}/pf-elsa-*.xml)\n"
                             f"    if [ -f {shlex.quote(str(flag_file))} ]; then\n"
                             f"      rm -f {shlex.quote(str(flag_file))}\n"
-                            f"      head -c 7 \"$1\"\n"
+                            f'      head -c 7 "$1"\n'
                             f"      exit 1\n"
                             f"    fi;;\n"
+                            f"esac\n"
+                            f'exec {shlex.quote(real_cat)} "$@"\n',
+                            encoding="utf-8",
+                        )
+                    elif mode == "mid_write_timeout":
+                        # Write 7 bytes then block until subprocess timeout kills it
+                        cat_shim.write_text(
+                            f"#!/bin/sh\n"
+                            f'case "$1" in\n'
+                            f"  {dev_tmp_dir}/pf-elsa-*.xml)\n"
+                            f"    if [ -f {shlex.quote(str(flag_file))} ]; then\n"
+                            f"      rm -f {shlex.quote(str(flag_file))}\n"
+                            f'      head -c 7 "$1"\n'
+                            f"      sleep 30\n"
+                            f"      exit 1\n"
+                            f"    fi;;\n"
+                            f"esac\n"
+                            f'exec {shlex.quote(real_cat)} "$@"\n',
+                            encoding="utf-8",
+                        )
+                    else:  # double_fail_rollback: both write from .xml AND rollback from .bak fail
+                        cat_shim.write_text(
+                            f"#!/bin/sh\n"
+                            f'case "$1" in\n'
+                            f"  {dev_tmp_dir}/pf-elsa-*.xml)\n"
+                            f'    head -c 7 "$1"\n'
+                            f"    exit 1;;\n"
+                            f"  {dev_tmp_dir}/pf-elsa-*.bak)\n"
+                            f'    echo "cat: rollback ENOSPC" >&2\n'
+                            f"    exit 1;;\n"
                             f"esac\n"
                             f'exec {shlex.quote(real_cat)} "$@"\n',
                             encoding="utf-8",
@@ -588,6 +640,7 @@ class TetheringParserTests(unittest.TestCase):
                     os.chmod(cat_shim, 0o755)
 
                 timeouts = []
+                mid_timeout_snapshot = {}
 
                 def map_dev_path(p):
                     return p.replace("/data/local/tmp/", f"{dev_tmp_dir}/")
@@ -604,25 +657,52 @@ class TetheringParserTests(unittest.TestCase):
                             dst.write_bytes(b"")
                         elif mode == "short_12b":
                             dst.write_bytes(src[:12])
+                        elif mode == "flip_first_byte":
+                            dst.write_bytes(b"X" + src[1:])
+                        elif mode == "tamper_101":
+                            tampered = src.replace(b'category="100"', b'category="101"', 1)
+                            assert len(tampered) == len(src)
+                            dst.write_bytes(tampered)
                         else:
                             dst.write_bytes(src)
                         return 0, "pushed\n", ""
                     if len(rest) == 2 and rest[0] == "shell" and rest[1].startswith("su -c "):
                         inner = shlex.split(rest[1])[2]
                         mapped = map_dev_path(inner)
-                        if mode == "write_timeout" and "cmp -s" in mapped:
+                        is_write_cmd = "cp " in mapped and "sha256sum" in mapped
+                        is_cleanup_cmd = "if [ ! -e " in mapped and "sha256sum" in mapped
+                        if mode == "write_timeout" and is_write_cmd:
                             return -1, "", "timed out"
                         env = dict(os.environ)
-                        if mode in ("read_error", "partial_7b") and "cmp -s" in mapped:
+                        if mode in ("read_error", "partial_7b", "mid_write_timeout", "double_fail_rollback") and (
+                            is_write_cmd or (mode == "double_fail_rollback" and is_cleanup_cmd)
+                        ):
                             env["PATH"] = f"{shim_dir}:{env.get('PATH', '')}"
-                        proc = subprocess.run(
+                        proc = subprocess.Popen(
                             ["/bin/sh", "-c", mapped],
-                            capture_output=True,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
                             text=True,
                             encoding="utf-8",
                             env=env,
+                            start_new_session=True,
                         )
-                        return proc.returncode, proc.stdout, proc.stderr
+                        try:
+                            out_p, err_p = proc.communicate(
+                                timeout=(0.4 if mode == "mid_write_timeout" and is_write_cmd else 10.0)
+                            )
+                            return proc.returncode, out_p, err_p
+                        except subprocess.TimeoutExpired as exc:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except OSError:
+                                proc.kill()
+                            proc.communicate()
+                            mid_timeout_snapshot["target_bytes"] = real_target.read_bytes()
+                            mid_timeout_snapshot["bak_files"] = {
+                                p.name: p.read_bytes() for p in dev_tmp_dir.glob("*.bak")
+                            }
+                            return -1, "", str(exc)
                     if rest[:2] == ["shell", "rm"]:
                         for p in rest[3:]:
                             try:
@@ -640,13 +720,14 @@ class TetheringParserTests(unittest.TestCase):
                     runner=real_sh_runner,
                     target_path=target_arg,
                 )
-                return res, real_target.read_bytes(), real_target.stat().st_ino, orig_inode, list(dev_tmp_dir.iterdir()), timeouts
+                leftover = {p.name: p.read_bytes() for p in dev_tmp_dir.iterdir()}
+                return res, real_target.read_bytes(), real_target.stat().st_ino, orig_inode, leftover, timeouts, mid_timeout_snapshot
 
         # 1. Happy path: updated, inode preserved, exact XML valid, temp/backup cleaned, ACTION_TIMEOUT_S used
-        res_ok, data_ok, ino_ok, orig_ino, leftover_ok, timeouts_ok = run_scenario("ok")
+        res_ok, data_ok, ino_ok, orig_ino, leftover_ok, timeouts_ok, _ = run_scenario("ok")
         self.assertEqual(res_ok, {"applicable": True, "exempt": True, "updated": True})
         self.assertEqual(ino_ok, orig_ino)
-        self.assertEqual(leftover_ok, [])
+        self.assertEqual(leftover_ok, {})
         root_ok = ET.fromstring(data_ok.decode("utf-8"))
         self.assertTrue(
             any(c.tag == "whitePkg" and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE and c.attrib.get("category") == "100" for c in root_ok)
@@ -654,13 +735,36 @@ class TetheringParserTests(unittest.TestCase):
         su_timeouts = [t for a, t in timeouts_ok if len(a) >= 5 and a[4].startswith("su -c ")]
         self.assertTrue(su_timeouts and all(t == phone_tethering.ACTION_TIMEOUT_S for t in su_timeouts))
 
-        # 2. All fault modes preserve exact original bytes & inode and clean remote staging files
-        for fault_mode in ("empty_tmp", "short_12b", "read_error", "partial_7b", "symlink", "write_timeout"):
-            res_f, data_f, ino_f, orig_ino_f, leftover_f, _ = run_scenario(fault_mode)
+        # 2. All recoverable/rejected fault modes preserve/recover exact 69B original & inode and clean staging files
+        for fault_mode in (
+            "empty_tmp",
+            "short_12b",
+            "flip_first_byte",
+            "tamper_101",
+            "read_error",
+            "partial_7b",
+            "mid_write_timeout",
+            "symlink",
+            "write_timeout",
+        ):
+            res_f, data_f, ino_f, orig_ino_f, leftover_f, _, mid_snap = run_scenario(fault_mode)
             self.assertEqual(res_f, {"applicable": True, "exempt": False, "updated": False}, fault_mode)
             self.assertEqual(data_f, orig_bytes, fault_mode)
             self.assertEqual(ino_f, orig_ino_f, fault_mode)
-            self.assertEqual(leftover_f, [], fault_mode)
+            self.assertEqual(leftover_f, {}, fault_mode)
+            if fault_mode == "mid_write_timeout":
+                self.assertEqual(len(mid_snap["target_bytes"]), 7)
+                self.assertEqual(list(mid_snap["bak_files"].values()), [orig_bytes])
+
+        # 3. Double failure (7B partial write AND rollback both fail): disposable .xml deleted, intact 69B .bak PRESERVED
+        res_df, _data_df, ino_df, orig_ino_df, leftover_df, _, _ = run_scenario("double_fail_rollback")
+        self.assertFalse(res_df["updated"])
+        self.assertIn("backup_preserved", res_df)
+        self.assertTrue(res_df["backup_preserved"].endswith(".bak"))
+        self.assertEqual(ino_df, orig_ino_df)
+        bak_name = os.path.basename(res_df["backup_preserved"])
+        self.assertEqual(list(leftover_df.keys()), [bak_name])
+        self.assertEqual(leftover_df[bak_name], orig_bytes)
 
         # 3. Host ENOSPC during staging write: cleans host temp file and does not raise
         with tempfile.TemporaryDirectory() as tmp:
