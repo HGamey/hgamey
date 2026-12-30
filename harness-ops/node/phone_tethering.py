@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -160,6 +161,75 @@ def parse_standby_bucket(returncode, output):
             return True, f"active({val})"
         return False, raw
     return False, raw
+
+
+def parse_package_uid(returncode, output, package=CLIENT_PACKAGE):
+    """Extract numeric Android UID from `pm list packages -U <pkg>` output (strict digits only)."""
+    if returncode != 0:
+        return None
+    pat = re.compile(rf"^package:{re.escape(package)}\s+uid:(\d+)(?:,[\d,]+)?\s*$")
+    for line in (output or "").splitlines():
+        m = pat.match(line.strip())
+        if m:
+            return m.group(1)
+    return None
+
+
+def _needs_su_fallback(returncode, stdout, stderr):
+    """True when an adb shell command failed due to Android permission / SecurityException (e.g. ColorOS 15)."""
+    combined = f"{stderr or ''}\n{stdout or ''}".lower()
+    if any(tok in combined for tok in ("securityexception", "manage_app_ops_modes", "permission denial")):
+        return True
+    if returncode == 0:
+        return False
+    return any(tok in combined for tok in ("permission denied", "not allowed"))
+
+
+def _run_shell_with_su_fallback(adb_bin, serial, shell_tokens, *, devlock_bin, owner, runner):
+    """Run `[adb, -s, serial, 'shell', *shell_tokens]` under devlock; on SecurityException / permission denial,
+    retry once via `su -c <single-quoted cmd>` (gracefully returns the fallback result without raising)."""
+    direct_argv = [adb_bin, "-s", serial, "shell", *shell_tokens]
+    rc, out, err = runner(_with_devlock(direct_argv, devlock_bin, owner, serial), timeout=PROBE_TIMEOUT_S)
+    if not _needs_su_fallback(rc, out, err):
+        return rc, out, err, False
+    inner = " ".join(shlex.quote(tok) for tok in shell_tokens)
+    su_argv = [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(inner)}"]
+    rc_su, out_su, err_su = runner(_with_devlock(su_argv, devlock_bin, owner, serial), timeout=PROBE_TIMEOUT_S)
+    return rc_su, out_su, err_su, True
+
+
+def _unfreeze_client_cgroup(adb_bin, serial, *, devlock_bin, owner, runner, package=CLIENT_PACKAGE):
+    """Detect and unfreeze UID-level cgroup freezer (`/sys/fs/cgroup/uid_<uid>/cgroup.freeze == 1`, e.g. ColorOS 15)
+    via `su -c`. Gracefully no-ops on non-root devices or kernels without that file."""
+    rc_uid, out_uid, _ = runner(
+        _with_devlock([adb_bin, "-s", serial, "shell", "pm", "list", "packages", "-U", package], devlock_bin, owner, serial),
+        timeout=PROBE_TIMEOUT_S,
+    )
+    uid = parse_package_uid(rc_uid, out_uid, package)
+    if not uid:
+        return {"checked": False, "uid": None, "was_frozen": False, "unfrozen": False}
+    freeze_path = f"/sys/fs/cgroup/uid_{uid}/cgroup.freeze"
+    rc_rd, out_rd, _, _ = _run_shell_with_su_fallback(
+        adb_bin, serial, ["cat", freeze_path], devlock_bin=devlock_bin, owner=owner, runner=runner
+    )
+    if rc_rd != 0:
+        return {"checked": False, "uid": uid, "was_frozen": False, "unfrozen": False}
+    val = (out_rd or "").strip().splitlines()
+    if not val or val[0].strip() != "1":
+        return {"checked": True, "uid": uid, "was_frozen": False, "unfrozen": False}
+    rc_wr, out_wr, err_wr = runner(
+        _with_devlock(
+            [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(f'echo 0 > {freeze_path}')}"],
+            devlock_bin, owner, serial,
+        ),
+        timeout=PROBE_TIMEOUT_S,
+    )
+    if rc_wr != 0:
+        msg = (err_wr or out_wr or f"exit {rc_wr}").strip()
+        print(f"[warn] unfreeze {freeze_path} failed (exit {rc_wr}): {msg}", flush=True)
+        return {"checked": True, "uid": uid, "was_frozen": True, "unfrozen": False}
+    print(f"[info] unfroze cgroup {freeze_path}", flush=True)
+    return {"checked": True, "uid": uid, "was_frozen": True, "unfrozen": True}
 
 
 def validate_tethering_argv(argv):
@@ -566,23 +636,24 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
             )
 
         # Pre-grant ACTIVATE_VPN and exempt gnirehtet from Doze / background restrictions /
-        # App Standby so first-time enable does not stall on VPN consent and Android does not
-        # kill gnirehtet between runs.
+        # App Standby so first-time enable does not stall on VPN consent and Android/ColorOS
+        # does not kill or freeze gnirehtet between runs. Fall back to `su -c` when uid 2000
+        # lacks MANAGE_APP_OPS_MODES (e.g. ColorOS 15).
         prep_cmds = [
-            ("appops ACTIVATE_VPN", [adb_bin, "-s", serial, "shell", "appops", "set", CLIENT_PACKAGE, "ACTIVATE_VPN", "allow"]),
-            ("deviceidle whitelist", [adb_bin, "-s", serial, "shell", "dumpsys", "deviceidle", "whitelist", f"+{CLIENT_PACKAGE}"]),
-            ("appops RUN_ANY_IN_BACKGROUND", [adb_bin, "-s", serial, "shell", "cmd", "appops", "set", CLIENT_PACKAGE, "RUN_ANY_IN_BACKGROUND", "allow"]),
-            ("appops RUN_IN_BACKGROUND", [adb_bin, "-s", serial, "shell", "cmd", "appops", "set", CLIENT_PACKAGE, "RUN_IN_BACKGROUND", "allow"]),
-            ("standby bucket active", [adb_bin, "-s", serial, "shell", "am", "set-standby-bucket", CLIENT_PACKAGE, "active"]),
+            ("appops ACTIVATE_VPN", ["appops", "set", CLIENT_PACKAGE, "ACTIVATE_VPN", "allow"]),
+            ("deviceidle whitelist", ["dumpsys", "deviceidle", "whitelist", f"+{CLIENT_PACKAGE}"]),
+            ("appops RUN_ANY_IN_BACKGROUND", ["cmd", "appops", "set", CLIENT_PACKAGE, "RUN_ANY_IN_BACKGROUND", "allow"]),
+            ("appops RUN_IN_BACKGROUND", ["cmd", "appops", "set", CLIENT_PACKAGE, "RUN_IN_BACKGROUND", "allow"]),
+            ("standby bucket active", ["am", "set-standby-bucket", CLIENT_PACKAGE, "active"]),
         ]
-        for desc, prep_argv in prep_cmds:
-            rc_prep, out_prep, err_prep = runner(
-                _with_devlock(prep_argv, devlock_bin, owner, serial),
-                timeout=PROBE_TIMEOUT_S,
+        for desc, shell_tokens in prep_cmds:
+            rc_prep, out_prep, err_prep, used_su = _run_shell_with_su_fallback(
+                adb_bin, serial, shell_tokens, devlock_bin=devlock_bin, owner=owner, runner=runner
             )
             if rc_prep != 0:
                 msg = (err_prep or out_prep or f"exit {rc_prep}").strip()
-                print(f"[warn] {desc} failed (exit {rc_prep}): {msg}", flush=True)
+                suffix = " (after su fallback)" if used_su else ""
+                print(f"[warn] {desc} failed{suffix} (exit {rc_prep}): {msg}", flush=True)
 
         cmd = [bin_path, "start"]
         if int(port) != DEFAULT_PORT:
@@ -599,6 +670,10 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
             record_audit(db_path, actor, "enable", serial, False, msg)
             raise TetheringError(500, "tethering_enable_failed", f"开启反向网络共享失败：{msg}")
 
+        cgroup_res = _unfreeze_client_cgroup(
+            adb_bin, serial, devlock_bin=devlock_bin, owner=owner, runner=runner
+        )
+
         deadline = time.monotonic() + 3.0
         probed = _probe_phone(adb_bin, serial, port, relay["running"], runner=runner)
         while not probed["active"] and time.monotonic() < deadline:
@@ -606,14 +681,10 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
             probed = _probe_phone(adb_bin, serial, port, relay["running"], runner=runner)
 
         note = "" if probed["active"] else "已发起启动，如首次开启请在手机屏幕确认 VPN 授权"
-        record_audit(
-            db_path,
-            actor,
-            "enable",
-            serial,
-            True,
-            f"state={probed['state']} tun0={probed['tun0_ip']} bg_exempt={probed['background_exempt']}",
-        )
+        audit_detail = f"state={probed['state']} tun0={probed['tun0_ip']} bg_exempt={probed['background_exempt']}"
+        if cgroup_res.get("unfrozen"):
+            audit_detail += f" unfrozen_uid={cgroup_res['uid']}"
+        record_audit(db_path, actor, "enable", serial, True, audit_detail)
         return {
             "ok": True,
             "action": "enable",

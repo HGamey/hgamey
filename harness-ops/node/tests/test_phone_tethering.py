@@ -198,6 +198,163 @@ class TetheringParserTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 phone_tethering.validate_tethering_argv(bad)
 
+        self.assertEqual(
+            phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347\n"),
+            "10347",
+        )
+        self.assertEqual(
+            phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347,99910347\n"),
+            "10347",
+        )
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.other.pkg uid:10001\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347;rm\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:bad;rm\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(1, "package:com.genymobile.gnirehtet uid:10347\n"))
+
+    def test_coloros_security_exception_su_fallback_and_cgroup_unfreeze(self):
+        """ColorOS 15 hardening:
+        1. `SecurityException: MANAGE_APP_OPS_MODES` (and rc=0 Permission Denial) falls back to `su -c '...'`;
+        2. Non-permission failures do NOT needlessly invoke `su -c`;
+        3. Frozen `/sys/fs/cgroup/uid_<uid>/cgroup.freeze == 1` is detected and unfrozen to `0` via `su -c`;
+        4. Non-root or missing cgroup file degrades gracefully without failing enable."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "audit.sqlite3")
+            fake_bin = os.path.join(tmp, "gnirehtet")
+            Path(fake_bin).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_bin, 0o755)
+
+            state = {
+                "appops": {},
+                "deviceidle": False,
+                "cgroup_frozen": "1",
+                "commands": [],
+            }
+
+            def fake_runner(argv, **_kw):
+                state["commands"].append(list(argv))
+                if argv[:2] == ["systemctl", "--user"]:
+                    return 0, "active\n", ""
+                if argv == ["adb", "devices"]:
+                    return 0, "List of devices attached\nPH-COLOROS\tdevice\n", ""
+                if argv[:1] == [fake_bin] and argv[1] == "start":
+                    return 0, "started\n", ""
+                if argv[:3] == ["adb", "-s", "PH-COLOROS"]:
+                    rest = argv[3:]
+                    if rest == ["reverse", "--list"]:
+                        return 0, "UsbFfs localabstract:gnirehtet tcp:31416\n", ""
+                    if rest[:4] == ["shell", "ip", "-o", "addr"]:
+                        return 0, "28: tun0 inet 10.0.0.2/32 scope global tun0\n", ""
+                    if rest[:3] == ["shell", "pm", "path"]:
+                        return 0, "package:/data/app/com.genymobile.gnirehtet/base.apk\n", ""
+                    if rest == ["shell", "pm", "list", "packages", "-U", "com.genymobile.gnirehtet"]:
+                        return 0, "package:com.genymobile.gnirehtet uid:10347\n", ""
+                    # Direct uid-2000 appops, deviceidle & cgroup read fail with permission errors
+                    if rest[:3] == ["shell", "appops", "set"] or rest[:4] == ["shell", "cmd", "appops", "set"]:
+                        return 255, "", "java.lang.SecurityException: uid 2000 does not have android.permission.MANAGE_APP_OPS_MODES."
+                    if rest == ["shell", "dumpsys", "deviceidle", "whitelist", "+com.genymobile.gnirehtet"]:
+                        return 0, "", "java.lang.SecurityException: Permission Denial"
+                    if rest == ["shell", "am", "set-standby-bucket", "com.genymobile.gnirehtet", "active"]:
+                        return 0, "", ""
+                    if rest == ["shell", "cat", "/sys/fs/cgroup/uid_10347/cgroup.freeze"]:
+                        return 1, "", "cat: /sys/fs/cgroup/uid_10347/cgroup.freeze: Permission denied"
+                    # su -c fallback succeeds cleanly
+                    if len(rest) == 2 and rest[0] == "shell" and rest[1].startswith("su -c "):
+                        inner = rest[1]
+                        if "RUN_ANY_IN_BACKGROUND" in inner:
+                            state["appops"]["RUN_ANY_IN_BACKGROUND"] = "allow"
+                            return 0, "", ""
+                        if "RUN_IN_BACKGROUND" in inner:
+                            state["appops"]["RUN_IN_BACKGROUND"] = "allow"
+                            return 0, "", ""
+                        if "ACTIVATE_VPN" in inner:
+                            state["appops"]["ACTIVATE_VPN"] = "allow"
+                            return 0, "", ""
+                        if "deviceidle" in inner and "whitelist" in inner:
+                            state["deviceidle"] = True
+                            return 0, "Added: com.genymobile.gnirehtet\n", ""
+                        if "cat /sys/fs/cgroup/uid_10347/cgroup.freeze" in inner:
+                            return 0, state["cgroup_frozen"] + "\n", ""
+                        if "echo 0 > /sys/fs/cgroup/uid_10347/cgroup.freeze" in inner:
+                            state["cgroup_frozen"] = "0"
+                            return 0, "", ""
+                        return 0, "", ""
+                    # Probe queries
+                    if rest == ["shell", "dumpsys", "deviceidle", "whitelist"]:
+                        return 0, ("user,com.genymobile.gnirehtet,10347\n" if state["deviceidle"] else ""), ""
+                    if rest[:5] == ["shell", "cmd", "appops", "get", "com.genymobile.gnirehtet"]:
+                        op = rest[5]
+                        mode = state["appops"].get(op)
+                        return 0, (f"{op}: {mode}\n" if mode else "No operations.\n"), ""
+                    if rest == ["shell", "am", "get-standby-bucket", "com.genymobile.gnirehtet"]:
+                        return 0, "5\n", ""
+                return 1, "", f"unexpected {argv}"
+
+            res = phone_tethering._execute_phone_action(
+                "enable", "PH-COLOROS",
+                adb_bin="adb", gnirehtet_bin=fake_bin,
+                service_name="gnirehtet-relay.service", port=31416,
+                db_path=db_path, actor="test",
+                runner=fake_runner, port_probe=lambda _p: True,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["phone"]["active"])
+            self.assertTrue(res["phone"]["background_exempt"])
+            self.assertEqual(state["cgroup_frozen"], "0")
+            self.assertEqual(state["appops"].get("RUN_ANY_IN_BACKGROUND"), "allow")
+            self.assertEqual(state["appops"].get("RUN_IN_BACKGROUND"), "allow")
+            self.assertEqual(state["appops"].get("ACTIVATE_VPN"), "allow")
+            self.assertTrue(state["deviceidle"])
+            with sqlite3.connect(db_path) as db:
+                detail = db.execute("SELECT detail FROM tethering_audit ORDER BY id DESC LIMIT 1").fetchone()[0]
+            self.assertIn("unfrozen_uid=10347", detail)
+
+            # Non-permission failure does NOT invoke su fallback
+            non_perm_calls = []
+
+            def non_perm_runner(argv, **_kw):
+                non_perm_calls.append(list(argv))
+                return 1, "", "Unknown operation"
+
+            rc_np, _, _, used_su = phone_tethering._run_shell_with_su_fallback(
+                "adb", "PH-X", ["cmd", "appops", "set", phone_tethering.CLIENT_PACKAGE, "RUN_IN_BACKGROUND", "allow"],
+                devlock_bin=None, owner=None, runner=non_perm_runner,
+            )
+            self.assertEqual(rc_np, 1)
+            self.assertFalse(used_su)
+            self.assertEqual(len(non_perm_calls), 1)
+
+            # Missing cgroup file (e.g. older kernel) does NOT invoke su fallback
+            missing_cg_calls = []
+
+            def missing_cg_runner(argv, **_kw):
+                missing_cg_calls.append(list(argv))
+                if "packages" in argv:
+                    return 0, "package:com.genymobile.gnirehtet uid:10347\n", ""
+                return 1, "", "cat: /sys/fs/cgroup/uid_10347/cgroup.freeze: No such file or directory"
+
+            cg_missing = phone_tethering._unfreeze_client_cgroup(
+                "adb", "PH-OLDKERNEL", devlock_bin=None, owner=None, runner=missing_cg_runner
+            )
+            self.assertEqual(cg_missing, {"checked": False, "uid": "10347", "was_frozen": False, "unfrozen": False})
+            self.assertEqual(len(missing_cg_calls), 2)
+
+            # Non-root device with permission-denied cgroup.freeze degrades gracefully (no exception, no write attempt)
+            non_root_calls = []
+
+            def non_root_runner(argv, **_kw):
+                non_root_calls.append(list(argv))
+                if "packages" in argv:
+                    return 0, "package:com.genymobile.gnirehtet uid:10347\n", ""
+                if argv[-2:] == ["cat", "/sys/fs/cgroup/uid_10347/cgroup.freeze"]:
+                    return 1, "", "Permission denied"
+                return 127, "", "su: inaccessible or not found"
+
+            cg_nr = phone_tethering._unfreeze_client_cgroup(
+                "adb", "PH-NOROOT", devlock_bin=None, owner=None, runner=non_root_runner
+            )
+            self.assertEqual(cg_nr, {"checked": False, "uid": "10347", "was_frozen": False, "unfrozen": False})
+            self.assertEqual(len(non_root_calls), 3)
+
 
 class _FakeFleet:
     def __init__(self, devices):
