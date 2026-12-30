@@ -5,7 +5,7 @@
   const STATE_LABEL = {active: ['已开启', 'ok'], partial: ['部分就绪', 'warn'], off: ['未开启', 'unknown'], offline: ['离线', 'unknown']};
   const JOB_STATE = {preparing: '准备中', queued: '排队中', claimed: '执行中', blocked: '等待设备'};
   const recentJobs = new Map();  // serial -> {job_id, job_url, action}
-  let busy = false, pendingUnlock = null, pollTimer = null;
+  let busy = false, access = null, pollTimer = null;
 
   function el(tag, text, cls) {
     const n = document.createElement(tag);
@@ -46,40 +46,21 @@
     body: JSON.stringify(data || {}),
   });
 
-  function showUnlock(retryFn) {
-    pendingUnlock = retryFn;
-    const slot = $('tethering-unlock');
-    slot.replaceChildren();
-    const form = el('form', null, 'tether-unlock');
-    const input = el('input');
-    input.type = 'password';
-    input.placeholder = '输入操作口令';
-    input.autocomplete = 'current-password';
-    input.required = true;
-    const ok = el('button', '解锁并继续', 'ghost');
-    ok.type = 'submit';
-    const cancel = el('button', '取消', 'ghost');
-    cancel.type = 'button';
-    cancel.onclick = () => { slot.replaceChildren(); pendingUnlock = null; };
-    const status = el('span', '', 'note');
-    form.append(el('span', '操作口令：'), input, ok, cancel, status);
-    form.onsubmit = async e => {
-      e.preventDefault();
-      ok.disabled = true;
-      status.textContent = '验证中…';
-      try {
-        await postJson('/steer/unlock', {pw: input.value});
-        slot.replaceChildren();
-        const fn = pendingUnlock;
-        pendingUnlock = null;
-        if (fn) await fn();
-      } catch (err) {
-        status.textContent = err.message;
-        ok.disabled = false;
-      }
-    };
-    slot.append(form);
-    input.focus();
+  // All fleet panels use the same unlock. Never replay a write after a lock expires.
+  function applyAccess() {
+    const writable = access?.steer && HGTarget.canWrite();
+    for (const btn of document.querySelectorAll('#tethering-relay-start, .tether-enable, .tether-disable')) {
+      btn.disabled = !writable || btn.dataset.unavailable === 'true' || btn.hasAttribute('aria-busy');
+      btn.title = writable ? '' : '解锁操作后可用';
+    }
+  }
+  document.addEventListener('fleet-access', event => { access = event.detail; applyAccess(); });
+  document.addEventListener('hgamey-target-change', applyAccess);
+  function failed(err, btn) {
+    btn.removeAttribute('aria-busy');
+    if (err.steer) document.dispatchEvent(new CustomEvent('fleet-expired'));
+    applyAccess();
+    showMessage(err.steer ? '操作权限已过期，请重新解锁' : err.message, true);
   }
 
   function chip(label, value, tone) {
@@ -111,7 +92,7 @@
     li.dataset.state = phone.state;
 
     const name = el('div', null, 'tether-phone');
-    name.append(el('strong', phone.label || phone.serial), el('span', phone.serial, 'tech tether-serial'));
+    name.append(el('strong', HGPhoneState.name({...phone, device_id:phone.label})), el('span', phone.serial, 'tech tether-serial'));
 
     const [stText, stTone] = STATE_LABEL[phone.state] || [phone.state, 'unknown'];
     const st = el('span', stText, `task-state ${stTone === 'ok' ? '' : stTone}`.trim());
@@ -151,6 +132,7 @@
       const submitAction = (action, btn) => {
         const verb = action === 'enable' ? '开启' : '关闭';
         const run = async () => {
+          btn.setAttribute('aria-busy','true');
           btn.disabled = true;
           showMessage(`正在提交${verb}作业…`, false);
           try {
@@ -164,9 +146,7 @@
             await load(true);
             schedulePoll(true);
           } catch (err) {
-            btn.disabled = false;
-            if (err.steer) { showMessage('需要操作口令', true); showUnlock(run); }
-            else showMessage(err.message, true);
+            failed(err, btn);
           }
         };
         return run;
@@ -174,7 +154,7 @@
       if (!phone.active) {
         const onBtn = el('button', '开启', 'ghost tether-enable');
         onBtn.type = 'button';
-        onBtn.disabled = !relay?.bin_available;
+        onBtn.dataset.unavailable = String(!relay?.bin_available);
         onBtn.addEventListener('click', submitAction('enable', onBtn));
         actions.append(onBtn);
       }
@@ -204,6 +184,7 @@
     }
     section.hidden = false;
     renderRelay(data.relay);
+    applyAccess();
     const list = $('tethering-list');
     const phones = data.phones || [];
     if (!phones.length) {
@@ -212,6 +193,7 @@
       return;
     }
     list.replaceChildren(...phones.map(p => renderPhone(p, data.relay)));
+    applyAccess();
     schedulePoll(phones.some(p => !!p.active_job));
   }
 
@@ -232,16 +214,17 @@
   $('tethering-relay-start').addEventListener('click', () => {
     const doStart = async () => {
       const btn = $('tethering-relay-start');
+      btn.setAttribute('aria-busy','true');
       btn.disabled = true;
       showMessage('正在启动 relay 服务…', false);
       try {
         await postJson('/tethering/relay/start', {});
         await load(true);
+        btn.removeAttribute('aria-busy');
+        applyAccess();
         showMessage('relay 服务已启动', false);
       } catch (err) {
-        btn.disabled = false;
-        if (err.steer) { showMessage('需要操作口令', true); showUnlock(doStart); }
-        else showMessage(err.message, true);
+        failed(err, btn);
       }
     };
     doStart();

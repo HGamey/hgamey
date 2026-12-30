@@ -94,7 +94,7 @@ class DatasetPairedPreviewTests(unittest.TestCase):
             page.keyboard.press("3")
             self.assertIn("1 / 1 套达标", page.inner_text("#title"))
             self.assertIn("前向渲染 1/1 套达标", page.inner_text("#lead"))
-            self.assertIn("1 套待补可选通道缺失说明", page.inner_text("#lead"))
+            self.assertIn("1 套未记录缺失原因", page.inner_text("#lead"))
             # Named pictures use registered result URLs. Convert only available sources
             # to the thumbnail API, and never fetch a full image into the display stack.
             leaf["result_id"] = "ds-named"
@@ -110,7 +110,7 @@ class DatasetPairedPreviewTests(unittest.TestCase):
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1400, "height": 1000})
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
-            page.click('tr[data-result="ds-paired"]')
+            page.click('.ds-version[data-result="ds-paired"] .ds-open')
             frames = page.locator('.ds-pairs .ds-pair-frame')
             frames.nth(3).wait_for()
             loaded = "() => [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].length === %d && [...document.querySelectorAll('.ds-pairs .ds-pair-frame img')].every(i => i.complete && i.naturalWidth > 0)"
@@ -150,15 +150,17 @@ class DatasetPairedPreviewTests(unittest.TestCase):
             self.assertEqual(frames.nth(4).locator("img").evaluate_all("e => e.map(i => i.alt)"),
                              [f"frames/f5/{w}x{h}.depth.detail.png" for w, h in TIERS], "new frames follow the chosen view")
 
-            page.click('tr[data-result="ds-named"]')
-            named = page.locator('tr.ds-detail:has(.ds-pairs h3:text("逐帧预览 · 2 帧"))')
+            page.keyboard.press("Escape")
+            page.click('.ds-version[data-result="ds-named"] .ds-open')
+            named = page.locator('#ds-drawer:has(.ds-pairs h3:text("逐帧预览 · 2 帧"))')
             named.wait_for()
             self.assertEqual(named.locator(".ds-pair-choice").count(), 0, "one channel and no details: nothing to choose")
             self.assertEqual(named.locator(".ds-pair-frame").nth(0).locator("figcaption").all_text_contents(), ["72p160×72", "108p240×108"])
 
-            page.click('tr[data-result="ds-flat"]')
+            page.keyboard.press("Escape")
+            page.click('.ds-version[data-result="ds-flat"] .ds-open')
             page.wait_for_selector(".ds-previews .ds-preview img")
-            flat = page.locator('tr.ds-detail:has(.ds-previews)')
+            flat = page.locator('#ds-drawer:has(.ds-previews)')
             self.assertEqual(flat.locator(".ds-pairs").count(), 0)
 
     def test_the_sample_under_its_name_pairs_the_first_frames_smallest_and_largest_tier(self):

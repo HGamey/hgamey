@@ -1392,7 +1392,7 @@ class Dash:
         self._send(h, 200, data, MEETING_TYPES[ext], extra=extra)
 
     def _login_page(self, h, msg="", code=200):
-        html = LOGIN_HTML.replace("{{msg}}", f'<p class="err">{msg}</p>' if msg else "")
+        html = LOGIN_HTML.replace("{{msg}}", f'<p class="err" role="alert">{msg}</p>' if msg else "")
         if not self._pass():
             html = html.replace("{{hint}}", "节点上还没设置查看密码（~/.config/hgamey/dash.pass）")
         html = html.replace("{{hint}}", "")
@@ -1876,6 +1876,10 @@ class Dash:
                     local_phone_by_exact.setdefault(str(key_s), ph)
                     local_phone_by_norm.setdefault(fleet_health.normalize_serial(key_s), ph)
         active_remote_nodes = {n["node_id"] for n in fh["nodes"] if not n.get("local") and n.get("status") == "ready"}
+        # "online" on a remote snapshot is the last phone reading. Once its
+        # host disconnects it no longer counts as reachable on any dashboard.
+        disconnected = {n["node_id"] for n in fh["nodes"] if not n.get("local")} - active_remote_nodes
+        online_devices = sum(1 for d in fh["devices"] if d.get("online") and d.get("node_id") not in disconnected)
         remote_phone_by_ref = {}
         for entry in (remote_nodes or []):
             if not isinstance(entry, dict) or entry.get("node_id") not in active_remote_nodes:
@@ -2079,7 +2083,7 @@ class Dash:
                 "devices": fh["devices"],
                 "retired_nodes": fh.get("retired_nodes") or [],
                 "retired_devices": fh.get("retired_devices") or [],
-                "online_devices": sum(1 for d in fh["devices"] if d.get("online")),
+                "online_devices": online_devices,
                 "total_devices": len(fh["devices"]),
                 "busy_devices": busy_count,
                 "busy_device_refs": busy_device_refs,
@@ -2536,7 +2540,7 @@ LOGIN_HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <style>
 :root{color-scheme:light;--bg:#f3f7fb;--card:#fff;--ink:#152940;--sub:#506579;--line:#c7d2de;--acc:#154d9d;--btn:#1f5fbf;--bad:#b32534}
 @media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0d151e;--card:#16222f;--ink:#f1f5fa;--sub:#b8cadb;--line:#435567;--acc:#8dbfff;--bad:#ff9898}}
-body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(circle,color-mix(in srgb,var(--line) 58%,transparent) 1px,transparent 1px) 0 0/22px 22px,var(--bg);color:var(--ink);font:16px system-ui,-apple-system,"PingFang SC",sans-serif}
+body{margin:0;min-height:100dvh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font:16px system-ui,-apple-system,"PingFang SC",sans-serif}
 .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:30px;width:min(376px,calc(100vw - 32px));box-sizing:border-box}
 h1{display:flex;align-items:center;gap:10px;margin:0;font-size:24px}.sub{color:var(--sub);margin:12px 0 24px}.err{color:var(--bad)}.hint{color:var(--sub);font-size:13px;margin:12px 0 0}
 input,button{width:100%;box-sizing:border-box;font:inherit;padding:11px 12px;border-radius:9px;border:1px solid var(--line);background:transparent;color:var(--ink)}
@@ -2544,8 +2548,9 @@ input,button{width:100%;box-sizing:border-box;font:inherit;padding:11px 12px;bor
 button{margin-top:14px;background:var(--btn);border:0;color:#fff;font-weight:600;cursor:pointer}
 </style></head><body>
 <form method="post" class="card">
-<h1><img alt="" width="34" height="34" src="/dash/static/mark.svg">HGamey 实时看板</h1><p class="sub">真机采集、画面质检与数据交付</p>{{msg}}
-<input type="password" name="pw" aria-label="查看密码" placeholder="查看密码" autofocus autocomplete="current-password" required>
+<h1><img alt="" width="34" height="34" src="/dash/static/mark.svg">HGamey 实时看板</h1><p class="sub">登录后可查看采集进度与交付数据。</p>{{msg}}
+<label for="view-password">查看密码</label>
+<input id="view-password" style="margin-top:8px" type="password" name="pw" autofocus autocomplete="current-password" required>
 <button type="submit">进入</button><p class="hint">{{hint}}</p></form></body></html>"""
 
 NOT_FOUND_HTML = LOGIN_HTML.split("<body>")[0].replace("<title>HGamey 实时看板</title>", "<title>HGamey · 没有这个页面</title>") + """<body>

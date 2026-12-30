@@ -27,8 +27,14 @@ class DatasetAboutTests(unittest.TestCase):
         with self._browser_page() as page:
             page.route(re.compile(r".*/dash/api/games(\?.*)?$"), lambda route: route.fulfill(json={"schema_version": 1, "items": [GAME]}))
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
-            page.wait_for_selector('tr[data-result="told"]')
-            about = page.eval_on_selector_all(".ds-name th", "e => Object.fromEntries(e.map(th => [th.firstChild.textContent, th.querySelector('.ds-purpose')?.textContent]))")
+            about = {}
+            for rid in ("gi-sim", "mc-sim", "doom", "told"):
+                page.fill("#ds-search", rid)
+                row = page.locator(f'.ds-version[data-result="{rid}"]')
+                self.assertTrue(row.locator(".ds-game").is_visible())
+                row.locator(".ds-name").click()
+                about[rid] = page.locator(".ds-purpose").inner_text()
+                page.keyboard.press("Escape")
             self.assertEqual(about, {"gi-sim": "原神画面，模拟低清配对，1.2 万帧", "mc-sim": "Megacity画面，真实配对，773 帧",
                                      "doom": "混合配对（含模拟）", "told": "红魔上录的原神画面，用来训练超分"})
 

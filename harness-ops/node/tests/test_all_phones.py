@@ -72,11 +72,12 @@ class AllPhonesTests(unittest.TestCase):
             self.assertIn("游戏安装与调试", page.inner_text(".topology-host .is-on .phone-use"))
             page.click("[data-layout-choice=list]")
             rows = self.rows(page)
+            # RM1 is reachable but its remote node did not declare a device binding.
             self.assertEqual(rows, {
-                blue: ["REDMAGIC NX809JRM1", "office", "在线", "空闲", "Android 16", "root", "装包 · 推文件 · 命令 · 截图",
+                blue: ["REDMAGIC 11 Pro (NX809J · Adreno 840)RM1", "office", "在线", "未登记", "Android 16", "root", "装包 · 推文件 · 命令 · 截图",
                        [f"远程控制 /dash/control?device={BLUE}%2FRM1", f"派作业 /dash/jobs?phone={BLUE}%2FRM1"]],
-                CHENGDU + "/OP1": ["OnePlus PHK110OP1", "chengdu", "离线", "—", "Android 15", "root", "不可远程", []],
-                local + "/HONOR": ["HONOR AAP-AN00HN1", host, "在线读数 5 小时前", "空闲", "Android 16", "无 root", "不可远程",
+                CHENGDU + "/OP1": ["OnePlus Ace 2 (PHK110 · Adreno 730)OP1", "chengdu", "离线", "—", "Android 15", "root", "不可远程", []],
+                local + "/HONOR": ["HONOR Win (AAP-AN00 · Adreno 840)HN1", host, "在线读数 5 小时前", "空闲", "Android 16", "无 root", "不可远程",
                                    [f"派作业 /dash/jobs?phone={local}%2FHONOR"]],
                 local + "/HUAWEI": ["HUAWEIHD1", host, "离线", "—", "—", "—", "不可远程", []],
             })

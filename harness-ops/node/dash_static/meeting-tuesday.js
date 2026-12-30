@@ -34,6 +34,7 @@
         $("m-kpi-" + id).replaceChildren(String(value), label);
         $("m-kpi-" + id + "-sub").textContent = sub;
       };
+      $("m-live-gate").textContent = "三签通过 · " + rt.approved + " 套";
       paint("approved", rt.approved, "套", "三签通过 · " + rt.approved_frames.toLocaleString("zh-CN") + " 帧");
       paint("vetoed", rt.vetoed_active ?? rt.vetoed, "套", "待复核 · 暂停交付");
       paint("pending", rt.pending_redteam + rt.pending_vlm, "套",
@@ -43,6 +44,7 @@
       stamp.textContent = "更新于 " + new Date(generated_at * 1000).toLocaleTimeString("zh-CN", {hour12: false});
       stamp.dataset.state = "ok";
     } catch {
+      if (!stamp.dataset.state) $("m-live-gate").textContent = "签审库暂不可用";
       stamp.textContent = stamp.dataset.state ? "刷新失败 · 保留上次读数" : "读取失败 · 请重试";
       if (stamp.dataset.state) stamp.dataset.state = "stale";
       else for (const item of document.querySelectorAll(".m-kpi > :last-child")) item.textContent = "数据暂不可用";

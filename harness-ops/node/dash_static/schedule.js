@@ -49,6 +49,11 @@
   // Older --human-play scripts still tap through startup. Entry must also be manual.
   const manualReady = r => r?.human_only_supported && r.supported_modes.includes('human_only') &&
     ['--human-play','--manual-entry'].every(flag => r.argv_templates?.human_only?.includes(flag));
+  $('manual-link').addEventListener('click', () => {
+    // Record the user's requested mode even before a compatible recipe is selected.
+    manual.checked = true;
+    match();
+  });
   function changeRecipe() {
     const r = recipe();
     const available = layers.filter(l => l.blob_present && (l.api || 'vulkan') === r?.gray_layer_api);
@@ -56,7 +61,7 @@
       available.map(l => [l.layer_id,l.layer_id]));
     manual.disabled = !manualReady(r);
     // Never switch a human-only request to auto implicitly.
-    if (manual.disabled && manual.checked) manual.checked = false;
+    // Keep the requested mode visible. match() blocks unsupported combinations.
     match();
   }
   async function match() {
@@ -65,7 +70,7 @@
     enable();
     $('burst-field').hidden = $('burst').disabled = human;
     $('human-fields').hidden = $('duration').disabled = $('interval').disabled = !human;
-    status('mode-note',human ? '请亲自进入游戏并操作。平台仅截帧，结束或取消会关闭游戏。' :
+    status('mode-note',human && r && manual.disabled ? '当前方案不支持人工操作，请更换采集方案。' : human ? '请亲自进入游戏并操作。平台仅截帧，结束或取消会关闭游戏。' :
       !r || !manual.disabled ? '' : r.human_only_supported || r.human_only_unavailable_reason_zh?.includes('自动点击') ? '旧版脚本进游戏时可能自动点击，已停用人工模式。' :
         '此方案暂不支持全程零触控，人工模式不可用。');
     if (!p || !r || !mode()) return status('plan','选择手机、采集方案和操作方式后，系统会匹配 Skill。');
@@ -243,11 +248,15 @@
     const [fleet, versions] = await Promise.all([api('phones'),api('gray-layers')]);
     phones = fleet.items.filter(p => p.connected && !p.stale && !p.retired);
     layers = versions.items;
-    const counts = new Map();
+    const counts = new Map(), positions = new Map();
     const phoneName = p => [p.node_name,p.display_model || p.model].filter(Boolean).join(' · ');
     for (const p of phones) counts.set(phoneName(p),(counts.get(phoneName(p)) || 0) + 1);
-    options('device',phones.length ? '选择在线手机' : '暂无在线手机',phones.map(p => [p.ref,
-      [phoneName(p),counts.get(phoneName(p)) > 1 ? p.device_id : ''].filter(Boolean).join(' · '),false]));
+    options('device',phones.length ? '选择在线手机' : '暂无在线手机',phones.map(p => {
+      const name = phoneName(p);
+      const number = (positions.get(name) || 0) + 1;
+      positions.set(name,number);
+      return [p.ref,counts.get(name) > 1 ? name + ' · ' + number + ' 号' : name,false];
+    }));
     const link = new URLSearchParams(location.search).get('phone');
     if (phones.some(p => p.ref === link && p.connected && !p.stale)) $('device').value = link;
     devices();

@@ -54,7 +54,9 @@ class DatasetSampleTests(unittest.TestCase):
 
         with self._browser_page() as page:
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
-            name = lambda text: page.locator(".ds-name", has_text=text)   # noqa: E731
+            page.wait_for_selector(".ds-version")
+            page.fill("#ds-search", "ds-")
+            name = lambda text: page.locator(".ds-version", has_text=text)   # noqa: E731
             page.wait_for_selector(".ds-sample img")
             page.wait_for_function("() => [...document.querySelectorAll('.ds-sample img')].every(i => i.complete && i.naturalWidth === 2)")
             captions = lambda text: name(text).locator(".ds-sample figcaption").all_text_contents()   # noqa: E731
@@ -64,10 +66,10 @@ class DatasetSampleTests(unittest.TestCase):
             self.assertEqual(name("lost-frames").locator(".ds-sample").count(), 0)
             self.assertTrue(name("lost-frames").locator(".ds-samples").is_hidden())
             # The pair is the files themselves, in order.
-            shown = page.evaluate("""async () => Promise.all([...document.querySelectorAll('.ds-name')].find(n => n.textContent.includes('doom-pairs'))
+            shown = page.evaluate("""async () => Promise.all([...document.querySelectorAll('.ds-version')].find(n => n.textContent.includes('doom-pairs'))
                 .querySelectorAll('.ds-sample img').values().map(async i => [...new Uint8Array(await (await fetch(i.src)).arrayBuffer())].length))""")
             self.assertEqual(shown, [len(LOW), len(HIGH)])
-            page.click('.ds-name:has-text("gi-sim") .ds-sample img')
+            page.click('.ds-version:has-text("gi-sim") .ds-sample img')
             page.wait_for_selector("#zoom[open]")
             self.assertEqual(page.inner_text("#zoom-caption"), "高清原图")
             page.click("#zoom-toggle")

@@ -1290,11 +1290,13 @@ class PhoneTetheringApiAndUiTests(unittest.TestCase):
             self.assertTrue(page.is_visible("#tethering-relay-start"))
             self.assertIn("后台豁免：未豁免", page.locator('#tethering-list li[data-serial="PH1"]').inner_text())
 
-            # Click Enable on PH1 -> prompts steer unlock -> unlocks, submits leased job, polls until active
+            # No write can be started until explicitly unlocked.
+            self.assertTrue(page.is_disabled("#tethering-relay-start"))
+            self.assertTrue(page.is_disabled('#tethering-list li[data-serial="PH1"] button.tether-enable'))
+            page.click("#tethering-access")
+            page.fill("#steer-password", core.STEER)
+            page.click("#unlock-submit")
             page.click('#tethering-list li[data-serial="PH1"] button.tether-enable')
-            page.wait_for_selector("form.tether-unlock input")
-            page.fill("form.tether-unlock input", core.STEER)
-            page.click('form.tether-unlock button[type="submit"]')
             page.wait_for_selector("#tethering-message a.tether-job-link")
             href = page.get_attribute("#tethering-message a.tether-job-link", "href")
             self.assertIn("/dash/jobs", href)

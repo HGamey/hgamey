@@ -266,16 +266,15 @@ class DatasetDownloadTests(unittest.TestCase):
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1366, "height": 900})
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
-            page.click('tr[data-result="ds-get"]')
-            panel = page.locator('tr[data-result="ds-get"] + tr.ds-detail td')
-            panel.locator(".ds-get a:has-text('下载全部')").wait_for()
+            page.click('.ds-version[data-result="ds-get"] .ds-open')
+            panel = page.locator('#ds-drawer[data-result="ds-get"]')
             page.wait_for_function("() => document.querySelectorAll('.ds-pair-tile figcaption a').length === 6 && document.querySelectorAll('.ds-pair-title a').length === 2")
-            self.assertEqual(panel.evaluate("td => [...td.children].map(c => c.className)"),
-                             ["ds-record tech", "channel-panel", "originals", "ds-get", "ds-section ds-pairs", "ds-tech"], "the downloads and previews come first")
-            self.assertFalse(panel.locator(".ds-tech").evaluate("d => d.open"))
+            self.assertTrue(panel.locator("#ds-images").is_visible())
+            self.assertEqual(panel.locator("details").count(), 0)
             for technical in ("ds-get", INDEX, CAPTURE):
-                self.assertNotIn(technical, panel.evaluate("td => [...td.children].filter(c => !c.matches('.ds-tech')).map(c => c.innerText).join(' ')"),
-                                 "IDs and JSON stay folded")
+                self.assertNotIn(technical, panel.locator("#ds-images").inner_text())
+            page.click("#downloads-tab")
+            panel.locator(".ds-get a:has-text('下载全部')").wait_for()
             links = panel.locator(".ds-get a").evaluate_all("e => e.map(a => [a.textContent, a.getAttribute('download'), a.href])")
             self.assertEqual([link[:2] for link in links], [["下载全部（20.0 KB）", "ds-get.tar"], ["下载清单", "ds-get-dataset-manifest.json"]])
             frames = panel.locator(".ds-pair-frame")
@@ -297,7 +296,7 @@ class DatasetDownloadTests(unittest.TestCase):
             self.assertEqual(sorted(self.members(page.request.get("http://%s:%d" % self.address + frame_href if frame_href.startswith("/") else frame_href).body()))[0],
                              f"ds-get-{NAMES[0]}/16x8/depth.raw")
 
-            panel.locator(".ds-tech > summary").click()
+
             self.assertTrue(panel.locator(".ds-tech .ds-links").is_visible())
             self.assertIn("ds-get", panel.locator(".ds-tech .ds-rid").inner_text())
 
@@ -309,7 +308,7 @@ class DatasetDownloadTests(unittest.TestCase):
         with self._browser_page() as page:
             page.set_viewport_size({"width": 1366, "height": 900})
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
-            page.click('tr[data-result="ds-get"]')
+            page.click('.ds-version[data-result="ds-get"] .ds-open')
             page.wait_for_function("() => document.querySelectorAll('.ds-pair-tile figcaption a').length === 6")
             frames = page.locator(".ds-pair-frame")
             self.assertEqual(frames.nth(0).evaluate(captions),

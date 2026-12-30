@@ -35,7 +35,7 @@ addEventListener('popstate', () => {
   render();
 });
 async function read(path) {
-  const res = await readDisplay('/dash/api/' + path,{cache:path.includes('/sources/') ? 'default' : 'no-store',credentials:'same-origin',signal:AbortSignal.timeout(20000)});
+  const res = await readDisplay('/dash/api/' + path,{cache:path.includes('/sources/') || path.startsWith('datasets/') ? 'default' : 'no-store',credentials:'same-origin',signal:AbortSignal.timeout(20000)});
   if (res.status === 401) {
     location.href = '/dash/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash);
     throw new Error('请重新登录');
@@ -165,12 +165,13 @@ function devices(d) {
   const shown = d.phones.slice().sort((a,b) => Number(busy(b))-Number(busy(a)) || Number(b.connected)-Number(a.connected)).slice(0,5);
   if (!shown.length) return '<p>尚无设备登记</p>';
   const cards = shown.map((p,i) => {
-    const state = !p.connected ? '离线' : p.stale ? '读数过期' : busy(p) ? '在用' : p.idle ? '空闲' : '在线';
-    const model = p.display_model || [p.observation?.brand, p.model].filter(Boolean).join(' ') || p.node_name;
+    const state = p.observation?.state === 'unauthorized' ? '设备待授权' : !p.connected ? '离线' :
+      p.stale ? '读数过期' : busy(p) ? '在用' : HGPhoneState.unregistered(p) ? '在线 · 未登记' : p.idle ? '空闲' : '在线';
+    const model = HGPhoneState.name(p);
     return '<div class="handset' + (p.connected && !p.stale ? ' online' : '') + '" style="--pos:' + (i-(shown.length-1)/2) +
-      '"><i></i><b>' + esc(model) + '</b><small>' + esc(p.os || p.node_name) + '</small><strong>' + state + '</strong></div>';
+      '"><i></i><b>' + esc(model) + '</b><small>' + esc([HGPhoneState.os(p.os),p.node_name].filter(Boolean).join(' · ')) + '</small><strong>' + state + '</strong></div>';
   }).join('');
-  return '<div class="device-space">' + cards + '</div><p class="caption">按最近一次设备快照展示 ' + shown.length + ' 台</p>';
+  return '<div class="device-space">' + cards + '</div><p class="caption">设备快照 · 显示 ' + shown.length + ' 台</p>';
 }
 function gates(d) {
   const items = d.gates.map(g => {
@@ -207,7 +208,7 @@ function contractSummary(assets) {
     lead:'按管线核对通道。前向渲染和纯三维采集的输出可能不同。',
   };
   const parts = [...byProfile].map(([profile,n]) => profile + ' ' + n.met + '/' + n.total + ' 套达标');
-  if (missingNotes) parts.push(missingNotes + ' 套待补可选通道缺失说明');
+  if (missingNotes) parts.push(missingNotes + ' 套未记录缺失原因');
   if (unknown) parts.push('另有 ' + unknown + ' 套待核');
   return {
     title:met + ' / ' + evaluated + ' 套达标',
@@ -222,7 +223,7 @@ function chapter(i,d) {
       facts:[[fmt(rt.approved_frames),'帧','已签审画面','teal'],[rt.vetoed,'套','异常待复核','gold'],[pending,'套','等待签审'],[f.online_devices,'台','在线设备']],
       to:'/dash/datasets',action:'查看交付资产', scene:layers},
     {title:f.online_devices + ' 台手机在线',lead:'按设备和图形接口选择采集方案。人工游玩时，交接后只采集画面。',
-      facts:[[f.total_devices,'台','设备总数'],[f.busy_devices,'台','正在使用','teal']],
+      facts:[[f.total_devices,'台','采样设备'],[f.busy_devices,'台','正在使用','teal']],
       to:'/dash/fleet',action:'查看设备结构图',scene:devices},
     {...contractSummary(assets),
       facts:[[assets.length,'套','核心通道核对范围'],[coverage.filter(n => n > 0).length,'类','已覆盖通道','teal']],

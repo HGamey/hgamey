@@ -28,12 +28,12 @@
 <main class="jobs-page fleet-page structure-page is-readonly">
   <div class="page-heading">
     <div><h1 id="structure-heading" tabindex="-1">节点与设备</h1></div>
-    <div class="selected-node-links"><span id="fleet-access-note" class="note">只读预览，需操作权限</span><a class="workspace-link" href="/dash/skills#schedule">安排采集 →</a><a id="node-jobs-link" class="workspace-link tech" href="/dash/jobs">所选节点任务 →</a><a id="node-games-link" class="workspace-link tech" href="/dash/games">所选节点游戏与资源 →</a><a id="node-control-link" class="workspace-link tech" href="/dash/control">所选节点远程控制 →</a></div>
+    <div class="selected-node-links"><span id="fleet-access-note" class="note">只读预览</span><a class="workspace-link" href="/dash/skills#schedule">安排采集 →</a><a id="node-jobs-link" class="workspace-link tech" href="/dash/jobs">所选节点任务 →</a><a id="node-games-link" class="workspace-link tech" href="/dash/games">所选节点游戏与资源 →</a><a id="node-control-link" class="workspace-link tech" href="/dash/control">所选节点远程控制 →</a></div>
   </div>
   <section id="all-phones" data-layout="tree" class="all-phones" aria-labelledby="all-phones-heading">
     <div class="section-heading"><h2 id="all-phones-heading">全部手机</h2><span id="all-phones-count" class="count-label"></span>
       <p id="facts" class="st-facts"></p>
-      <div class="st-heading-actions"><button id="archived-agents" class="ghost" type="button" hidden></button><button id="zone-edit" class="ghost" type="button" hidden>修改区域</button><button id="relayout" class="ghost" type="button" disabled>重排</button></div>
+      <div class="st-heading-actions"><button id="archived-agents" class="ghost" type="button" hidden></button><button id="unlock-zones" class="ghost" type="button" hidden>解锁区域编辑</button><button id="relayout" class="ghost" type="button" disabled>重排</button></div>
       <div class="layout-choice" role="group" aria-label="设备布局">
         <button type="button" data-layout-choice="tree" aria-pressed="true">结构图</button>
         <button type="button" data-layout-choice="list" aria-pressed="false">平铺列表</button>
@@ -57,7 +57,7 @@
       <h2 id="zone-heading">修改区域</h2>
       <fieldset id="zone-choices" class="st-zone-choices"><legend>区域</legend></fieldset>
       <p id="zone-message" class="note" role="status"></p>
-      <div class="st-zone-actions"><button id="zone-unlock" class="ghost" type="button" hidden>重新解锁</button><button id="zone-cancel" class="ghost" type="button">取消</button><button id="zone-save" class="ghost primary" type="submit">保存</button></div>
+      <div class="st-zone-actions"><button id="zone-unlock" class="ghost" type="button" hidden>重新解锁</button><button id="zone-cancel" class="ghost" type="button">取消</button><button id="zone-save" disabled class="ghost primary" type="submit">保存</button></div>
     </form>
     <div id="zone-reauth"></div>
   </dialog>
@@ -69,7 +69,8 @@
         <span id="tethering-relay" class="tether-relay"></span>
       </div>
       <div class="directory-actions">
-        <button id="tethering-relay-start" class="ghost" type="button" hidden>启动 relay</button>
+        <button id="tethering-access" type="button" class="ghost" hidden>解锁操作</button>
+        <button id="tethering-relay-start" disabled class="ghost" type="button" hidden>启动 relay</button>
         <button id="tethering-refresh" class="ghost" type="button">刷新状态</button>
       </div>
     </div>

@@ -40,16 +40,19 @@ class DatasetPlainTests(unittest.TestCase):
         with self._browser_page() as page:
             page.route("**/dash/api/phones", lambda route: route.fulfill(json=PHONES))
             page.goto("http://%s:%d/dash/datasets?status=all" % self.address)
-            page.wait_for_selector('tr[data-result="ds-s9"]')
-            devices = {rid: page.inner_text(f'tr[data-result="{rid}"] td:nth-child(4)') for rid in ("ds-gi", "ds-doom", "ds-s9")}
-            self.assertEqual(devices, {"ds-gi": "REDMAGIC NX809J / Android 16 / root",
-                                       "ds-doom": "Historical OnePlus PKG110; import on kamico Mac", "ds-s9": "samsung SM-S9180"})
-            self.assertEqual(page.text_content('tr[data-result="ds-gi"] td:nth-child(4)'),
-                             "REDMAGIC NX809J / TESTSERIAL01 / Android 16 / root", "folded, not removed")
-            name = page.locator(".ds-name", has_text="gi-sim")
-            self.assertEqual(name.locator(".ds-purpose").text_content(), "红魔上录的原神画面，用来训练超分")
-            self.assertEqual(page.locator(".ds-name", has_text="s9-crops").locator(".ds-purpose").text_content(), "模拟低清配对，10 帧",
-                             "one that does not say is described from its fields")
+            page.fill("#ds-search", "ds-")
+            page.wait_for_selector('.ds-version[data-result="ds-s9"]')
+            devices = {rid: page.inner_text(f'.ds-version[data-result="{rid}"] .ds-device') for rid in ("ds-gi", "ds-doom", "ds-s9")}
+            self.assertIn("NX809J", devices["ds-gi"])
+            self.assertEqual(devices["ds-gi"].count("NX809J"), 1)
+            self.assertNotIn("TESTSERIAL01", devices["ds-gi"])
+            self.assertIn("PKG110", devices["ds-doom"])
+            self.assertNotIn("c531e0a", devices["ds-doom"])
+            self.assertEqual(devices["ds-s9"], "samsung SM-S9180")
+            for rid, purpose in [("ds-gi", "红魔上录的原神画面，用来训练超分"), ("ds-s9", "模拟低清配对，10 帧")]:
+                page.click(f'[data-result="{rid}"] .ds-name')
+                self.assertEqual(page.locator(".ds-purpose").inner_text(), purpose)
+                page.keyboard.press("Escape")
 
 
 if __name__ == "__main__":

@@ -129,7 +129,7 @@
   function assert(target){const issue=problem(target);if(issue)throw localError(issue);}
   function mount(){
     const main=document.querySelector('main')||document.body,box=document.createElement('section');box.id='connection-target';box.className='connection-target';box.setAttribute('aria-label','当前连接与执行目标');
-    box.innerHTML='<div class="target-heading"><strong>连接的中心</strong><button type="button" class="ghost">重新检查</button></div><p data-target-plain role="status"></p><p class="tech" data-target-status></p><dl class="target-facts tech"><dt>访问入口</dt><dd data-target-entry></dd><dt>绑定节点</dt><dd data-target-expected></dd><dt>执行宿主</dt><dd data-target-host></dd><dt>数据目录</dt><dd data-target-data></dd></dl><details class="tech"><summary>实际身份与任务目录</summary><dl class="target-facts"><dt>实际节点</dt><dd data-target-actual></dd><dt>任务目录</dt><dd data-target-jobs></dd></dl></details>';
+    box.innerHTML='<div class="target-heading"><strong>连接的中心</strong><button type="button" class="ghost">重新检查</button></div><p data-target-plain role="status"></p><p class="tech" data-target-status></p><dl class="target-facts tech"><dt>访问入口</dt><dd data-target-entry></dd><dt>绑定节点</dt><dd data-target-expected></dd><dt>执行宿主</dt><dd data-target-host></dd><dt>数据目录</dt><dd data-target-data></dd><dt>实际节点</dt><dd data-target-actual></dd><dt>任务目录</dt><dd data-target-jobs></dd></dl>';
     box.classList.add('collapsed');
     main.prepend(box);box.querySelector('button').addEventListener('click',()=>refresh().catch(()=>{}));
     box.addEventListener('click',(e)=>{if(e.target.closest('button'))return;box.classList.toggle('collapsed');});

@@ -386,6 +386,8 @@
     $('meta-edit').disabled = !entry || !writable;
     $('remote-actions').hidden = selected === 'local';
     $('remote-devices').disabled = !HGTarget.canWrite() || !entry || entry.connection?.status !== 'ready' || loading || authLost;
+    $('tethering-access').hidden = !access?.steer_configured || access.steer;
+    $('tethering-access').disabled = accessBusy;
     $('access-toggle').disabled = accessBusy || writing || registryWriting || !access?.steer_configured;
     $('access-toggle').textContent = accessBusy ? '读取权限…' : access?.steer ? '锁定目录操作' : '解锁目录操作';
     $('access-toggle').setAttribute('aria-busy', String(accessBusy));
@@ -581,7 +583,9 @@
       details.open = expanded.has(details.dataset.lease);
       const role = ({outer_queue: '外层队列锁', device_lease: '设备租约'})[entry.role] || '角色未报告';
       const state = ({active: '活动记录', command_pending: '命令待处理', recovery_required: '需要恢复', abandoned: '已遗留', unknown: '状态未知'})[entry.state] || text(entry.state);
-      details.append(el('summary', `${role} · ${state}${entry.serial ? ` · ${entry.serial}` : ''}`));
+      const summary = el('summary', `${role} · ${state}`);
+      if (entry.serial) summary.append(el('span', ' · ' + entry.serial, 'tech'));
+      details.append(summary);
       const holder = entry.holder_verified === true ? '已核验' : entry.holder_verified === false ? '核验未通过' : entry.role === 'device_lease' ? '不适用（设备租约）' : '未知';
       const info = el('dl', null, 'facts');
       facts(info, [['标签（仅展示）', entry.label], ['实例 ID', entry.instance_id], ['关联外层实例', entry.outer_instance_id], ['外层持有者核验', holder], ...hostProcessFacts(entry), ['原因', entry.reason], ['记录位置', entry.directory]]);
@@ -625,8 +629,11 @@
     flags.append(...(window.HGPhoneState?.warnings(device) || []).map(warning => el('span', warning, 'task-state warn')), state);
     const cleanup = window.HGPhoneState?.cleaned(device);
     if (cleanup) { const tag = el('span', cleanup.text, 'task-state warn phone-cleaned'); tag.title = cleanup.title; flags.prepend(tag); }
-    header.append(el('h3', device.model || device.serial || '未命名设备'), flags);
-    card.append(header, el('p', `${text(device.serial)} · ${text(device.transport)}`, 'device-serial'));
+    header.append(el('h3', device.display_model || device.model || HGPhoneState.name(device)), flags);
+    const connection = el('p', null, 'device-serial');
+    if (device.serial) connection.append(el('span', device.serial + (device.transport ? ' · ' : ''), 'tech'));
+    if (device.transport) connection.append(device.transport);
+    card.append(header, connection);
     const metrics = el('dl', null, 'device-summary');
     for (const [name, value] of [['电量', numeric(device.battery?.level_pct, '%')], ['SoC 温度', numeric(device.thermal?.soc_max_c, ' °C')]]) {
       const cell = el('div'); cell.append(el('dt', name), el('dd', value)); metrics.append(cell);
@@ -739,7 +746,8 @@
       if (result.schema_version !== 1 || !Array.isArray(result.items)) throw new Error('目录接口版本不支持。');
       directoryKnown = true; directoryFailed = false; localIdentity = result.local;
       entries = new Map(result.items.map(entry => [entry.name, entry]));
-      message('directory-message', entries.size ? `${entries.size} 台电脑已加入。` : '还没有其他电脑加入。');
+      const retired = result.items.filter(e => e.retired).length;
+      message('directory-message', entries.size ? `${entries.size - retired} 台电脑已加入。` + (retired ? `另有 ${retired} 台已退役。` : '') : '还没有其他电脑加入。');
       renderDirectory();
     }).catch(async error => {
       if (!current()) return;
@@ -836,7 +844,9 @@
   $('join-close').addEventListener('click', () => { if (!joining) $('join-form').hidden = true; });
   $('join-form').addEventListener('submit', event => { event.preventDefault(); joinCenter(); });
   $('access-toggle').addEventListener('click', () => access?.steer ? setAccess(false) : openUnlock());
-  $('zone-edit').addEventListener('click', () => openUnlock($('edit-unlock')));
+  document.addEventListener('fleet-expired', loadAccess);
+  $('tethering-access').addEventListener('click', () => openUnlock($('tethering-unlock')));
+  $('unlock-zones').addEventListener('click', () => openUnlock($('edit-unlock')));
   $('zone-unlock').addEventListener('click', () => openUnlock($('zone-reauth')));
   $('zone-dialog').addEventListener('close', () => {
     if ($('zone-reauth').contains($('unlock-form'))) closeUnlock();

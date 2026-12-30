@@ -642,7 +642,7 @@ class MeetingRequirementsApiAndUiTests(unittest.TestCase):
 
             # Clicking dataset evidence opens /dash/datasets#result=ds-ui-v1 with that row expanded
             page.click('tr.req-row[data-req-id="spec-res"] a.req-ev')
-            page.wait_for_selector('tr.ds-version[data-result="ds-ui-v1"] button.ds-open[aria-expanded="true"]')
+            page.wait_for_selector('#ds-drawer[open][data-result="ds-ui-v1"]')
 
 
 if __name__ == "__main__":

@@ -180,6 +180,11 @@ window.HGSkills = (() => {
       skills.map(s => ({name:s.name,skip_reason_zh:'请先选择标签'}));
     $('matched-count').textContent = '匹配 ' + matched.length + ' 项能力 · ' + sim.activated_gates.length + ' 道门禁';
     $('match-status').textContent = matched.length ? sim.selected_tags.map(label).join(' / ') : '调整标签，查看可用能力。';
+    $('active-gates').replaceChildren(...sim.activated_gates.map(id => {
+      const link = el('a', gateLabel(id));
+      link.href = '#gate-' + id;
+      return link;
+    }));
     $('matched').replaceChildren();
     for (const [key,title] of [['platform_capability','平台基础能力'],['pluggable_skill','可插拔业务 Skill']]) {
       const rows = matched.filter(i => i.asset_kind === key);
@@ -188,7 +193,11 @@ window.HGSkills = (() => {
     $('skipped').hidden = !skipped.length;
     $('skipped').querySelector('summary').textContent = '未匹配 ' + skipped.length + ' 项，查看原因';
     $('skipped').querySelector('div').replaceChildren(...skipped.map(i => skill(i,meta.get(i.name),false)));
-    $('gate-list').replaceChildren(...gates.map(item => gate(item,sim.activated_gates.includes(item.id))));
+    $('gate-list').replaceChildren(...gates.map(item => {
+      const card = gate(item,sim.activated_gates.includes(item.id));
+      card.id = 'gate-' + item.id;
+      return card;
+    }));
   }
   const ready = fetchTags(picks).then(data => {
     controls(data);

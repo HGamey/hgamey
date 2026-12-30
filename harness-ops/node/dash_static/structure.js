@@ -51,7 +51,8 @@
 
   async function json(path) {
     if (path === '/nodes' || path === '/node/devices') return HGFleetPhones.read(API + path);
-    const response = await HGTarget.fetch(API + path, {credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(9000)});
+    const timeout = path.startsWith('/jobs?') ? 20000 : 9000;
+    const response = await HGTarget.fetch(API + path, {credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(timeout)});
     if (response.ok) return response.json();
     const body = await response.json().catch(() => null), error = new Error(body?.error || `HTTP ${response.status}`);
     error.status = response.status;
@@ -122,6 +123,7 @@
   // A computer's or an agent's way to its zone; pressing it never starts a drag.
   function zoneButton(item) {
     const button = el('button', 'st-zone-btn');
+    button.disabled = !access?.steer || !HGTarget.canWrite();
     button.type = 'button'; button.dataset.edit = item.id; button.title = `修改区域（现在：${item.zone}）`;
     button.setAttribute('aria-label', `修改 ${item.title} 的区域，现在是${item.zone}`);
     button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4"/></svg>';
@@ -554,19 +556,32 @@
         missing.push(label);
         return fallback;
       };
-      const [nodes, phones, listed, jobs, registry, work] = await Promise.all([
+      // A paginated job list can take seconds. Paint the directory first, with
+      // occupancy explicitly unconfirmed, then reconcile both activity sources.
+      const activity = Promise.all([runningJobs().catch(partial('运行作业', [])),
+        json('/phone-work').catch(partial('手机占用', null))]).then(value => ({value}), error => ({error}));
+      const [nodes, phones, listed, registry] = await Promise.all([
         json('/nodes'), json('/phones'), json('/agents').catch(partial('执行者', {agents:[]})),
-        runningJobs().catch(partial('运行作业', [])), json('/node/devices').catch(error => {
+        json('/node/devices').catch(error => {
           if (error.status === 404) return {devices:[]};
           return partial('设备登记', {devices:[]})(error);
-        }), json('/phone-work').catch(partial('手机占用', null)),
+        }),
       ]);
+      const agents = {...listed, agents: listed.agents.filter(agent => showArchived || !agent.archived)};
+      if (!data && !dragged) {
+        data = model(nodes, phones, agents, [], registry, null);
+        render();
+        message('正在核对作业与手机占用…');
+      }
+      const result = await activity;
+      if (result.error) throw result.error;
+      const [jobs, work] = result.value;
       if (dragged) { again = true; return; }
       // Archived agents (nothing for three days, archived by hand, disabled) are drawn only when asked for.
       const folded = listed.agents.filter(agent => agent.archived).length;
       $('archived-agents').hidden = !folded;
       $('archived-agents').textContent = `${showArchived ? '收起' : '显示'}已归档的 ${folded} 个 Agent`;
-      data = model(nodes, phones, {...listed, agents: listed.agents.filter(agent => showArchived || !agent.archived)}, jobs, registry, work);
+      data = model(nodes, phones, agents, jobs, registry, work);
       readError = missing.length ? {partial:true, message:missing.join('、') + '暂不可用'} : null;
       render();
     } catch (error) {
@@ -613,7 +628,7 @@
     return '';
   }
   function renderZone(text = '', error = false) {
-    const locked = !access?.steer;
+    const locked = !access?.steer || !HGTarget.canWrite();
     $('zone-unlock').hidden = !locked || !access?.steer_configured;
     $('zone-save').disabled = writing || locked || !!zoneProblem();
     $('zone-save').textContent = writing ? '保存中…' : '保存';
@@ -629,11 +644,12 @@
   }
   function showAccess(value) {
     access = value;
-    const preview = !access?.steer;
+    const preview = !access?.steer || !HGTarget.canWrite();
+    for (const btn of stage.querySelectorAll('.st-zone-btn')) btn.disabled = preview;
     $('fleet-access-note').hidden = !preview;
     view.closest('main').classList.toggle('is-readonly', preview);
     stage.classList.toggle('st-editable', !preview);
-    $('zone-edit').hidden = !!access?.steer || !access?.steer_configured;
+    $('unlock-zones').hidden = !!access?.steer || !access?.steer_configured;
     if (editing) renderZone();
   }
   function openZone(id) {
@@ -702,6 +718,7 @@
     if (data) render();
   };
   document.addEventListener('fleet-refresh', refresh);
+  document.addEventListener('hgamey-target-change', () => showAccess(access));
   document.addEventListener('fleet-access', event => showAccess(event.detail));
   document.addEventListener('visibilitychange', () => { if (document.hidden) clearTimeout(timer); else refresh(); });
   addEventListener('resize', () => { if (data && !flat()) place(); });
