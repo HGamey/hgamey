@@ -759,12 +759,195 @@ class TetheringParserTests(unittest.TestCase):
         # 3. Double failure (7B partial write AND rollback both fail): disposable .xml deleted, intact 69B .bak PRESERVED
         res_df, _data_df, ino_df, orig_ino_df, leftover_df, _, _ = run_scenario("double_fail_rollback")
         self.assertFalse(res_df["updated"])
+        self.assertEqual(res_df.get("backup_status"), "preserved")
         self.assertIn("backup_preserved", res_df)
         self.assertTrue(res_df["backup_preserved"].endswith(".bak"))
         self.assertEqual(ino_df, orig_ino_df)
         bak_name = os.path.basename(res_df["backup_preserved"])
         self.assertEqual(list(leftover_df.keys()), [bak_name])
         self.assertEqual(leftover_df[bak_name], orig_bytes)
+
+        # 4. Host timeout while remote writer is STILL active, then late writer fails:
+        #    flock prevents cleanup from racing or deleting .bak; late writer safely restores exact 69B original
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dev_tmp_dir = tmp_path / "dev_tmp"
+            dev_tmp_dir.mkdir()
+            real_target = tmp_path / "sys_elsa_config_list.xml"
+            real_target.write_bytes(orig_bytes)
+            orig_inode = real_target.stat().st_ino
+            started_flag = tmp_path / "writer_at_7b.flag"
+            release_flag = tmp_path / "release_writer.flag"
+            shim_dir = tmp_path / "shim_bin"
+            shim_dir.mkdir()
+            real_cat = shutil.which("cat")
+            cat_shim = shim_dir / "cat"
+            cat_shim.write_text(
+                f"#!/bin/sh\n"
+                f'case "$1" in\n'
+                f"  {dev_tmp_dir}/pf-elsa-*.xml)\n"
+                f'    head -c 7 "$1"\n'
+                f"    touch {shlex.quote(str(started_flag))}\n"
+                f"    i=0\n"
+                f"    while [ ! -f {shlex.quote(str(release_flag))} ] && [ $i -lt 100 ]; do\n"
+                f"      sleep 0.05\n"
+                f"      i=$((i + 1))\n"
+                f"    done\n"
+                f"    exit 1;;\n"
+                f"esac\n"
+                f'exec {shlex.quote(real_cat)} "$@"\n',
+                encoding="utf-8",
+            )
+            os.chmod(cat_shim, 0o755)
+            live_writer = []
+
+            def map_p(p):
+                return p.replace("/data/local/tmp/", f"{dev_tmp_dir}/")
+
+            def late_writer_runner(argv, **_kw):
+                rest = argv[3:] if argv[:3] == ["adb", "-s", "PH-LATE"] else argv
+                if rest == ["shell", "getprop", "sys.hans.enable"]:
+                    return 0, "true\n", ""
+                if len(rest) == 3 and rest[0] == "push":
+                    Path(map_p(rest[2])).write_bytes(Path(rest[1]).read_bytes())
+                    return 0, "pushed\n", ""
+                if len(rest) == 2 and rest[0] == "shell" and rest[1].startswith("su -c "):
+                    inner = shlex.split(rest[1])[2]
+                    mapped = map_p(inner)
+                    is_write = "cp " in mapped and "sha256sum" in mapped
+                    env = dict(os.environ)
+                    if is_write:
+                        env["PATH"] = f"{shim_dir}:{env.get('PATH', '')}"
+                        proc = subprocess.Popen(
+                            ["/bin/sh", "-c", mapped],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            env=env,
+                        )
+                        live_writer.append(proc)
+                        deadline = time.monotonic() + 5.0
+                        while not started_flag.exists() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        # Simulate host timeout while remote writer stays alive
+                        return -1, "", "host timed out while remote writer still running"
+                    rc, out, err = phone_tethering._run_cmd(["/bin/sh", "-c", mapped], env=env, timeout=10.0)
+                    return rc, out, err
+                return 1, "", f"unexpected {argv}"
+
+            try:
+                res_late = phone_tethering._ensure_oplus_hans_whitelist(
+                    "adb",
+                    "PH-LATE",
+                    devlock_bin=None,
+                    owner=None,
+                    runner=late_writer_runner,
+                    target_path=str(real_target),
+                )
+                self.assertFalse(res_late["updated"])
+                self.assertEqual(res_late.get("backup_status"), "unknown")
+                self.assertNotIn("backup_preserved", res_late)
+                self.assertIn("backup_candidate", res_late)
+                # Writer is still running and intact 69B backup was NOT deleted
+                self.assertEqual(len(live_writer), 1)
+                self.assertIsNone(live_writer[0].poll())
+                bak_files = list(dev_tmp_dir.glob("*.bak"))
+                self.assertEqual(len(bak_files), 1)
+                self.assertEqual(bak_files[0].read_bytes(), orig_bytes)
+                # Release the late writer so it fails and performs its own rollback
+                release_flag.write_text("go\n", encoding="utf-8")
+                live_writer[0].communicate(timeout=5.0)
+                self.assertEqual(live_writer[0].returncode, 14)
+                self.assertEqual(real_target.read_bytes(), orig_bytes)
+                self.assertEqual(real_target.stat().st_ino, orig_inode)
+                self.assertEqual(list(dev_tmp_dir.iterdir()), [])
+            finally:
+                release_flag.write_text("go\n", encoding="utf-8")
+                for p in live_writer:
+                    if p.poll() is None:
+                        p.kill()
+                    p.communicate()
+
+        # 5. Push failure + cleanup rejected MUST NOT report backup_preserved (backup was never created);
+        #    write rejected + cleanup rejected reports backup_status="unknown" + backup_candidate (not backup_preserved)
+        def push_fail_runner(argv, **_kw):
+            rest = argv[3:]
+            if rest == ["shell", "getprop", "sys.hans.enable"]:
+                return 0, "true\n", ""
+            if rest[0] == "shell" and rest[1].startswith("su -c ") and "cat " in rest[1]:
+                return 0, orig_xml, ""
+            if rest[0] == "push":
+                return 1, "", "push denied"
+            return 1, "", "rm denied"
+
+        res_pf = phone_tethering._ensure_oplus_hans_whitelist(
+            "adb", "PH-PF", devlock_bin=None, owner=None, runner=push_fail_runner
+        )
+        self.assertEqual(res_pf, {"applicable": True, "exempt": False, "updated": False})
+
+        def write_and_cleanup_rejected_runner(argv, **_kw):
+            rest = argv[3:]
+            if rest == ["shell", "getprop", "sys.hans.enable"]:
+                return 0, "true\n", ""
+            if rest[0] == "shell" and rest[1].startswith("su -c ") and "cat " in rest[1] and "flock" not in rest[1]:
+                return 0, orig_xml, ""
+            if rest[0] == "push":
+                return 0, "pushed\n", ""
+            return 126, "", "su rejected"
+
+        res_wcr = phone_tethering._ensure_oplus_hans_whitelist(
+            "adb", "PH-WCR", devlock_bin=None, owner=None, runner=write_and_cleanup_rejected_runner
+        )
+        self.assertFalse(res_wcr["updated"])
+        self.assertEqual(res_wcr.get("backup_status"), "unknown")
+        self.assertIn("backup_candidate", res_wcr)
+        self.assertNotIn("backup_preserved", res_wcr)
+
+        # 6. 72-byte CRLF XML end-to-end through real `_run_cmd`: preserves exact raw bytes for SHA-256 and updates cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dev_tmp_dir = tmp_path / "dev_tmp"
+            dev_tmp_dir.mkdir()
+            crlf_bytes = orig_bytes.replace(b"\n", b"\r\n")
+            self.assertEqual(len(crlf_bytes), len(orig_bytes) + 3)
+            crlf_target = tmp_path / "sys_elsa_crlf.xml"
+            crlf_target.write_bytes(crlf_bytes)
+            orig_inode = crlf_target.stat().st_ino
+
+            def crlf_real_run_cmd_runner(argv, **kw):
+                rest = argv[3:] if argv[:3] == ["adb", "-s", "PH-CRLF"] else argv
+                if rest == ["shell", "getprop", "sys.hans.enable"]:
+                    return 0, "true\n", ""
+                if len(rest) == 3 and rest[0] == "push":
+                    dst = Path(rest[2].replace("/data/local/tmp/", f"{dev_tmp_dir}/"))
+                    dst.write_bytes(Path(rest[1]).read_bytes())
+                    return 0, "pushed\n", ""
+                if len(rest) == 2 and rest[0] == "shell" and rest[1].startswith("su -c "):
+                    inner = shlex.split(rest[1])[2].replace("/data/local/tmp/", f"{dev_tmp_dir}/")
+                    return phone_tethering._run_cmd(["/bin/sh", "-c", inner], timeout=kw.get("timeout", 10.0))
+                return 1, "", f"unexpected {argv}"
+
+            res_crlf = phone_tethering._ensure_oplus_hans_whitelist(
+                "adb",
+                "PH-CRLF",
+                devlock_bin=None,
+                owner=None,
+                runner=crlf_real_run_cmd_runner,
+                target_path=str(crlf_target),
+            )
+            self.assertEqual(res_crlf, {"applicable": True, "exempt": True, "updated": True})
+            self.assertEqual(crlf_target.stat().st_ino, orig_inode)
+            updated_crlf = crlf_target.read_bytes()
+            self.assertIn(b"\r\n", updated_crlf)
+            root_crlf = ET.fromstring(updated_crlf.decode("utf-8"))
+            self.assertTrue(
+                any(
+                    c.tag == "whitePkg"
+                    and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE
+                    and c.attrib.get("category") == "100"
+                    for c in root_crlf
+                )
+            )
+            self.assertEqual(list(dev_tmp_dir.iterdir()), [])
 
         # 3. Host ENOSPC during staging write: cleans host temp file and does not raise
         with tempfile.TemporaryDirectory() as tmp:
