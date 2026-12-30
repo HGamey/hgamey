@@ -12,6 +12,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -21,12 +23,15 @@ import tempfile
 import threading
 import time
 from urllib.parse import quote
+import xml.etree.ElementTree as ET
 
 from device_registry import DeviceRegistry, RegistryError
 
 DEFAULT_SERVICE = "gnirehtet-relay.service"
 DEFAULT_PORT = 31416
 CLIENT_PACKAGE = "com.genymobile.gnirehtet"
+OPLUS_ELSA_CONFIG_PATH = "/data/oplus/os/bpm/sys_elsa_config_list.xml"
+PACKAGE_RE = re.compile(r"(?=.{1,256}\Z)[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\Z")
 SERIAL_RE = re.compile(r"[A-Za-z0-9._:@-]{1,128}\Z")
 INET_RE = re.compile(r"\binet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+)")
 PROBE_TIMEOUT_S = 3.0
@@ -77,11 +82,12 @@ def _run_cmd(argv, *, cwd=None, env=None, timeout=PROBE_TIMEOUT_S):
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
             timeout=timeout,
         )
-        return proc.returncode, proc.stdout or "", proc.stderr or ""
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        out = (proc.stdout or b"").decode("utf-8")
+        err = (proc.stderr or b"").decode("utf-8", errors="replace")
+        return proc.returncode, out, err
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         return -1, "", str(exc)
 
 
@@ -160,6 +166,411 @@ def parse_standby_bucket(returncode, output):
             return True, f"active({val})"
         return False, raw
     return False, raw
+
+
+def parse_package_uid(returncode, output, package=CLIENT_PACKAGE):
+    """Extract numeric ASCII Android UID from `pm list packages -U <pkg>` output."""
+    if returncode != 0 or not isinstance(package, str) or not PACKAGE_RE.fullmatch(package):
+        return None
+    pat = re.compile(rf"^package:{re.escape(package)}\s+uid:(\S+)\s*$")
+    ascii_digits = re.compile(r"[0-9]+\Z")
+    for line in (output or "").splitlines():
+        m = pat.match(line.strip())
+        if not m:
+            continue
+        parts = m.group(1).split(",")
+        if parts and all(part and ascii_digits.fullmatch(part) for part in parts):
+            return parts[0]
+    return None
+
+
+def _needs_su_fallback(returncode, stdout, stderr):
+    """True when an adb shell command failed due to explicit Android permission / SecurityException."""
+    combined = f"{stderr or ''}\n{stdout or ''}".lower()
+    if any(
+        tok in combined
+        for tok in (
+            "securityexception",
+            "permission denial",
+            "does not have android.permission.",
+        )
+    ):
+        return True
+    if "neither user " in combined and " has android.permission." in combined:
+        return True
+    if returncode == 0:
+        return False
+    return any(tok in combined for tok in ("permission denied", "operation not permitted"))
+
+
+def _run_shell_with_su_fallback(adb_bin, serial, shell_tokens, *, devlock_bin, owner, runner):
+    """Run `[adb, -s, serial, 'shell', *quoted_tokens]` under devlock; on SecurityException / permission denial,
+    retry once via `su -c <single-quoted cmd>` (gracefully returns the fallback result without raising)."""
+    quoted_tokens = [shlex.quote(tok) for tok in shell_tokens]
+    direct_argv = [adb_bin, "-s", serial, "shell", *quoted_tokens]
+    rc, out, err = runner(_with_devlock(direct_argv, devlock_bin, owner, serial), timeout=PROBE_TIMEOUT_S)
+    if not _needs_su_fallback(rc, out, err):
+        return rc, out, err, False
+    inner = " ".join(quoted_tokens)
+    su_argv = [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(inner)}"]
+    rc_su, out_su, err_su = runner(_with_devlock(su_argv, devlock_bin, owner, serial), timeout=PROBE_TIMEOUT_S)
+    return rc_su, out_su, err_su, True
+
+
+def _unfreeze_client_cgroup(adb_bin, serial, *, devlock_bin, owner, runner, package=CLIENT_PACKAGE):
+    """Detect and unfreeze UID-level cgroup freezer (`/sys/fs/cgroup/uid_<uid>/cgroup.freeze == 1`, e.g. ColorOS 15)
+    via `su -c`. Gracefully no-ops on non-root devices or kernels without that file."""
+    if not isinstance(package, str) or not PACKAGE_RE.fullmatch(package):
+        return {"checked": False, "uid": None, "was_frozen": False, "unfrozen": False}
+    rc_uid, out_uid, _ = runner(
+        _with_devlock([adb_bin, "-s", serial, "shell", "pm", "list", "packages", "-U", package], devlock_bin, owner, serial),
+        timeout=PROBE_TIMEOUT_S,
+    )
+    uid = parse_package_uid(rc_uid, out_uid, package)
+    if not uid:
+        return {"checked": False, "uid": None, "was_frozen": False, "unfrozen": False}
+    freeze_path = f"/sys/fs/cgroup/uid_{uid}/cgroup.freeze"
+    rc_rd, out_rd, _, _ = _run_shell_with_su_fallback(
+        adb_bin, serial, ["cat", freeze_path], devlock_bin=devlock_bin, owner=owner, runner=runner
+    )
+    if rc_rd != 0:
+        return {"checked": False, "uid": uid, "was_frozen": False, "unfrozen": False}
+    val = (out_rd or "").strip()
+    if val == "0":
+        return {"checked": True, "uid": uid, "was_frozen": False, "unfrozen": False}
+    if val != "1":
+        return {"checked": False, "uid": uid, "was_frozen": False, "unfrozen": False}
+    rc_wr, out_wr, err_wr = runner(
+        _with_devlock(
+            [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(f'echo 0 > {freeze_path}')}"],
+            devlock_bin, owner, serial,
+        ),
+        timeout=PROBE_TIMEOUT_S,
+    )
+    if rc_wr != 0:
+        msg = (err_wr or out_wr or f"exit {rc_wr}").strip()
+        print(f"[warn] unfreeze {freeze_path} failed (exit {rc_wr}): {msg}", flush=True)
+        return {"checked": True, "uid": uid, "was_frozen": True, "unfrozen": False}
+    print(f"[info] unfroze cgroup {freeze_path}", flush=True)
+    return {"checked": True, "uid": uid, "was_frozen": True, "unfrozen": True}
+
+
+def _upsert_oplus_hans_whitelist_xml(xml_text, package=CLIENT_PACKAGE):
+    """Ensure `<whitePkg name="<package>" category="100"/>` is a direct child of `<filter-conf>`
+    in ColorOS `sys_elsa_config_list.xml`. Validates both input and output with `ET.fromstring`.
+    Returns `(new_xml_or_None, status)` where status is one of `"already_exempt"`, `"added"`,
+    `"updated"`, `"invalid_package"`, or `"invalid_xml"`."""
+    if not isinstance(package, str) or not PACKAGE_RE.fullmatch(package):
+        return None, "invalid_package"
+    if not isinstance(xml_text, str) or not xml_text.strip():
+        return None, "invalid_xml"
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None, "invalid_xml"
+    if root.tag != "filter-conf":
+        return None, "invalid_xml"
+
+    direct_white_pkgs = [child for child in root if child.tag == "whitePkg"]
+    for child in direct_white_pkgs:
+        if child.attrib.get("name") == package and child.attrib.get("category") == "100":
+            return None, "already_exempt"
+    has_direct_pkg = any(child.attrib.get("name") == package for child in direct_white_pkgs)
+
+    comment_spans = [
+        (c.start(), c.end()) for c in re.finditer(r"<!--.*?-->|<!\[CDATA\[.*?\]\]>", xml_text, re.DOTALL)
+    ]
+
+    def _in_comment(pos):
+        return any(s <= pos < e for s, e in comment_spans)
+
+    attrs_src = r"""(?:"[^"]*"|'[^']*'|[^>"'])*"""
+    root_open = next(
+        (m for m in re.finditer(rf"<filter-conf\b({attrs_src})>", xml_text) if not _in_comment(m.start())),
+        None,
+    )
+    root_closes = [
+        m for m in re.finditer(r"</filter-conf\s*>", xml_text) if not _in_comment(m.start())
+    ]
+    if not root_open or not root_closes:
+        return None, "invalid_xml"
+    root_open_end = root_open.end()
+    root_close_start = root_closes[-1].start()
+    if root_close_start < root_open_end:
+        return None, "invalid_xml"
+
+    tag_re = re.compile(rf"<whitePkg\b({attrs_src}?)(/?)>")
+    name_re = re.compile(r"""\bname\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+    cat_re = re.compile(r"""\bcategory\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+
+    def _verify_candidate(candidate_xml):
+        try:
+            root_after = ET.fromstring(candidate_xml)
+        except ET.ParseError:
+            return False
+        if root_after.tag != "filter-conf":
+            return False
+        pkg_children = [
+            c for c in root_after if c.tag == "whitePkg" and c.attrib.get("name") == package
+        ]
+        return len(pkg_children) == 1 and pkg_children[0].attrib.get("category") == "100"
+
+    first_white_pos = None
+    for m in tag_re.finditer(xml_text, root_open_end, root_close_start):
+        if _in_comment(m.start()):
+            continue
+        if first_white_pos is None:
+            first_white_pos = m.start()
+        if not has_direct_pkg:
+            continue
+        attrs = m.group(1)
+        nm = name_re.search(attrs)
+        if not nm:
+            continue
+        pkg_val = nm.group(1) if nm.group(1) is not None else nm.group(2)
+        if pkg_val != package:
+            continue
+        cm = cat_re.search(attrs)
+        if cm:
+            cat_val = cm.group(1) if cm.group(1) is not None else cm.group(2)
+            if cat_val == "100":
+                continue
+            new_attrs = cat_re.sub('category="100"', attrs, count=1)
+        else:
+            new_attrs = attrs.rstrip() + ' category="100"'
+        new_tag = f"<whitePkg{new_attrs}{m.group(2)}>"
+        candidate = xml_text[:m.start()] + new_tag + xml_text[m.end():]
+        if _verify_candidate(candidate):
+            return candidate, "updated"
+
+    # Never append a duplicate <whitePkg> if ET.fromstring() already found a direct child for package.
+    if has_direct_pkg:
+        return None, "unmatched_existing"
+
+    def _insert_before(anchor_pos, default_indent):
+        line_start = xml_text.rfind("\n", root_open_end, anchor_pos)
+        if line_start >= root_open_end and xml_text[line_start + 1 : anchor_pos].strip() == "":
+            indent = xml_text[line_start + 1 : anchor_pos] or default_indent
+            insert_at = line_start + 1
+            nl = "\r\n" if "\r\n" in xml_text else "\n"
+            entry = f'{indent}<whitePkg name="{package}" category="100"/>{nl}'
+        else:
+            insert_at = anchor_pos
+            entry = f'<whitePkg name="{package}" category="100"/>'
+        return xml_text[:insert_at] + entry + xml_text[insert_at:]
+
+    if first_white_pos is not None:
+        candidate = _insert_before(first_white_pos, "    ")
+        if _verify_candidate(candidate):
+            return candidate, "added"
+    candidate = _insert_before(root_close_start, "    ")
+    if _verify_candidate(candidate):
+        return candidate, "added"
+    return None, "invalid_xml"
+
+
+def _build_oplus_hans_write_cmd(
+    target_path, dev_tmp, dev_bak, dev_lock, expected_bytes, orig_sha256, expected_sha256
+):
+    """Build POSIX shell script for flock-serialized, SHA-256 verified, backup-and-rollback
+    in-place XML update. Never truncates target on rollback unless `dev_bak` is verified intact,
+    and only deletes `dev_bak` after verifying target SHA-256 matches `expected_sha256` or `orig_sha256`."""
+    qtgt = shlex.quote(target_path)
+    qtmp = shlex.quote(dev_tmp)
+    qbak = shlex.quote(dev_bak)
+    qlck = shlex.quote(dev_lock)
+    return (
+        "( "
+        "if ! flock -x -n 9; then exit 22; fi; "
+        'h() { set -- $(sha256sum "$1" 2>/dev/null); printf "%s" "$1"; }; '
+        f"if [ ! -f {qtgt} ] || [ -L {qtgt} ]; then rm -f {qtmp} {qlck}; exit 11; fi; "
+        f'sz=$(wc -c < {qtmp} 2>/dev/null | tr -d "[:space:]"); '
+        f'if [ "$sz" != "{int(expected_bytes)}" ] || [ "$(h {qtmp})" != "{expected_sha256}" ]; then rm -f {qtmp} {qlck}; exit 12; fi; '
+        f'if [ "$(h {qtgt})" != "{orig_sha256}" ]; then rm -f {qtmp} {qlck}; exit 15; fi; '
+        f'if ! cp {qtgt} {qbak} || [ "$(h {qbak})" != "{orig_sha256}" ]; then rm -f {qtmp} {qbak} {qlck}; exit 13; fi; '
+        f'if cat {qtmp} > {qtgt} && [ "$(h {qtgt})" = "{expected_sha256}" ]; then rm -f {qtmp} {qbak} {qlck}; exit 0; fi; '
+        f'if [ -f {qbak} ] && [ "$(h {qbak})" = "{orig_sha256}" ] && cat {qbak} > {qtgt} 2>/dev/null && [ "$(h {qtgt})" = "{orig_sha256}" ]; then rm -f {qtmp} {qbak} {qlck}; exit 14; fi; '
+        f"rm -f {qtmp} {qlck}; "
+        f"exit 16 "
+        f") 9>>{qlck}"
+    )
+
+
+def _build_oplus_hans_cleanup_cmd(target_path, dev_tmp, dev_bak, dev_lock, orig_sha256, expected_sha256):
+    """Build POSIX shell script to acquire exclusive flock before inspecting/recovering target.
+    Exits 22 without touching target or backup if the writer process is still active.
+    Only deletes `dev_bak` once `target_path` is SHA-256 verified intact."""
+    qtgt = shlex.quote(target_path)
+    qtmp = shlex.quote(dev_tmp)
+    qbak = shlex.quote(dev_bak)
+    qlck = shlex.quote(dev_lock)
+    return (
+        "( "
+        "if ! flock -x -n 9; then exit 22; fi; "
+        'h() { set -- $(sha256sum "$1" 2>/dev/null); printf "%s" "$1"; }; '
+        f"rm -f {qtmp}; "
+        f"if [ ! -e {qbak} ]; then rm -f {qlck}; exit 0; fi; "
+        f"th=$(h {qtgt}); "
+        f'if [ "$th" = "{expected_sha256}" ] || [ "$th" = "{orig_sha256}" ]; then rm -f {qbak} {qlck}; exit 0; fi; '
+        f'if [ -f {qbak} ] && [ "$(h {qbak})" = "{orig_sha256}" ]; then '
+        f'if cat {qbak} > {qtgt} 2>/dev/null && [ "$(h {qtgt})" = "{orig_sha256}" ]; then rm -f {qbak} {qlck}; exit 0; fi; '
+        f"rm -f {qlck}; exit 20; fi; "
+        f"rm -f {qlck}; exit 21 "
+        f") 9>>{qlck}"
+    )
+
+
+def _ensure_oplus_hans_whitelist(
+    adb_bin,
+    serial,
+    *,
+    devlock_bin,
+    owner,
+    runner,
+    package=CLIENT_PACKAGE,
+    target_path=OPLUS_ELSA_CONFIG_PATH,
+):
+    """On ColorOS / Oplus devices with Hans freezer enabled (`sys.hans.enable == true`),
+    ensure `package` has a `category="100"` (forcewhite) entry in `sys_elsa_config_list.xml`
+    via a flock-serialized, SHA-256 verified backup-and-rollback in-place write (`cat tmp > target`)
+    so inode/SELinux context are preserved and `OplusHansManager`'s FileObserver hot-reloads and
+    removes the UID from its freezer state machine. Gracefully no-ops on non-Oplus, non-root, or I/O error."""
+    if not isinstance(package, str) or not PACKAGE_RE.fullmatch(package):
+        return {"applicable": False, "exempt": False, "updated": False}
+    result = {"applicable": True, "exempt": False, "updated": False}
+    local_tmp = None
+    remote_staged = False
+    write_attempted = False
+    write_succeeded = False
+    orig_sha256 = ""
+    expected_sha256 = ""
+    token = f"{os.getpid()}-{secrets.token_hex(6)}"
+    dev_tmp = f"/data/local/tmp/pf-elsa-{token}.xml"
+    dev_bak = f"/data/local/tmp/pf-elsa-{token}.bak"
+    dev_lock = f"/data/local/tmp/pf-elsa-{token}.lck"
+    try:
+        rc_prop, out_prop, _ = runner(
+            _with_devlock([adb_bin, "-s", serial, "shell", "getprop", "sys.hans.enable"], devlock_bin, owner, serial),
+            timeout=PROBE_TIMEOUT_S,
+        )
+        if rc_prop != 0 or (out_prop or "").strip().lower() not in ("true", "1"):
+            return {"applicable": False, "exempt": False, "updated": False}
+        rc_rd, out_rd, _ = runner(
+            _with_devlock(
+                [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(f'cat {shlex.quote(target_path)}')}"],
+                devlock_bin, owner, serial,
+            ),
+            timeout=ACTION_TIMEOUT_S,
+        )
+        if rc_rd != 0 or not (out_rd or "").strip():
+            return result
+        new_xml, status = _upsert_oplus_hans_whitelist_xml(out_rd, package=package)
+        if status == "already_exempt":
+            result["exempt"] = True
+            return result
+        if new_xml is None:
+            print(f"[warn] skipping Hans whitelist update: unexpected {target_path} format ({status})", flush=True)
+            return result
+
+        orig_sha256 = hashlib.sha256(out_rd.encode("utf-8")).hexdigest()
+        new_bytes = new_xml.encode("utf-8")
+        expected_sha256 = hashlib.sha256(new_bytes).hexdigest()
+        fd, local_tmp = tempfile.mkstemp(prefix="pf-elsa-", suffix=".xml")
+        try:
+            fh = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(new_bytes)
+
+        remote_staged = True
+        rc_push, out_push, err_push = runner(
+            _with_devlock([adb_bin, "-s", serial, "push", local_tmp, dev_tmp], devlock_bin, owner, serial),
+            timeout=ACTION_TIMEOUT_S,
+        )
+        if rc_push != 0:
+            msg = (err_push or out_push or f"exit {rc_push}").strip()
+            print(f"[warn] push Hans whitelist staging file failed (exit {rc_push}): {msg}", flush=True)
+        else:
+            write_attempted = True
+            write_cmd = _build_oplus_hans_write_cmd(
+                target_path, dev_tmp, dev_bak, dev_lock, len(new_bytes), orig_sha256, expected_sha256
+            )
+            rc_wr, out_wr, err_wr = runner(
+                _with_devlock(
+                    [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(write_cmd)}"],
+                    devlock_bin, owner, serial,
+                ),
+                timeout=ACTION_TIMEOUT_S,
+            )
+            if rc_wr != 0:
+                msg = (err_wr or out_wr or f"exit {rc_wr}").strip()
+                print(f"[warn] update {target_path} failed (exit {rc_wr}): {msg}", flush=True)
+            else:
+                write_succeeded = True
+                result["exempt"] = True
+                result["updated"] = True
+                print(f"[info] updated {target_path} ({status} {package} category=100)", flush=True)
+    except (OSError, UnicodeError) as exc:
+        print(f"[warn] Hans whitelist update skipped due to I/O or decode error: {exc}", flush=True)
+    finally:
+        if local_tmp:
+            try:
+                os.unlink(local_tmp)
+            except OSError:
+                pass
+        if remote_staged and not write_succeeded:
+            if not write_attempted:
+                # Write never started -> dev_bak was never created; only remove disposable dev_tmp.
+                try:
+                    runner(
+                        _with_devlock([adb_bin, "-s", serial, "shell", "rm", "-f", dev_tmp], devlock_bin, owner, serial),
+                        timeout=PROBE_TIMEOUT_S,
+                    )
+                except (OSError, UnicodeError):
+                    pass
+            else:
+                cleanup_cmd = _build_oplus_hans_cleanup_cmd(
+                    target_path, dev_tmp, dev_bak, dev_lock, orig_sha256, expected_sha256
+                )
+                try:
+                    rc_rm, _, _ = runner(
+                        _with_devlock(
+                            [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(cleanup_cmd)}"],
+                            devlock_bin, owner, serial,
+                        ),
+                        timeout=ACTION_TIMEOUT_S,
+                    )
+                    if rc_rm == 20:
+                        result["backup_status"] = "preserved"
+                        result["backup_preserved"] = dev_bak
+                        print(
+                            f"[warn] Hans whitelist rollback incomplete; verified backup_preserved={dev_bak}",
+                            flush=True,
+                        )
+                    elif rc_rm == 22:
+                        result["backup_status"] = "unknown"
+                        result["backup_candidate"] = dev_bak
+                        print(
+                            f"[warn] Hans whitelist writer still active after timeout; state unknown, backup_candidate={dev_bak}",
+                            flush=True,
+                        )
+                    elif rc_rm != 0:
+                        result["backup_status"] = "unknown"
+                        result["backup_candidate"] = dev_bak
+                        print(
+                            f"[warn] Hans whitelist cleanup/verification failed (rc={rc_rm}); state unknown, backup_candidate={dev_bak}",
+                            flush=True,
+                        )
+                except (OSError, UnicodeError):
+                    result["backup_status"] = "unknown"
+                    result["backup_candidate"] = dev_bak
+                    print(
+                        f"[warn] Hans whitelist cleanup errored; state unknown, backup_candidate={dev_bak}",
+                        flush=True,
+                    )
+    return result
 
 
 def validate_tethering_argv(argv):
@@ -566,23 +977,28 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
             )
 
         # Pre-grant ACTIVATE_VPN and exempt gnirehtet from Doze / background restrictions /
-        # App Standby so first-time enable does not stall on VPN consent and Android does not
-        # kill gnirehtet between runs.
+        # App Standby so first-time enable does not stall on VPN consent and Android/ColorOS
+        # does not kill or freeze gnirehtet between runs. Fall back to `su -c` when uid 2000
+        # lacks MANAGE_APP_OPS_MODES (e.g. ColorOS 15).
         prep_cmds = [
-            ("appops ACTIVATE_VPN", [adb_bin, "-s", serial, "shell", "appops", "set", CLIENT_PACKAGE, "ACTIVATE_VPN", "allow"]),
-            ("deviceidle whitelist", [adb_bin, "-s", serial, "shell", "dumpsys", "deviceidle", "whitelist", f"+{CLIENT_PACKAGE}"]),
-            ("appops RUN_ANY_IN_BACKGROUND", [adb_bin, "-s", serial, "shell", "cmd", "appops", "set", CLIENT_PACKAGE, "RUN_ANY_IN_BACKGROUND", "allow"]),
-            ("appops RUN_IN_BACKGROUND", [adb_bin, "-s", serial, "shell", "cmd", "appops", "set", CLIENT_PACKAGE, "RUN_IN_BACKGROUND", "allow"]),
-            ("standby bucket active", [adb_bin, "-s", serial, "shell", "am", "set-standby-bucket", CLIENT_PACKAGE, "active"]),
+            ("appops ACTIVATE_VPN", ["appops", "set", CLIENT_PACKAGE, "ACTIVATE_VPN", "allow"]),
+            ("deviceidle whitelist", ["dumpsys", "deviceidle", "whitelist", f"+{CLIENT_PACKAGE}"]),
+            ("appops RUN_ANY_IN_BACKGROUND", ["cmd", "appops", "set", CLIENT_PACKAGE, "RUN_ANY_IN_BACKGROUND", "allow"]),
+            ("appops RUN_IN_BACKGROUND", ["cmd", "appops", "set", CLIENT_PACKAGE, "RUN_IN_BACKGROUND", "allow"]),
+            ("standby bucket active", ["am", "set-standby-bucket", CLIENT_PACKAGE, "active"]),
         ]
-        for desc, prep_argv in prep_cmds:
-            rc_prep, out_prep, err_prep = runner(
-                _with_devlock(prep_argv, devlock_bin, owner, serial),
-                timeout=PROBE_TIMEOUT_S,
+        for desc, shell_tokens in prep_cmds:
+            rc_prep, out_prep, err_prep, used_su = _run_shell_with_su_fallback(
+                adb_bin, serial, shell_tokens, devlock_bin=devlock_bin, owner=owner, runner=runner
             )
             if rc_prep != 0:
                 msg = (err_prep or out_prep or f"exit {rc_prep}").strip()
-                print(f"[warn] {desc} failed (exit {rc_prep}): {msg}", flush=True)
+                suffix = " (after su fallback)" if used_su else ""
+                print(f"[warn] {desc} failed{suffix} (exit {rc_prep}): {msg}", flush=True)
+
+        hans_res = _ensure_oplus_hans_whitelist(
+            adb_bin, serial, devlock_bin=devlock_bin, owner=owner, runner=runner
+        )
 
         cmd = [bin_path, "start"]
         if int(port) != DEFAULT_PORT:
@@ -599,6 +1015,10 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
             record_audit(db_path, actor, "enable", serial, False, msg)
             raise TetheringError(500, "tethering_enable_failed", f"开启反向网络共享失败：{msg}")
 
+        cgroup_res = _unfreeze_client_cgroup(
+            adb_bin, serial, devlock_bin=devlock_bin, owner=owner, runner=runner
+        )
+
         deadline = time.monotonic() + 3.0
         probed = _probe_phone(adb_bin, serial, port, relay["running"], runner=runner)
         while not probed["active"] and time.monotonic() < deadline:
@@ -606,14 +1026,12 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
             probed = _probe_phone(adb_bin, serial, port, relay["running"], runner=runner)
 
         note = "" if probed["active"] else "已发起启动，如首次开启请在手机屏幕确认 VPN 授权"
-        record_audit(
-            db_path,
-            actor,
-            "enable",
-            serial,
-            True,
-            f"state={probed['state']} tun0={probed['tun0_ip']} bg_exempt={probed['background_exempt']}",
-        )
+        audit_detail = f"state={probed['state']} tun0={probed['tun0_ip']} bg_exempt={probed['background_exempt']}"
+        if hans_res.get("updated"):
+            audit_detail += " hans_whitelist=updated"
+        if cgroup_res.get("unfrozen"):
+            audit_detail += f" unfrozen_uid={cgroup_res['uid']}"
+        record_audit(db_path, actor, "enable", serial, True, audit_detail)
         return {
             "ok": True,
             "action": "enable",

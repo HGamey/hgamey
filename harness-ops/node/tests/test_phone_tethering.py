@@ -7,14 +7,20 @@ from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ET
 
 import test_core_flow_web_cli as core  # puts harness-ops/node on sys.path
 
@@ -197,6 +203,793 @@ class TetheringParserTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 phone_tethering.validate_tethering_argv(bad)
+
+        self.assertEqual(
+            phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347\n"),
+            "10347",
+        )
+        self.assertEqual(
+            phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347,99910347\n"),
+            "10347",
+        )
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.other.pkg uid:10001\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347;rm\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:bad;rm\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347,,99910347\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347,99910347,\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:,10347\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:\uff11\uff10\uff13\uff14\uff17\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347\n", package="bad;pkg"))
+        self.assertIsNone(phone_tethering.parse_package_uid(1, "package:com.genymobile.gnirehtet uid:10347\n"))
+
+    def test_coloros_security_exception_su_fallback_and_cgroup_unfreeze(self):
+        """ColorOS 15 hardening:
+        1. `SecurityException: MANAGE_APP_OPS_MODES` (and rc=0 Permission Denial) falls back to `su -c '...'`;
+        2. Non-permission failures do NOT needlessly invoke `su -c`;
+        3. Frozen `/sys/fs/cgroup/uid_<uid>/cgroup.freeze == 1` is detected and unfrozen to `0` via `su -c`;
+        4. Non-root or missing cgroup file degrades gracefully without failing enable."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "audit.sqlite3")
+            fake_bin = os.path.join(tmp, "gnirehtet")
+            Path(fake_bin).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_bin, 0o755)
+
+            state = {
+                "appops": {},
+                "deviceidle": False,
+                "cgroup_frozen": "1",
+                "elsa_xml": (
+                    '<?xml version="1.0" encoding="utf-8"?>\n'
+                    "<filter-conf>\n"
+                    '    <whitePkg name="com.coloros.soundrecorder" category="100"/>\n'
+                    "</filter-conf>\n"
+                ),
+                "pushed": {},
+                "commands": [],
+            }
+
+            def fake_runner(argv, **_kw):
+                state["commands"].append(list(argv))
+                if argv[:2] == ["systemctl", "--user"]:
+                    return 0, "active\n", ""
+                if argv == ["adb", "devices"]:
+                    return 0, "List of devices attached\nPH-COLOROS\tdevice\n", ""
+                if argv[:1] == [fake_bin] and argv[1] == "start":
+                    return 0, "started\n", ""
+                if argv[:3] == ["adb", "-s", "PH-COLOROS"]:
+                    rest = argv[3:]
+                    if rest == ["reverse", "--list"]:
+                        return 0, "UsbFfs localabstract:gnirehtet tcp:31416\n", ""
+                    if rest[:4] == ["shell", "ip", "-o", "addr"]:
+                        return 0, "28: tun0 inet 10.0.0.2/32 scope global tun0\n", ""
+                    if rest[:3] == ["shell", "pm", "path"]:
+                        return 0, "package:/data/app/com.genymobile.gnirehtet/base.apk\n", ""
+                    if rest == ["shell", "pm", "list", "packages", "-U", "com.genymobile.gnirehtet"]:
+                        return 0, "package:com.genymobile.gnirehtet uid:10347\n", ""
+                    if rest == ["shell", "getprop", "sys.hans.enable"]:
+                        return 0, "true\n", ""
+                    if len(rest) == 3 and rest[0] == "push":
+                        state["pushed"][rest[2]] = Path(rest[1]).read_text(encoding="utf-8")
+                        return 0, "1 file pushed\n", ""
+                    # Direct uid-2000 appops, deviceidle & cgroup read fail with permission errors
+                    if rest[:3] == ["shell", "appops", "set"] or rest[:4] == ["shell", "cmd", "appops", "set"]:
+                        return 255, "", "java.lang.SecurityException: uid 2000 does not have android.permission.MANAGE_APP_OPS_MODES."
+                    if rest == ["shell", "dumpsys", "deviceidle", "whitelist", "+com.genymobile.gnirehtet"]:
+                        return 0, "", "java.lang.SecurityException: Permission Denial"
+                    if rest == ["shell", "am", "set-standby-bucket", "com.genymobile.gnirehtet", "active"]:
+                        return 0, "", ""
+                    if rest == ["shell", "cat", "/sys/fs/cgroup/uid_10347/cgroup.freeze"]:
+                        return 1, "", "cat: /sys/fs/cgroup/uid_10347/cgroup.freeze: Permission denied"
+                    # su -c fallback succeeds cleanly
+                    if len(rest) == 2 and rest[0] == "shell" and rest[1].startswith("su -c "):
+                        inner = rest[1]
+                        if f"cat {phone_tethering.OPLUS_ELSA_CONFIG_PATH}" in inner:
+                            return 0, state["elsa_xml"], ""
+                        if f"> {phone_tethering.OPLUS_ELSA_CONFIG_PATH}" in inner:
+                            m_tmp = re.search(r"(/data/local/tmp/pf-elsa-[^\s'\";]+)", inner)
+                            assert m_tmp and m_tmp.group(1) in state["pushed"]
+                            state["elsa_xml"] = state["pushed"].pop(m_tmp.group(1))
+                            return 0, "", ""
+                        if "RUN_ANY_IN_BACKGROUND" in inner:
+                            state["appops"]["RUN_ANY_IN_BACKGROUND"] = "allow"
+                            return 0, "", ""
+                        if "RUN_IN_BACKGROUND" in inner:
+                            state["appops"]["RUN_IN_BACKGROUND"] = "allow"
+                            return 0, "", ""
+                        if "ACTIVATE_VPN" in inner:
+                            state["appops"]["ACTIVATE_VPN"] = "allow"
+                            return 0, "", ""
+                        if "deviceidle" in inner and "whitelist" in inner:
+                            state["deviceidle"] = True
+                            return 0, "Added: com.genymobile.gnirehtet\n", ""
+                        if "cat /sys/fs/cgroup/uid_10347/cgroup.freeze" in inner:
+                            return 0, state["cgroup_frozen"] + "\n", ""
+                        if "echo 0 > /sys/fs/cgroup/uid_10347/cgroup.freeze" in inner:
+                            state["cgroup_frozen"] = "0"
+                            return 0, "", ""
+                        return 0, "", ""
+                    # Probe queries
+                    if rest == ["shell", "dumpsys", "deviceidle", "whitelist"]:
+                        return 0, ("user,com.genymobile.gnirehtet,10347\n" if state["deviceidle"] else ""), ""
+                    if rest[:5] == ["shell", "cmd", "appops", "get", "com.genymobile.gnirehtet"]:
+                        op = rest[5]
+                        mode = state["appops"].get(op)
+                        return 0, (f"{op}: {mode}\n" if mode else "No operations.\n"), ""
+                    if rest == ["shell", "am", "get-standby-bucket", "com.genymobile.gnirehtet"]:
+                        return 0, "5\n", ""
+                return 1, "", f"unexpected {argv}"
+
+            res = phone_tethering._execute_phone_action(
+                "enable", "PH-COLOROS",
+                adb_bin="adb", gnirehtet_bin=fake_bin,
+                service_name="gnirehtet-relay.service", port=31416,
+                db_path=db_path, actor="test",
+                runner=fake_runner, port_probe=lambda _p: True,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["phone"]["active"])
+            self.assertTrue(res["phone"]["background_exempt"])
+            self.assertEqual(state["cgroup_frozen"], "0")
+            self.assertIn('<whitePkg name="com.genymobile.gnirehtet" category="100"/>', state["elsa_xml"])
+            self.assertEqual(state["pushed"], {})
+            self.assertEqual(state["appops"].get("RUN_ANY_IN_BACKGROUND"), "allow")
+            self.assertEqual(state["appops"].get("RUN_IN_BACKGROUND"), "allow")
+            self.assertEqual(state["appops"].get("ACTIVATE_VPN"), "allow")
+            self.assertTrue(state["deviceidle"])
+            with sqlite3.connect(db_path) as db:
+                detail = db.execute("SELECT detail FROM tethering_audit ORDER BY id DESC LIMIT 1").fetchone()[0]
+            self.assertIn("hans_whitelist=updated", detail)
+            self.assertIn("unfrozen_uid=10347", detail)
+
+            # Second run is idempotent: already_exempt -> zero push / zero write
+            before_cmds = len(state["commands"])
+            res2 = phone_tethering._ensure_oplus_hans_whitelist(
+                "adb", "PH-COLOROS", devlock_bin=None, owner=None, runner=fake_runner
+            )
+            self.assertEqual(res2, {"applicable": True, "exempt": True, "updated": False})
+            self.assertEqual(len(state["commands"]) - before_cmds, 2)
+
+            # Non-Oplus device (sys.hans.enable empty): never invokes su
+            non_oplus_calls = []
+
+            def non_oplus_runner(argv, **_kw):
+                non_oplus_calls.append(list(argv))
+                return 0, "\n", ""
+
+            self.assertEqual(
+                phone_tethering._ensure_oplus_hans_whitelist(
+                    "adb", "PH-AOSP", devlock_bin=None, owner=None, runner=non_oplus_runner
+                ),
+                {"applicable": False, "exempt": False, "updated": False},
+            )
+            self.assertEqual(len(non_oplus_calls), 1)
+
+            # XML upsert helper edge cases:
+            # 1. Single-line valid XML inserts inside <filter-conf>, not before root
+            one_line, st_one = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                '<filter-conf><whitePkg name="other" category="1"/></filter-conf>'
+            )
+            self.assertEqual(st_one, "added")
+            root_one = ET.fromstring(one_line)
+            self.assertEqual(root_one.tag, "filter-conf")
+            self.assertTrue(
+                any(
+                    c.tag == "whitePkg"
+                    and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE
+                    and c.attrib.get("category") == "100"
+                    for c in root_one
+                )
+            )
+            # 2. Trailing comment containing </filter-conf> with no existing <whitePkg>
+            trail_c, st_tc = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                "<filter-conf>\n    <version>1</version>\n</filter-conf>\n<!-- </filter-conf> -->\n"
+            )
+            self.assertEqual(st_tc, "added")
+            root_tc = ET.fromstring(trail_c)
+            self.assertEqual(root_tc.tag, "filter-conf")
+            self.assertTrue(
+                any(c.tag == "whitePkg" and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE for c in root_tc)
+            )
+            # 3. Nested <whitePkg> is not treated as direct child; direct child is added cleanly
+            nested_xml, st_ne = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                '<filter-conf><section><whitePkg name="com.genymobile.gnirehtet" category="001"/></section></filter-conf>'
+            )
+            self.assertEqual(st_ne, "added")
+            root_ne = ET.fromstring(nested_xml)
+            self.assertTrue(
+                any(
+                    c.tag == "whitePkg"
+                    and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE
+                    and c.attrib.get("category") == "100"
+                    for c in root_ne
+                )
+            )
+            # 4. Upgrade category="001" -> "100", ignore commented-out tag
+            upgraded, st_up = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                '<filter-conf>\n    <!-- <whitePkg name="com.genymobile.gnirehtet" category="100"/> -->\n'
+                '    <whitePkg name="com.genymobile.gnirehtet" category="001"/>\n</filter-conf>\n'
+            )
+            self.assertEqual(st_up, "updated")
+            self.assertIn('\n    <whitePkg name="com.genymobile.gnirehtet" category="100"/>\n', upgraded)
+            comment_only, st_co = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                '<filter-conf>\n    <!-- <whitePkg name="com.genymobile.gnirehtet" category="100"/> -->\n'
+                '    <whitePkg name="com.other.app" category="100"/>\n</filter-conf>\n'
+            )
+            self.assertEqual(st_co, "added")
+            self.assertIn('\n    <whitePkg name="com.genymobile.gnirehtet" category="100"/>\n    <whitePkg name="com.other.app"', comment_only)
+            # 5. Quoted '>' inside attributes updates existing tag in-place (no duplicate);
+            #    numeric character entity in package name fails closed instead of adding duplicate
+            quoted_gt, st_gt = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                '<filter-conf><whitePkg note="A > B" name="com.genymobile.gnirehtet" category="1"/></filter-conf>'
+            )
+            self.assertEqual(st_gt, "updated")
+            root_gt = ET.fromstring(quoted_gt)
+            gt_matches = [
+                c for c in root_gt if c.tag == "whitePkg" and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE
+            ]
+            self.assertEqual(len(gt_matches), 1)
+            self.assertEqual(gt_matches[0].attrib.get("category"), "100")
+            self.assertEqual(gt_matches[0].attrib.get("note"), "A > B")
+            self.assertEqual(
+                phone_tethering._upsert_oplus_hans_whitelist_xml(
+                    '<filter-conf><whitePkg name="com&#46;genymobile&#46;gnirehtet" category="1"/></filter-conf>'
+                ),
+                (None, "unmatched_existing"),
+            )
+            # 6. Reject malformed / truncated / double-root XML & invalid Android Application IDs
+            for bad_xml in (
+                "not xml",
+                "<filter-conf><section></filter-conf>",
+                "<filter-conf></filter-conf><broken",
+                "<other-root></other-root>",
+                "WARNING: su noise\n<filter-conf></filter-conf>",
+            ):
+                self.assertEqual(phone_tethering._upsert_oplus_hans_whitelist_xml(bad_xml), (None, "invalid_xml"))
+            for bad_pkg in ("", 'com.bad"pkg', "com.bad;rm", "com.bad pkg", "com..demo", "...", "123", "com.123.app", "single"):
+                self.assertEqual(
+                    phone_tethering._upsert_oplus_hans_whitelist_xml("<filter-conf></filter-conf>", package=bad_pkg),
+                    (None, "invalid_package"),
+                )
+
+            # Non-permission failures & success text MUST NOT invoke su fallback
+            for rc_in, out_in, err_in in (
+                (1, "", "Unknown operation"),
+                (2, "", "Error: option is not allowed in this mode"),
+                (0, "MANAGE_APP_OPS_MODES: granted\n", ""),
+            ):
+                calls = []
+
+                def _np_runner(argv, **_kw):
+                    calls.append(list(argv))
+                    return rc_in, out_in, err_in
+
+                rc_np, _, _, used_su = phone_tethering._run_shell_with_su_fallback(
+                    "adb", "PH-X", ["cmd", "appops", "set", phone_tethering.CLIENT_PACKAGE, "RUN_IN_BACKGROUND", "allow"],
+                    devlock_bin=None, owner=None, runner=_np_runner,
+                )
+                self.assertEqual(rc_np, rc_in)
+                self.assertFalse(used_su)
+                self.assertEqual(len(calls), 1)
+
+            # Direct argv symmetrically shlex-quotes tokens containing spaces/metacharacters
+            sym_calls = []
+
+            def _sym_runner(argv, **_kw):
+                sym_calls.append(list(argv))
+                return 0, "ok\n", ""
+
+            phone_tethering._run_shell_with_su_fallback(
+                "adb", "PH-X", ["echo", "hello world;id"], devlock_bin=None, owner=None, runner=_sym_runner
+            )
+            self.assertEqual(sym_calls, [["adb", "-s", "PH-X", "shell", "echo", "'hello world;id'"]])
+
+            # Multi-line dirty cgroup.freeze value ("1\n0\n") is rejected without write attempt
+            dirty_cg_calls = []
+
+            def dirty_cg_runner(argv, **_kw):
+                dirty_cg_calls.append(list(argv))
+                if "packages" in argv:
+                    return 0, "package:com.genymobile.gnirehtet uid:10347\n", ""
+                return 0, "1\n0\n", ""
+
+            cg_dirty = phone_tethering._unfreeze_client_cgroup(
+                "adb", "PH-DIRTY", devlock_bin=None, owner=None, runner=dirty_cg_runner
+            )
+            self.assertEqual(cg_dirty, {"checked": False, "uid": "10347", "was_frozen": False, "unfrozen": False})
+            self.assertEqual(len(dirty_cg_calls), 2)
+
+            # _run_cmd decodes UTF-8 safely under LC_ALL=C and returns rc=-1 on invalid UTF-8 bytes
+            rc_utf8, out_utf8, _ = phone_tethering._run_cmd(
+                [sys.executable, "-c", 'import sys; sys.stdout.buffer.write("<!-- 中文注释 -->\\n".encode("utf-8"))'],
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            self.assertEqual(rc_utf8, 0)
+            self.assertIn("中文注释", out_utf8)
+            rc_bad_utf8, out_bad_utf8, _ = phone_tethering._run_cmd(
+                [sys.executable, "-c", 'import sys; sys.stdout.buffer.write(b"\\xff\\xfe<filter-conf/>")'],
+            )
+            self.assertEqual(rc_bad_utf8, -1)
+            self.assertEqual(out_bad_utf8, "")
+
+            # Missing cgroup file (e.g. older kernel) does NOT invoke su fallback
+            missing_cg_calls = []
+
+            def missing_cg_runner(argv, **_kw):
+                missing_cg_calls.append(list(argv))
+                if "packages" in argv:
+                    return 0, "package:com.genymobile.gnirehtet uid:10347\n", ""
+                return 1, "", "cat: /sys/fs/cgroup/uid_10347/cgroup.freeze: No such file or directory"
+
+            cg_missing = phone_tethering._unfreeze_client_cgroup(
+                "adb", "PH-OLDKERNEL", devlock_bin=None, owner=None, runner=missing_cg_runner
+            )
+            self.assertEqual(cg_missing, {"checked": False, "uid": "10347", "was_frozen": False, "unfrozen": False})
+            self.assertEqual(len(missing_cg_calls), 2)
+
+            # Non-root device with permission-denied cgroup.freeze degrades gracefully (no exception, no write attempt)
+            non_root_calls = []
+
+            def non_root_runner(argv, **_kw):
+                non_root_calls.append(list(argv))
+                if "packages" in argv:
+                    return 0, "package:com.genymobile.gnirehtet uid:10347\n", ""
+                if argv[-2:] == ["cat", "/sys/fs/cgroup/uid_10347/cgroup.freeze"]:
+                    return 1, "", "Permission denied"
+                return 127, "", "su: inaccessible or not found"
+
+            cg_nr = phone_tethering._unfreeze_client_cgroup(
+                "adb", "PH-NOROOT", devlock_bin=None, owner=None, runner=non_root_runner
+            )
+            self.assertEqual(cg_nr, {"checked": False, "uid": "10347", "was_frozen": False, "unfrozen": False})
+            self.assertEqual(len(non_root_calls), 3)
+
+    def test_oplus_hans_whitelist_real_file_faults_and_rollback(self):
+        """Real filesystem + POSIX sh tests for `_ensure_oplus_hans_whitelist`:
+        - Normal update preserves inode, updates XML cleanly, cleans temp/backup, uses ACTION_TIMEOUT_S;
+        - Empty (0B), truncated (12B), and same-length corrupted (flipped first byte / 100->101) staging
+          files are rejected by SHA-256 before truncating target;
+        - Source read failure & partial 7B write failure roll back to exact 69B original;
+        - Mid-write timeout after 7B written recovers exact 69B original via `finally` without blindly deleting `.bak`;
+        - Double failure (7B write fails AND rollback fails) preserves intact 69B `.bak` and reports `backup_preserved`;
+        - Symlink target is rejected untouched; pre-start write timeout still cleans remote staging files;
+        - Host ENOSPC during staging write leaves no host temp file and does not crash `enable`."""
+        orig_xml = (
+            '<filter-conf>\n    <whitePkg name="com.other" category="1"/>\n</filter-conf>\n'
+        )
+        orig_bytes = orig_xml.encode("utf-8")
+
+        def run_scenario(mode):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                dev_tmp_dir = tmp_path / "dev_tmp"
+                dev_tmp_dir.mkdir()
+                real_target = tmp_path / "sys_elsa_config_list.xml"
+                real_target.write_bytes(orig_bytes)
+                orig_inode = real_target.stat().st_ino
+                target_arg = str(real_target)
+                if mode == "symlink":
+                    link_path = tmp_path / "sys_elsa_link.xml"
+                    os.symlink(real_target, link_path)
+                    target_arg = str(link_path)
+
+                shim_dir = tmp_path / "shim_bin"
+                shim_dir.mkdir()
+                real_cat = shutil.which("cat")
+                if mode in ("read_error", "partial_7b", "mid_write_timeout", "double_fail_rollback"):
+                    flag_file = tmp_path / "cat_fail_once.flag"
+                    flag_file.write_text("1", encoding="utf-8")
+                    cat_shim = shim_dir / "cat"
+                    if mode == "read_error":
+                        cat_shim.write_text(
+                            f"#!/bin/sh\n"
+                            f'case "$1" in\n'
+                            f"  {dev_tmp_dir}/pf-elsa-*.xml)\n"
+                            f"    if [ -f {shlex.quote(str(flag_file))} ]; then\n"
+                            f"      rm -f {shlex.quote(str(flag_file))}\n"
+                            f'      echo "cat: read error" >&2\n'
+                            f"      exit 1\n"
+                            f"    fi;;\n"
+                            f"esac\n"
+                            f'exec {shlex.quote(real_cat)} "$@"\n',
+                            encoding="utf-8",
+                        )
+                    elif mode == "partial_7b":
+                        cat_shim.write_text(
+                            f"#!/bin/sh\n"
+                            f'case "$1" in\n'
+                            f"  {dev_tmp_dir}/pf-elsa-*.xml)\n"
+                            f"    if [ -f {shlex.quote(str(flag_file))} ]; then\n"
+                            f"      rm -f {shlex.quote(str(flag_file))}\n"
+                            f'      head -c 7 "$1"\n'
+                            f"      exit 1\n"
+                            f"    fi;;\n"
+                            f"esac\n"
+                            f'exec {shlex.quote(real_cat)} "$@"\n',
+                            encoding="utf-8",
+                        )
+                    elif mode == "mid_write_timeout":
+                        # Write 7 bytes then block until subprocess timeout kills it
+                        cat_shim.write_text(
+                            f"#!/bin/sh\n"
+                            f'case "$1" in\n'
+                            f"  {dev_tmp_dir}/pf-elsa-*.xml)\n"
+                            f"    if [ -f {shlex.quote(str(flag_file))} ]; then\n"
+                            f"      rm -f {shlex.quote(str(flag_file))}\n"
+                            f'      head -c 7 "$1"\n'
+                            f"      sleep 30\n"
+                            f"      exit 1\n"
+                            f"    fi;;\n"
+                            f"esac\n"
+                            f'exec {shlex.quote(real_cat)} "$@"\n',
+                            encoding="utf-8",
+                        )
+                    else:  # double_fail_rollback: both write from .xml AND rollback from .bak fail
+                        cat_shim.write_text(
+                            f"#!/bin/sh\n"
+                            f'case "$1" in\n'
+                            f"  {dev_tmp_dir}/pf-elsa-*.xml)\n"
+                            f'    head -c 7 "$1"\n'
+                            f"    exit 1;;\n"
+                            f"  {dev_tmp_dir}/pf-elsa-*.bak)\n"
+                            f'    echo "cat: rollback ENOSPC" >&2\n'
+                            f"    exit 1;;\n"
+                            f"esac\n"
+                            f'exec {shlex.quote(real_cat)} "$@"\n',
+                            encoding="utf-8",
+                        )
+                    os.chmod(cat_shim, 0o755)
+
+                timeouts = []
+                mid_timeout_snapshot = {}
+
+                def map_dev_path(p):
+                    return p.replace("/data/local/tmp/", f"{dev_tmp_dir}/")
+
+                def real_sh_runner(argv, **kw):
+                    timeouts.append((argv, kw.get("timeout")))
+                    rest = argv[3:] if argv[:3] == ["adb", "-s", "PH-FAULT"] else argv
+                    if rest == ["shell", "getprop", "sys.hans.enable"]:
+                        return 0, "true\n", ""
+                    if len(rest) == 3 and rest[0] == "push":
+                        src = Path(rest[1]).read_bytes()
+                        dst = Path(map_dev_path(rest[2]))
+                        if mode == "empty_tmp":
+                            dst.write_bytes(b"")
+                        elif mode == "short_12b":
+                            dst.write_bytes(src[:12])
+                        elif mode == "flip_first_byte":
+                            dst.write_bytes(b"X" + src[1:])
+                        elif mode == "tamper_101":
+                            tampered = src.replace(b'category="100"', b'category="101"', 1)
+                            assert len(tampered) == len(src)
+                            dst.write_bytes(tampered)
+                        else:
+                            dst.write_bytes(src)
+                        return 0, "pushed\n", ""
+                    if len(rest) == 2 and rest[0] == "shell" and rest[1].startswith("su -c "):
+                        inner = shlex.split(rest[1])[2]
+                        mapped = map_dev_path(inner)
+                        is_write_cmd = "cp " in mapped and "sha256sum" in mapped
+                        is_cleanup_cmd = "if [ ! -e " in mapped and "sha256sum" in mapped
+                        if mode == "write_timeout" and is_write_cmd:
+                            return -1, "", "timed out"
+                        env = dict(os.environ)
+                        if mode in ("read_error", "partial_7b", "mid_write_timeout", "double_fail_rollback") and (
+                            is_write_cmd or (mode == "double_fail_rollback" and is_cleanup_cmd)
+                        ):
+                            env["PATH"] = f"{shim_dir}:{env.get('PATH', '')}"
+                        proc = subprocess.Popen(
+                            ["/bin/sh", "-c", mapped],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            env=env,
+                            start_new_session=True,
+                        )
+                        try:
+                            out_p, err_p = proc.communicate(
+                                timeout=(0.4 if mode == "mid_write_timeout" and is_write_cmd else 10.0)
+                            )
+                            return proc.returncode, out_p, err_p
+                        except subprocess.TimeoutExpired as exc:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except OSError:
+                                proc.kill()
+                            proc.communicate()
+                            mid_timeout_snapshot["target_bytes"] = real_target.read_bytes()
+                            mid_timeout_snapshot["bak_files"] = {
+                                p.name: p.read_bytes() for p in dev_tmp_dir.glob("*.bak")
+                            }
+                            return -1, "", str(exc)
+                    if rest[:2] == ["shell", "rm"]:
+                        for p in rest[3:]:
+                            try:
+                                os.unlink(map_dev_path(p))
+                            except OSError:
+                                pass
+                        return 0, "", ""
+                    return 1, "", f"unexpected {argv}"
+
+                res = phone_tethering._ensure_oplus_hans_whitelist(
+                    "adb",
+                    "PH-FAULT",
+                    devlock_bin=None,
+                    owner=None,
+                    runner=real_sh_runner,
+                    target_path=target_arg,
+                )
+                leftover = {p.name: p.read_bytes() for p in dev_tmp_dir.iterdir()}
+                return res, real_target.read_bytes(), real_target.stat().st_ino, orig_inode, leftover, timeouts, mid_timeout_snapshot
+
+        # 1. Happy path: updated, inode preserved, exact XML valid, temp/backup cleaned, ACTION_TIMEOUT_S used
+        res_ok, data_ok, ino_ok, orig_ino, leftover_ok, timeouts_ok, _ = run_scenario("ok")
+        self.assertEqual(res_ok, {"applicable": True, "exempt": True, "updated": True})
+        self.assertEqual(ino_ok, orig_ino)
+        self.assertEqual(leftover_ok, {})
+        root_ok = ET.fromstring(data_ok.decode("utf-8"))
+        self.assertTrue(
+            any(c.tag == "whitePkg" and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE and c.attrib.get("category") == "100" for c in root_ok)
+        )
+        su_timeouts = [t for a, t in timeouts_ok if len(a) >= 5 and a[4].startswith("su -c ")]
+        self.assertTrue(su_timeouts and all(t == phone_tethering.ACTION_TIMEOUT_S for t in su_timeouts))
+
+        # 2. All recoverable/rejected fault modes preserve/recover exact 69B original & inode and clean staging files
+        for fault_mode in (
+            "empty_tmp",
+            "short_12b",
+            "flip_first_byte",
+            "tamper_101",
+            "read_error",
+            "partial_7b",
+            "mid_write_timeout",
+            "symlink",
+            "write_timeout",
+        ):
+            res_f, data_f, ino_f, orig_ino_f, leftover_f, _, mid_snap = run_scenario(fault_mode)
+            self.assertEqual(res_f, {"applicable": True, "exempt": False, "updated": False}, fault_mode)
+            self.assertEqual(data_f, orig_bytes, fault_mode)
+            self.assertEqual(ino_f, orig_ino_f, fault_mode)
+            self.assertEqual(leftover_f, {}, fault_mode)
+            if fault_mode == "mid_write_timeout":
+                self.assertEqual(len(mid_snap["target_bytes"]), 7)
+                self.assertEqual(list(mid_snap["bak_files"].values()), [orig_bytes])
+
+        # 3. Double failure (7B partial write AND rollback both fail): disposable .xml deleted, intact 69B .bak PRESERVED
+        res_df, _data_df, ino_df, orig_ino_df, leftover_df, _, _ = run_scenario("double_fail_rollback")
+        self.assertFalse(res_df["updated"])
+        self.assertEqual(res_df.get("backup_status"), "preserved")
+        self.assertIn("backup_preserved", res_df)
+        self.assertTrue(res_df["backup_preserved"].endswith(".bak"))
+        self.assertEqual(ino_df, orig_ino_df)
+        bak_name = os.path.basename(res_df["backup_preserved"])
+        self.assertEqual(list(leftover_df.keys()), [bak_name])
+        self.assertEqual(leftover_df[bak_name], orig_bytes)
+
+        # 4. Host timeout while remote writer is STILL active, then late writer fails:
+        #    flock prevents cleanup from racing or deleting .bak; late writer safely restores exact 69B original
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dev_tmp_dir = tmp_path / "dev_tmp"
+            dev_tmp_dir.mkdir()
+            real_target = tmp_path / "sys_elsa_config_list.xml"
+            real_target.write_bytes(orig_bytes)
+            orig_inode = real_target.stat().st_ino
+            started_flag = tmp_path / "writer_at_7b.flag"
+            release_flag = tmp_path / "release_writer.flag"
+            shim_dir = tmp_path / "shim_bin"
+            shim_dir.mkdir()
+            real_cat = shutil.which("cat")
+            cat_shim = shim_dir / "cat"
+            cat_shim.write_text(
+                f"#!/bin/sh\n"
+                f'case "$1" in\n'
+                f"  {dev_tmp_dir}/pf-elsa-*.xml)\n"
+                f'    head -c 7 "$1"\n'
+                f"    touch {shlex.quote(str(started_flag))}\n"
+                f"    i=0\n"
+                f"    while [ ! -f {shlex.quote(str(release_flag))} ] && [ $i -lt 100 ]; do\n"
+                f"      sleep 0.05\n"
+                f"      i=$((i + 1))\n"
+                f"    done\n"
+                f"    exit 1;;\n"
+                f"esac\n"
+                f'exec {shlex.quote(real_cat)} "$@"\n',
+                encoding="utf-8",
+            )
+            os.chmod(cat_shim, 0o755)
+            live_writer = []
+
+            def map_p(p):
+                return p.replace("/data/local/tmp/", f"{dev_tmp_dir}/")
+
+            def late_writer_runner(argv, **_kw):
+                rest = argv[3:] if argv[:3] == ["adb", "-s", "PH-LATE"] else argv
+                if rest == ["shell", "getprop", "sys.hans.enable"]:
+                    return 0, "true\n", ""
+                if len(rest) == 3 and rest[0] == "push":
+                    Path(map_p(rest[2])).write_bytes(Path(rest[1]).read_bytes())
+                    return 0, "pushed\n", ""
+                if len(rest) == 2 and rest[0] == "shell" and rest[1].startswith("su -c "):
+                    inner = shlex.split(rest[1])[2]
+                    mapped = map_p(inner)
+                    is_write = "cp " in mapped and "sha256sum" in mapped
+                    env = dict(os.environ)
+                    if is_write:
+                        env["PATH"] = f"{shim_dir}:{env.get('PATH', '')}"
+                        proc = subprocess.Popen(
+                            ["/bin/sh", "-c", mapped],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            env=env,
+                        )
+                        live_writer.append(proc)
+                        deadline = time.monotonic() + 5.0
+                        while not started_flag.exists() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        # Simulate host timeout while remote writer stays alive
+                        return -1, "", "host timed out while remote writer still running"
+                    rc, out, err = phone_tethering._run_cmd(["/bin/sh", "-c", mapped], env=env, timeout=10.0)
+                    return rc, out, err
+                return 1, "", f"unexpected {argv}"
+
+            try:
+                res_late = phone_tethering._ensure_oplus_hans_whitelist(
+                    "adb",
+                    "PH-LATE",
+                    devlock_bin=None,
+                    owner=None,
+                    runner=late_writer_runner,
+                    target_path=str(real_target),
+                )
+                self.assertFalse(res_late["updated"])
+                self.assertEqual(res_late.get("backup_status"), "unknown")
+                self.assertNotIn("backup_preserved", res_late)
+                self.assertIn("backup_candidate", res_late)
+                # Writer is still running and intact 69B backup was NOT deleted
+                self.assertEqual(len(live_writer), 1)
+                self.assertIsNone(live_writer[0].poll())
+                bak_files = list(dev_tmp_dir.glob("*.bak"))
+                self.assertEqual(len(bak_files), 1)
+                self.assertEqual(bak_files[0].read_bytes(), orig_bytes)
+                # Release the late writer so it fails and performs its own rollback
+                release_flag.write_text("go\n", encoding="utf-8")
+                live_writer[0].communicate(timeout=5.0)
+                self.assertEqual(live_writer[0].returncode, 14)
+                self.assertEqual(real_target.read_bytes(), orig_bytes)
+                self.assertEqual(real_target.stat().st_ino, orig_inode)
+                self.assertEqual(list(dev_tmp_dir.iterdir()), [])
+            finally:
+                release_flag.write_text("go\n", encoding="utf-8")
+                for p in live_writer:
+                    if p.poll() is None:
+                        p.kill()
+                    p.communicate()
+
+        # 5. Push failure + cleanup rejected MUST NOT report backup_preserved (backup was never created);
+        #    write rejected + cleanup rejected reports backup_status="unknown" + backup_candidate (not backup_preserved)
+        def push_fail_runner(argv, **_kw):
+            rest = argv[3:]
+            if rest == ["shell", "getprop", "sys.hans.enable"]:
+                return 0, "true\n", ""
+            if rest[0] == "shell" and rest[1].startswith("su -c ") and "cat " in rest[1]:
+                return 0, orig_xml, ""
+            if rest[0] == "push":
+                return 1, "", "push denied"
+            return 1, "", "rm denied"
+
+        res_pf = phone_tethering._ensure_oplus_hans_whitelist(
+            "adb", "PH-PF", devlock_bin=None, owner=None, runner=push_fail_runner
+        )
+        self.assertEqual(res_pf, {"applicable": True, "exempt": False, "updated": False})
+
+        def write_and_cleanup_rejected_runner(argv, **_kw):
+            rest = argv[3:]
+            if rest == ["shell", "getprop", "sys.hans.enable"]:
+                return 0, "true\n", ""
+            if rest[0] == "shell" and rest[1].startswith("su -c ") and "cat " in rest[1] and "flock" not in rest[1]:
+                return 0, orig_xml, ""
+            if rest[0] == "push":
+                return 0, "pushed\n", ""
+            return 126, "", "su rejected"
+
+        res_wcr = phone_tethering._ensure_oplus_hans_whitelist(
+            "adb", "PH-WCR", devlock_bin=None, owner=None, runner=write_and_cleanup_rejected_runner
+        )
+        self.assertFalse(res_wcr["updated"])
+        self.assertEqual(res_wcr.get("backup_status"), "unknown")
+        self.assertIn("backup_candidate", res_wcr)
+        self.assertNotIn("backup_preserved", res_wcr)
+
+        # 6. 72-byte CRLF XML end-to-end through real `_run_cmd`: preserves exact raw bytes for SHA-256 and updates cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dev_tmp_dir = tmp_path / "dev_tmp"
+            dev_tmp_dir.mkdir()
+            crlf_bytes = orig_bytes.replace(b"\n", b"\r\n")
+            self.assertEqual(len(crlf_bytes), len(orig_bytes) + 3)
+            crlf_target = tmp_path / "sys_elsa_crlf.xml"
+            crlf_target.write_bytes(crlf_bytes)
+            orig_inode = crlf_target.stat().st_ino
+
+            def crlf_real_run_cmd_runner(argv, **kw):
+                rest = argv[3:] if argv[:3] == ["adb", "-s", "PH-CRLF"] else argv
+                if rest == ["shell", "getprop", "sys.hans.enable"]:
+                    return 0, "true\n", ""
+                if len(rest) == 3 and rest[0] == "push":
+                    dst = Path(rest[2].replace("/data/local/tmp/", f"{dev_tmp_dir}/"))
+                    dst.write_bytes(Path(rest[1]).read_bytes())
+                    return 0, "pushed\n", ""
+                if len(rest) == 2 and rest[0] == "shell" and rest[1].startswith("su -c "):
+                    inner = shlex.split(rest[1])[2].replace("/data/local/tmp/", f"{dev_tmp_dir}/")
+                    return phone_tethering._run_cmd(["/bin/sh", "-c", inner], timeout=kw.get("timeout", 10.0))
+                return 1, "", f"unexpected {argv}"
+
+            res_crlf = phone_tethering._ensure_oplus_hans_whitelist(
+                "adb",
+                "PH-CRLF",
+                devlock_bin=None,
+                owner=None,
+                runner=crlf_real_run_cmd_runner,
+                target_path=str(crlf_target),
+            )
+            self.assertEqual(res_crlf, {"applicable": True, "exempt": True, "updated": True})
+            self.assertEqual(crlf_target.stat().st_ino, orig_inode)
+            updated_crlf = crlf_target.read_bytes()
+            self.assertIn(b"\r\n", updated_crlf)
+            root_crlf = ET.fromstring(updated_crlf.decode("utf-8"))
+            self.assertTrue(
+                any(
+                    c.tag == "whitePkg"
+                    and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE
+                    and c.attrib.get("category") == "100"
+                    for c in root_crlf
+                )
+            )
+            self.assertEqual(list(dev_tmp_dir.iterdir()), [])
+
+        # 3. Host ENOSPC during staging write: cleans host temp file and does not raise
+        with tempfile.TemporaryDirectory() as tmp:
+            created = []
+            real_mkstemp = tempfile.mkstemp
+
+            def tracked_mkstemp(*args, **kwargs):
+                kwargs["dir"] = tmp
+                fd, path = real_mkstemp(*args, **kwargs)
+                created.append(path)
+                return fd, path
+
+            class _FullFile:
+                def __init__(self, fd):
+                    self._fd = fd
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    os.close(self._fd)
+                    return False
+
+                def write(self, _data):
+                    raise OSError(28, "No space left on device")
+
+            def enospc_runner(argv, **_kw):
+                rest = argv[3:]
+                if rest == ["shell", "getprop", "sys.hans.enable"]:
+                    return 0, "true\n", ""
+                if rest[0] == "shell" and rest[1].startswith("su -c "):
+                    return 0, orig_xml, ""
+                return 1, "", "should not reach push"
+
+            with mock.patch.object(phone_tethering.tempfile, "mkstemp", side_effect=tracked_mkstemp), \
+                 mock.patch.object(phone_tethering.os, "fdopen", side_effect=lambda fd, *_a, **_kw: _FullFile(fd)):
+                res_enospc = phone_tethering._ensure_oplus_hans_whitelist(
+                    "adb", "PH-ENOSPC", devlock_bin=None, owner=None, runner=enospc_runner
+                )
+            self.assertEqual(res_enospc, {"applicable": True, "exempt": False, "updated": False})
+            self.assertEqual(len(created), 1)
+            self.assertFalse(os.path.exists(created[0]))
 
 
 class _FakeFleet:
