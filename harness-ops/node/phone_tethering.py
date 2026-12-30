@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -28,6 +29,7 @@ from device_registry import DeviceRegistry, RegistryError
 DEFAULT_SERVICE = "gnirehtet-relay.service"
 DEFAULT_PORT = 31416
 CLIENT_PACKAGE = "com.genymobile.gnirehtet"
+OPLUS_ELSA_CONFIG_PATH = "/data/oplus/os/bpm/sys_elsa_config_list.xml"
 SERIAL_RE = re.compile(r"[A-Za-z0-9._:@-]{1,128}\Z")
 INET_RE = re.compile(r"\binet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+)")
 PROBE_TIMEOUT_S = 3.0
@@ -230,6 +232,124 @@ def _unfreeze_client_cgroup(adb_bin, serial, *, devlock_bin, owner, runner, pack
         return {"checked": True, "uid": uid, "was_frozen": True, "unfrozen": False}
     print(f"[info] unfroze cgroup {freeze_path}", flush=True)
     return {"checked": True, "uid": uid, "was_frozen": True, "unfrozen": True}
+
+
+def _upsert_oplus_hans_whitelist_xml(xml_text, package=CLIENT_PACKAGE):
+    """Ensure `<whitePkg name="<package>" category="100"/>` is present in ColorOS
+    `sys_elsa_config_list.xml`. Returns `(new_xml_or_None, status)` where status is
+    one of `"already_exempt"`, `"added"`, `"updated"`, or `"invalid_xml"`."""
+    if not xml_text or "<filter-conf" not in xml_text or "</filter-conf>" not in xml_text:
+        return None, "invalid_xml"
+    comment_spans = [(c.start(), c.end()) for c in re.finditer(r"<!--.*?-->", xml_text, re.DOTALL)]
+
+    def _in_comment(pos):
+        return any(s <= pos < e for s, e in comment_spans)
+
+    tag_re = re.compile(r"<whitePkg\b([^>]*?)(/?)>")
+    name_re = re.compile(r"""\bname\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+    cat_re = re.compile(r"""\bcategory\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+    first_white_pos = None
+    for m in tag_re.finditer(xml_text):
+        if _in_comment(m.start()):
+            continue
+        if first_white_pos is None:
+            first_white_pos = m.start()
+        attrs = m.group(1)
+        nm = name_re.search(attrs)
+        if not nm:
+            continue
+        pkg_val = nm.group(1) if nm.group(1) is not None else nm.group(2)
+        if pkg_val != package:
+            continue
+        cm = cat_re.search(attrs)
+        if cm:
+            cat_val = cm.group(1) if cm.group(1) is not None else cm.group(2)
+            if cat_val == "100":
+                return None, "already_exempt"
+            new_attrs = cat_re.sub('category="100"', attrs, count=1)
+        else:
+            new_attrs = attrs.rstrip() + ' category="100"'
+        new_tag = f"<whitePkg{new_attrs}{m.group(2)}>"
+        return xml_text[:m.start()] + new_tag + xml_text[m.end():], "updated"
+    entry = f'    <whitePkg name="{package}" category="100"/>\n'
+    if first_white_pos is not None:
+        line_start = xml_text.rfind("\n", 0, first_white_pos)
+        insert_at = 0 if line_start < 0 else line_start + 1
+        return xml_text[:insert_at] + entry + xml_text[insert_at:], "added"
+    end_pos = xml_text.rfind("</filter-conf>")
+    return xml_text[:end_pos] + entry + xml_text[end_pos:], "added"
+
+
+def _ensure_oplus_hans_whitelist(adb_bin, serial, *, devlock_bin, owner, runner, package=CLIENT_PACKAGE):
+    """On ColorOS / Oplus devices with Hans freezer enabled (`sys.hans.enable == true`),
+    ensure `package` has a `category="100"` (forcewhite) entry in `sys_elsa_config_list.xml`
+    via an in-place write (`cat tmp > target`) so inode/SELinux context are preserved and
+    `OplusHansManager`'s FileObserver hot-reloads and removes the UID from its freezer state
+    machine. Gracefully no-ops on non-Oplus or non-root devices."""
+    rc_prop, out_prop, _ = runner(
+        _with_devlock([adb_bin, "-s", serial, "shell", "getprop", "sys.hans.enable"], devlock_bin, owner, serial),
+        timeout=PROBE_TIMEOUT_S,
+    )
+    if rc_prop != 0 or (out_prop or "").strip().lower() not in ("true", "1"):
+        return {"applicable": False, "exempt": False, "updated": False}
+    rc_rd, out_rd, _ = runner(
+        _with_devlock(
+            [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(f'cat {OPLUS_ELSA_CONFIG_PATH}')}"],
+            devlock_bin, owner, serial,
+        ),
+        timeout=PROBE_TIMEOUT_S,
+    )
+    if rc_rd != 0 or not (out_rd or "").strip():
+        return {"applicable": True, "exempt": False, "updated": False}
+    new_xml, status = _upsert_oplus_hans_whitelist_xml(out_rd, package=package)
+    if status == "already_exempt":
+        return {"applicable": True, "exempt": True, "updated": False}
+    if new_xml is None:
+        print(f"[warn] skipping Hans whitelist update: unexpected {OPLUS_ELSA_CONFIG_PATH} format", flush=True)
+        return {"applicable": True, "exempt": False, "updated": False}
+
+    dev_tmp = f"/data/local/tmp/pf-elsa-{os.getpid()}-{secrets.token_hex(6)}.xml"
+    local_tmp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="pf-elsa-", suffix=".xml", delete=False) as tf:
+            tf.write(new_xml)
+            local_tmp = tf.name
+        rc_push, out_push, err_push = runner(
+            _with_devlock([adb_bin, "-s", serial, "push", local_tmp, dev_tmp], devlock_bin, owner, serial),
+            timeout=ACTION_TIMEOUT_S,
+        )
+        if rc_push != 0:
+            msg = (err_push or out_push or f"exit {rc_push}").strip()
+            print(f"[warn] push Hans whitelist staging file failed (exit {rc_push}): {msg}", flush=True)
+            runner(
+                _with_devlock([adb_bin, "-s", serial, "shell", "rm", "-f", dev_tmp], devlock_bin, owner, serial),
+                timeout=PROBE_TIMEOUT_S,
+            )
+            return {"applicable": True, "exempt": False, "updated": False}
+        write_cmd = (
+            f"test -s {shlex.quote(dev_tmp)} && "
+            f"cat {shlex.quote(dev_tmp)} > {OPLUS_ELSA_CONFIG_PATH}; "
+            f"rc=$?; rm -f {shlex.quote(dev_tmp)}; exit $rc"
+        )
+        rc_wr, out_wr, err_wr = runner(
+            _with_devlock(
+                [adb_bin, "-s", serial, "shell", f"su -c {shlex.quote(write_cmd)}"],
+                devlock_bin, owner, serial,
+            ),
+            timeout=PROBE_TIMEOUT_S,
+        )
+        if rc_wr != 0:
+            msg = (err_wr or out_wr or f"exit {rc_wr}").strip()
+            print(f"[warn] update {OPLUS_ELSA_CONFIG_PATH} failed (exit {rc_wr}): {msg}", flush=True)
+            return {"applicable": True, "exempt": False, "updated": False}
+        print(f"[info] updated {OPLUS_ELSA_CONFIG_PATH} ({status} {package} category=100)", flush=True)
+        return {"applicable": True, "exempt": True, "updated": True}
+    finally:
+        if local_tmp:
+            try:
+                os.unlink(local_tmp)
+            except OSError:
+                pass
 
 
 def validate_tethering_argv(argv):
@@ -655,6 +775,10 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
                 suffix = " (after su fallback)" if used_su else ""
                 print(f"[warn] {desc} failed{suffix} (exit {rc_prep}): {msg}", flush=True)
 
+        hans_res = _ensure_oplus_hans_whitelist(
+            adb_bin, serial, devlock_bin=devlock_bin, owner=owner, runner=runner
+        )
+
         cmd = [bin_path, "start"]
         if int(port) != DEFAULT_PORT:
             cmd += ["-p", str(int(port))]
@@ -682,6 +806,8 @@ def _execute_phone_action(action, serial, *, adb_bin, gnirehtet_bin, service_nam
 
         note = "" if probed["active"] else "已发起启动，如首次开启请在手机屏幕确认 VPN 授权"
         audit_detail = f"state={probed['state']} tun0={probed['tun0_ip']} bg_exempt={probed['background_exempt']}"
+        if hans_res.get("updated"):
+            audit_detail += " hans_whitelist=updated"
         if cgroup_res.get("unfrozen"):
             audit_detail += f" unfrozen_uid={cgroup_res['uid']}"
         record_audit(db_path, actor, "enable", serial, True, audit_detail)

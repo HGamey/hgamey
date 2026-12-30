@@ -7,6 +7,7 @@ from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import sys
@@ -227,6 +228,13 @@ class TetheringParserTests(unittest.TestCase):
                 "appops": {},
                 "deviceidle": False,
                 "cgroup_frozen": "1",
+                "elsa_xml": (
+                    '<?xml version="1.0" encoding="utf-8"?>\n'
+                    "<filter-conf>\n"
+                    '    <whitePkg name="com.coloros.soundrecorder" category="100"/>\n'
+                    "</filter-conf>\n"
+                ),
+                "pushed": {},
                 "commands": [],
             }
 
@@ -248,6 +256,11 @@ class TetheringParserTests(unittest.TestCase):
                         return 0, "package:/data/app/com.genymobile.gnirehtet/base.apk\n", ""
                     if rest == ["shell", "pm", "list", "packages", "-U", "com.genymobile.gnirehtet"]:
                         return 0, "package:com.genymobile.gnirehtet uid:10347\n", ""
+                    if rest == ["shell", "getprop", "sys.hans.enable"]:
+                        return 0, "true\n", ""
+                    if len(rest) == 3 and rest[0] == "push":
+                        state["pushed"][rest[2]] = Path(rest[1]).read_text(encoding="utf-8")
+                        return 0, "1 file pushed\n", ""
                     # Direct uid-2000 appops, deviceidle & cgroup read fail with permission errors
                     if rest[:3] == ["shell", "appops", "set"] or rest[:4] == ["shell", "cmd", "appops", "set"]:
                         return 255, "", "java.lang.SecurityException: uid 2000 does not have android.permission.MANAGE_APP_OPS_MODES."
@@ -260,6 +273,13 @@ class TetheringParserTests(unittest.TestCase):
                     # su -c fallback succeeds cleanly
                     if len(rest) == 2 and rest[0] == "shell" and rest[1].startswith("su -c "):
                         inner = rest[1]
+                        if f"cat {phone_tethering.OPLUS_ELSA_CONFIG_PATH}" in inner:
+                            return 0, state["elsa_xml"], ""
+                        if f"> {phone_tethering.OPLUS_ELSA_CONFIG_PATH}" in inner:
+                            m_tmp = re.search(r"(/data/local/tmp/pf-elsa-[^\s'\";]+)", inner)
+                            assert m_tmp and m_tmp.group(1) in state["pushed"]
+                            state["elsa_xml"] = state["pushed"].pop(m_tmp.group(1))
+                            return 0, "", ""
                         if "RUN_ANY_IN_BACKGROUND" in inner:
                             state["appops"]["RUN_ANY_IN_BACKGROUND"] = "allow"
                             return 0, "", ""
@@ -300,13 +320,54 @@ class TetheringParserTests(unittest.TestCase):
             self.assertTrue(res["phone"]["active"])
             self.assertTrue(res["phone"]["background_exempt"])
             self.assertEqual(state["cgroup_frozen"], "0")
+            self.assertIn('<whitePkg name="com.genymobile.gnirehtet" category="100"/>', state["elsa_xml"])
+            self.assertEqual(state["pushed"], {})
             self.assertEqual(state["appops"].get("RUN_ANY_IN_BACKGROUND"), "allow")
             self.assertEqual(state["appops"].get("RUN_IN_BACKGROUND"), "allow")
             self.assertEqual(state["appops"].get("ACTIVATE_VPN"), "allow")
             self.assertTrue(state["deviceidle"])
             with sqlite3.connect(db_path) as db:
                 detail = db.execute("SELECT detail FROM tethering_audit ORDER BY id DESC LIMIT 1").fetchone()[0]
+            self.assertIn("hans_whitelist=updated", detail)
             self.assertIn("unfrozen_uid=10347", detail)
+
+            # Second run is idempotent: already_exempt -> zero push / zero write
+            before_cmds = len(state["commands"])
+            res2 = phone_tethering._ensure_oplus_hans_whitelist(
+                "adb", "PH-COLOROS", devlock_bin=None, owner=None, runner=fake_runner
+            )
+            self.assertEqual(res2, {"applicable": True, "exempt": True, "updated": False})
+            self.assertEqual(len(state["commands"]) - before_cmds, 2)
+
+            # Non-Oplus device (sys.hans.enable empty): never invokes su
+            non_oplus_calls = []
+
+            def non_oplus_runner(argv, **_kw):
+                non_oplus_calls.append(list(argv))
+                return 0, "\n", ""
+
+            self.assertEqual(
+                phone_tethering._ensure_oplus_hans_whitelist(
+                    "adb", "PH-AOSP", devlock_bin=None, owner=None, runner=non_oplus_runner
+                ),
+                {"applicable": False, "exempt": False, "updated": False},
+            )
+            self.assertEqual(len(non_oplus_calls), 1)
+
+            # XML upsert helper edge cases: upgrade category="001" -> "100", ignore commented-out tag, reject malformed XML
+            upgraded, st_up = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                '<filter-conf>\n    <!-- <whitePkg name="com.genymobile.gnirehtet" category="100"/> -->\n'
+                '    <whitePkg name="com.genymobile.gnirehtet" category="001"/>\n</filter-conf>\n'
+            )
+            self.assertEqual(st_up, "updated")
+            self.assertIn('\n    <whitePkg name="com.genymobile.gnirehtet" category="100"/>\n', upgraded)
+            comment_only, st_co = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                '<filter-conf>\n    <!-- <whitePkg name="com.genymobile.gnirehtet" category="100"/> -->\n'
+                '    <whitePkg name="com.other.app" category="100"/>\n</filter-conf>\n'
+            )
+            self.assertEqual(st_co, "added")
+            self.assertIn('\n    <whitePkg name="com.genymobile.gnirehtet" category="100"/>\n    <whitePkg name="com.other.app"', comment_only)
+            self.assertEqual(phone_tethering._upsert_oplus_hans_whitelist_xml("not xml"), (None, "invalid_xml"))
 
             # Non-permission failure does NOT invoke su fallback
             non_perm_calls = []
