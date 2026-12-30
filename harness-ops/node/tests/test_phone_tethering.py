@@ -8,14 +8,18 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ET
 
 import test_core_flow_web_cli as core  # puts harness-ops/node on sys.path
 
@@ -210,6 +214,11 @@ class TetheringParserTests(unittest.TestCase):
         self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.other.pkg uid:10001\n"))
         self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347;rm\n"))
         self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:bad;rm\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347,,99910347\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347,99910347,\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:,10347\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:\uff11\uff10\uff13\uff14\uff17\n"))
+        self.assertIsNone(phone_tethering.parse_package_uid(0, "package:com.genymobile.gnirehtet uid:10347\n", package="bad;pkg"))
         self.assertIsNone(phone_tethering.parse_package_uid(1, "package:com.genymobile.gnirehtet uid:10347\n"))
 
     def test_coloros_security_exception_su_fallback_and_cgroup_unfreeze(self):
@@ -354,7 +363,47 @@ class TetheringParserTests(unittest.TestCase):
             )
             self.assertEqual(len(non_oplus_calls), 1)
 
-            # XML upsert helper edge cases: upgrade category="001" -> "100", ignore commented-out tag, reject malformed XML
+            # XML upsert helper edge cases:
+            # 1. Single-line valid XML inserts inside <filter-conf>, not before root
+            one_line, st_one = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                '<filter-conf><whitePkg name="other" category="1"/></filter-conf>'
+            )
+            self.assertEqual(st_one, "added")
+            root_one = ET.fromstring(one_line)
+            self.assertEqual(root_one.tag, "filter-conf")
+            self.assertTrue(
+                any(
+                    c.tag == "whitePkg"
+                    and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE
+                    and c.attrib.get("category") == "100"
+                    for c in root_one
+                )
+            )
+            # 2. Trailing comment containing </filter-conf> with no existing <whitePkg>
+            trail_c, st_tc = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                "<filter-conf>\n    <version>1</version>\n</filter-conf>\n<!-- </filter-conf> -->\n"
+            )
+            self.assertEqual(st_tc, "added")
+            root_tc = ET.fromstring(trail_c)
+            self.assertEqual(root_tc.tag, "filter-conf")
+            self.assertTrue(
+                any(c.tag == "whitePkg" and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE for c in root_tc)
+            )
+            # 3. Nested <whitePkg> is not treated as direct child; direct child is added cleanly
+            nested_xml, st_ne = phone_tethering._upsert_oplus_hans_whitelist_xml(
+                '<filter-conf><section><whitePkg name="com.genymobile.gnirehtet" category="001"/></section></filter-conf>'
+            )
+            self.assertEqual(st_ne, "added")
+            root_ne = ET.fromstring(nested_xml)
+            self.assertTrue(
+                any(
+                    c.tag == "whitePkg"
+                    and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE
+                    and c.attrib.get("category") == "100"
+                    for c in root_ne
+                )
+            )
+            # 4. Upgrade category="001" -> "100", ignore commented-out tag
             upgraded, st_up = phone_tethering._upsert_oplus_hans_whitelist_xml(
                 '<filter-conf>\n    <!-- <whitePkg name="com.genymobile.gnirehtet" category="100"/> -->\n'
                 '    <whitePkg name="com.genymobile.gnirehtet" category="001"/>\n</filter-conf>\n'
@@ -367,22 +416,80 @@ class TetheringParserTests(unittest.TestCase):
             )
             self.assertEqual(st_co, "added")
             self.assertIn('\n    <whitePkg name="com.genymobile.gnirehtet" category="100"/>\n    <whitePkg name="com.other.app"', comment_only)
-            self.assertEqual(phone_tethering._upsert_oplus_hans_whitelist_xml("not xml"), (None, "invalid_xml"))
+            # 5. Reject malformed / truncated / double-root XML & invalid package names
+            for bad_xml in (
+                "not xml",
+                "<filter-conf><section></filter-conf>",
+                "<filter-conf></filter-conf><broken",
+                "<other-root></other-root>",
+                "WARNING: su noise\n<filter-conf></filter-conf>",
+            ):
+                self.assertEqual(phone_tethering._upsert_oplus_hans_whitelist_xml(bad_xml), (None, "invalid_xml"))
+            for bad_pkg in ("", 'com.bad"pkg', "com.bad;rm", "com.bad pkg"):
+                self.assertEqual(
+                    phone_tethering._upsert_oplus_hans_whitelist_xml("<filter-conf></filter-conf>", package=bad_pkg),
+                    (None, "invalid_package"),
+                )
 
-            # Non-permission failure does NOT invoke su fallback
-            non_perm_calls = []
+            # Non-permission failures & success text MUST NOT invoke su fallback
+            for rc_in, out_in, err_in in (
+                (1, "", "Unknown operation"),
+                (2, "", "Error: option is not allowed in this mode"),
+                (0, "MANAGE_APP_OPS_MODES: granted\n", ""),
+            ):
+                calls = []
 
-            def non_perm_runner(argv, **_kw):
-                non_perm_calls.append(list(argv))
-                return 1, "", "Unknown operation"
+                def _np_runner(argv, **_kw):
+                    calls.append(list(argv))
+                    return rc_in, out_in, err_in
 
-            rc_np, _, _, used_su = phone_tethering._run_shell_with_su_fallback(
-                "adb", "PH-X", ["cmd", "appops", "set", phone_tethering.CLIENT_PACKAGE, "RUN_IN_BACKGROUND", "allow"],
-                devlock_bin=None, owner=None, runner=non_perm_runner,
+                rc_np, _, _, used_su = phone_tethering._run_shell_with_su_fallback(
+                    "adb", "PH-X", ["cmd", "appops", "set", phone_tethering.CLIENT_PACKAGE, "RUN_IN_BACKGROUND", "allow"],
+                    devlock_bin=None, owner=None, runner=_np_runner,
+                )
+                self.assertEqual(rc_np, rc_in)
+                self.assertFalse(used_su)
+                self.assertEqual(len(calls), 1)
+
+            # Direct argv symmetrically shlex-quotes tokens containing spaces/metacharacters
+            sym_calls = []
+
+            def _sym_runner(argv, **_kw):
+                sym_calls.append(list(argv))
+                return 0, "ok\n", ""
+
+            phone_tethering._run_shell_with_su_fallback(
+                "adb", "PH-X", ["echo", "hello world;id"], devlock_bin=None, owner=None, runner=_sym_runner
             )
-            self.assertEqual(rc_np, 1)
-            self.assertFalse(used_su)
-            self.assertEqual(len(non_perm_calls), 1)
+            self.assertEqual(sym_calls, [["adb", "-s", "PH-X", "shell", "echo", "'hello world;id'"]])
+
+            # Multi-line dirty cgroup.freeze value ("1\n0\n") is rejected without write attempt
+            dirty_cg_calls = []
+
+            def dirty_cg_runner(argv, **_kw):
+                dirty_cg_calls.append(list(argv))
+                if "packages" in argv:
+                    return 0, "package:com.genymobile.gnirehtet uid:10347\n", ""
+                return 0, "1\n0\n", ""
+
+            cg_dirty = phone_tethering._unfreeze_client_cgroup(
+                "adb", "PH-DIRTY", devlock_bin=None, owner=None, runner=dirty_cg_runner
+            )
+            self.assertEqual(cg_dirty, {"checked": False, "uid": "10347", "was_frozen": False, "unfrozen": False})
+            self.assertEqual(len(dirty_cg_calls), 2)
+
+            # _run_cmd decodes UTF-8 safely under LC_ALL=C and returns rc=-1 on invalid UTF-8 bytes
+            rc_utf8, out_utf8, _ = phone_tethering._run_cmd(
+                [sys.executable, "-c", 'import sys; sys.stdout.buffer.write("<!-- 中文注释 -->\\n".encode("utf-8"))'],
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            self.assertEqual(rc_utf8, 0)
+            self.assertIn("中文注释", out_utf8)
+            rc_bad_utf8, out_bad_utf8, _ = phone_tethering._run_cmd(
+                [sys.executable, "-c", 'import sys; sys.stdout.buffer.write(b"\\xff\\xfe<filter-conf/>")'],
+            )
+            self.assertEqual(rc_bad_utf8, -1)
+            self.assertEqual(out_bad_utf8, "")
 
             # Missing cgroup file (e.g. older kernel) does NOT invoke su fallback
             missing_cg_calls = []
@@ -415,6 +522,187 @@ class TetheringParserTests(unittest.TestCase):
             )
             self.assertEqual(cg_nr, {"checked": False, "uid": "10347", "was_frozen": False, "unfrozen": False})
             self.assertEqual(len(non_root_calls), 3)
+
+    def test_oplus_hans_whitelist_real_file_faults_and_rollback(self):
+        """Real filesystem + POSIX sh tests for `_ensure_oplus_hans_whitelist`:
+        - Normal update preserves inode, updates XML cleanly, cleans temp/backup, uses ACTION_TIMEOUT_S;
+        - Empty (0B) & truncated (12B) staging files are rejected before truncating target;
+        - Source read failure & partial 7B write failure roll back to exact 69B original;
+        - Symlink target is rejected untouched;
+        - Rejected/timed-out write command still cleans remote staging files in `finally`;
+        - Host ENOSPC during staging write leaves no host temp file and does not crash `enable`."""
+        orig_xml = (
+            '<filter-conf>\n    <whitePkg name="com.other" category="1"/>\n</filter-conf>\n'
+        )
+        orig_bytes = orig_xml.encode("utf-8")
+
+        def run_scenario(mode):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                dev_tmp_dir = tmp_path / "dev_tmp"
+                dev_tmp_dir.mkdir()
+                real_target = tmp_path / "sys_elsa_config_list.xml"
+                real_target.write_bytes(orig_bytes)
+                orig_inode = real_target.stat().st_ino
+                target_arg = str(real_target)
+                if mode == "symlink":
+                    link_path = tmp_path / "sys_elsa_link.xml"
+                    os.symlink(real_target, link_path)
+                    target_arg = str(link_path)
+
+                shim_dir = tmp_path / "shim_bin"
+                shim_dir.mkdir()
+                real_cat = shutil.which("cat")
+                if mode in ("read_error", "partial_7b"):
+                    flag_file = tmp_path / "cat_fail_once.flag"
+                    flag_file.write_text("1", encoding="utf-8")
+                    cat_shim = shim_dir / "cat"
+                    if mode == "read_error":
+                        cat_shim.write_text(
+                            f"#!/bin/sh\n"
+                            f'case "$1" in\n'
+                            f"  {dev_tmp_dir}/pf-elsa-*.xml)\n"
+                            f"    if [ -f {shlex.quote(str(flag_file))} ]; then\n"
+                            f"      rm -f {shlex.quote(str(flag_file))}\n"
+                            f'      echo "cat: read error" >&2\n'
+                            f"      exit 1\n"
+                            f"    fi;;\n"
+                            f"esac\n"
+                            f'exec {shlex.quote(real_cat)} "$@"\n',
+                            encoding="utf-8",
+                        )
+                    else:
+                        cat_shim.write_text(
+                            f"#!/bin/sh\n"
+                            f'case "$1" in\n'
+                            f"  {dev_tmp_dir}/pf-elsa-*.xml)\n"
+                            f"    if [ -f {shlex.quote(str(flag_file))} ]; then\n"
+                            f"      rm -f {shlex.quote(str(flag_file))}\n"
+                            f"      head -c 7 \"$1\"\n"
+                            f"      exit 1\n"
+                            f"    fi;;\n"
+                            f"esac\n"
+                            f'exec {shlex.quote(real_cat)} "$@"\n',
+                            encoding="utf-8",
+                        )
+                    os.chmod(cat_shim, 0o755)
+
+                timeouts = []
+
+                def map_dev_path(p):
+                    return p.replace("/data/local/tmp/", f"{dev_tmp_dir}/")
+
+                def real_sh_runner(argv, **kw):
+                    timeouts.append((argv, kw.get("timeout")))
+                    rest = argv[3:] if argv[:3] == ["adb", "-s", "PH-FAULT"] else argv
+                    if rest == ["shell", "getprop", "sys.hans.enable"]:
+                        return 0, "true\n", ""
+                    if len(rest) == 3 and rest[0] == "push":
+                        src = Path(rest[1]).read_bytes()
+                        dst = Path(map_dev_path(rest[2]))
+                        if mode == "empty_tmp":
+                            dst.write_bytes(b"")
+                        elif mode == "short_12b":
+                            dst.write_bytes(src[:12])
+                        else:
+                            dst.write_bytes(src)
+                        return 0, "pushed\n", ""
+                    if len(rest) == 2 and rest[0] == "shell" and rest[1].startswith("su -c "):
+                        inner = shlex.split(rest[1])[2]
+                        mapped = map_dev_path(inner)
+                        if mode == "write_timeout" and "cmp -s" in mapped:
+                            return -1, "", "timed out"
+                        env = dict(os.environ)
+                        if mode in ("read_error", "partial_7b") and "cmp -s" in mapped:
+                            env["PATH"] = f"{shim_dir}:{env.get('PATH', '')}"
+                        proc = subprocess.run(
+                            ["/bin/sh", "-c", mapped],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            env=env,
+                        )
+                        return proc.returncode, proc.stdout, proc.stderr
+                    if rest[:2] == ["shell", "rm"]:
+                        for p in rest[3:]:
+                            try:
+                                os.unlink(map_dev_path(p))
+                            except OSError:
+                                pass
+                        return 0, "", ""
+                    return 1, "", f"unexpected {argv}"
+
+                res = phone_tethering._ensure_oplus_hans_whitelist(
+                    "adb",
+                    "PH-FAULT",
+                    devlock_bin=None,
+                    owner=None,
+                    runner=real_sh_runner,
+                    target_path=target_arg,
+                )
+                return res, real_target.read_bytes(), real_target.stat().st_ino, orig_inode, list(dev_tmp_dir.iterdir()), timeouts
+
+        # 1. Happy path: updated, inode preserved, exact XML valid, temp/backup cleaned, ACTION_TIMEOUT_S used
+        res_ok, data_ok, ino_ok, orig_ino, leftover_ok, timeouts_ok = run_scenario("ok")
+        self.assertEqual(res_ok, {"applicable": True, "exempt": True, "updated": True})
+        self.assertEqual(ino_ok, orig_ino)
+        self.assertEqual(leftover_ok, [])
+        root_ok = ET.fromstring(data_ok.decode("utf-8"))
+        self.assertTrue(
+            any(c.tag == "whitePkg" and c.attrib.get("name") == phone_tethering.CLIENT_PACKAGE and c.attrib.get("category") == "100" for c in root_ok)
+        )
+        su_timeouts = [t for a, t in timeouts_ok if len(a) >= 5 and a[4].startswith("su -c ")]
+        self.assertTrue(su_timeouts and all(t == phone_tethering.ACTION_TIMEOUT_S for t in su_timeouts))
+
+        # 2. All fault modes preserve exact original bytes & inode and clean remote staging files
+        for fault_mode in ("empty_tmp", "short_12b", "read_error", "partial_7b", "symlink", "write_timeout"):
+            res_f, data_f, ino_f, orig_ino_f, leftover_f, _ = run_scenario(fault_mode)
+            self.assertEqual(res_f, {"applicable": True, "exempt": False, "updated": False}, fault_mode)
+            self.assertEqual(data_f, orig_bytes, fault_mode)
+            self.assertEqual(ino_f, orig_ino_f, fault_mode)
+            self.assertEqual(leftover_f, [], fault_mode)
+
+        # 3. Host ENOSPC during staging write: cleans host temp file and does not raise
+        with tempfile.TemporaryDirectory() as tmp:
+            created = []
+            real_mkstemp = tempfile.mkstemp
+
+            def tracked_mkstemp(*args, **kwargs):
+                kwargs["dir"] = tmp
+                fd, path = real_mkstemp(*args, **kwargs)
+                created.append(path)
+                return fd, path
+
+            class _FullFile:
+                def __init__(self, fd):
+                    self._fd = fd
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    os.close(self._fd)
+                    return False
+
+                def write(self, _data):
+                    raise OSError(28, "No space left on device")
+
+            def enospc_runner(argv, **_kw):
+                rest = argv[3:]
+                if rest == ["shell", "getprop", "sys.hans.enable"]:
+                    return 0, "true\n", ""
+                if rest[0] == "shell" and rest[1].startswith("su -c "):
+                    return 0, orig_xml, ""
+                return 1, "", "should not reach push"
+
+            with mock.patch.object(phone_tethering.tempfile, "mkstemp", side_effect=tracked_mkstemp), \
+                 mock.patch.object(phone_tethering.os, "fdopen", side_effect=lambda fd, *_a, **_kw: _FullFile(fd)):
+                res_enospc = phone_tethering._ensure_oplus_hans_whitelist(
+                    "adb", "PH-ENOSPC", devlock_bin=None, owner=None, runner=enospc_runner
+                )
+            self.assertEqual(res_enospc, {"applicable": True, "exempt": False, "updated": False})
+            self.assertEqual(len(created), 1)
+            self.assertFalse(os.path.exists(created[0]))
 
 
 class _FakeFleet:
